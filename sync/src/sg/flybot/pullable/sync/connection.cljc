@@ -54,8 +54,13 @@
    - `:replica` — this client's `Replica`, for `:replica` subscriptions
    - `:store`   — a `Store` to keep subscriptions across restarts
    - `:handlers` — `sync.edn` handlers, the same as the registry's
+   - `:resolve` — symbol resolution for `:when` predicates when a
+                  `:replica` subscription's pattern runs here, the same as
+                  the registry's, e.g. `(sandbox/resolver (assoc
+                  sandbox/safe-predicates 'slug? slug?))`; default the
+                  sandbox's whitelist
    - `:on-store-error` — fn of a store error (default: ignore)"
-  [{:keys [send delta replica store on-store-error handlers]
+  [{:keys [send delta replica store on-store-error handlers resolve]
     :or   {delta sync/replace-delta on-store-error (fn [_])}}]
   (assert (fn? send) "connect needs a :send function")
   {::send  send
@@ -65,7 +70,8 @@
                   :subs      {}     ; id -> {:pattern :mode :scope :listener}
                   :waiting   {}     ; id -> subscribe! callback
                   :changes   {}     ; change-id -> change! callback
-                  :delivered {}})}) ; id -> last result given to the listener
+                  :delivered {}     ; id -> last result given to the listener
+                  :run-opts  (cond-> {} resolve (assoc :resolve resolve))})})
 
 (defn view
   "The pure client's view of subscription `id` (see `sync/view`), or nil."
@@ -114,7 +120,7 @@
         {:keys [pattern mode]} (get-in state [:subs id])]
     (cond
       (nil? v)          nil
-      (= :replica mode) (sync/run pattern (sync/replica-data c id))
+      (= :replica mode) (sync/run pattern (sync/replica-data c id) (:run-opts state))
       :else             {:result (:result v)})))
 
 (defn- deliver-changed!

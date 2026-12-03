@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Messages longer than `:chunk-size` go in several WebSocket frames, so they are not limited by the server's frame size; `:max-message-size` bounds them.
 - `reconnect!`, for after a session change. Resuming drops what a client's current tree no longer shows (from `lasagna-sync`).
 - `:handlers` for `start` and `connect` (see `sync.edn`): values EDN has no syntax for travel as tagged elements. A server message that cannot be encoded becomes an `:encode` error for its subscription.
+- `connect` passes `:resolve` to the sync connection, for named predicates in `:replica` patterns.
 - A ClojureScript suite, `bb cljs-test remote`: the WebSocket client on node against a JVM sync server that the task starts and stops.
 
 ### Changed

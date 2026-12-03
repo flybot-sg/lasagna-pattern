@@ -3,6 +3,7 @@
    source cover the details; this suite runs every piece on both platforms."
   (:require
    [clojure.test :refer [deftest is testing]]
+   [sg.flybot.pullable.sandbox :as sandbox]
    [sg.flybot.pullable.sync :as sync]
    [sg.flybot.pullable.sync.connection :as conn]
    [sg.flybot.pullable.sync.edn :as sync-edn]
@@ -267,6 +268,43 @@
             c      (reduce sync/receive c ms)]
         (is (= [:push :resumed] (map :type ms)))
         (is (= {:version 2 :result '{p [{:id 1}]}} (sync/view c :s)))))))
+
+(deftest named-predicate-test
+  ;; the server names a predicate, with a regex it controls; patterns from
+  ;; clients refer to it by name, in both modes
+  (let [resolve  (sandbox/resolver (assoc sandbox/safe-predicates
+                                          'slug? #(boolean (re-matches #"[a-z0-9-]+" %))))
+        posts    (lookup-coll (constantly [{:post/id 1 :slug "hello-world"}
+                                           {:post/id 2 :slug "Not A Slug"}]))
+        out      (atom [])
+        srv      (server/start {:registry (sync/registry {:replica (replica "server")
+                                                          :source  {:posts posts}
+                                                          :resolve resolve})
+                                :send     #(swap! out conj %)})
+        connect  (fn [opts]
+                   (conn/connect (merge {:send #(server/receive! srv % {:data {:member {:posts posts}}})
+                                         :replica (replica "c")}
+                                        opts)))
+        deliver! (fn [c] (let [ms @out] (reset! out []) (run! #(conn/receive! c %) ms)))
+        pattern  '{:posts {{:post/id 1} {:slug (?s :when slug?)}}}
+        result   (fn [c id p opts]
+                   (let [r (atom nil)]
+                     (conn/subscribe! c id p opts (fn [_]) #(reset! r %))
+                     (deliver! c)
+                     @r))]
+    (testing ":view mode: the server runs it"
+      (is (= '{s "hello-world"} (:result (result (connect {}) :v {:member pattern} {})))))
+    (testing ":replica mode: the client runs it, with the same names"
+      (is (= '{s "hello-world"}
+             (:result (result (connect {:resolve resolve}) :r pattern {:mode :replica :scope [:member]})))))
+    (testing "a client without the name cannot run the pattern"
+      (is (= :invalid-pattern
+             (-> (result (connect {}) :r2 pattern {:mode :replica :scope [:member]}) :error :type))))
+    (testing "and the predicate does its job"
+      (is (= :match-failure
+             (-> (result (connect {:resolve resolve}) :r3 '{:posts {{:post/id 2} {:slug (?s :when slug?)}}}
+                         {:mode :replica :scope [:member]})
+                 :error :type))))))
 
 (deftest memory-store-test
   (let [s (store/memory-store)]

@@ -202,6 +202,24 @@ On the server, keep a dropped connection's subscriptions resumable for a while:
 
 Stores: `memory-store`, `file-store` (CLJ, one EDN file), `local-storage-store` (CLJS).
 
+### Predicates
+
+Patterns from clients are sandboxed: `:when` may only use a whitelist of type checks such as `string?`. For anything more, e.g. matching a regex, the server names a predicate and clients refer to it by name. In `:replica` mode the client runs the pattern, so give it the same names:
+
+```clojure
+(require '[sg.flybot.pullable.sandbox :as sandbox])
+
+(def resolve (sandbox/resolver (assoc sandbox/safe-predicates
+                                      'slug? #(boolean (re-matches #"[a-z0-9-]+" %)))))
+
+(sync/registry {:resolve resolve ...})   ; server
+(conn/connect  {:resolve resolve ...})   ; client, or remote-sync/connect
+
+;; '{:posts {{:post/id 1} {:slug (?s :when slug?)}}}
+```
+
+A client without the name gets `:invalid-pattern`. Regexes themselves are not sent in patterns: EDN has no syntax for them, and a client's regex would run on the server in `:view` mode.
+
 ### Types EDN has no syntax for
 
 Messages and stores are EDN. For other types, e.g. `java.time` values, use EDN's extension point, the tagged element `#tag form`. Name a write and read pair per tag, for each platform:

@@ -544,7 +544,7 @@
 (defn connect
   "A `sync.connection` over a WebSocket to `url` (`ws://` or `wss://`).
    Options: those of `conn/connect` except `:send` (`:replica`, `:delta`,
-   `:store`, `:on-store-error`), and:
+   `:store`, `:on-store-error`, `:resolve`), and:
    - `:client-id`  — this client's id (default a random UUID); keep it
                      across restarts, with the store, to resume after one
    - `:retry-ms`   — `[first max]` reconnect delays, doubling (default
@@ -577,7 +577,7 @@
         frame-id       (atom 0)
         chunks         (atom nil)
         c              (conn/connect
-                        (assoc (select-keys opts [:replica :delta :store :on-store-error :handlers])
+                        (assoc (select-keys opts [:replica :delta :store :on-store-error :handlers :resolve])
                                :send (fn [msg]
                                        ;; encoded even when closed, so that a
                                        ;; value with no handler always throws
