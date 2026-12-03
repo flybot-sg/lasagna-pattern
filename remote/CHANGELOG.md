@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sg.flybot.pullable.remote.sync`: `lasagna-sync` over WebSockets, an optional part that needs `lasagna-sync` on the classpath. The server side (CLJ) is a `sync.server` with a Ring WebSocket handler, `wrap-sync`, per-client subscription ids, detaching on close, and `resync!` by client. The client side (CLJ and CLJS) is a `sync.connection` that reconnects with backoff and resumes. Messages are EDN text frames.
 - Messages longer than `:chunk-size` go in several WebSocket frames, so they are not limited by the server's frame size; `:max-message-size` bounds them.
 - `reconnect!`, for after a session change. Resuming drops what a client's current tree no longer shows (from `lasagna-sync`).
+- `:handlers` for `start` and `connect` (see `sync.edn`): values EDN has no syntax for travel as tagged elements. A server message that cannot be encoded becomes an `:encode` error for its subscription.
 - A ClojureScript suite, `bb cljs-test remote`: the WebSocket client on node against a JVM sync server that the task starts and stops.
 
 ### Changed

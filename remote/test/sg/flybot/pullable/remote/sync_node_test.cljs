@@ -6,9 +6,16 @@
    [cljs.test :refer [deftest is testing async]]
    [sg.flybot.pullable.remote.sync :as remote-sync]
    [sg.flybot.pullable.sync.connection :as conn]
-   [sg.flybot.pullable.sync.lww :as lww]))
+   [sg.flybot.pullable.sync.lww :as lww]
+   [goog.date :as gdate]))
 
 (def ^:private url (.. js/process -env -SYNC_URL))
+
+;; the server's java.time.LocalDate, as a goog.date.Date here
+(def ^:private handlers
+  {'time/date {:type  gdate/Date
+               :write #(.toIsoString ^js % true)
+               :read  #(gdate/Date.fromIsoString %)}})
 
 (def ^:private layout
   {:collections {[:posts] :post/id}
@@ -44,6 +51,7 @@
    (let [status (atom [])
          c      (remote-sync/connect url (merge {:replica   (lww/replica (assoc layout :actor actor))
                                                  :retry-ms  [50 200]
+                                                 :handlers  handlers
                                                  :on-status #(swap! status conj %)}
                                                 opts))]
      (assoc c ::status status))))
@@ -211,6 +219,46 @@
             (remote-sync/reconnect! c)
             (wait-for "post 2 to go" #(= #{1} (ids)) next)))
         (hide [])]))))
+
+(defn- server-get
+  "Step: GET `path` on the test server, the body into `into`."
+  [path into]
+  (fn [next]
+    (-> (js/fetch (str (.replace url #"^ws" "http") "/.." path))
+        (.then #(.text %))
+        (.then (fn [t] (reset! into t) (next))))))
+
+(deftest handlers-test
+  (async done
+    (let [c   (client "h1")
+          s   (atom nil)
+          ack (atom nil)
+          got (atom nil)]
+      (run-steps
+       #(do (remote-sync/close! c) (done))
+       [(subscribe c s)
+        (fn [next]
+          (testing "the server's LocalDate arrives as a goog.date.Date"
+            (let [d (:on (post s 3))]
+              (is (instance? gdate/Date d))
+              (is (= "2026-12-03" (when d (.toIsoString ^js d true))))))
+          (next))
+        (fn [next]
+          (conn/change! c :mine #(assoc-in % [:posts {:post/id 3} :on] (gdate/Date. 2027 0 15))
+                        (fn [r] (reset! ack r) (next))))
+        (server-get "/date?3" got)
+        (fn [next]
+          (testing "and a new one is stored as a LocalDate"
+            (is (uuid? (:result @ack)))
+            (is (= "java.time.LocalDate 2027-01-15" @got)))
+          (next))
+        (fn [next]
+          (testing "a value with no handler: the change fails and is rolled back"
+            (conn/change! c :mine #(assoc-in % [:posts {:post/id 3} :at] (js/Map.))
+                          (fn [r]
+                            (is (= :send (-> r :error :type)))
+                            (is (nil? (:at (post s 3))))
+                            (next)))))]))))
 
 (deftest close-test
   (async done

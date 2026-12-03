@@ -49,16 +49,19 @@
 
    ## Wire format
 
-   One EDN text frame per message, the same on both sides. Patterns, symbols,
-   sets, `#uuid` and `#inst` travel as they are; values EDN cannot print
-   (e.g. `java.time` objects, regexes) cannot. Pass `:encode` and `:decode`
-   to both sides to use another format."
+   One EDN text frame per message, the same on both sides; a long one goes
+   in several frames (see `frames`). Patterns, symbols, sets, `#uuid` and
+   `#inst` travel as they are. For other types, e.g. `java.time` values,
+   pass the same `:handlers` (see `sg.flybot.pullable.sync.edn`) to both
+   sides, and to `sync/registry` and the client's stores: each type is
+   written as an EDN tagged element, `#tag form`. Sending a value with no
+   handler fails on the sending side. Pass `:encode` and `:decode` to both
+   sides to use another format altogether."
   (:require
    [sg.flybot.pullable.sync :as sync]
    [sg.flybot.pullable.sync.connection :as conn]
+   [sg.flybot.pullable.sync.edn :as sync-edn]
    #?(:clj [sg.flybot.pullable.sync.server :as server])
-   #?(:clj [clojure.edn :as edn]
-      :cljs [cljs.reader :as reader])
    #?(:clj [ring.websocket :as ws])
    #?(:clj [ring.util.codec :as codec]))
   #?(:clj
@@ -72,18 +75,14 @@
 ;;=============================================================================
 
 (defn write-edn
-  "A message as an EDN string."
-  [msg]
-  (binding [*print-length* nil
-            *print-level*  nil
-            *print-meta*   false]
-    (pr-str msg)))
+  "A message as an EDN string, with `sync.edn` handlers."
+  ([msg] (write-edn msg nil))
+  ([msg handlers] (sync-edn/write msg {:handlers handlers})))
 
 (defn read-edn
-  "A message from an EDN string."
-  [s]
-  #?(:clj  (edn/read-string s)
-     :cljs (reader/read-string s)))
+  "A message from an EDN string, with `sync.edn` handlers."
+  ([s] (read-edn s nil))
+  ([s handlers] (sync-edn/read s {:handlers handlers})))
 
 ^:rct/test
 (comment
@@ -237,7 +236,10 @@
       - `:accept`    — as for `server/start`
       - `:client-id` — fn of the upgrade request returning the client's id
                        (default `default-client-id`)
-      - `:encode`/`:decode` — message <-> string (default EDN)
+      - `:handlers`  — `sync.edn` handlers for values EDN has no syntax
+                       for; the same as the clients' and the registry's
+      - `:encode`/`:decode` — message <-> string (default EDN with
+                       `:handlers`)
       - `:chunk-size` — characters per WebSocket frame; longer messages go
                         in chunks (default `default-chunk-size`)
       - `:max-message-size` — characters a client's message may have
@@ -245,16 +247,25 @@
                         socket is closed with 1009
 
       Subscription ids in the registry are `[client-id sub]`."
-     [{:keys [registry data accept client-id encode decode chunk-size max-message-size]
-       :or   {client-id default-client-id encode write-edn decode read-edn
+     [{:keys [registry data accept client-id handlers encode decode chunk-size max-message-size]
+       :or   {client-id default-client-id
               chunk-size default-chunk-size max-message-size default-max-message-size}}]
      (assert (fn? data) "start needs a :data function of the request")
-     (let [clients (atom {}) ; client-id -> {:socket :request}
+     (let [encode  (or encode #(write-edn % handlers))
+           decode  (or decode #(read-edn % handlers))
+           clients (atom {}) ; client-id -> {:socket :request}
            srv     (promise)
            send    (fn [{id :sub :as msg}]
                      (when (and (vector? id) (= 2 (count id)))
                        (when-let [socket (get-in @clients [(first id) :socket])]
-                         (send-text! @srv socket (encode (assoc msg :sub (second id)))))))]
+                         (let [msg  (assoc msg :sub (second id))
+                               text (try (encode msg)
+                                         ;; e.g. a value with no handler: the
+                                         ;; client hears of it, nothing else fails
+                                         (catch Exception e
+                                           (encode {:type :error :sub (:sub msg)
+                                                    :error {:type :encode :message (ex-message e)}})))]
+                           (send-text! @srv socket text)))))]
        (deliver srv (assoc (server/start (cond-> {:registry registry :send send}
                                            accept (assoc :accept accept)))
                            ::clients clients
@@ -541,16 +552,23 @@
    - `:on-status`  — fn called with `:open` or `:closed`
    - `:on-restore` — with a `:store`, called with `restore!`'s result
                      before the socket opens: attach listeners here
-   - `:encode`/`:decode` — message <-> string (default EDN)
+   - `:handlers`   — `sync.edn` handlers, the same as the server's; also
+                     used for resume digests
+   - `:encode`/`:decode` — message <-> string (default EDN with
+                     `:handlers`)
    - `:chunk-size`, `:max-message-size` — as for the server's `start`
 
+   Sending a message that cannot be encoded (e.g. a value with no handler)
+   throws to the caller, e.g. of `change!`.
+
    Use `close!` to stop it, `reconnect!` after the session changed."
-  [url {:keys [client-id retry-ms on-status on-restore encode decode chunk-size max-message-size]
+  [url {:keys [client-id retry-ms on-status on-restore handlers encode decode chunk-size max-message-size]
         :or   {retry-ms [500 30000] on-status (fn [_]) on-restore (fn [_])
-               encode write-edn decode read-edn
                chunk-size default-chunk-size max-message-size default-max-message-size}
         :as   opts}]
-  (let [client-id      (or client-id (str (random-uuid)))
+  (let [encode         (or encode #(write-edn % handlers))
+        decode         (or decode #(read-edn % handlers))
+        client-id      (or client-id (str (random-uuid)))
         url            (with-client-id url client-id)
         [first-ms max-ms] retry-ms
         socket         (atom nil)   ; {:send :close} while open
@@ -559,11 +577,14 @@
         frame-id       (atom 0)
         chunks         (atom nil)
         c              (conn/connect
-                        (assoc (select-keys opts [:replica :delta :store :on-store-error])
+                        (assoc (select-keys opts [:replica :delta :store :on-store-error :handlers])
                                :send (fn [msg]
-                                       (when-let [{:keys [send]} @socket]
-                                         (try (send (frames (encode msg) (swap! frame-id inc) chunk-size))
-                                              (catch #?(:clj Exception :cljs :default) _))))))
+                                       ;; encoded even when closed, so that a
+                                       ;; value with no handler always throws
+                                       (let [text (encode msg)]
+                                         (when-let [{:keys [send]} @socket]
+                                           (try (send (frames text (swap! frame-id inc) chunk-size))
+                                                (catch #?(:clj Exception :cljs :default) _)))))))
         c              (assoc c ::socket socket ::stopped stopped ::client-id client-id)]
     (letfn [(open! []
               (open-socket url

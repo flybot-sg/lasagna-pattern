@@ -14,10 +14,15 @@
 
 (def db
   (atom (-> (into {} (for [id [1 2 3]]
-                       [id {:post/id id :title (str "post " id) :likes 0 :secret "s"}]))
+                       [id {:post/id id :title (str "post " id) :likes 0 :secret "s"
+                            :on (java.time.LocalDate/of 2026 12 id)}]))
             (assoc-in [1 :body] big-body))))
 
 (def hidden (atom #{}))
+
+;; every post has a java.time.LocalDate, sent as #time/date "2026-12-03"
+(def handlers
+  {'time/date {:type java.time.LocalDate :write str :read #(java.time.LocalDate/parse %)}})
 
 (defn- posts [redact?]
   (let [shown #(cond-> % redact? (dissoc :secret))]
@@ -30,6 +35,12 @@
       (seq [_] (seq (map shown (remove #(and redact? (@hidden (:post/id %)))
                                        (sort-by :post/id (vals @db)))))))))
 
+(defn- date-of
+  "`GET /date?3`: post 3's date, as stored."
+  [{:keys [query-string]}]
+  (let [d (get-in @db [(parse-long query-string) :on])]
+    {:status 200 :headers {"Access-Control-Allow-Origin" "*"} :body (str (.getName (class d)) " " d)}))
+
 (defn- hide [{:keys [query-string]}]
   (reset! hidden (set (keep parse-long (str/split (or query-string "") #","))))
   {:status 200 :headers {"Access-Control-Allow-Origin" "*"} :body "ok"})
@@ -40,9 +51,11 @@
 
 (defn -main [& _]
   (let [srv   (remote-sync/start
-               {:registry (sync/registry {:replica (lww/replica (assoc layout :actor "server"))
-                                          :source  {:posts (posts false)}
-                                          :history (sync/memory-history)})
+               {:registry (sync/registry {:replica  (lww/replica (assoc layout :actor "server"))
+                                          :source   {:posts (posts false)}
+                                          :history  (sync/memory-history)
+                                          :handlers handlers})
+                :handlers handlers
                 :data     (fn [_request] {:member {:posts (posts true)}})
                 :accept   (fn [{:keys [paths before after]} cb]
                             (doseq [[_ q attr :as p] paths
@@ -53,7 +66,7 @@
                                 (swap! db update-in [(:post/id q) attr] + (- v (sync/get-path before p 0)))
                                 (swap! db assoc-in [(:post/id q) attr] v)))
                             (cb {:result :ok}))})
-        jetty (jetty/run-jetty (remote-sync/wrap-sync (fn [req] (if (= "/hide" (:uri req)) (hide req) {:status 404})) srv)
+        jetty (jetty/run-jetty (remote-sync/wrap-sync (fn [req] (case (:uri req) "/hide" (hide req) "/date" (date-of req) {:status 404})) srv)
                                {:port 0 :join? false})]
     (println (str "ws://localhost:" (.getPort (.getURI jetty)) "/sync"))
     (flush)

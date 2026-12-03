@@ -31,6 +31,13 @@
       (seq [_] (seq (map shown (remove #(and redact? (@hidden (:post/id %)))
                                        (sort-by :post/id (vals @db)))))))))
 
+(def ^:private handlers
+  {'time/instant {:type  java.time.Instant
+                  :write str
+                  :read  #(java.time.Instant/parse %)}})
+
+(def ^:private epoch (java.time.Instant/ofEpochMilli 0))
+
 (def ^:private layout
   {:collections {[:posts] :post/id}
    :types       {'[:posts ?_ :likes] :counter}})
@@ -41,12 +48,14 @@
 (use-fixtures :each
   (fn [t]
     (reset! hidden #{})
-    (reset! db {1 {:post/id 1 :title "one" :likes 0 :secret "s"}
+    (reset! db {1 {:post/id 1 :title "one" :likes 0 :secret "s" :at epoch}
                 2 {:post/id 2 :title "two" :likes 0 :secret "s"}})
     (reset! srv (remote-sync/start
-                 {:registry (sync/registry {:replica (lww/replica (assoc layout :actor "server"))
-                                            :source  {:posts (posts false)}
-                                            :history (sync/memory-history)})
+                 {:registry (sync/registry {:replica  (lww/replica (assoc layout :actor "server"))
+                                            :source   {:posts (posts false)}
+                                            :history  (sync/memory-history)
+                                            :handlers handlers})
+                  :handlers handlers
                   ;; a member's tree, whatever the request
                   :data     (fn [_request] {:member {:posts (posts true)}})
                   :accept   (fn [{:keys [paths before after]} cb]
@@ -83,7 +92,8 @@
 
 (defn- client [actor opts]
   (let [c (remote-sync/connect @url (merge {:replica  (lww/replica (assoc layout :actor actor))
-                                            :retry-ms [50 200]}
+                                            :retry-ms [50 200]
+                                            :handlers handlers}
                                            opts))]
     (eventually #(remote-sync/open? c))
     c))
@@ -198,6 +208,31 @@
         (let [bigger (str big big)]
           (is (uuid? (:result (call conn/change! c :mine #(assoc-in % [:posts {:post/id 2} :title] bigger)))))
           (is (= bigger (get-in @db [2 :title])))))
+      (remote-sync/close! c))))
+
+(deftest handlers-test
+  (let [seen (atom nil)
+        c    (client "c1" {})
+        later (java.time.Instant/ofEpochSecond 86400)]
+    (reset! seen (subscribe! c seen))
+    (testing "an Instant arrives as an Instant"
+      (is (= epoch (:at (post seen 1)))))
+    (testing "and goes back as one"
+      (is (uuid? (:result (call conn/change! c :mine #(assoc-in % [:posts {:post/id 1} :at] later)))))
+      (is (= later (get-in @db [1 :at]))))
+    (testing "a change holding a type with no handler fails at once and is rolled back"
+      (let [r (call conn/change! c :mine #(assoc-in % [:posts {:post/id 1} :at] (java.time.Duration/ofSeconds 1)))]
+        (is (= :send (-> r :error :type)))
+        (is (re-find #"No EDN handler for java.time.Duration" (-> r :error :message)))
+        (is (= later (:at (post seen 1))))
+        (is (= {} (:pending (conn/view c :mine))))))
+    (remote-sync/close! c))
+  (testing "a server value with no handler: the subscription gets an error"
+    (swap! db assoc-in [2 :took] (java.time.Duration/ofSeconds 1))
+    (let [seen (atom nil)
+          c    (client "c2" {})
+          r    (subscribe! c seen)]
+      (is (= :encode (-> r :error :type)))
       (remote-sync/close! c))))
 
 (deftest not-a-websocket-test

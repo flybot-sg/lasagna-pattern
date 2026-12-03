@@ -101,7 +101,7 @@ With [`sync`](../sync) on the classpath, `sg.flybot.pullable.remote.sync` carrie
 - **Clients are kept apart.** Each client names its own subscriptions, so the server keeps them as `[client-id sub]`. The client id comes from the `client` query parameter and is scoped to the Ring session.
 - **The data tree comes from the upgrade request** and is rebuilt on every run, so a pattern sees exactly what the same session would see through `make-handler`. A tree that throws shows nothing.
 - **Reconnecting.** When a socket closes, the client's subscriptions are detached on the server. The client reconnects with backoff, resumes from the version it holds and resends pending changes. Resuming is checked against what a snapshot would give under the client's current tree, so anything it may no longer see is dropped.
-- **Wire format.** One EDN text frame per message; pass `:encode`/`:decode` to both sides for another.
+- **Wire format.** EDN text frames. Values EDN has no syntax for, e.g. `java.time` ones, travel as tagged elements (`#time/date "2026-12-03"`) with the same `:handlers` on both sides (see [sync's README](../sync#types-edn-has-no-syntax-for)); a value with no handler fails where it is sent. Pass `:encode`/`:decode` to both sides for another format.
 - **Permission changes.** A socket serves the tree of its upgrade request. A client that was offline when its access shrank drops what it lost when it reconnects. After a login, logout or role change, call `reconnect!` on the client, or `remote-sync/resync!` on the server for the clients you pick.
 
 ## API Function Contract
