@@ -8,7 +8,10 @@
  {:dev {:extra-paths ["notebook" "dev" "test"]
         :override-deps {sg.flybot/lasagna-pattern {:local/root "../pattern"}
                         sg.flybot/lasagna-collection {:local/root "../collection"}}
-        :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}
+        ;; Optional: sync over WebSockets (require sg.flybot.pullable.remote.sync)
+        :extra-deps {sg.flybot/lasagna-sync {:local/root "../sync"}
+                     ring/ring-jetty-adapter {:mvn/version "1.15.3"}
+                     lambdaisland/kaocha {:mvn/version "1.91.1392"}
                      io.github.robertluo/rich-comment-tests {:mvn/version "1.1.78"}
                      ring/ring-mock {:mvn/version "0.6.2"}
                      io.github.robertluo/fun-map {:mvn/version "0.5.124"}

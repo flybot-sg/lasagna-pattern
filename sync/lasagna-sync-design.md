@@ -35,7 +35,7 @@ Sync never changes the user's source data. Mutations and storage belong to the u
 | `Replica` | The entity model, merging, turning local edits into deltas, and the data that patterns run against | `sync.lww`: per-leaf last-writer-wins (LWW) with a hybrid logical clock (HLC), in `sync.hlc`, plus counters and sets declared by path |
 | `History` | Recent pushes per subscription, so a reconnecting client catches up without a snapshot | `memory-history`: in memory, bounded by count |
 | `Store` | Async persistence of a client's subscriptions: views, replica state and pending changes | `sync.store`: `memory-store`, `file-store` (CLJ, one EDN file), `local-storage-store` (CLJS) |
-| Transport | Moving messages | None in `sync`. A WebSocket or SSE adapter belongs in `remote`, which already owns HTTP and Ring |
+| Transport | Moving messages | None in `sync`. `remote` has a WebSocket one, `sg.flybot.pullable.remote.sync`: Ring's WebSocket API on the server, per-client subscription ids, reconnecting clients on CLJ and CLJS, EDN text frames |
 
 **The entity model is up to the `Replica` implementation.** Sync core does not define an entity, an ID or an attribute; those belong to the `Replica` protocol, which keeps it flexible. Merging is delta-state, so it is idempotent, commutative and associative.
 
@@ -129,6 +129,7 @@ Protocols (all methods pure, except `Store`, which is async):
 2. Read-sets and `affected?`. **Done:** `reads`, `affected?`, and `notify` with `:changes`.
 3. The `Replica` protocol with the LWW/HLC default, `:replica` mode, and the async client. **Done:** the `Replica` protocol, `sync.hlc`, the LWW default with declared collections in `sync.lww`, `:replica` subscriptions with scopes and a canonical source, `propose`/`commit`/`reject`, `sync.server`, and `sync.connection` for both modes.
 4. `Store`, the offline outbox, `History`, permission changes, and more merge types (counter, OR-set, text). **Done:** `History` with `memory-history`, resuming, `detach`/`expire`; `Store` with memory, file and `localStorage` stores; offline support in `sync.connection`. Permission changes with `resync-where`, and `:counter` and `:set` merge types in `sync.lww`.
+5. A transport. **Done:** WebSockets in `remote` (`sg.flybot.pullable.remote.sync`), tested over Jetty with the JVM client and with the CLJS client in node.
 
 ## 8. Open questions
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `sg.flybot.pullable.remote.sync`: `lasagna-sync` over WebSockets, an optional part that needs `lasagna-sync` on the classpath. The server side (CLJ) is a `sync.server` with a Ring WebSocket handler, `wrap-sync`, per-client subscription ids, detaching on close, and `resync!` by client. The client side (CLJ and CLJS) is a `sync.connection` that reconnects with backoff and resumes. Messages are EDN text frames.
+
 ### Changed
 
 - The pattern sandbox now comes from `sg.flybot.pullable.sandbox` in `lasagna-pattern`; behaviour is unchanged, but its error messages say "sandboxed patterns" instead of "remote patterns". Needs the next `lasagna-pattern` release.

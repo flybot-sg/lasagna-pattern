@@ -66,6 +66,43 @@ Building APIs typically requires defining schemas, writing resolvers, and mainta
 (client/schema api)
 ```
 
+### Sync over WebSockets (optional)
+
+With [`sync`](../sync) on the classpath, `sg.flybot.pullable.remote.sync` carries its messages over WebSockets. Each pattern subscription stays up to date as the data changes, and `:replica` clients work offline.
+
+```clojure
+(require '[sg.flybot.pullable.remote.sync :as remote-sync]
+         '[sg.flybot.pullable.sync :as sync]
+         '[sg.flybot.pullable.sync.server :as server])
+
+;; server (CLJ): a sync.server that also serves WebSockets
+(def srv (remote-sync/start
+          {:registry (sync/registry {:replica ... :source ...})
+           :data     (fn [request] (role-tree (:session request)))   ; like api-fn's :data
+           :accept   (fn [proposal cb] ... (cb {:result :ok}))}))
+
+(def app (remote-sync/wrap-sync other-handler srv {:path "/sync"}))
+
+(server/notify! srv {:changes [['?_ :posts {:post/id 1}]]})   ; after you change data
+(server/expire! srv 60000)                                    ; periodically
+```
+
+```clojure
+(require '[sg.flybot.pullable.sync.connection :as conn])
+
+;; client (CLJ and CLJS): a sync.connection that reconnects by itself
+(def c (remote-sync/connect "wss://example.com/sync" {:replica (lww/replica {...})}))
+(conn/subscribe! c :mine '{:posts ?all} {:mode :replica :scope [:member]} render! (fn [_]))
+(conn/change! c :mine #(update-in % [:posts {:post/id 1} :likes] inc) (fn [_]))
+```
+
+- **Any Ring adapter with Ring's WebSocket API.** Jetty through `ring-jetty-adapter` 1.11+, or http-kit 2.8+. Jetty limits a text message to 64 KB by default; raise `:ws-max-text-size` for large replica snapshots.
+- **Clients are kept apart.** Each client names its own subscriptions, so the server keeps them as `[client-id sub]`. The client id comes from the `client` query parameter and is scoped to the Ring session.
+- **The data tree comes from the upgrade request** and is rebuilt on every run, so a pattern sees exactly what the same session would see through `make-handler`. A tree that throws shows nothing.
+- **Reconnecting.** When a socket closes, the client's subscriptions are detached on the server. The client reconnects with backoff, resumes from the version it holds and resends pending changes.
+- **Wire format.** One EDN text frame per message; pass `:encode`/`:decode` to both sides for another.
+- **Permission changes.** `remote-sync/resync!` sends fresh snapshots to the connected clients you pick. A client that is offline when its access shrinks keeps what it holds after resuming, so close its socket or resync it when it reconnects.
+
 ## API Function Contract
 
 The function passed to `make-handler`/`wrap-api` receives a Ring request and returns:
@@ -181,6 +218,18 @@ Patterns are sandboxed: `:when` predicates are limited to a whitelist of type ch
 | `url` | `[api-fn]` | Get URL of connected API |
 
 Options: `{:format :transit-json, :client http-client}`
+
+### Sync (`sg.flybot.pullable.remote.sync`, needs `lasagna-sync`)
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `start` | `[opts]` | A `sync.server` serving WebSocket clients (CLJ) |
+| `handler` | `[srv]` | Ring handler upgrading requests (CLJ) |
+| `wrap-sync` | `[handler srv]` or `[handler srv opts]` | Ring middleware at `:path`, default `"/sync"` (CLJ) |
+| `clients` | `[srv]` | Connected clients: `{client-id upgrade-request}` (CLJ) |
+| `resync!` | `[srv pred]` or `[srv pred opts]` | Fresh snapshots for clients where `(pred client-id request)` (CLJ) |
+| `connect` | `[url opts]` | A `sync.connection` over a WebSocket (CLJ, CLJS) |
+| `open?` / `client-id` / `close!` | `[c]` | Connection state, id, and closing for good |
 
 ## Development
 

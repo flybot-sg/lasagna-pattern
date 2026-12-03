@@ -156,6 +156,7 @@ The pure functions underneath are `sync/propose`, `sync/commit` and `sync/reject
 (def c (conn/connect {:send    #(ws-send! socket %)
                       :replica (lww/replica (assoc layout :actor client-id))}))
 ;; your transport: (conn/receive! c msg) for every server message
+;; or, over WebSockets with remote: (remote-sync/connect url {:replica ...})
 
 (conn/subscribe! c :mine '{:posts ?all} {:mode :replica :scope [:member]}
                  render!                          ; listener
@@ -209,7 +210,7 @@ Replica pushes only ever add what a tree shows. When a session's role changes, s
 | `History` | `memory-history` | Keep catch-up history in a persistent log |
 | `Store` | `memory-store`, `file-store`, `local-storage-store` | Store replicas in IndexedDB, SQLite, ... |
 
-Transport is yours: anything that delivers EDN messages both ways.
+Transport is yours: anything that delivers EDN messages both ways. [`remote`](../remote#sync-over-websockets-optional) has a WebSocket one, `sg.flybot.pullable.remote.sync`: a Ring handler for the server and a reconnecting `connect` for CLJ and CLJS clients.
 
 ## Limits
 
