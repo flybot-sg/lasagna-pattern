@@ -16,7 +16,7 @@ Sync never changes the user's source data. Mutations and storage belong to the u
 ## 2. Core functions (pure)
 
 ```clojure
-(sync/run pattern data opts)       ;=> {:result r :reads read-set}
+(sync/run pattern data opts)       ;=> {:result vars :reads read-set} or {:error e}
 (sync/affected? read-set changes)  ;=> boolean
 (sync/diff delta-impl old new)     ;=> delta
 (sync/patch delta-impl old delta)  ;=> new
@@ -64,7 +64,7 @@ Draft protocols (all methods pure; method names not final):
 **editscript as the view delta** (`juji/editscript`, CLJ and CLJS):
 
 - An edit script is a plain vector of `[path op value]`. The ops are `:+`, `:-` and `:r`, plus `:s`, `:sw` and `:sl` for string diffs. `:-` is an explicit removal, so it can't be confused with a `nil` value.
-- Paths into sequences are positional, and `:a-star` keeps scripts minimal, so an insertion is a single `:+`.
+- Paths into sequences are positional, and `:a-star` keeps scripts minimal by editscript's size measure. Inserting an element is usually a single `:+`, but for tiny elements editing in place can be smaller, e.g. `[{:id 1} {:id 3}]` to `[{:id 1} {:id 2} {:id 3}]` becomes a replace plus an add.
 - `combine` merges several scripts into one, which lets a reconnecting client receive one script for all the changes it missed.
 - Vector diffs are O(n²). When `:vec-timeout` runs out, editscript falls back to a replacement. For server fan-out, use `:quick` or a low timeout.
 
@@ -82,8 +82,9 @@ Draft protocols (all methods pure; method names not final):
 | Message | Shape |
 |---|---|
 | Subscribe | `{:pattern p :mode m :version v?}` |
-| Snapshot | `{:sub id :version v :result r}`, or a replica state in `:replica` mode |
-| Push | `{:sub id :base v0 :version v1 :delta d :origin change-id?}` |
+| Snapshot | `{:type :snapshot :sub id :version v :result r}`, or a replica state in `:replica` mode |
+| Push | `{:type :push :sub id :base v0 :version v1 :delta d :origin change-id?}` |
+| Error | `{:type :error :sub id :error e}`. The last result is kept, and the error is sent again only if it changes |
 | Change (replica mode) | `{:change-id id :delta d}` |
 | Ack or reject | `{:change-id id :result r}` or `{:change-id id :error e}` |
 
@@ -108,7 +109,7 @@ Draft protocols (all methods pure; method names not final):
 
 ## 7. Rollout
 
-1. Core `run`, `diff` and `patch`, the replacement `ViewDelta`, the optional editscript namespace, and `:view` mode with the registry and version checks.
+1. Core `run`, `diff` and `patch`, the replacement `ViewDelta`, the optional editscript namespace, and `:view` mode with the registry and version checks. **Done:** `registry`, `subscribe`, `notify`, `resync`, `unsubscribe` on the server and a pure `client`/`receive` on the client.
 2. Read-set tracking and `affected?`.
 3. The `Replica` protocol with the LWW/HLC default, `:replica` mode, and the async client.
 4. `Store`, the offline outbox, and more merge types (counter, OR-set, text).
