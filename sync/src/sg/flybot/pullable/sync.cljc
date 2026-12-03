@@ -84,14 +84,21 @@
     (catch #?(:clj Exception :cljs :default) e
       (error :invalid-pattern (ex-message* e)))))
 
+(defn- plain-node [node]
+  (cond
+    (or (nil? node) (map? node) (vector? node) (set? node) (string? node)) node
+    (or (seq? node) (sequential? node))                                   (vec (seq node))
+    ;; a collection object, e.g. a lasagna collection bound to a variable
+    (and (coll? node) (seqable? node))                                    (vec (seq node))
+    #?(:clj (instance? clojure.lang.Seqable node) :cljs (satisfies? ISeqable node)) (vec (seq node))
+    :else node))
+
 (defn- plain
   "Turn a result into plain data so it can be diffed and sent: `realize` is
-   applied to every node first, then seqs (lazy or not) become vectors."
+   applied to every node first, then seqs, sequential values and seqable
+   collection objects become vectors."
   [realize x]
-  (walk/prewalk (fn [node]
-                  (let [node (realize node)]
-                    (if (seq? node) (vec node) node)))
-                x))
+  (walk/prewalk (comp plain-node realize) x))
 
 (defn- data-of
   "A subscriber's data is either the data itself or a no-arg function
@@ -124,9 +131,10 @@
    `data` can be a no-arg function returning the data.
 
    Options:
-   - `:realize` — fn applied to every node of the result before diffing,
-                  e.g. to turn a bound collection into wire data
-                  (default `identity`). Seqs always become vectors.
+   - `:realize` — fn applied to every node of the result before it is made
+                  plain, e.g. to turn a custom type into wire data (default
+                  `identity`). Seqs, sequential values and seqable
+                  collection objects then become vectors.
    - `:schema`, `:rules`, `:only` — passed to the pattern compiler.
    - `:resolve`, `:eval-fn` — symbol resolution for `:when` predicates.
      Patterns are sandboxed by default, as in `remote`: only the
@@ -150,6 +158,10 @@
 
   ;; data can be a function, called on every run
   (run '{:a ?a} (fn [] {:a 42})) ;=> {:result '{a 42}}
+
+  ;; seqable collection objects become vectors too
+  (run '{:xs ?xs} {:xs (reify clojure.lang.Seqable (seq [_] (list 1 2)))})
+  ;=> {:result '{xs [1 2]}}
 
   ;; :realize transforms nodes before they are made plain
   (run '{:a ?a} {:a 1} {:realize #(if (number? %) (* 10 %) %)}) ;=> {:result '{a 10}}
@@ -230,10 +242,26 @@
     (or (map? a) (map? b))   true
     :else                    false))
 
-(defn- paths-overlap?
-  "One path is a prefix of the other, segment by segment."
+(defn overlap?
+  "Can paths `p` and `q` address overlapping data? True when one is a prefix
+   of the other, segment by segment, under the rules of `affected?`."
   [p q]
   (every? true? (map segments-overlap? p q)))
+
+(defn get-path
+  "The value at `path` in `tree`, through maps and any `ILookup`, or
+   `not-found`."
+  [tree path not-found]
+  (loop [node tree [k & ks :as path] (seq path)]
+    (cond
+      (empty? path) node
+      (not (or (map? node)
+               #?(:clj (instance? clojure.lang.ILookup node)
+                  :cljs (satisfies? ILookup node)))) not-found
+      :else (let [v (get node k ::absent)]
+              (if (= ::absent v)
+                not-found
+                (recur v ks))))))
 
 (defn affected?
   "Can a change at any of `changes` affect a pattern with read-set `rs`?
@@ -247,7 +275,7 @@
   [rs changes]
   (if (nil? changes)
     true
-    (boolean (some (fn [r] (some #(paths-overlap? r %) changes)) rs))))
+    (boolean (some (fn [r] (some #(overlap? r %) changes)) rs))))
 
 ^:rct/test
 (comment
@@ -285,6 +313,11 @@
 
   (affected? rs nil) ;=> true
   (affected? rs []) ;=> false
+
+  (get-path {:a {:b 1}} [:a :b] :none) ;=> 1
+  (get-path {:a {:b 1}} [:a :c] :none) ;=> :none
+  (get-path {:a nil} [:a] :none) ;=> nil
+  (get-path {:a 1} [:a :b] :none) ;=> :none
   )
 
 ;;=============================================================================
@@ -363,13 +396,17 @@
     "Data that patterns run against. Plain data, or a map whose parts are
      computed when read.")
   (delta-paths [r delta]
-    "Paths in `as-data` that `delta` touches.")
+    "Paths in `as-data` that `delta` touches. Empty for a delta that
+     changes nothing.")
+  (slice [r state paths]
+    "A delta holding the part of `state` that overlaps `paths` (see
+     `overlap?`), e.g. a subscriber's read-set.")
   (restrict [r delta tree]
     "The part of `delta` that `tree`, one subscriber's own data tree, shows.
      Whatever the tree hides never reaches that subscriber."))
 
 ;;=============================================================================
-;; Server: subscription registry (:view mode)
+;; Server: subscription registry
 ;;=============================================================================
 
 (defn registry
@@ -377,13 +414,27 @@
    `[registry messages]` and sending the messages is the caller's job.
 
    Options (apply to every subscription):
-   - `:delta` — `ViewDelta` implementation (default `replace-delta`)
-   - the options of `run`"
+   - `:delta`   — `ViewDelta` implementation (default `replace-delta`)
+   - the options of `run`
+
+   For `:replica` subscriptions:
+   - `:replica` — the server's `Replica`, e.g. `(lww/replica {:actor
+                  \"server\" :collections ...})`. It holds the canonical
+                  state that every subscriber's replica merges with.
+   - `:source`  — the canonical data tree that scopes are relative to,
+                  without role restrictions (or a no-arg fn returning it),
+                  e.g. `{:posts posts}` for role trees `{:member {:posts
+                  member-posts}}`. Sync reads it to learn about changes;
+                  it never writes to it.
+   - `:check`   — optional fn of an incoming delta, returning nil or an
+                  error `{:type :message}`, e.g. a clock-drift check"
   ([]
    (registry {}))
   ([opts]
-   {::opts (merge {:delta replace-delta} opts)
-    ::subs {}}))
+   (let [opts (merge {:delta replace-delta} opts)]
+     (cond-> {::opts opts
+              ::subs {}}
+       (:replica opts) (assoc ::canonical (empty-state (:replica opts)))))))
 
 (defn subscriptions
   "Ids of the registry's subscriptions."
@@ -427,6 +478,97 @@
             [sub (cond-> {:type :push :sub id :base base :version (:version sub) :delta delta}
                    (some? origin) (assoc :origin origin))]))))))
 
+(defn- replica? [sub]
+  (= :replica (:mode sub)))
+
+(defn- scoped
+  "A subscriber's tree under its scope."
+  [{:keys [data scope]}]
+  (get-path (data-of data) scope nil))
+
+(defn- assoc-path
+  "Put `v` at `path`, through maps and other associative non-vectors (e.g.
+   a replica's entity collections); anything else on the way becomes a map."
+  [m [k & ks :as path] v]
+  (if (empty? path)
+    v
+    (let [m (if (or (map? m) (and (associative? m) (not (vector? m)))) m {})]
+      (assoc m k (assoc-path (get m k) ks v)))))
+
+(defn- remove-path
+  "Remove what is at `path`: `dissoc` from a map, `(assoc coll k nil)` from
+   another associative (an entity collection's removal)."
+  [m path]
+  (if (empty? path)
+    {}
+    (let [parent-path (pop (vec path))
+          k           (peek (vec path))
+          parent      (get-path m parent-path ::absent)]
+      (cond
+        (map? parent)
+        (assoc-path m parent-path (dissoc parent k))
+
+        (and (associative? parent) (not (vector? parent)))
+        (assoc-path m parent-path (assoc parent k nil))
+
+        :else m))))
+
+(defn- incorporate
+  "Bring the canonical state up to date with the source at `paths`.
+   Returns `[state delta]`, delta nil when nothing changed."
+  [{:keys [replica source realize] :or {realize identity}} state paths]
+  (let [src   (data-of source)
+        after (reduce (fn [data path]
+                        (let [v (get-path src path ::absent)]
+                          (if (= ::absent v)
+                            (remove-path data path)
+                            (assoc-path data path (plain realize v)))))
+                      (as-data replica state)
+                      paths)
+        delta (local-delta replica state after)]
+    (if (empty? (delta-paths replica delta))
+      [state nil]
+      [(merge-delta replica state delta) delta])))
+
+(defn- push-replica
+  "Push `delta` to every `:replica` subscription it can affect, cut down to
+   what each subscriber's own tree shows. Returns `[registry messages]`."
+  [reg delta origin]
+  (let [replica (:replica (::opts reg))
+        paths   (delta-paths replica delta)]
+    (reduce-kv (fn [[reg msgs] id sub]
+                 (if-not (and (replica? sub) (affected? (:reads sub) paths))
+                   [reg msgs]
+                   (let [d (restrict replica delta (scoped sub))]
+                     (if (empty? (delta-paths replica d))
+                       [reg msgs]
+                       (let [base (:version sub)
+                             v    (inc base)]
+                         [(assoc-in reg [::subs id :version] v)
+                          (conj msgs (cond-> {:type :push :sub id :base base :version v :delta d}
+                                       (some? origin) (assoc :origin origin)))])))))
+               [reg []]
+               (::subs reg))))
+
+(defn- replica-snapshot [reg id]
+  (let [replica (:replica (::opts reg))
+        sub     (get-in reg [::subs id])
+        delta   (restrict replica (slice replica (::canonical reg) (:reads sub)) (scoped sub))]
+    {:type :snapshot :sub id :mode :replica :version (:version sub) :delta delta}))
+
+(defn- subscribe-replica [reg id {:keys [pattern data scope]}]
+  (let [opts (::opts reg)]
+    (if-not (and (:replica opts) (contains? opts :source))
+      [reg [(error-msg id (:error (error :no-replica "The registry needs :replica and :source for :replica subscriptions")))]]
+      (let [rs          (reads pattern opts)
+            [state d]   (incorporate opts (::canonical reg) rs)
+            [reg msgs]  (if d
+                          (push-replica (assoc reg ::canonical state) d nil)
+                          [reg []])
+            reg         (assoc-in reg [::subs id] {:mode :replica :pattern pattern :data data
+                                                   :scope (vec scope) :reads rs :version 1})]
+        [reg (conj msgs (replica-snapshot reg id))]))))
+
 (defn subscribe
   "Add subscription `id` and evaluate it once. Returns `[registry messages]`,
    normally one `:snapshot`, or an `:error` when the pattern is invalid (the
@@ -437,18 +579,35 @@
    - `:data`    — the subscriber's own data tree, or a no-arg function
                   returning it (e.g. rebuilding a role tree from a session).
                   Structural authorization applies exactly as for a pull.
+   - `:mode`    — `:view` (default) or `:replica`
+   - `:scope`   — `:replica` only: the path in `:data` the subscription
+                  works in, e.g. `[:member]`. The pattern and all replica
+                  paths are relative to it, so every role shares the
+                  canonical layout of the registry's `:source`.
+
+   A `:view` subscription is sent results and `ViewDelta`s. A `:replica`
+   subscription is sent the canonical replica state under its read-set,
+   then replica deltas, each cut down to what its own scoped tree shows;
+   the client runs the pattern locally.
 
    An existing subscription with the same id is replaced."
-  [reg id {:keys [pattern data]}]
+  [reg id {:keys [pattern data mode] :as sub-opts}]
   (let [opts (::opts reg)
-        {:keys [matcher] :as compiled} (compile* pattern opts)]
-    (if-not matcher
-      [(update reg ::subs dissoc id) [(error-msg id (:error compiled))]]
+        {:keys [matcher] :as compiled} (compile* pattern opts)
+        reg  (update reg ::subs dissoc id)]
+    (cond
+      (not matcher)
+      [reg [(error-msg id (:error compiled))]]
+
+      (= :replica mode)
+      (subscribe-replica reg id sub-opts)
+
+      :else
       (let [sub       {:pattern pattern :data data :matcher matcher :version 0
                        :reads (reads pattern opts)}
             [sub msg] (refresh opts sub id {})]
         (if (= :invalid-pattern (get-in sub [:error :type]))
-          [(update reg ::subs dissoc id) [msg]]
+          [reg [msg]]
           [(assoc-in reg [::subs id] sub) [msg]])))))
 
 (defn unsubscribe
@@ -462,72 +621,201 @@
    or `:error` messages where those apply.
 
    Options:
-   - `:changes` — paths that changed, as for `affected?`. Only subscriptions
-                  whose read-set they can affect are re-run. Omitted or nil
-                  means unknown: every subscription is re-run.
+   - `:changes` — paths that changed, as for `affected?`, in the
+                  subscribers' trees (with `?_` for a role, say). Only
+                  subscriptions whose read-set they can affect are re-run;
+                  for `:replica` subscriptions, the source is re-read under
+                  their read-sets. Omitted or nil means unknown: everything
+                  is re-run.
    - `:origin`  — id of the change that caused this, copied into every push
                   so the client that made it can recognise its own change."
   ([reg]
    (notify reg {}))
   ([reg {:keys [changes origin]}]
-   (let [opts (::opts reg)]
-     (reduce-kv (fn [[reg msgs] id sub]
-                  (if-not (affected? (:reads sub) changes)
-                    [reg msgs]
-                    (let [[sub msg] (refresh opts sub id {:origin origin})]
-                      [(assoc-in reg [::subs id] sub) (cond-> msgs msg (conj msg))])))
-                [reg []]
-                (::subs reg)))))
+   (let [opts           (::opts reg)
+         [reg msgs]     (reduce-kv (fn [[reg msgs] id sub]
+                                     (if (or (replica? sub) (not (affected? (:reads sub) changes)))
+                                       [reg msgs]
+                                       (let [[sub msg] (refresh opts sub id {:origin origin})]
+                                         [(assoc-in reg [::subs id] sub) (cond-> msgs msg (conj msg))])))
+                                   [reg []]
+                                   (::subs reg))
+         ;; replica subscriptions: re-read the source under their read-sets
+         replica-paths  (into #{}
+                              (comp (filter replica?)
+                                    (filter #(affected? (map (partial into (:scope %)) (:reads %)) changes))
+                                    (mapcat :reads))
+                              (vals (::subs reg)))]
+     (if (empty? replica-paths)
+       [reg msgs]
+       (let [[state d] (incorporate opts (::canonical reg) replica-paths)]
+         (if-not d
+           [reg msgs]
+           (let [[reg more] (push-replica (assoc reg ::canonical state) d origin)]
+             [reg (into msgs more)])))))))
 
 (defn resync
   "Send subscription `id` a fresh snapshot, e.g. after the client reports a
    version mismatch. Returns `[registry messages]`."
   [reg id]
-  (if-let [sub (get-in reg [::subs id])]
-    (let [[sub msg] (refresh (::opts reg) sub id {:snapshot? true})]
-      [(assoc-in reg [::subs id] sub) [msg]])
-    [reg [(error-msg id (:error (error :unknown-subscription (str "No subscription " (pr-str id)))))]]))
+  (let [sub (get-in reg [::subs id])]
+    (cond
+      (nil? sub)
+      [reg [(error-msg id (:error (error :unknown-subscription (str "No subscription " (pr-str id)))))]]
+
+      (replica? sub)
+      (let [reg (update-in reg [::subs id :version] inc)]
+        [reg [(replica-snapshot reg id)]])
+
+      :else
+      (let [[sub msg] (refresh (::opts reg) sub id {:snapshot? true})]
+        [(assoc-in reg [::subs id] sub) [msg]]))))
+
+(defn propose
+  "Prepare a change from a `:replica` client: `{:change-id :delta}` from
+   subscription `id`. Merges it into a copy of the canonical state and
+   returns `{:proposal p}` or `{:error e}`. Nothing changes yet: hand the
+   proposal to your accept function, then `commit` or `reject` it.
+
+   The proposal:
+   - `:sub`, `:scope`, `:change-id`, `:delta`
+   - `:paths`  — canonical paths whose value the change actually alters
+                 (an edit that lost to a later one alters nothing)
+   - `:before` / `:after` — canonical data before and after the change;
+                 persist the values at `:paths` with your own mutations
+
+   A change touching paths outside the subscription's read-set is refused
+   with `:forbidden`; anything finer, such as ownership, is for your accept
+   function."
+  [reg id {:keys [change-id delta]}]
+  (let [{:keys [replica check]} (::opts reg)
+        sub (get-in reg [::subs id])]
+    (cond
+      (nil? sub)
+      (error :unknown-subscription (str "No subscription " (pr-str id)))
+
+      (not (replica? sub))
+      (error :not-replica (str "Subscription " (pr-str id) " is not a :replica subscription"))
+
+      (not-every? #(affected? (:reads sub) [%]) (delta-paths replica delta))
+      (error :forbidden "Change outside the subscription's read-set")
+
+      :else
+      (if-let [err (when check (check delta))]
+        {:error err}
+        (let [state  (::canonical reg)
+              before (as-data replica state)
+              after  (as-data replica (merge-delta replica state delta))]
+          {:proposal {:sub       id
+                      :scope     (:scope sub)
+                      :change-id change-id
+                      :delta     delta
+                      :paths     (filterv #(not= (get-path before % ::absent) (get-path after % ::absent))
+                                          (delta-paths replica delta))
+                      :before    before
+                      :after     after}})))))
+
+(defn commit
+  "Apply an accepted proposal, after your accept function persisted it.
+   Merges its delta into the current canonical state (merging is
+   commutative, so changes committed in between are kept), re-reads the
+   source at its paths to pick up anything your storage changed, pushes the
+   result to affected `:replica` subscribers, and acks the change. Returns
+   `[registry messages]`."
+  [reg {:keys [sub change-id delta paths]}]
+  (let [{:keys [replica] :as opts} (::opts reg)
+        state      (merge-delta replica (::canonical reg) delta)
+        [state d2] (incorporate opts state paths)
+        reg        (assoc reg ::canonical state)
+        [reg m1]   (push-replica reg delta change-id)
+        [reg m2]   (if d2 (push-replica reg d2 change-id) [reg []])]
+    [reg (-> m1 (into m2) (conj {:type :ack :sub sub :change-id change-id}))]))
+
+(defn reject
+  "Refuse a proposal. Returns `[registry messages]` with a `:reject` for the
+   client that made it."
+  [reg {:keys [sub change-id]} err]
+  [reg [{:type :reject :sub sub :change-id change-id :error err}]])
 
 (defn handle
   "Apply a message from a client. Returns `[registry messages]`.
 
    Client messages:
-   - `{:type :subscribe :sub id :pattern p}` — needs `:data`, the
-     subscriber's own data tree (or a no-arg fn returning it)
+   - `{:type :subscribe :sub id :pattern p :mode m? :scope s?}` — needs
+     `:data`, the subscriber's own data tree (or a no-arg fn returning it)
    - `{:type :unsubscribe :sub id}`
-   - `{:type :resync :sub id}`"
+   - `{:type :resync :sub id}`
+
+   A `:change` needs an accept step: use `propose` / `commit` / `reject`, or
+   `sg.flybot.pullable.sync.server`, which does that for you."
   ([reg msg]
    (handle reg msg {}))
-  ([reg {:keys [type sub pattern]} {:keys [data]}]
+  ([reg {:keys [type sub pattern mode scope]} {:keys [data]}]
    (case type
-     :subscribe   (subscribe reg sub {:pattern pattern :data data})
+     :subscribe   (subscribe reg sub {:pattern pattern :data data :mode mode :scope scope})
      :unsubscribe [(unsubscribe reg sub) []]
      :resync      (resync reg sub)
      [reg [(error-msg sub (:error (error :unknown-message (str "Unknown message type " (pr-str type)))))]])))
 
 ;;=============================================================================
-;; Client (:view mode)
+;; Client
 ;;=============================================================================
 
 (defn client
   "An empty client: the views of its subscriptions. A plain value, updated
-   with `receive`.
+   with `receive` and, for `:replica` subscriptions, `change`.
 
    Options:
-   - `:delta` — `ViewDelta` implementation, the same as the server's
-                (default `replace-delta`)"
+   - `:delta`   — `ViewDelta` implementation, the same as the server's
+                  (default `replace-delta`)
+   - `:replica` — this client's `Replica`, for `:replica` subscriptions,
+                  with its own `:actor` and the server's layout options"
   ([]
    (client {}))
-  ([{:keys [delta] :or {delta replace-delta}}]
-   {::delta delta
-    ::views {}}))
+  ([{:keys [delta replica] :or {delta replace-delta}}]
+   {::delta   delta
+    ::replica replica
+    ::views   {}}))
 
 (defn view
-  "The client's view of subscription `id`: `{:version :result}`, plus
-   `:error` when the last message was an error and `:stale? true` when a
-   push did not match the version held and a `resync` is needed."
+  "The client's view of subscription `id`.
+
+   - `:view` mode: `{:version :result}`
+   - `:replica` mode: `{:mode :replica :version :state :pending}`, where
+     `:state` is the confirmed replica state and `:pending` the local
+     changes not yet acked, `{change-id delta}`
+
+   Plus `:error` when the last message was an error and `:stale? true` when
+   a push did not match the version held and a `resync` is needed."
   [c id]
   (get-in c [::views id]))
+
+(defn- replica-state
+  "Confirmed state with the pending changes merged on top."
+  [c id]
+  (let [r (::replica c)
+        {:keys [state pending]} (view c id)]
+    (reduce #(merge-delta r %1 %2) state (vals pending))))
+
+(defn replica-data
+  "Data of `:replica` subscription `id`, pending local changes included:
+   what the subscription's pattern runs against on the client."
+  [c id]
+  (as-data (::replica c) (replica-state c id)))
+
+(defn change
+  "A local edit of `:replica` subscription `id`: the user turned
+   `(replica-data c id)` into `after`. Returns `[client message]`; the
+   message, `{:type :change :sub :change-id :delta}`, goes to the server,
+   and the change stays pending until the server acks or rejects it.
+   Message is nil when the edit changes nothing."
+  [c id change-id after]
+  (let [r (::replica c)
+        d (local-delta r (replica-state c id) after)]
+    (if (empty? (delta-paths r d))
+      [c nil]
+      [(assoc-in c [::views id :pending change-id] d)
+       {:type :change :sub id :change-id change-id :delta d}])))
 
 (defn forget
   "Drop the client's view of subscription `id`."
@@ -543,18 +831,39 @@
   "Apply a server message to the client. Returns the client.
 
    A push applies only to the exact version it was computed from; otherwise
-   the view is marked stale and keeps its last result."
+   the view is marked stale and keeps its last result. An `:ack` or
+   `:reject` ends a pending change; a rejected change is dropped, which
+   rolls it back."
   [c {:keys [type sub] :as msg}]
   (case type
     :snapshot
-    (assoc-in c [::views sub] (select-keys msg [:version :result]))
+    (if (= :replica (:mode msg))
+      (let [r (::replica c)]
+        (assoc-in c [::views sub] {:mode    :replica
+                                   :version (:version msg)
+                                   :state   (merge-delta r (empty-state r) (:delta msg))
+                                   :pending (or (:pending (view c sub)) {})}))
+      (assoc-in c [::views sub] (select-keys msg [:version :result])))
 
     :push
-    (let [{:keys [version result stale?]} (view c sub)]
-      (if (and (some? version) (not stale?) (= version (:base msg)))
+    (let [{:keys [version stale?] :as v} (view c sub)]
+      (cond
+        (not (and (some? version) (not stale?) (= version (:base msg))))
+        (assoc-in c [::views sub :stale?] true)
+
+        (= :replica (:mode v))
+        (-> c
+            (assoc-in [::views sub :version] (:version msg))
+            (update-in [::views sub :state] #(merge-delta (::replica c) % (:delta msg))))
+
+        :else
         (assoc-in c [::views sub] {:version (:version msg)
-                                   :result  (patch (::delta c) result (:delta msg))})
-        (assoc-in c [::views sub :stale?] true)))
+                                   :result  (patch (::delta c) (:result v) (:delta msg))})))
+
+    (:ack :reject)
+    (if (view c sub)
+      (update-in c [::views sub :pending] dissoc (:change-id msg))
+      c)
 
     :error
     (assoc-in c [::views sub :error] (:error msg))

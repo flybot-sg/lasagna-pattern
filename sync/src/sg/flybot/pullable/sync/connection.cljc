@@ -1,5 +1,5 @@
 (ns sg.flybot.pullable.sync.connection
-  "Async client for `:view` subscriptions, with callbacks.
+  "Async client, with callbacks.
 
    Wraps the pure `sync/client` in a connection that sends client messages
    through a user-supplied `:send` function and takes server messages
@@ -9,58 +9,107 @@
    - Every operation takes a single callback as its last argument, called
      exactly once with `{:result ...}` or `{:error {:type :message}}`.
    - A subscription's `listener` is called with `{:result ...}` or
-     `{:error ...}` every time its view changes after the first snapshot.
+     `{:error ...}` every time its result changes after the first one.
 
    ```clojure
-   (def conn (connect {:send #(ws-send! socket %)}))
+   (def conn (connect {:send #(ws-send! socket %)
+                       :replica (lww/replica {:actor client-id ...})}))
    ;; transport: (receive! conn msg) for every server message
 
-   (subscribe! conn :posts '{:posts ?posts}
-               (fn [{:keys [result error]}] ...)   ; listener
-               (fn [{:keys [result error]}] ...))  ; first snapshot, once
+   ;; :view mode: the server runs the pattern
+   (subscribe! conn :posts '{:posts ?posts} listener cb)
+
+   ;; :replica mode: the client holds a replica and runs the pattern locally
+   (subscribe! conn :mine '{:posts ?posts} {:mode :replica :scope [:member]} listener cb)
+   (change! conn :mine #(assoc-in % [:posts {:post/id 1} :title] \"New\") cb)
    ```
 
-   A push that does not apply to the version held triggers a `:resync`
-   automatically. After reconnecting, call `resubscribe!`."
+   A replica change shows in the listener at once and stays pending until
+   the server acks it, or rolls back if the server rejects it. A push that
+   does not apply to the version held triggers a `:resync` automatically.
+   After reconnecting, call `resubscribe!`, which also resends pending
+   changes."
   (:require
    [sg.flybot.pullable.sync :as sync]))
 
 (defn connect
   "A connection. Options:
-   - `:send`  — fn of one client message; delivers it to the server (required)
-   - `:delta` — `ViewDelta`, the same as the server's (default
-                `sync/replace-delta`)"
-  [{:keys [send delta] :or {delta sync/replace-delta}}]
+   - `:send`    — fn of one client message; delivers it to the server
+                  (required)
+   - `:delta`   — `ViewDelta`, the same as the server's (default
+                  `sync/replace-delta`)
+   - `:replica` — this client's `Replica`, for `:replica` subscriptions"
+  [{:keys [send delta replica] :or {delta sync/replace-delta}}]
   (assert (fn? send) "connect needs a :send function")
   {::send  send
-   ::state (atom {:client    (sync/client {:delta delta})
-                  :patterns  {}
-                  :listeners {}
-                  :pending   {}})})
+   ::state (atom {:client    (sync/client {:delta delta :replica replica})
+                  :subs      {}     ; id -> {:pattern :mode :scope :listener}
+                  :waiting   {}     ; id -> subscribe! callback
+                  :changes   {}     ; change-id -> change! callback
+                  :delivered {}})}) ; id -> last result given to the listener
 
 (defn view
-  "Current `{:version :result}` of subscription `id`, or nil."
+  "The pure client's view of subscription `id` (see `sync/view`), or nil."
   [conn id]
   (sync/view (:client @(::state conn)) id))
+
+(defn data
+  "Data of `:replica` subscription `id`, pending changes included."
+  [conn id]
+  (sync/replica-data (:client @(::state conn)) id))
 
 (defn- send! [conn msg]
   ((::send conn) msg))
 
+(defn- subscribe-msg [id {:keys [pattern mode scope]}]
+  (cond-> {:type :subscribe :sub id :pattern pattern}
+    mode  (assoc :mode mode)
+    scope (assoc :scope scope)))
+
+(defn- current
+  "The subscription's current result: from the server in `:view` mode, from
+   running its pattern on the replica in `:replica` mode."
+  [state id]
+  (let [c (:client state)
+        v (sync/view c id)
+        {:keys [pattern mode]} (get-in state [:subs id])]
+    (cond
+      (nil? v)          nil
+      (= :replica mode) (sync/run pattern (sync/replica-data c id))
+      :else             {:result (:result v)})))
+
+(defn- deliver-changed!
+  "Call the listener when the current result differs from the last one it
+   was given."
+  [conn id]
+  (let [[old new] (swap-vals! (::state conn)
+                              (fn [state]
+                                (assoc-in state [:delivered id] (current state id))))
+        result    (get-in new [:delivered id])]
+    (when (not= result (get-in old [:delivered id]))
+      (when-let [listener (get-in new [:subs id :listener])]
+        (listener result)))))
+
 (defn subscribe!
-  "Subscribe `id` to `pattern`. `cb` gets the first snapshot or an error,
-   once; `listener` gets every later change."
-  [conn id pattern listener cb]
-  (swap! (::state conn) #(-> %
-                             (assoc-in [:patterns id] pattern)
-                             (assoc-in [:listeners id] listener)
-                             (assoc-in [:pending id] cb)))
-  (send! conn {:type :subscribe :sub id :pattern pattern}))
+  "Subscribe `id` to `pattern`. `cb` gets the first result or an error,
+   once; `listener` gets every later change.
+
+   `opts`: `{:mode :replica :scope [...]}` for a replica subscription
+   (default `:view` mode)."
+  ([conn id pattern listener cb]
+   (subscribe! conn id pattern {} listener cb))
+  ([conn id pattern opts listener cb]
+   (let [sub (assoc (select-keys opts [:mode :scope]) :pattern pattern :listener listener)]
+     (swap! (::state conn) #(-> %
+                                (assoc-in [:subs id] sub)
+                                (assoc-in [:waiting id] cb)))
+     (send! conn (subscribe-msg id sub)))))
 
 (defn- forget [state id]
   (-> state
-      (update :patterns dissoc id)
-      (update :listeners dissoc id)
-      (update :pending dissoc id)
+      (update :subs dissoc id)
+      (update :waiting dissoc id)
+      (update :delivered dissoc id)
       (update :client sync/forget id)))
 
 (defn unsubscribe!
@@ -71,50 +120,80 @@
   (send! conn {:type :unsubscribe :sub id})
   (cb {:result id}))
 
+(defn change!
+  "Edit `:replica` subscription `id`: `f` turns its data (see `data`) into
+   the new data, and must be pure. The change shows in the listener at
+   once. `cb` gets `{:result change-id}` when the server acks it, or
+   `{:error ...}` when it rejects it, which rolls it back. An edit that
+   changes nothing calls `cb` with `{:result nil}` right away."
+  [conn id f cb]
+  (if-not (= :replica (get-in @(::state conn) [:subs id :mode]))
+    (cb {:error {:type :not-replica :message (str "Subscription " (pr-str id) " is not a :replica subscription")}})
+    (let [change-id (random-uuid)
+          msg       (volatile! nil)]
+      (swap! (::state conn)
+             (fn [state]
+               (let [c        (:client state)
+                     [c' m]   (sync/change c id change-id (f (sync/replica-data c id)))]
+                 (vreset! msg m)
+                 (cond-> (assoc state :client c')
+                   m (assoc-in [:changes change-id] cb)))))
+      (if-let [m @msg]
+        (do (deliver-changed! conn id)
+            (send! conn m))
+        (cb {:result nil})))))
+
 (defn resubscribe!
-  "Subscribe every known subscription again, e.g. after reconnecting. Each
-   answers with a fresh snapshot, delivered to its listener. `cb` gets
-   `{:result #{ids}}` once the messages are sent."
+  "Subscribe every known subscription again, e.g. after reconnecting, and
+   resend pending replica changes. Each subscription answers with a fresh
+   snapshot, delivered to its listener. `cb` gets `{:result #{ids}}` once
+   the messages are sent."
   [conn cb]
-  (let [patterns (:patterns @(::state conn))]
-    (doseq [[id pattern] patterns]
-      (send! conn {:type :subscribe :sub id :pattern pattern}))
-    (cb {:result (set (keys patterns))})))
+  (let [state @(::state conn)]
+    (doseq [[id sub] (:subs state)]
+      (send! conn (subscribe-msg id sub))
+      (doseq [[change-id delta] (:pending (sync/view (:client state) id))]
+        (send! conn {:type :change :sub id :change-id change-id :delta delta})))
+    (cb {:result (set (keys (:subs state)))})))
 
 (defn receive!
-  "Apply a server message. Calls the subscription's pending callback or
-   listener, and sends a `:resync` when a push did not apply."
-  [conn {:keys [type sub] :as msg}]
+  "Apply a server message. Calls the waiting `subscribe!` or `change!`
+   callback or the listener, and sends a `:resync` when a push did not
+   apply."
+  [conn {:keys [type sub change-id] :as msg}]
   (let [[old new] (swap-vals! (::state conn)
                               (fn [state]
-                                (if (contains? (:patterns state) sub)
+                                (if (contains? (:subs state) sub)
                                   (update state :client sync/receive msg)
                                   state)))
-        known?    (contains? (:patterns new) sub)
-        pending   (get-in old [:pending sub])
-        listener  (get-in new [:listeners sub])
+        waiting   (get-in old [:waiting sub])
         before    (sync/view (:client old) sub)
         after     (sync/view (:client new) sub)]
-    (when known?
+    ;; the end of a change
+    (when-let [cb (and (#{:ack :reject} type) (get-in old [:changes change-id]))]
+      (swap! (::state conn) update :changes dissoc change-id)
+      (cb (if (= :reject type) {:error (:error msg)} {:result change-id})))
+    (when (contains? (:subs new) sub)
       (cond
         ;; first answer to subscribe!
-        pending
-        (do (swap! (::state conn) update :pending dissoc sub)
+        waiting
+        (do (swap! (::state conn) update :waiting dissoc sub)
             (if (= :error type)
               (do (swap! (::state conn) forget sub)
-                  (pending {:error (:error msg)}))
-              (pending {:result (:result after)})))
+                  (waiting {:error (:error msg)}))
+              (let [result (current @(::state conn) sub)]
+                (swap! (::state conn) assoc-in [:delivered sub] result)
+                (waiting result))))
 
         (and (= :push type) (:stale? after) (not (:stale? before)))
         (send! conn {:type :resync :sub sub})
 
         (= :error type)
-        (listener {:error (:error msg)})
+        (when-let [listener (get-in new [:subs sub :listener])]
+          (listener {:error (:error msg)}))
 
-        ;; versions restart with the server, so compare results too
-        (or (not= (:version before) (:version after))
-            (not= (:result before) (:result after)))
-        (listener {:result (:result after)})))))
+        :else
+        (deliver-changed! conn sub)))))
 
 ^:rct/test
 (comment
@@ -175,4 +254,69 @@
   (unsubscribe! conn :posts #(reset! done %))
   @done ;=> {:result :posts}
   (view conn :posts) ;=> nil
+
+  ;;---------------------------------------------------------------------------
+  ;; :replica mode through sync.server
+  ;;---------------------------------------------------------------------------
+  (require '[sg.flybot.pullable.sync.lww :as lww]
+           '[sg.flybot.pullable.sync.server :as server])
+  (def store (atom {:todos {{:id 1} {:id 1 :text "milk" :done false}}}))
+  (def todos-tree (reify
+                    clojure.lang.ILookup
+                    (valAt [this q] (.valAt this q nil))
+                    (valAt [_ q nf] (get-in @store [:todos q] nf))
+                    clojure.lang.Seqable
+                    (seq [_] (seq (vals (:todos @store))))))
+  (def layout {:collections {[:todos] :id}})
+  (def to-client (atom []))
+  (def srv (server/start
+            {:registry (sync/registry {:replica (lww/replica (assoc layout :actor "server"))
+                                       :source  {:todos todos-tree}})
+             :send     #(swap! to-client conj %)
+             :accept   (fn [{:keys [paths after]} cb]
+                         (if (some #(= :text (peek %)) paths)
+                           (cb {:error {:type :forbidden :message "text is read-only"}})
+                           (do (doseq [p paths]
+                                 (swap! store assoc-in (into [:todos] (rest p)) (sync/get-path after p nil)))
+                               (cb {:result :ok}))))}))
+  (def rconn (connect {:send    #(server/receive! srv % {:data {:me {:todos todos-tree}}})
+                       :replica (lww/replica (assoc layout :actor "me"))}))
+  (defn pump! []
+    (let [msgs @to-client]
+      (reset! to-client [])
+      (doseq [m msgs] (receive! rconn m))))
+
+  (def seen (atom []))
+  (def first-todo (atom nil))
+  (subscribe! rconn :todos '{:todos ?all} {:mode :replica :scope [:me]}
+              #(swap! seen conj %) #(reset! first-todo %))
+  (pump!)
+  @first-todo ;=> {:result '{all [{:id 1 :text "milk" :done false}]}}
+
+  ;; an accepted change: shown at once, then acked
+  (def ok (atom nil))
+  (change! rconn :todos #(assoc-in % [:todos {:id 1} :done] true) #(reset! ok %))
+  (last @seen) ;=> {:result '{all [{:id 1 :text "milk" :done true}]}}
+  @ok ;=> nil
+  (pump!)
+  (uuid? (:result @ok)) ;=> true
+  (get-in @store [:todos {:id 1} :done]) ;=> true
+
+  ;; a rejected change: shown at once, rolled back on reject
+  (def no (atom nil))
+  (change! rconn :todos #(assoc-in % [:todos {:id 1} :text] "eggs") #(reset! no %))
+  (-> (last @seen) :result (get 'all) first :text) ;=> "eggs"
+  (pump!)
+  (-> @no :error :type) ;=> :forbidden
+  (-> (last @seen) :result (get 'all) first :text) ;=> "milk"
+
+  ;; an edit that changes nothing
+  (def same (atom nil))
+  (change! rconn :todos identity #(reset! same %))
+  @same ;=> {:result nil}
+
+  ;; change! needs a :replica subscription
+  (def nope (atom nil))
+  (change! conn :posts identity #(reset! nope %))
+  (-> @nope :error :type) ;=> :not-replica
   )
