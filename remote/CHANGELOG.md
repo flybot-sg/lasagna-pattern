@@ -9,16 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `sg.flybot.pullable.remote.sync`: `lasagna-sync` over WebSockets, an optional part that needs `lasagna-sync` on the classpath. The server side (CLJ) is a `sync.server` with a Ring WebSocket handler, `wrap-sync`, per-client subscription ids, detaching on close, and `resync!` by client. The client side (CLJ and CLJS) is a `sync.connection` that reconnects with backoff and resumes. Messages are EDN text frames.
-- Messages longer than `:chunk-size` go in several WebSocket frames, so they are not limited by the server's frame size; `:max-message-size` bounds them.
-- `reconnect!`, for after a session change. Resuming drops what a client's current tree no longer shows (from `lasagna-sync`).
-- `:handlers` for `start` and `connect` (see `sync.edn`): values EDN has no syntax for travel as tagged elements. A server message that cannot be encoded becomes an `:encode` error for its subscription.
-- `connect` passes `:resolve` to the sync connection, for named predicates in `:replica` patterns.
-- A ClojureScript suite, `bb cljs-test remote`: the WebSocket client on node against a JVM sync server that the task starts and stops.
+- `sg.flybot.pullable.remote.sync`: `lasagna-sync` over WebSockets, with `lasagna-sync` on the classpath. The server is a Ring WebSocket handler (`wrap-sync`) on any adapter with Ring's WebSocket API; the client, on CLJ and CLJS, reconnects with backoff and resumes. Messages of any size are sent in chunks, and types EDN lacks travel with `:handlers` - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
 
 ### Changed
 
-- The pattern sandbox now comes from `sg.flybot.pullable.sandbox` in `lasagna-pattern`; behaviour is unchanged, but its error messages say "sandboxed patterns" instead of "remote patterns". Needs the next `lasagna-pattern` release.
+- The pattern sandbox now comes from `sg.flybot.pullable.sandbox` in `lasagna-pattern`; behaviour is unchanged, but its error messages say "sandboxed patterns" instead of "remote patterns". Needs the next `lasagna-pattern` release - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
 
 ## [0.1.8] - 2026-09-25
 
