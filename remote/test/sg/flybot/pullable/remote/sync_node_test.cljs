@@ -158,6 +158,60 @@
                          (remote-sync/close! c)
                          (done))))))
 
+(def ^:private big-body (apply str (repeat 30000 "é😀x")))
+
+(defn- hide
+  "Step: hide posts `ids` from the member's tree on the server."
+  [ids]
+  (fn [next]
+    (-> (js/fetch (str (.replace url #"^ws" "http") "/../hide?" (apply str (interpose "," ids))))
+        (.then (fn [_] (next))))))
+
+(deftest large-messages-test
+  (async done
+    (let [c1 (client "f1") c2 (client "f2")
+          s1 (atom nil) s2 (atom nil)
+          bigger (str big-body big-body)
+          ack (atom nil)]
+      (run-steps
+       #(do (remote-sync/close! c1) (remote-sync/close! c2) (done))
+       [(subscribe c1 s1)
+        (fn [next]
+          (testing "a snapshot over many frames arrives whole"
+            (is (= big-body (:body (post s1 1)))))
+          (next))
+        (subscribe c2 s2)
+        (fn [next]
+          (conn/change! c1 :mine #(assoc-in % [:posts {:post/id 2} :body] bigger)
+                        (fn [r] (reset! ack r) (next))))
+        (fn [next]
+          (testing "so does a large change from the client, and its push"
+            (is (uuid? (:result @ack)))
+            (wait-for "c2 to get the body" #(= bigger (:body (post s2 2))) next)))]))))
+
+(deftest revoke-test
+  (async done
+    (let [c (client "g1" {:retry-ms [300 300]})
+          s (atom nil)
+          ids #(set (map :post/id (get-in @s [:result 'all])))]
+      (run-steps
+       #(do (remote-sync/close! c) (done))
+       [(subscribe c s)
+        (fn [next] (is (contains? (ids) 3)) (next))
+        (fn [next]
+          (drop-socket! c)
+          (wait-for "closed" #(not (remote-sync/open? c)) next))
+        (hide [3])
+        (fn [next]
+          (testing "a post hidden while disconnected is dropped on resuming"
+            (wait-for "post 3 to go" #(and (remote-sync/open? c) (not (contains? (ids) 3))) next)))
+        (hide [2 3])
+        (fn [next]
+          (testing "reconnect! does the same for a connected client"
+            (remote-sync/reconnect! c)
+            (wait-for "post 2 to go" #(= #{1} (ids)) next)))
+        (hide [])]))))
+
 (deftest close-test
   (async done
     (let [c (client "e1")]

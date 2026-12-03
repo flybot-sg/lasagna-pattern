@@ -96,6 +96,102 @@
   )
 
 ;;=============================================================================
+;; Chunking
+;;=============================================================================
+
+(def default-chunk-size
+  "Characters per frame: at most 48 KB of UTF-8, under the 64 KB text
+   message limit common in servers (e.g. Jetty's default)."
+  16384)
+
+(def default-max-message-size
+  "Characters a reassembled message may have, 16M."
+  16777216)
+
+(def ^:private mark
+  "Starts a chunk frame; never the first character of EDN or JSON."
+  "\u001e")
+
+(defn- high-surrogate? [c]
+  (let [n #?(:clj (int c) :cljs (.charCodeAt c 0))]
+    (<= 0xD800 n 0xDBFF)))
+
+(defn- pieces
+  "`text` in pieces of at most `size` characters, never splitting a
+   surrogate pair (half of one cannot be sent as text)."
+  [text size]
+  (loop [start 0 acc []]
+    (if (>= start (count text))
+      acc
+      (let [end (min (count text) (+ start (max 2 size)))
+            end (if (and (< end (count text)) (high-surrogate? (nth text (dec end))))
+                  (dec end)
+                  end)]
+        (recur end (conj acc (subs text start end)))))))
+
+(defn frames
+  "The frames that carry `text`: itself when it fits in `size`, otherwise
+   chunks `<mark><id>:<i>:<n>:<piece>`."
+  [text id size]
+  (if (<= (count text) size)
+    [text]
+    (let [ps (pieces text size)
+          n  (count ps)]
+      (into [] (map-indexed (fn [i p] (str mark id ":" i ":" n ":" p))) ps))))
+
+(defn reassemble
+  "Feed one received frame. Returns `[state text]`: `text` is a whole
+   message, or nil while one is incomplete. `state` starts nil. A frame
+   that does not continue the message being reassembled, or a message over
+   `max-size` characters, gives `[nil ::too-large]` or `[nil ::bad-chunk]`."
+  [state frame max-size]
+  (if-not (and (pos? (count frame)) (= mark (subs frame 0 1)))
+    (if (> (count frame) max-size) [nil ::too-large] [nil frame])
+    (let [[_ id i n piece] (re-find #"(?s)^.([^:]*):(\d+):(\d+):(.*)$" frame)
+          i     (some-> i parse-long)
+          n     (some-> n parse-long)
+          state (if (= 0 i) {:id id :n n :parts [] :size 0} state)]
+      (cond
+        (not (and i n (pos? n) (= id (:id state)) (= n (:n state)) (= i (count (:parts state)))))
+        [nil ::bad-chunk]
+
+        (> (+ (:size state) (count piece)) max-size)
+        [nil ::too-large]
+
+        :else
+        (let [state (-> state (update :parts conj piece) (update :size + (count piece)))]
+          (if (= n (count (:parts state)))
+            [nil (apply str (:parts state))]
+            [state nil]))))))
+
+^:rct/test
+(comment
+  ;; short messages go as they are
+  (frames "{:a 1}" 7 100) ;=> ["{:a 1}"]
+
+  ;; long ones in chunks, never splitting the surrogate pair of an emoji
+  (def text (apply str (repeat 7 "é😀x")))   ; 28 chars
+  (def fs (frames text 7 5))
+  (every? #(.startsWith ^String % "\u001e7:") fs) ;=> true
+  (some #(high-surrogate? (last %)) fs) ;=> nil
+  (defn feed [fs max-size]
+    (reduce (fn [[st _] f]
+              (let [[_ t :as r] (reassemble st f max-size)]
+                (if (keyword? t) (reduced r) r)))
+            [nil nil] fs))
+  (feed fs 1000) ;=> [nil text]
+
+  ;; incomplete, then complete
+  (first (reassemble nil (first fs) 1000)) ;=>> {:id "7" :n 7}
+
+  ;; out of order, or over the limit
+  (reassemble nil (second fs) 1000) ;=> [nil ::bad-chunk]
+  (feed fs 10) ;=> [nil ::too-large]
+  (reassemble nil "{:a 1}" 3) ;=> [nil ::too-large]
+  (reassemble nil "\u001egarbage" 100) ;=> [nil ::bad-chunk]
+  )
+
+;;=============================================================================
 ;; Server (CLJ)
 ;;=============================================================================
 
@@ -112,12 +208,17 @@
          client))))
 
 #?(:clj
+   (defonce ^:private frame-ids (atom 0)))
+
+#?(:clj
    (defn- send-text!
-     "Send `text` on `socket`; false when the socket is gone. Sends are
-      serialised per socket, since adapters do not allow concurrent sends."
-     [socket text]
+     "Send `text` on `socket`, in chunks if it is long; false when the
+      socket is gone. Sends are serialised per socket, since adapters do not
+      allow concurrent sends, and so are the chunks of one message."
+     [srv socket text]
      (try
-       (locking socket (ws/send socket text))
+       (let [fs (frames text (swap! frame-ids inc) (::chunk-size srv))]
+         (locking socket (run! #(ws/send socket %) fs)))
        true
        (catch Exception _ false))))
 
@@ -137,23 +238,33 @@
       - `:client-id` — fn of the upgrade request returning the client's id
                        (default `default-client-id`)
       - `:encode`/`:decode` — message <-> string (default EDN)
+      - `:chunk-size` — characters per WebSocket frame; longer messages go
+                        in chunks (default `default-chunk-size`)
+      - `:max-message-size` — characters a client's message may have
+                        (default `default-max-message-size`); over it, the
+                        socket is closed with 1009
 
       Subscription ids in the registry are `[client-id sub]`."
-     [{:keys [registry data accept client-id encode decode]
-       :or   {client-id default-client-id encode write-edn decode read-edn}}]
+     [{:keys [registry data accept client-id encode decode chunk-size max-message-size]
+       :or   {client-id default-client-id encode write-edn decode read-edn
+              chunk-size default-chunk-size max-message-size default-max-message-size}}]
      (assert (fn? data) "start needs a :data function of the request")
      (let [clients (atom {}) ; client-id -> {:socket :request}
+           srv     (promise)
            send    (fn [{id :sub :as msg}]
                      (when (and (vector? id) (= 2 (count id)))
                        (when-let [socket (get-in @clients [(first id) :socket])]
-                         (send-text! socket (encode (assoc msg :sub (second id)))))))]
-       (assoc (server/start (cond-> {:registry registry :send send}
-                              accept (assoc :accept accept)))
-              ::clients clients
-              ::data data
-              ::client-id client-id
-              ::encode encode
-              ::decode decode))))
+                         (send-text! @srv socket (encode (assoc msg :sub (second id)))))))]
+       (deliver srv (assoc (server/start (cond-> {:registry registry :send send}
+                                           accept (assoc :accept accept)))
+                           ::clients clients
+                           ::data data
+                           ::client-id client-id
+                           ::encode encode
+                           ::decode decode
+                           ::chunk-size chunk-size
+                           ::max-message-size max-message-size))
+       @srv)))
 
 #?(:clj
    (defn clients
@@ -189,12 +300,14 @@
 
 #?(:clj
    (defn- bad-message [srv socket sub message]
-     (send-text! socket ((::encode srv) {:type :error :sub sub
+     (send-text! srv socket ((::encode srv) {:type :error :sub sub
                                          :error {:type :bad-message :message message}}))))
 
 #?(:clj
-   (defn- on-message [srv cid request socket text]
-     (let [msg (try ((::decode srv) (str text)) (catch Exception _ ::unreadable))]
+   (defn- on-text
+     "A whole message, `text`, from client `cid`."
+     [srv cid request socket text]
+     (let [msg (try ((::decode srv) text) (catch Exception _ ::unreadable))]
        (if-not (and (map? msg) (keyword? (:type msg)))
          (bad-message srv socket (when (map? msg) (:sub msg)) "Not a sync message")
          (try
@@ -204,6 +317,19 @@
                               (= :subscribe (:type msg)) (assoc :data (data-thunk srv cid request))))
            (catch Exception e
              (bad-message srv socket (:sub msg) (or (ex-message e) (str e)))))))))
+
+#?(:clj
+   (defn- on-frame
+     "One frame from client `cid`; `chunks` holds a message being
+      reassembled."
+     [srv cid request chunks socket frame]
+     (let [[state text] (reassemble @chunks (str frame) (::max-message-size srv))]
+       (reset! chunks state)
+       (case text
+         nil         nil
+         ::too-large (try (ws/close socket 1009 "Message too large") (catch Exception _))
+         ::bad-chunk (bad-message srv socket nil "Bad chunk")
+         (on-text srv cid request socket text)))))
 
 #?(:clj
    (defn handler
@@ -217,11 +343,12 @@
                    {:status  400
                     :headers {"Content-Type" "text/plain"}
                     :body    "Expected a WebSocket upgrade with a client id"}
-                   {:ring.websocket/listener
+                   (let [chunks (atom nil)]
+                    {:ring.websocket/listener
                     {:on-open    (fn [socket] (attach! srv cid socket request))
-                     :on-message (fn [socket text] (on-message srv cid request socket text))
+                     :on-message (fn [socket frame] (on-frame srv cid request chunks socket frame))
                      :on-close   (fn [socket _ _] (closed! srv cid socket))
-                     :on-error   (fn [socket _] (closed! srv cid socket))}})))]
+                     :on-error   (fn [socket _] (closed! srv cid socket))}}))))]
        (fn
          ([request] (respond request))
          ([request respond-fn _raise] (respond-fn (respond request)))))))
@@ -278,7 +405,8 @@
   (defrecord FakeSocket [sent]
     ring.websocket.protocols/Socket
     (-open? [_] true)
-    (-send [_ m] (swap! sent conj (read-edn (str m))))
+    ;; keeps messages decoded, chunk frames as they are
+    (-send [_ m] (swap! sent conj (let [m (str m)] (if (.startsWith m "\u001e") m (read-edn m)))))
     (-ping [_ _]) (-pong [_ _])
     (-close [_ _ _] (reset! sent ::closed)))
   (defn socket [] (->FakeSocket (atom [])))
@@ -330,6 +458,22 @@
   (number? (get-in (server/registry srv) [::sync/subs ["b" :mine] :detached-at])) ;=> true
   (keys (clients srv)) ;=> ["a"]
 
+  ;; a client message over :max-message-size closes the socket
+  (def small (start {:registry (sync/registry) :data (constantly {}) :max-message-size 10}))
+  (def s1 (socket))
+  ((:on-message (:ring.websocket/listener ((handler small) (upgrade "z")))) s1 (apply str (repeat 20 "x")))
+  @(:sent s1) ;=> ::closed
+
+  ;; long server messages go in chunks
+  (def tiny (start {:registry (sync/registry) :data (constantly {:s (apply str (repeat 50 "y"))}) :chunk-size 16}))
+  (def s2 (socket))
+  (def lt (:ring.websocket/listener ((handler tiny) (upgrade "t"))))
+  ((:on-open lt) s2)
+  ((:on-message lt) s2 (write-edn {:type :subscribe :sub :x :pattern '{:s ?s}}))
+  (count @(:sent s2)) ;=>> #(> % 3)
+  (read-edn (second (reduce (fn [[st _] f] (reassemble st f 1000)) [nil nil] @(:sent s2))))
+  ;=>> {:type :snapshot :sub :x :result {'s string?}}
+
   ;; resync! by client
   (reset! (:sent a2) [])
   (resync! srv (fn [cid _] (= "a" cid)))
@@ -353,9 +497,9 @@
    (defonce ^:private http-client (delay (HttpClient/newHttpClient))))
 
 (defn- open-socket
-  "Open a WebSocket to `url`. Calls `on-open` with a send fn and a close
-   fn, `on-text` with every text message, and `on-close` once, when it
-   closes or fails to open."
+  "Open a WebSocket to `url`. Calls `on-open` with a send fn, taking the
+   frames of one message, and a close fn; `on-text` with every text frame;
+   and `on-close` once, when it closes or fails to open."
   [url {:keys [on-open on-text on-close]}]
   (let [closed (atom false)
         close! #(when (compare-and-set! closed false true) (on-close))]
@@ -364,7 +508,7 @@
              listener (reify WebSocket$Listener
                         (onOpen [_ ws]
                           (.request ws 1)
-                          (on-open {:send  (fn [text] (locking ws (.join (.sendText ws text true))))
+                          (on-open {:send  (fn [fs] (locking ws (run! #(.join (.sendText ws % true)) fs)))
                                     :close #(.sendClose ws WebSocket/NORMAL_CLOSURE "")}))
                         (onText [_ ws data last?]
                           (.append buf data)
@@ -382,7 +526,7 @@
                                (apply [_ _] (close!) nil)))))
        :cljs
        (let [ws (js/WebSocket. url)]
-         (set! (.-onopen ws) (fn [_] (on-open {:send #(.send ws %) :close #(.close ws)})))
+         (set! (.-onopen ws) (fn [_] (on-open {:send #(run! (fn [f] (.send ws f)) %) :close #(.close ws)})))
          (set! (.-onmessage ws) (fn [e] (on-text (.-data e))))
          (set! (.-onclose ws) (fn [_] (close!)))))))
 
@@ -398,11 +542,13 @@
    - `:on-restore` — with a `:store`, called with `restore!`'s result
                      before the socket opens: attach listeners here
    - `:encode`/`:decode` — message <-> string (default EDN)
+   - `:chunk-size`, `:max-message-size` — as for the server's `start`
 
-   Use `close!` to stop it."
-  [url {:keys [client-id retry-ms on-status on-restore encode decode]
+   Use `close!` to stop it, `reconnect!` after the session changed."
+  [url {:keys [client-id retry-ms on-status on-restore encode decode chunk-size max-message-size]
         :or   {retry-ms [500 30000] on-status (fn [_]) on-restore (fn [_])
-               encode write-edn decode read-edn}
+               encode write-edn decode read-edn
+               chunk-size default-chunk-size max-message-size default-max-message-size}
         :as   opts}]
   (let [client-id      (or client-id (str (random-uuid)))
         url            (with-client-id url client-id)
@@ -410,11 +556,14 @@
         socket         (atom nil)   ; {:send :close} while open
         stopped        (atom false)
         delay-ms       (atom first-ms)
+        frame-id       (atom 0)
+        chunks         (atom nil)
         c              (conn/connect
                         (assoc (select-keys opts [:replica :delta :store :on-store-error])
                                :send (fn [msg]
                                        (when-let [{:keys [send]} @socket]
-                                         (try (send (encode msg)) (catch #?(:clj Exception :cljs :default) _))))))
+                                         (try (send (frames (encode msg) (swap! frame-id inc) chunk-size))
+                                              (catch #?(:clj Exception :cljs :default) _))))))
         c              (assoc c ::socket socket ::stopped stopped ::client-id client-id)]
     (letfn [(open! []
               (open-socket url
@@ -425,10 +574,14 @@
                                               (reset! delay-ms first-ms)
                                               (on-status :open)
                                               (conn/resubscribe! c (fn [_])))))
-                           :on-text  (fn [text]
-                                       (when-let [msg (try (decode text) (catch #?(:clj Exception :cljs :default) _ nil))]
-                                         (conn/receive! c msg)))
+                           :on-text  (fn [frame]
+                                       (let [[state text] (reassemble @chunks frame max-message-size)]
+                                         (reset! chunks state)
+                                         (when (string? text)
+                                           (when-let [msg (try (decode text) (catch #?(:clj Exception :cljs :default) _ nil))]
+                                             (conn/receive! c msg)))))
                            :on-close (fn []
+                                       (reset! chunks nil)
                                        (let [was-open (some? @socket)]
                                          (reset! socket nil)
                                          (when was-open (on-status :closed)))
@@ -450,6 +603,15 @@
   "The connection's client id."
   [c]
   (::client-id c))
+
+(defn reconnect!
+  "Close the socket and open a new one, e.g. after a login, logout or role
+   change: the server builds the client's data tree from the upgrade
+   request, so a new one carries the new session. Resuming then drops what
+   the new tree no longer shows."
+  [c]
+  (when-let [{:keys [close]} @(::socket c)]
+    (close)))
 
 (defn close!
   "Close the connection for good: no more reconnecting."

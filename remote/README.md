@@ -96,12 +96,13 @@ With [`sync`](../sync) on the classpath, `sg.flybot.pullable.remote.sync` carrie
 (conn/change! c :mine #(update-in % [:posts {:post/id 1} :likes] inc) (fn [_]))
 ```
 
-- **Any Ring adapter with Ring's WebSocket API.** Jetty through `ring-jetty-adapter` 1.11+, or http-kit 2.8+. Jetty limits a text message to 64 KB by default; raise `:ws-max-text-size` for large replica snapshots.
+- **Any Ring adapter with Ring's WebSocket API.** Jetty through `ring-jetty-adapter` 1.11+, or http-kit 2.8+.
+- **Messages of any size.** A message over `:chunk-size` characters (default 16384, at most 48 KB of UTF-8) goes in several frames and is put back together on the other side, so server limits such as Jetty's default 64 KB do not apply. `:max-message-size` (default 16M characters) bounds what a client can make the server buffer; over it, the socket is closed with 1009.
 - **Clients are kept apart.** Each client names its own subscriptions, so the server keeps them as `[client-id sub]`. The client id comes from the `client` query parameter and is scoped to the Ring session.
 - **The data tree comes from the upgrade request** and is rebuilt on every run, so a pattern sees exactly what the same session would see through `make-handler`. A tree that throws shows nothing.
-- **Reconnecting.** When a socket closes, the client's subscriptions are detached on the server. The client reconnects with backoff, resumes from the version it holds and resends pending changes.
+- **Reconnecting.** When a socket closes, the client's subscriptions are detached on the server. The client reconnects with backoff, resumes from the version it holds and resends pending changes. Resuming is checked against what a snapshot would give under the client's current tree, so anything it may no longer see is dropped.
 - **Wire format.** One EDN text frame per message; pass `:encode`/`:decode` to both sides for another.
-- **Permission changes.** `remote-sync/resync!` sends fresh snapshots to the connected clients you pick. A client that is offline when its access shrinks keeps what it holds after resuming, so close its socket or resync it when it reconnects.
+- **Permission changes.** A socket serves the tree of its upgrade request. A client that was offline when its access shrank drops what it lost when it reconnects. After a login, logout or role change, call `reconnect!` on the client, or `remote-sync/resync!` on the server for the clients you pick.
 
 ## API Function Contract
 
@@ -229,7 +230,9 @@ Options: `{:format :transit-json, :client http-client}`
 | `clients` | `[srv]` | Connected clients: `{client-id upgrade-request}` (CLJ) |
 | `resync!` | `[srv pred]` or `[srv pred opts]` | Fresh snapshots for clients where `(pred client-id request)` (CLJ) |
 | `connect` | `[url opts]` | A `sync.connection` over a WebSocket (CLJ, CLJS) |
-| `open?` / `client-id` / `close!` | `[c]` | Connection state, id, and closing for good |
+| `open?` / `client-id` | `[c]` | Connection state and id |
+| `reconnect!` | `[c]` | A new socket now, e.g. after the session changed |
+| `close!` | `[c]` | Close for good |
 
 ## Development
 

@@ -15,6 +15,7 @@
 ;;=============================================================================
 
 (def ^:private db (atom nil))
+(def ^:private hidden (atom #{}))   ; post ids the member's tree does not show
 
 (defn- posts
   "A lasagna-like collection of the posts in `db`, without :secret when
@@ -24,9 +25,11 @@
     (reify
       clojure.lang.ILookup
       (valAt [this q] (.valAt this q nil))
-      (valAt [_ q nf] (if-let [p (get @db (:post/id q))] (shown p) nf))
+      (valAt [_ q nf] (let [p (get @db (:post/id q))]
+                        (if (and p (not (and redact? (@hidden (:post/id p))))) (shown p) nf)))
       clojure.lang.Seqable
-      (seq [_] (seq (map shown (sort-by :post/id (vals @db))))))))
+      (seq [_] (seq (map shown (remove #(and redact? (@hidden (:post/id %)))
+                                       (sort-by :post/id (vals @db)))))))))
 
 (def ^:private layout
   {:collections {[:posts] :post/id}
@@ -37,6 +40,7 @@
 
 (use-fixtures :each
   (fn [t]
+    (reset! hidden #{})
     (reset! db {1 {:post/id 1 :title "one" :likes 0 :secret "s"}
                 2 {:post/id 2 :title "two" :likes 0 :secret "s"}})
     (reset! srv (remote-sync/start
@@ -45,9 +49,14 @@
                                             :history (sync/memory-history)})
                   ;; a member's tree, whatever the request
                   :data     (fn [_request] {:member {:posts (posts true)}})
-                  :accept   (fn [{:keys [paths after]} cb]
-                              (doseq [[_ q attr :as p] paths]
-                                (swap! db assoc-in [(:post/id q) attr] (sync/get-path after p nil)))
+                  :accept   (fn [{:keys [paths before after]} cb]
+                              (doseq [[_ q attr :as p] paths
+                                      :let [v (sync/get-path after p nil)]]
+                                (if (= :likes attr)
+                                  ;; a counter: store this change's difference,
+                                  ;; since other changes may be stored meanwhile
+                                  (swap! db update-in [(:post/id q) attr] + (- v (sync/get-path before p 0)))
+                                  (swap! db assoc-in [(:post/id q) attr] v)))
                               (cb {:result :ok}))}))
     (let [jetty (jetty/run-jetty (remote-sync/wrap-sync (fn [_] {:status 404}) @srv)
                                  {:port 0 :join? false})]
@@ -116,9 +125,12 @@
       (is (= #{[(remote-sync/client-id c1) :mine] [(remote-sync/client-id c2) :mine]}
              (sync/subscriptions (server/registry @srv)))))
     (testing "concurrent likes from two clients both count"
-      (let [like #(call conn/change! % :mine (fn [d] (update-in d [:posts {:post/id 1} :likes] inc)))]
-        (like c1)
-        (like c2))
+      ;; sent together, so the server may accept them at the same time
+      (let [like (fn [c] (let [p (promise)]
+                           (conn/change! c :mine #(update-in % [:posts {:post/id 1} :likes] inc) #(deliver p %))
+                           p))
+            acks (mapv like [c1 c2])]
+        (is (every? #(uuid? (:result (deref % 5000 nil))) acks)))
       (is (= 2 (get-in @db [1 :likes])))
       (is (= 2 (eventually #(let [a (:likes (post s1 1)) b (:likes (post s2 1))] (when (= 2 a b) a))))))
     (remote-sync/close! c1)
@@ -153,6 +165,40 @@
       (Thread/sleep 5)
       (server/expire! @srv 1)
       (is (empty? (sync/subscriptions (server/registry @srv)))))))
+
+(deftest revoke-on-reconnect-test
+  (let [seen (atom nil)
+        c    (client "c1" {:retry-ms [300 300]})
+        cid  (remote-sync/client-id c)]
+    (reset! seen (subscribe! c seen))
+    (is (some? (post seen 2)))
+    (testing "the member loses post 2 while disconnected: resuming drops it"
+      (ws/close (get-in @(::remote-sync/clients @srv) [cid :socket]))
+      (is (eventually #(not (remote-sync/open? c))))
+      (reset! hidden #{2})
+      (is (eventually #(remote-sync/open? c)))
+      (is (eventually #(nil? (post seen 2))))
+      (is (= [1] (map :post/id (get-in @seen [:result 'all])))))
+    (testing "reconnect! does the same for a connected client"
+      (reset! hidden #{1 2})
+      (remote-sync/reconnect! c)
+      (is (eventually #(empty? (get-in @seen [:result 'all])))))
+    (remote-sync/close! c)))
+
+(deftest large-messages-test
+  ;; Jetty's text message limit is 64 KB by default, left as it is here
+  (let [big  (apply str (repeat 50000 "é😀x"))   ; 200k chars, 350 KB of UTF-8
+        seen (atom nil)]
+    (swap! db assoc-in [1 :title] big)
+    (let [c (client "c1" {})]
+      (reset! seen (subscribe! c seen))
+      (testing "a snapshot larger than a frame arrives whole"
+        (is (= big (:title (post seen 1)))))
+      (testing "so does a large change from the client"
+        (let [bigger (str big big)]
+          (is (uuid? (:result (call conn/change! c :mine #(assoc-in % [:posts {:post/id 2} :title] bigger)))))
+          (is (= bigger (get-in @db [2 :title])))))
+      (remote-sync/close! c))))
 
 (deftest not-a-websocket-test
   (let [h (remote-sync/handler @srv)]
