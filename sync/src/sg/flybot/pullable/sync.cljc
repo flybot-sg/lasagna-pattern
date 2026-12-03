@@ -15,8 +15,13 @@
    - `reads` / `affected?`      — what a pattern depends on, and whether a
                                   change can affect it
    - `registry` and friends     — server side of `:view` subscriptions; pure,
-                                  every call returns `[registry messages]`
-   - `client` / `receive`       — client side of `:view` subscriptions; pure
+                                  every call returns `[registry messages]`;
+                                  `handle` applies a client message
+   - `Replica`                  — mergeable entity state; LWW default in
+                                  `sg.flybot.pullable.sync.lww`
+   - `client` / `receive`       — client side of `:view` subscriptions; pure.
+                                  `sg.flybot.pullable.sync.connection` wraps it
+                                  in an async, callback API
 
    ## Example
 
@@ -338,6 +343,32 @@
   )
 
 ;;=============================================================================
+;; Replicas
+;;=============================================================================
+
+(defprotocol Replica
+  "Entity state that merges. The entity model, the merge rules and the
+   shape of state and deltas belong to the implementation; sync only moves
+   deltas around. State and deltas must be plain data. The default is
+   `sg.flybot.pullable.sync.lww/replica`."
+  (empty-state [r]
+    "Initial state.")
+  (merge-delta [r state delta]
+    "State after merging `delta`. Must be idempotent, commutative and
+     associative, so duplicates and reordering are harmless.")
+  (local-delta [r state after]
+    "Delta for a local edit: the user turned `(as-data r state)` into
+     `after`, however they liked.")
+  (as-data [r state]
+    "Data that patterns run against. Plain data, or a map whose parts are
+     computed when read.")
+  (delta-paths [r delta]
+    "Paths in `as-data` that `delta` touches.")
+  (restrict [r delta tree]
+    "The part of `delta` that `tree`, one subscriber's own data tree, shows.
+     Whatever the tree hides never reaches that subscriber."))
+
+;;=============================================================================
 ;; Server: subscription registry (:view mode)
 ;;=============================================================================
 
@@ -457,6 +488,23 @@
       [(assoc-in reg [::subs id] sub) [msg]])
     [reg [(error-msg id (:error (error :unknown-subscription (str "No subscription " (pr-str id)))))]]))
 
+(defn handle
+  "Apply a message from a client. Returns `[registry messages]`.
+
+   Client messages:
+   - `{:type :subscribe :sub id :pattern p}` — needs `:data`, the
+     subscriber's own data tree (or a no-arg fn returning it)
+   - `{:type :unsubscribe :sub id}`
+   - `{:type :resync :sub id}`"
+  ([reg msg]
+   (handle reg msg {}))
+  ([reg {:keys [type sub pattern]} {:keys [data]}]
+   (case type
+     :subscribe   (subscribe reg sub {:pattern pattern :data data})
+     :unsubscribe [(unsubscribe reg sub) []]
+     :resync      (resync reg sub)
+     [reg [(error-msg sub (:error (error :unknown-message (str "Unknown message type " (pr-str type)))))]])))
+
 ;;=============================================================================
 ;; Client (:view mode)
 ;;=============================================================================
@@ -480,6 +528,11 @@
    push did not match the version held and a `resync` is needed."
   [c id]
   (get-in c [::views id]))
+
+(defn forget
+  "Drop the client's view of subscription `id`."
+  [c id]
+  (update c ::views dissoc id))
 
 (defn stale
   "Ids of the subscriptions that need a `resync`."
@@ -562,6 +615,13 @@
   ;=>> [{:type :error :sub :nope :error {:type :unknown-subscription}}]
 
   (subscriptions (unsubscribe (first step1) :s1)) ;=> #{}
+
+  ;; handle: the same operations as client messages
+  (let [[reg msgs] (handle (registry) {:type :subscribe :sub :h :pattern '{:a ?a}} {:data {:a 1}})]
+    [(map :type msgs)
+     (subscriptions (first (handle reg {:type :unsubscribe :sub :h})))
+     (-> (handle reg {:type :bogus :sub :h}) second first :error :type)])
+  ;=> [[:snapshot] #{} :unknown-message]
 
   ;; :changes skips subscriptions they cannot affect
   (def src (atom {:posts {1 {:title "a"} 2 {:title "b"}}}))

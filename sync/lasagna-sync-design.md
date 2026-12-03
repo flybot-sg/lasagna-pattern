@@ -45,10 +45,10 @@ Draft protocols (all methods pure; method names not final):
 (defprotocol Replica
   (empty-state [r])                     ;; initial replica state
   (merge-delta [r state delta])         ;; => state'
-  (local-delta [r state before after])  ;; the user edited `before` into `after` => delta
+  (local-delta [r state after])         ;; the user edited `(as-data r state)` into `after` => delta
   (as-data     [r state])               ;; map the pattern runs against; plain, or lazy with fun-map
   (delta-paths [r delta])               ;; paths in `as-data` that the delta touches
-  (restrict    [r delta visible]))      ;; keep only the parts present in `visible`
+  (restrict    [r delta tree]))         ;; keep only the parts the subscriber's own tree shows
 
 (defprotocol History
   (record [h version delta])            ;; => h'
@@ -58,7 +58,7 @@ Draft protocols (all methods pure; method names not final):
 
 **Data for patterns can be a lazy map.** `as-data` returns a map that patterns treat as plain data. By default it is an ordinary, fully computed map. With the optional `fun-map` dependency, `sg.flybot.pullable.sync.fun-map` makes it lazy: parts of the map are computed only when read, so a pattern reads only the entities it touches without building the whole data tree first.
 
-**Projection goes through the subscriber's own tree.** For a replica delta, the server takes `delta-paths`, reads those paths through the subscriber's tree, and calls `restrict` with what came back. Whatever the subscriber's tree hides, including what collection decorators hide, never reaches that subscriber. The `Replica` implementation needs no separate notion of visibility.
+**Projection goes through the subscriber's own tree.** For a replica delta, the server calls `restrict` with the subscriber's own tree, which keeps only the paths that tree shows. Whatever the subscriber's tree hides, including what collection decorators hide, never reaches that subscriber. The `Replica` implementation needs no separate notion of visibility.
 
 **History is separate from merging.** `Replica` only knows how to merge state. Keeping deltas by version and serving catch-up is the job of `History`, so it can be replaced on its own, for example by a persistent log.
 
@@ -112,7 +112,7 @@ Draft protocols (all methods pure; method names not final):
 
 1. Core `run`, `diff` and `patch`, the replacement `ViewDelta`, the optional editscript namespace, and `:view` mode with the registry and version checks. **Done:** `registry`, `subscribe`, `notify`, `resync`, `unsubscribe` on the server and a pure `client`/`receive` on the client.
 2. Read-sets and `affected?`. **Done:** `reads`, `affected?`, and `notify` with `:changes`.
-3. The `Replica` protocol with the LWW/HLC default, `:replica` mode, and the async client.
+3. The `Replica` protocol with the LWW/HLC default, `:replica` mode, and the async client. **Done:** the `Replica` protocol, `sync.hlc`, the LWW default in `sync.lww`, `handle` for client messages, and the callback client for `:view` mode in `sync.connection`. **Open:** `:replica` mode on the server and client.
 4. `Store`, the offline outbox, and more merge types (counter, OR-set, text).
 
 ## 8. Open questions
