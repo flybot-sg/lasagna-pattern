@@ -250,7 +250,7 @@ Each component versions and releases independently, so each keeps its own change
 | [pattern](./pattern) | Core pattern DSL for matching and transforming data | [CHANGELOG](./pattern/CHANGELOG.md) |
 | [collection](./collection) | CRUD collection abstraction with DataSource protocol | [CHANGELOG](./collection/CHANGELOG.md) |
 | [remote](./remote) | HTTP transport layer using pattern language | [CHANGELOG](./remote/CHANGELOG.md) |
-| [sync](./sync) | Pattern subscriptions, view deltas and replicas (under design, unreleased) | [CHANGELOG](./sync/CHANGELOG.md) |
+| [sync](./sync) | Pattern subscriptions, deltas and offline-capable replicas (unreleased) | [CHANGELOG](./sync/CHANGELOG.md) |
 | [flybot-site](./examples/flybot-site) | Production blog demonstrating pull pattern in web development | [CHANGELOG](./examples/flybot-site/CHANGELOG.md) |
 | [pull-playground](./examples/pull-playground) | Interactive browser playground | [CHANGELOG](./examples/pull-playground/CHANGELOG.md) |
 
@@ -260,6 +260,9 @@ Each component versions and releases independently, so each keeps its own change
 - [Clojure CLI](https://clojure.org/guides/install_clojure) 1.11+
 - Java 11+
 - [`cljr`](https://github.com/clojure/clr.core.cli) (optional, ClojureCLR tests)
+- [Node.js](https://nodejs.org) (optional, ClojureScript tests)
+
+`devenv.nix` provides all of these except `cljr`.
 
 ### Quick Start
 
@@ -275,7 +278,7 @@ lasagna-pattern/
 ├── pattern/              # Core pattern DSL
 ├── collection/           # CRUD collection abstraction
 ├── remote/               # HTTP transport layer
-├── sync/                 # Pattern subscriptions and replicas (under design)
+├── sync/                 # Pattern subscriptions and replicas
 ├── examples/
 │   ├── flybot-site/      # Production blog example
 │   └── pull-playground/  # Interactive playground
@@ -294,6 +297,7 @@ All tasks are run from the repository root.
 | `bb test` | Run Kaocha tests for **all** components (includes RCT + integration tests) |
 | `bb test <component>` | Run Kaocha tests for a specific component |
 | `bb cljr-test [component]` | Run every suite on ClojureCLR (needs `cljr`) |
+| `bb cljs-test [component]` | Run the ClojureScript suites on node (components with a `cljs-test` task) |
 | `bb dev <component>` | Start REPL with dev config |
 | `bb nrepl <component>` | Start nREPL server |
 | `bb clean` | Clean build artifacts for all components |

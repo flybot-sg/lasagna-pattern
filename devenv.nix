@@ -11,6 +11,8 @@ in
     # pkgs.clojure runs on the JDK it was built with, not the one on PATH.
     (pkgs.clojure.override { inherit jdk; })
     pkgs.python3
+    # node, for the ClojureScript test runs (shadow-cljs :node-test)
+    pkgs.nodejs
     # `dot`, for robertluo.state-graph.check/draw!. Writing the graphviz SOURCE
     # (:format :dot) is a spit and needs nothing; rendering it — and looking at it,
     # which is the point — needs the binary.

@@ -83,6 +83,16 @@
                (shell {:dir c} "bb" "gen-clr-rct"))
              (shell {:dir c} "cljr" "-X:test")))}
 
+  cljs-test
+  {:doc "Run ClojureScript tests (needs node): bb cljs-test [component]"
+   :depends [-components -comp-task?]
+   :task (let [target (first *command-line-args*)
+               components (if target [target] -components)]
+           (doseq [c components
+                   :when (-comp-task? c "cljs-test")]
+             (println (str "\n=== " c " ==="))
+             (shell {:dir c} "bb" "cljs-test")))}
+
   dev
   {:doc "Start REPL: bb dev <component>"
    :depends [-comp-task? -load-env]
