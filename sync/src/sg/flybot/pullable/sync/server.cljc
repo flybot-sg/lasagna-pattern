@@ -289,9 +289,12 @@
   (def out (atom {}))
   (def srv2 (start {:registry (sync/registry {:replica (counted-replica "server") :source {:items likes-tree}})
                     :send     #(swap! out update (:sub %) (fnil conj []) %)
-                    :accept   (fn [{:keys [paths after]} cb]
+                    ;; a counter: store the change's difference, not its
+                    ;; result, since accepts may run at the same time
+                    :accept   (fn [{:keys [paths before after]} cb]
                                 (doseq [[_ q attr :as p] paths]
-                                  (swap! likes assoc-in [q attr] (sync/get-path after p nil)))
+                                  (swap! likes update-in [q attr] +
+                                         (- (sync/get-path after p 0) (sync/get-path before p 0))))
                                 (cb {:result :ok}))}))
   (defn take! [c sub] (let [msgs (get @out sub)] (swap! out dissoc sub) (reduce sync/receive c msgs)))
   (doseq [sub [:u1 :u2]]

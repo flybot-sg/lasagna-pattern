@@ -265,6 +265,11 @@
     (when (contains? (:subs new) sub)
       (persist! conn sub)
       (cond
+        ;; resumed, but not to what a snapshot would give: get one, and
+        ;; answer subscribe! with it
+        (and (= :resumed type) (:stale? after))
+        (send! conn {:type :resync :sub sub})
+
         ;; first answer to subscribe!: a snapshot, :resumed, or an error;
         ;; catch-up pushes before :resumed are applied quietly
         (and waiting (#{:snapshot :resumed :error} type))

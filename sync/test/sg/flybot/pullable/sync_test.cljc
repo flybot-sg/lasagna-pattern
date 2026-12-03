@@ -192,6 +192,64 @@
         (is (= "TWO" (get-in @db [2 :title])))
         (is (= {} (:pending (conn/view c2 :mine))))))))
 
+(deftest digest-test
+  (let [sample {:posts [{:post/id 1 :title "héllo 😀" :tags #{:b :a} :n 2.0 :x 0.5
+                         :u #uuid "00000000-0000-0000-0000-000000000001"}]
+                'sym nil "k" [true false (list 1 2)]}]
+    (is (= "1231947900-3434353281-145" (sync/digest sample)) "the same on CLJ and CLJS")
+    (is (= (sync/digest sample) (sync/digest (into {} (reverse (seq sample))))))
+    (is (= (sync/digest {:a [1 2]}) (sync/digest {:a (lookup-coll (constantly [1 2]))})))
+    (is (not= (sync/digest {:a 1}) (sync/digest {:a 2})))))
+
+(deftest replica-resume-test
+  (let [db       (atom {1 {:post/id 1 :title "one"}
+                        2 {:post/id 2 :title "two"}
+                        3 {:post/id 3 :title "three"}})
+        hidden   (atom #{})
+        all      (lookup-coll #(sort-by :post/id (vals @db)))
+        tree     {:member {:posts (lookup-coll #(remove (comp @hidden :post/id) (sort-by :post/id (vals @db))))}}
+        sub      {:pattern '{:posts ?all} :mode :replica :scope [:member] :data tree}
+        [reg ms] (sync/subscribe (sync/registry {:replica (replica "server") :source {:posts all}
+                                                 :history (sync/memory-history)})
+                                 :s sub)
+        c        (reduce sync/receive (sync/client {:replica (replica "c")}) ms)
+        titles   (fn [c] (map :title (get-in (sync/run '{:posts ?all} (sync/replica-data c :s)) [:result 'all])))
+        reg      (sync/detach reg :s 0)
+        ;; while the client is away: an edit and a deletion
+        _        (swap! db assoc-in [1 :title] "ONE")
+        _        (swap! db dissoc 3)
+        [reg _]  (sync/notify reg {:changes [['?_ :posts]]})]
+    (testing "nothing revoked: the client resumes, without a snapshot"
+      (let [[_ ms] (sync/subscribe reg :s (assoc sub :version 1))
+            c      (reduce sync/receive c ms)]
+        (is (= [:push :resumed] (map :type ms)))
+        (is (= #{} (sync/stale c)))
+        (is (= ["ONE" "two"] (titles c)))))
+    (testing "the tree no longer shows post 2: resuming leaves the client stale,
+              and the resync drops the post"
+      (reset! hidden #{2})
+      (let [[reg ms] (sync/subscribe reg :s (assoc sub :version 1))
+            c        (reduce sync/receive c ms)
+            _        (is (= #{:s} (sync/stale c)))
+            [_ ms]   (sync/resync reg :s)
+            c        (reduce sync/receive c ms)]
+        (is (= #{} (sync/stale c)))
+        (is (= ["ONE"] (titles c)))))))
+
+(deftest view-resume-test
+  (let [hidden   (atom #{})
+        data     (fn [] {:posts (vec (remove (comp @hidden :id) [{:id 1} {:id 2}]))})
+        sub      {:pattern '{:posts ?p} :data data}
+        [reg ms] (sync/subscribe (sync/registry {:history (sync/memory-history)}) :s sub)
+        c        (reduce sync/receive (sync/client) ms)
+        reg      (sync/detach reg :s 0)]
+    (testing "resuming re-runs the pattern against the subscriber's tree now"
+      (reset! hidden #{2})
+      (let [[_ ms] (sync/subscribe reg :s (assoc sub :version 1))
+            c      (reduce sync/receive c ms)]
+        (is (= [:push :resumed] (map :type ms)))
+        (is (= {:version 2 :result '{p [{:id 1}]}} (sync/view c :s)))))))
+
 (deftest memory-store-test
   (let [s (store/memory-store)]
     (is (= {:result :k} (callback-result sync/save-item s :k {:v 1})))

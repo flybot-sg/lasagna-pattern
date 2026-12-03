@@ -139,7 +139,13 @@ Each subscriber receives only what its own tree shows. A cell is sent only where
 (server/notify! srv {:changes [['?_ :posts {:post/id 1}]]})
 ```
 
-A proposal carries `:paths` (the canonical paths the change actually alters) and `:before`/`:after` (the canonical data). Some changes are settled before your accept function sees them:
+A proposal carries `:paths` (the canonical paths the change actually alters) and `:before`/`:after` (the canonical data). Accept functions can run at the same time, each with a proposal made from the state before the others were committed. So for a `:counter`, store the difference rather than the value in `:after`, or concurrent increments overwrite each other:
+
+```clojure
+(swap! db update-in [id :likes] + (- (sync/get-path after path 0) (sync/get-path before path 0)))
+```
+
+Some changes are settled before your accept function sees them:
 
 - A change outside the subscriber's read-set is refused with `:forbidden`.
 - A change that lost to a later edit alters nothing, so it is acked without calling you.
@@ -171,6 +177,9 @@ In replica data, a declared collection reads like a lasagna collection: `(get po
 
 ### Offline and reconnecting
 
+A reconnecting client resumes from the version it holds: the server sends just the pushes it missed. Those pushes were cut down to the subscriber's tree when they were made, and the tree may have changed since, e.g. the role. So `:resumed` carries a digest of what a fresh snapshot would hold now. A client whose data differs asks for a resync, and the snapshot drops what it may no longer see. A `:view` subscription re-runs its pattern against the new tree when it resumes.
+
+
 ```clojure
 (require '[sg.flybot.pullable.sync.store :as store])
 
@@ -195,7 +204,7 @@ Stores: `memory-store`, `file-store` (CLJ, one EDN file), `local-storage-store` 
 
 ### Permission changes
 
-Replica pushes only ever add what a tree shows. When a session's role changes, send its subscriptions fresh snapshots; the client replaces its replica with the snapshot:
+Replica pushes only ever add what a tree shows. Reconnecting takes care of a role that changed in the meantime (see above). For a client that stays connected, send its subscriptions fresh snapshots; the client replaces its replica with the snapshot:
 
 ```clojure
 (server/resync! srv (set (sub-ids-of session)) {:data (role-tree-for session)})

@@ -636,6 +636,66 @@
                                                         (:history opts) (assoc :history (:history opts))))]
         [reg (conj msgs (replica-snapshot reg id))]))))
 
+;;-----------------------------------------------------------------------------
+;; Digests
+;;-----------------------------------------------------------------------------
+
+(defn- canon-number [x]
+  #?(:clj  (cond
+             (integer? x) (str x)
+             (and (float? x) (== x (Math/rint x)) (< (Math/abs (double x)) 9.0E15)) (str (long x))
+             :else (str x))
+     :cljs (if (and (js/Number.isInteger x) (< (js/Math.abs x) 9e15))
+             (.toFixed x 0)
+             (str x))))
+
+(defn- canon
+  "A string for plain data that is the same on CLJ and CLJS, whatever the
+   order of map and set entries."
+  [x]
+  (cond
+    (nil? x)        "n"
+    (string? x)     (str "s" (count x) ":" x)
+    (keyword? x)    (str "k" (subs (str x) 1))
+    (symbol? x)     (str "y" x)
+    (boolean? x)    (if x "T" "F")
+    (number? x)     (str "d" (canon-number x))
+    (uuid? x)       (str "u" x)
+    (inst? x)       (str "t" (inst-ms x))
+    (map? x)        (str "{" (apply str (sort (map (fn [[k v]] (str (canon k) "=" (canon v) ",")) x))) "}")
+    (set? x)        (str "#{" (apply str (sort (map #(str (canon %) ",") x))) "}")
+    (sequential? x) (str "[" (apply str (map #(str (canon %) ",") x)) "]")
+    :else           (str "?" (pr-str x))))
+
+(defn- u32 [x]
+  #?(:clj (bit-and x 0xffffffff) :cljs (unsigned-bit-shift-right x 0)))
+
+(defn- mul32 [a b]
+  #?(:clj  (bit-and (unchecked-multiply (long a) (long b)) 0xffffffff)
+     :cljs (unsigned-bit-shift-right (js/Math.imul a b) 0)))
+
+(defn digest
+  "A digest of data, the same on CLJ and CLJS: equal data gives equal
+   digests, whatever the order of map and set entries, and collection
+   objects count as the vectors of their entries. Not cryptographic."
+  [x]
+  (let [^String s (canon (plain identity x))
+        n         (count s)]
+    (loop [i 0 h1 2166136261 h2 0]
+      (if (< i n)
+        (let [c #?(:clj (int (.charAt s i)) :cljs (.charCodeAt s i))]
+          (recur (inc i)
+                 (mul32 (bit-xor h1 c) 16777619)   ; FNV-1a
+                 (u32 (+ (mul32 h2 31) c))))       ; polynomial
+        (str (u32 h1) "-" (u32 h2) "-" n)))))
+
+(defn- snapshot-digest
+  "Digest of the data a `:replica` subscription would get in a snapshot now."
+  [reg sub]
+  (let [r     (:replica (::opts reg))
+        shown (restrict r (slice r (::canonical reg) (:reads sub)) (scoped sub))]
+    (digest (as-data r (merge-delta r (empty-state r) shown)))))
+
 (defn- recorded
   "Record every `:push` in `msgs` in its subscription's history."
   [[reg msgs]]
@@ -650,8 +710,14 @@
 (defn- resume
   "Messages that bring a client holding `version` of existing subscription
    `id` up to date without a snapshot: the pushes it missed, then
-   `:resumed`. Nil when that is not possible."
-  [reg id {:keys [pattern mode scope version]}]
+   `:resumed`. Nil when that is not possible.
+
+   The missed pushes were cut down to the subscriber's tree at the time,
+   which may since have changed (`data` is the new one). For a `:replica`
+   subscription, `:resumed` carries the digest of the data a snapshot would
+   give now; a client whose data differs asks for a `:resync`, which drops
+   what it may no longer see."
+  [reg id {:keys [pattern mode scope version data]}]
   (let [sub (get-in reg [::subs id])]
     (when (and sub
                (some? version)
@@ -663,7 +729,8 @@
                      (:history sub)             (since (:history sub) version))]
         (when (and missed
                    (or (empty? missed) (= (:version sub) (:version (peek missed)))))
-          (conj missed {:type :resumed :sub id :version (:version sub)}))))))
+          (conj missed (cond-> {:type :resumed :sub id :version (:version sub)}
+                         (replica? sub) (assoc :digest (snapshot-digest reg (assoc sub :data data))))))))))
 
 (defn subscribe
   "Add subscription `id` and evaluate it once. Returns `[registry messages]`,
@@ -700,7 +767,20 @@
         reg     (if resumed reg (update reg ::subs dissoc id))]
     (cond
       resumed
-      [(update-in reg [::subs id] #(-> % (assoc :data data) (dissoc :detached-at))) resumed]
+      (let [reg (update-in reg [::subs id] #(-> % (assoc :data data) (dissoc :detached-at)))
+            sub (get-in reg [::subs id])]
+        (if (replica? sub)
+          [reg resumed]
+          ;; a :view subscription follows its new tree at once: a push of
+          ;; the difference before :resumed, or an error after it
+          (let [[sub msg] (refresh opts sub id {})
+                reg       (assoc-in reg [::subs id] sub)
+                done      (assoc (peek resumed) :version (:version sub))]
+            (case (:type msg)
+              :push  (let [[reg _] (recorded [reg [msg]])]
+                       [reg (conj (pop resumed) msg done)])
+              :error [reg (conj (pop resumed) done msg)]
+              [reg resumed]))))
 
       (not matcher)
       [reg [(error-msg id (:error compiled))]]
@@ -1035,9 +1115,20 @@
                                    :result  (patch (::delta c) (:result v) (:delta msg))})))
 
     :resumed
-    (if (view c sub)
-      (update-in c [::views sub] dissoc :stale?)
-      c)
+    (let [v (view c sub)]
+      (cond
+        (nil? v)
+        c
+
+        ;; a replica that differs from what a snapshot would give now, e.g.
+        ;; holding what its tree no longer shows: needs a resync
+        (and (= :replica (:mode v))
+             (contains? msg :digest)
+             (not= (:digest msg) (digest (as-data (::replica c) (:state v)))))
+        (assoc-in c [::views sub :stale?] true)
+
+        :else
+        (update-in c [::views sub] dissoc :stale?)))
 
     (:ack :reject)
     (if (view c sub)
