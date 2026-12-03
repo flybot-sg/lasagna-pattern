@@ -544,6 +544,9 @@
       (not (hlc? (:hlc cell)))                ":hlc is [wall-ms counter]"
       (not (or (string? actor) (keyword? actor) (uuid? actor) (int? actor))) ":actor is a string, keyword, uuid or int"
       (and (contains? cell :deleted) (not= true (:deleted cell))) ":deleted is true"
+      ;; local edits split maps into leaves; a map value would replace
+      ;; every attribute under it at once, seen or not
+      (and (map? (:value cell)) (seq (:value cell))) "a :value is a leaf, not a map of attributes"
       (and t (not (contains? cell t)) (not (:deleted cell)))  (str "a " t " path takes a " t " cell")
       (and (not t) (or (contains? cell :counter) (contains? cell :set))) "only declared paths take :counter or :set cells"
       (contains? cell :counter)
@@ -604,9 +607,11 @@
    than by `{id-key v}`, mix actors, put another actor's entries in a
    `:counter` or `:set`, or are stamped too far ahead.
 
-   `restrict` holds back a removal inside a collection unless the
+   `restrict` holds back a removal inside a declared collection unless the
    subscriber was sent that entity, so it never learns the ids of entities
-   it cannot see; it keeps the set of entity paths sent as its `seen`."
+   it cannot see; it keeps the set of entity paths sent as its `seen`.
+   Declare `:collections` wherever entities may be hidden: outside them,
+   removals are sent wherever the subscriber's tree shows nothing."
   [{:keys [actor collections sort types now max-drift]
     :or   {now hlc/now-ms max-drift 60000}}]
   (assert (some? actor) "lww/replica needs an :actor")

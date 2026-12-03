@@ -65,21 +65,23 @@
      ([path opts]
      (let [file  (io/file path)
            items (atom (if (.exists file) (sync-edn/read (slurp file) opts) {}))
-           ;; reads the items inside the lock, so a later save never loses
-           ;; to an earlier one
-           write (fn []
-                   (locking items
-                     (when-let [dir (.getParentFile file)] (.mkdirs dir))
-                     (let [tmp (io/file (str path ".tmp"))]
-                       (spit tmp (sync-edn/write @items opts))
-                       (move! tmp file))))]
+           ;; under the lock, so a later save never loses to an earlier
+           ;; one; memory changes only once the file has
+           update! (fn [f]
+                     (locking items
+                       (let [m (f @items)]
+                         (when-let [dir (.getParentFile file)] (.mkdirs dir))
+                         (let [tmp (io/file (str path ".tmp"))]
+                           (spit tmp (sync-edn/write m opts))
+                           (move! tmp file))
+                         (reset! items m))))]
        (reify sync/Store
          (load-item [_ k cb] (ok cb (get @items k)))
          (save-item [_ k v cb]
-           (try (swap! items assoc k v) (write) (ok cb k)
+           (try (update! #(assoc % k v)) (ok cb k)
                 (catch Exception e (failed cb e))))
          (remove-item [_ k cb]
-           (try (swap! items dissoc k) (write) (ok cb k)
+           (try (update! #(dissoc % k)) (ok cb k)
                 (catch Exception e (failed cb e))))
          (item-keys [_ cb] (ok cb (set (keys @items)))))))))
 
@@ -141,7 +143,9 @@
   (run! deref (doall (for [i (range 50)] (future (sync-call sync/save-item fs i i)))))
   (count (:result (sync-call sync/item-keys (file-store path)))) ;=> 50
 
-  ;; a failed write is an error, not silence
-  (-> (sync-call sync/save-item (file-store "/dev/null/x/store.edn") :k 1) :error :type) ;=> :store
+  ;; a failed write is an error, not silence, and is not remembered either
+  (def bad (file-store "/dev/null/x/store.edn"))
+  (-> (sync-call sync/save-item bad :k 1) :error :type) ;=> :store
+  (sync-call sync/load-item bad :k) ;=> {:result nil}
   (.delete (clojure.java.io/file path)) ;=> true
   )

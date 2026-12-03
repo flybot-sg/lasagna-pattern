@@ -286,7 +286,10 @@
 (defn- covers?
   "Does read path `read` cover change path `path`: is `path` at or below it,
    segment by segment? A query segment of the read covers an entity that
-   matches it in `before` or `after` (the change may create or alter it)."
+   matches it before the change, or, for an entity the change creates,
+   after it; so a change cannot move an entity into the read-set. For query
+   reads the subscriber's tree, checked by `write-allowed?`, is the real
+   boundary."
   [read path before after]
   (and (<= (count read) (count path))
        (every? true?
@@ -302,21 +305,32 @@
                                      (let [e (get-path data prefix nil)]
                                        (and (map? e)
                                             (every? (fn [[k v]] (or (var-symbol? v) (= v (get e k)))) r))))]
-                        (or (match? before) (match? after)))
+                        (if (= ::absent (get-path before prefix ::absent))
+                          (match? after)
+                          (match? before)))
                       :else false)))
                 read))))
 
-(defn- tree-allows?
-  "May a subscriber whose scoped tree is `tree` change `path`? The deepest
-   part of `path` the canonical data has (the path itself, or the entity a
-   new attribute goes on, or the collection a new entity goes in) must be
-   shown by the tree."
-  [tree before path]
-  (let [deepest (loop [p (vec path)]
-                  (if (or (empty? p) (not= ::absent (get-path before p ::absent)))
-                    p
-                    (recur (pop p))))]
-    (or (empty? deepest) (not= ::absent (get-path tree deepest ::absent)))))
+(defn- write-allowed?
+  "May a subscriber change `path`? The rule for reads, applied to writes:
+   where the unrestricted source has a value at `path`, the subscriber's
+   tree must show exactly that value, so a write never replaces anything
+   the tree hides or shows differently. Both are read now (`shown` and
+   `source`, see `shown-by`), so they differ only where the role does,
+   not because a concurrent change is not committed yet. Where the source
+   has nothing at `path` (a new entity or attribute), the deepest part of
+   `path` it has, the entity or collection it goes in, must be shown; what
+   may be created is then for the accept function, e.g. through
+   `validated` collections in the subscriber's tree."
+  [shown source path]
+  (let [v (source path ::absent)]
+    (if (not= ::absent v)
+      (= v (shown path ::absent))
+      (let [deepest (loop [p (pop (vec path))]
+                      (if (or (empty? p) (not= ::absent (source p ::absent)))
+                        p
+                        (recur (pop p))))]
+        (or (empty? deepest) (not= ::absent (shown deepest ::absent)))))))
 
 (defn affected?
   "Can a change at any of `changes` affect a pattern with read-set `rs`?
@@ -850,6 +864,9 @@
   (let [opts    (::opts reg)
         resumed (resume reg id sub-opts)
         {:keys [matcher] :as compiled} (when-not resumed (compile* pattern opts))
+        ;; a :replica pattern runs on the client; an invalid one fails the
+        ;; same way on any data, so try it once on none
+        checked (when (and matcher (= :replica mode)) (evaluate matcher {} opts))
         reg     (if resumed reg (update reg ::subs dissoc id))]
     (cond
       resumed
@@ -871,9 +888,8 @@
       (not matcher)
       [reg [(error-msg id (:error compiled))]]
 
-      ;; an invalid pattern fails the same way on any data
-      (and (= :replica mode) (= :invalid-pattern (-> (evaluate matcher {} opts) :error :type)))
-      [reg [(error-msg id (:error (evaluate matcher {} opts)))]]
+      (= :invalid-pattern (-> checked :error :type))
+      [reg [(error-msg id (:error checked))]]
 
       (= :replica mode)
       (recorded (subscribe-replica reg id sub-opts))
@@ -1009,7 +1025,9 @@
 
    The proposal:
    - `:sub`, `:scope`, `:change-id`, `:delta`
-   - `:actor`  — the replica actor the change comes from
+   - `:actor`  — the replica actor the delta names. Unverified: any client
+                 can claim any actor, so tie it to the session in your
+                 accept function if it matters
    - `:tree`   — the subscriber's own data tree under its scope; persist
                  through it (e.g. its collections) so that your usual
                  authorization applies to the write
@@ -1022,10 +1040,11 @@
      `validate` refuses: malformed cells, `?_` segments, cells at or above
      a collection, and the like
    - `:forbidden` — a path not at or below the subscription's read-set, or
-     one the subscriber's tree does not show: a field its role hides, or
-     anything of an entity it does not see. A new entity or attribute
-     under something the tree shows passes; deciding about those, and
-     anything finer such as ownership, is for your accept function."
+     one whose current value the subscriber's tree does not show exactly:
+     a field its role hides or redacts, anything of an entity it does not
+     see, a collection it filters. A new entity or attribute under
+     something the tree shows passes; deciding about those, and anything
+     finer such as ownership, is for your accept function."
   [reg id {:keys [change-id delta]}]
   (let [{:keys [replica check]} (::opts reg)
         sub (get-in reg [::subs id])]
@@ -1044,13 +1063,16 @@
                 before (as-data replica state)
                 after  (as-data replica (merge-delta replica state delta))
                 paths  (delta-paths replica delta)
-                tree   (scoped sub)]
+                tree   (scoped sub)
+                realize (or (:realize (::opts reg)) identity)
+                shown  (shown-by tree realize)
+                source (shown-by (data-of (:source (::opts reg))) realize)]
             (cond
               (not-every? (fn [p] (some #(covers? % p before after) (:reads sub))) paths)
               (error :forbidden "Change outside the subscription's read-set")
 
-              (not-every? #(tree-allows? tree before %) paths)
-              (error :forbidden "Change to what the subscriber's tree does not show")
+              (not-every? #(write-allowed? shown source %) paths)
+              (error :forbidden "Change to what the subscriber's tree does not show as it is")
 
               :else
               {:proposal {:sub       id

@@ -349,7 +349,42 @@
         (is (= "m" (:actor p)))
         (is (= "one" (:title (get (:posts (:tree p)) {:post/id 1}))))))
     (testing "a new entity goes to the accept function"
-      (is (nil? (proposal-error reg :m {[:posts {:post/id 7} :title] (cell "new")}))))))
+      (is (nil? (proposal-error reg :m {[:posts {:post/id 7} :title] (cell "new")})))))
+  ;; second review of PR #42: writes follow the read rule, so a write may
+  ;; replace only what the tree shows exactly as it is
+  (let [{:keys [reg]} (secured)]
+    (testing "A, B: a whole-entity cell carrying a hidden field"
+      (is (#{:forbidden :invalid-delta}
+           (proposal-error reg :m {[:posts {:post/id 1}] (cell {:post/id 1 :title "one" :secret "pwned"})})))
+      (is (#{:forbidden :invalid-delta}
+           (proposal-error reg :one {[:posts {:post/id 1}] (cell {:post/id 1 :title "one" :secret "pwned"})})))))
+  (testing "F: a tree that redacts by value does not let the real value be written"
+    (let [[reg _] (sync/subscribe (sync/registry {:replica (replica "server")
+                                                  :source  {:posts [{:post/id 1 :title "one" :secret "s1"}]}})
+                                  :m {:pattern '{:posts ?all} :mode :replica :scope [:member]
+                                      :data {:member {:posts [{:post/id 1 :title "one" :secret "***"}]}}})]
+      (is (= :forbidden (proposal-error reg :m {[:posts {:post/id 1} :secret] (cell "pwned")})))
+      (is (nil? (proposal-error reg :m {[:posts {:post/id 1} :title] (cell "ONE")})))))
+  (testing "G: without declared collections, a filtered collection cannot be replaced"
+    (let [[reg _] (sync/subscribe (sync/registry {:replica (lww/replica {:actor "server"})
+                                                  :source  {:posts [{:id 1} {:id 2 :private true}]}})
+                                  :m {:pattern '{:posts ?all} :mode :replica :scope [:member]
+                                      :data {:member {:posts [{:id 1}]}}})]
+      (is (#{:forbidden :invalid-delta} (proposal-error reg :m {[:posts] (cell [])}))))))
+
+(deftest query-read-write-test
+  ;; a read by query covers an existing entity only if it matched before
+  ;; the change: a client cannot pull another entity into its read-set
+  (let [db      {1 {:post/id 1 :author "bob"} 2 {:post/id 2 :author "ann"}}
+        posts   (lookup-coll #(sort-by :post/id (vals db)))
+        [reg _] (sync/subscribe (sync/registry {:replica (replica "server") :source {:posts posts}})
+                                :b {:pattern '{:posts {{:author "bob"} ?p}} :mode :replica :scope [:member]
+                                    :data {:member {:posts posts}}})
+        ;; another subscriber reads every post, so the canonical state has post 2
+        [reg _] (sync/subscribe reg :all {:pattern '{:posts ?all} :mode :replica :scope [:member]
+                                          :data {:member {:posts posts}}})]
+    (is (nil? (proposal-error reg :b {[:posts {:post/id 1} :title] (cell "mine")})))
+    (is (= :forbidden (proposal-error reg :b {[:posts {:post/id 2} :author] (cell "bob")})))))
 
 (deftest write-paths-test
   (let [{:keys [reg]} (secured)]
@@ -369,6 +404,8 @@
       (is (= :invalid-delta (proposal-error reg :m {[:posts {:post/id 1} :title] {:value "x" :hlc "soon" :actor "m"}})))
       (is (= :invalid-delta (proposal-error reg :m {[:posts {:post/id 1} :title] {:hlc [now 0] :actor "m"}})))
       (is (= :invalid-delta (proposal-error reg :m [[:posts] 1]))))
+    (testing "a value cell holds a leaf, not a map of attributes"
+      (is (= :invalid-delta (proposal-error reg :m {[:posts {:post/id 7}] (cell {:title "x"})}))))
     (testing "one actor per change"
       (is (= :invalid-delta (proposal-error reg :m {[:posts {:post/id 1} :title] (cell "x" "a")
                                                     [:posts {:post/id 7} :title] (cell "y" "b")}))))

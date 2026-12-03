@@ -139,7 +139,7 @@ Each subscriber receives only what its own tree shows. A cell is sent only where
 (server/notify! srv {:changes [['?_ :posts {:post/id 1}]]})
 ```
 
-A proposal carries `:paths` (the canonical paths the change actually alters), `:before`/`:after` (the canonical data), `:actor`, and `:tree`, the subscriber's own data tree under its scope. Accept functions can run at the same time, each with a proposal made from the state before the others were committed. So for a `:counter`, store the difference rather than the value in `:after`, or concurrent increments overwrite each other:
+A proposal carries `:paths` (the canonical paths the change actually alters), `:before`/`:after` (the canonical data), `:tree`, the subscriber's own data tree under its scope, and `:actor`, the replica actor the delta names. `:actor` is unverified, since any client can claim any actor, so tie it to the session if it matters. Accept functions can run at the same time, each with a proposal made from the state before the others were committed. So for a `:counter`, store the difference rather than the value in `:after`, or concurrent increments overwrite each other:
 
 ```clojure
 (swap! db update-in [id :likes] + (- (sync/get-path after path 0) (sync/get-path before path 0)))
@@ -147,11 +147,11 @@ A proposal carries `:paths` (the canonical paths the change actually alters), `:
 
 Some changes are settled before your accept function sees them:
 
-- **`:invalid-delta`**, from the replica's `validate`: malformed cells, `?_` segments, a cell at or above a collection, an entity addressed by anything but its `{id-key v}`, mixed actors, or another actor's `:counter` or `:set` entries. lww also refuses changes stamped more than `:max-drift` ms ahead (`:clock-drift`, default 60 s).
-- **`:forbidden`**: a path not at or below the subscription's read-set, or one the subscriber's tree does not show, such as a field its role hides or anything of an entity it cannot see. A new entity, or a new attribute of an entity the tree shows, passes, so decide about those in the accept function.
+- **`:invalid-delta`**, from the replica's `validate`: malformed cells, a map as a cell's value (cells hold leaves), `?_` segments, a cell at or above a collection, an entity addressed by anything but its `{id-key v}`, mixed actors, or another actor's `:counter` or `:set` entries. lww also refuses changes stamped more than `:max-drift` ms ahead (`:clock-drift`, default 60 s).
+- **`:forbidden`**: a path not at or below the subscription's read-set, or one whose current value the subscriber's tree does not show exactly as it is. Writes follow the same rule as reads, so a client can only replace what it was sent: not a field its role hides or redacts, nothing of an entity it cannot see, not a collection its tree filters. A new entity, or a new attribute of an entity the tree shows, passes, so decide about those in the accept function, e.g. by writing through `:tree` with `validated` collections.
 - A change that lost to a later edit alters nothing, so it is acked without calling you.
 
-Removals are sent only to subscribers who were sent the entity, so a subscriber never learns the id of a hidden entity. Attribute names of entities it can see count as schema, not data.
+Removals inside a declared collection are sent only to subscribers who were sent the entity, so a subscriber never learns the id of a hidden entity. Declare `:collections` wherever entities may be hidden: outside them, a removal is sent wherever the subscriber's tree shows nothing. Attribute names of entities it can see count as schema, not data.
 
 The pure functions underneath are `sync/propose`, `sync/commit` and `sync/reject`.
 
