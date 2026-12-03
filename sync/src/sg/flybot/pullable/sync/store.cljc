@@ -39,28 +39,47 @@
 ;;=============================================================================
 
 #?(:clj
+   (defn- move!
+     "Move `from` over `to`, atomically when the file system can; throws on
+      failure."
+     [^java.io.File from ^java.io.File to]
+     (let [opts (fn [& os] (into-array java.nio.file.CopyOption os))]
+       (try
+         (java.nio.file.Files/move (.toPath from) (.toPath to)
+                                   (opts java.nio.file.StandardCopyOption/REPLACE_EXISTING
+                                         java.nio.file.StandardCopyOption/ATOMIC_MOVE))
+         (catch java.nio.file.AtomicMoveNotSupportedException _
+           (java.nio.file.Files/move (.toPath from) (.toPath to)
+                                     (opts java.nio.file.StandardCopyOption/REPLACE_EXISTING)))))))
+
+#?(:clj
    (defn file-store
      "A `Store` in one EDN file at `path`, read once and rewritten on every
-      change (written to a temporary file, then renamed). Callbacks are
-      called synchronously. Options: `:handlers`."
+      change: written to a temporary file, then moved over it (atomically
+      where the file system allows), so a crash leaves the old file or the
+      new one. Concurrent saves are serialised and the last state wins.
+      Callbacks are called synchronously; a failed write gives
+      `{:error {:type :store}}`. Options: `:handlers`."
      ([path]
       (file-store path {}))
      ([path opts]
      (let [file  (io/file path)
            items (atom (if (.exists file) (sync-edn/read (slurp file) opts) {}))
-           write (fn [m]
+           ;; reads the items inside the lock, so a later save never loses
+           ;; to an earlier one
+           write (fn []
                    (locking items
                      (when-let [dir (.getParentFile file)] (.mkdirs dir))
                      (let [tmp (io/file (str path ".tmp"))]
-                       (spit tmp (sync-edn/write m opts))
-                       (.renameTo tmp file))))]
+                       (spit tmp (sync-edn/write @items opts))
+                       (move! tmp file))))]
        (reify sync/Store
          (load-item [_ k cb] (ok cb (get @items k)))
          (save-item [_ k v cb]
-           (try (write (swap! items assoc k v)) (ok cb k)
+           (try (swap! items assoc k v) (write) (ok cb k)
                 (catch Exception e (failed cb e))))
          (remove-item [_ k cb]
-           (try (write (swap! items dissoc k)) (ok cb k)
+           (try (swap! items dissoc k) (write) (ok cb k)
                 (catch Exception e (failed cb e))))
          (item-keys [_ cb] (ok cb (set (keys @items)))))))))
 
@@ -116,5 +135,13 @@
   (sync-call sync/item-keys (file-store path)) ;=> {:result #{[:sub 1]}}
   (sync-call sync/remove-item (file-store path) [:sub 1]) ;=> {:result [:sub 1]}
   (sync-call sync/item-keys (file-store path)) ;=> {:result #{}}
+
+  ;; concurrent saves: every one of them is in the file afterwards
+  (def fs (file-store path))
+  (run! deref (doall (for [i (range 50)] (future (sync-call sync/save-item fs i i)))))
+  (count (:result (sync-call sync/item-keys (file-store path)))) ;=> 50
+
+  ;; a failed write is an error, not silence
+  (-> (sync-call sync/save-item (file-store "/dev/null/x/store.edn") :k 1) :error :type) ;=> :store
   (.delete (clojure.java.io/file path)) ;=> true
   )

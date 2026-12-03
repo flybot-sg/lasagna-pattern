@@ -306,6 +306,128 @@
                          {:mode :replica :scope [:member]})
                  :error :type))))))
 
+;;=============================================================================
+;; Security: what a replica client may send and receive (PR #42 review)
+;;=============================================================================
+
+(defn- secured
+  "A registry over posts 1 (public) and 42 (private, hidden from members),
+   whose `:secret` members never see; `:m` subscribes to every post a
+   member sees, `:one` to post 1 only."
+  ([] (secured {}))
+  ([opts]
+   (let [db      (atom {1  {:post/id 1 :title "one" :secret "s1"}
+                        42 {:post/id 42 :title "private" :secret "s42" :private? true}})
+         all     (lookup-coll #(sort-by :post/id (vals @db)))
+         member  (lookup-coll #(->> (vals @db) (remove :private?) (map (fn [p] (dissoc p :secret)))
+                                    (sort-by :post/id)))
+         tree    {:member {:posts member}}
+         [reg _] (sync/subscribe (sync/registry (merge {:replica (replica "server") :source {:posts all}} opts))
+                                 :m {:pattern '{:posts ?all} :mode :replica :scope [:member] :data tree})
+         [reg _] (sync/subscribe reg :one {:pattern '{:posts {{:post/id 1} ?p}} :mode :replica
+                                           :scope [:member] :data tree})]
+     {:db db :reg reg})))
+
+(defn- cell
+  ([v] (cell v "m"))
+  ([v actor] {:value v :hlc [(hlc/now-ms) 0] :actor actor}))
+
+(defn- proposal-error [reg sub delta]
+  (-> (sync/propose reg sub {:change-id :c :delta delta}) :error :type))
+
+(deftest write-authorization-test
+  (let [{:keys [reg]} (secured)]
+    (testing "a field the subscriber's tree hides cannot be written"
+      (is (= :forbidden (proposal-error reg :m {[:posts {:post/id 1} :secret] (cell "pwned")}))))
+    (testing "nor can anything of an entity it does not see"
+      (is (= :forbidden (proposal-error reg :m {[:posts {:post/id 42} :title] (cell "pwned")})))
+      (is (= :forbidden (proposal-error reg :m {[:posts {:post/id 42} :new-field] (cell "x")})))
+      (is (= :forbidden (proposal-error reg :m {[:posts {:post/id 42}] {:deleted true :hlc [(hlc/now-ms) 0] :actor "m"}}))))
+    (testing "what it sees can be written; the accept function learns who and with which tree"
+      (let [{p :proposal} (sync/propose reg :m {:change-id :c :delta {[:posts {:post/id 1} :title] (cell "ONE")}})]
+        (is (= [[:posts {:post/id 1} :title]] (:paths p)))
+        (is (= "m" (:actor p)))
+        (is (= "one" (:title (get (:posts (:tree p)) {:post/id 1}))))))
+    (testing "a new entity goes to the accept function"
+      (is (nil? (proposal-error reg :m {[:posts {:post/id 7} :title] (cell "new")}))))))
+
+(deftest write-paths-test
+  (let [{:keys [reg]} (secured)]
+    (testing "a ?_ segment is not a wildcard in a change"
+      (is (= :invalid-delta (proposal-error reg :one {['?_ :title] (cell "x")}))))
+    (testing "a cell above the read-set is refused, e.g. one replacing the whole collection"
+      (is (#{:forbidden :invalid-delta} (proposal-error reg :one {[:posts] (cell [])}))))
+    (testing "an entity is addressed by its id query only"
+      (is (= :invalid-delta (proposal-error reg :one {[:posts {:post/title "one"} :title] (cell "x")}))))
+    (testing "outside the read-set"
+      (is (= :forbidden (proposal-error reg :one {[:posts {:post/id 7} :title] (cell "x")}))))))
+
+(deftest delta-validation-test
+  (let [{:keys [reg]} (secured)
+        now (hlc/now-ms)]
+    (testing "malformed cells are refused as data, not thrown"
+      (is (= :invalid-delta (proposal-error reg :m {[:posts {:post/id 1} :title] {:value "x" :hlc "soon" :actor "m"}})))
+      (is (= :invalid-delta (proposal-error reg :m {[:posts {:post/id 1} :title] {:hlc [now 0] :actor "m"}})))
+      (is (= :invalid-delta (proposal-error reg :m [[:posts] 1]))))
+    (testing "one actor per change"
+      (is (= :invalid-delta (proposal-error reg :m {[:posts {:post/id 1} :title] (cell "x" "a")
+                                                    [:posts {:post/id 7} :title] (cell "y" "b")}))))
+    (testing "a counter or set entry only for that actor"
+      (is (= :invalid-delta (proposal-error reg :m {[:posts {:post/id 1} :likes]
+                                                    {:counter {"other" {:p 1000000 :n 0}} :hlc [now 0] :actor "m"}}))))
+    (testing "clock drift is refused by default"
+      (is (= :clock-drift (proposal-error reg :m {[:posts {:post/id 1} :title]
+                                                  {:value "x" :hlc [(+ now 3600000) 0] :actor "m"}}))))))
+
+(deftest realize-test
+  (let [u        #uuid "00000000-0000-0000-0000-000000000001"
+        posts    (lookup-coll (constantly [{:post/id 1 :at u}]))
+        [_ ms]   (sync/subscribe (sync/registry {:replica (replica "server") :source {:posts posts}
+                                                 :realize #(if (uuid? %) (str %) %)})
+                                 :s {:pattern '{:posts ?all} :mode :replica :scope [:member]
+                                     :data {:member {:posts posts}}})
+        c        (reduce sync/receive (sync/client {:replica (replica "c")}) ms)]
+    (testing "a value changed by :realize reaches the replica"
+      (is (= (str u) (get-in (sync/replica-data c :s) [:posts {:post/id 1} :at]))))))
+
+(deftest vector-trees-test
+  (let [posts  [{:post/id 1 :title "one"} {:post/id 2 :title "two"}]
+        [_ ms] (sync/subscribe (sync/registry {:replica (replica "server") :source {:posts posts}})
+                               :s {:pattern '{:posts ?all} :mode :replica :scope [:member]
+                                   :data {:member {:posts posts}}})
+        c      (reduce sync/receive (sync/client {:replica (replica "c")}) ms)]
+    (testing "plain vectors as source and tree"
+      (is (= ["one" "two"] (map :title (:posts (sync/replica-data c :s))))))
+    (is (= "two" (sync/get-path {:posts posts} [:posts {:post/id 2} :title] nil)))))
+
+(deftest tombstone-test
+  (let [{:keys [db reg]} (secured)]
+    (testing "deleting an entity the subscriber never saw sends it nothing"
+      (swap! db dissoc 42)
+      (let [[_ ms] (sync/notify reg {:changes [['?_ :posts]]})]
+        (is (not-any? #(= :m (:sub %)) ms))))
+    (testing "deleting one it saw sends the tombstone"
+      (swap! db dissoc 1)
+      (let [[_ ms] (sync/notify reg {:changes [['?_ :posts]]})
+            paths  (set (mapcat (comp keys :delta) (filter #(= :m (:sub %)) ms)))]
+        ;; tombstones for its attributes (names of a visible entity's
+        ;; fields count as schema, not as data)
+        (is (some #(= {:post/id 1} (second %)) paths))
+        (is (not-any? #(= {:post/id 42} (second %)) paths))))))
+
+(deftest replica-subscription-checks-test
+  (testing "an invalid pattern is refused for :replica too"
+    (let [[reg ms] (sync/subscribe (sync/registry {:replica (replica "server") :source {}})
+                                   :bad {:pattern '{:a (? :nope)} :mode :replica :data {}})]
+      (is (= :invalid-pattern (-> ms first :error :type)))
+      (is (= #{} (sync/subscriptions reg)))))
+  (testing "a replica push clears an earlier error"
+    (let [c (-> (sync/client {:replica (replica "c")})
+                (sync/receive {:type :snapshot :sub :s :mode :replica :version 1 :delta {}})
+                (sync/receive {:type :error :sub :s :error {:type :x}})
+                (sync/receive {:type :push :sub :s :base 1 :version 2 :delta {}}))]
+      (is (nil? (:error (sync/view c :s)))))))
+
 (deftest memory-store-test
   (let [s (store/memory-store)]
     (is (= {:result :k} (callback-result sync/save-item s :k {:v 1})))

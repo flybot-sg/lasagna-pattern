@@ -123,13 +123,13 @@ Each subscriber receives only what its own tree shows. A cell is sent only where
   (server/start
    {:registry (sync/registry {:replica (lww/replica (assoc layout :actor "server"))
                               :source  source
-                              :check   (lww/drift-check)        ; refuse far-future clocks
                               :history (sync/memory-history)})  ; resume on reconnect
     :send     (fn [msg] (send-to-client! (:sub msg) msg))
-    :accept   (fn [{:keys [paths after]} cb]
-                ;; persist the values at `paths` in `after` with your own mutations
-                (doseq [[_ q attr :as path] paths]
-                  (update-post! q attr (sync/get-path after path nil)))
+    :accept   (fn [{:keys [tree paths after]} cb]
+                ;; persist through the subscriber's own tree, so that its
+                ;; collections apply your usual authorization to the write
+                (doseq [[coll q attr :as path] paths]
+                  (update-in-collection! (get tree coll) q attr (sync/get-path after path nil)))
                 (cb {:result :ok}))}))                    ; or (cb {:error {:type ...}})
 
 ;; for every message from a client
@@ -139,7 +139,7 @@ Each subscriber receives only what its own tree shows. A cell is sent only where
 (server/notify! srv {:changes [['?_ :posts {:post/id 1}]]})
 ```
 
-A proposal carries `:paths` (the canonical paths the change actually alters) and `:before`/`:after` (the canonical data). Accept functions can run at the same time, each with a proposal made from the state before the others were committed. So for a `:counter`, store the difference rather than the value in `:after`, or concurrent increments overwrite each other:
+A proposal carries `:paths` (the canonical paths the change actually alters), `:before`/`:after` (the canonical data), `:actor`, and `:tree`, the subscriber's own data tree under its scope. Accept functions can run at the same time, each with a proposal made from the state before the others were committed. So for a `:counter`, store the difference rather than the value in `:after`, or concurrent increments overwrite each other:
 
 ```clojure
 (swap! db update-in [id :likes] + (- (sync/get-path after path 0) (sync/get-path before path 0)))
@@ -147,8 +147,11 @@ A proposal carries `:paths` (the canonical paths the change actually alters) and
 
 Some changes are settled before your accept function sees them:
 
-- A change outside the subscriber's read-set is refused with `:forbidden`.
+- **`:invalid-delta`**, from the replica's `validate`: malformed cells, `?_` segments, a cell at or above a collection, an entity addressed by anything but its `{id-key v}`, mixed actors, or another actor's `:counter` or `:set` entries. lww also refuses changes stamped more than `:max-drift` ms ahead (`:clock-drift`, default 60 s).
+- **`:forbidden`**: a path not at or below the subscription's read-set, or one the subscriber's tree does not show, such as a field its role hides or anything of an entity it cannot see. A new entity, or a new attribute of an entity the tree shows, passes, so decide about those in the accept function.
 - A change that lost to a later edit alters nothing, so it is acked without calling you.
+
+Removals are sent only to subscribers who were sent the entity, so a subscriber never learns the id of a hidden entity. Attribute names of entities it can see count as schema, not data.
 
 The pure functions underneath are `sync/propose`, `sync/commit` and `sync/reject`.
 

@@ -59,13 +59,19 @@
                   the registry's, e.g. `(sandbox/resolver (assoc
                   sandbox/safe-predicates 'slug? slug?))`; default the
                   sandbox's whitelist
+   - `:persist-ms` — with a `:store`, how long a subscription's state may
+                  wait before a push is saved (default 1000), so that a
+                  burst of pushes is written once; pending changes are
+                  saved at once. 0 saves every push.
    - `:on-store-error` — fn of a store error (default: ignore)"
-  [{:keys [send delta replica store on-store-error handlers resolve]
-    :or   {delta sync/replace-delta on-store-error (fn [_])}}]
+  [{:keys [send delta replica store on-store-error handlers resolve persist-ms]
+    :or   {delta sync/replace-delta on-store-error (fn [_]) persist-ms 1000}}]
   (assert (fn? send) "connect needs a :send function")
   {::send  send
    ::store store
    ::on-store-error on-store-error
+   ::persist-ms persist-ms
+   ::scheduled (atom #{})
    ::state (atom {:client    (sync/client {:delta delta :replica replica :handlers handlers})
                   :subs      {}     ; id -> {:pattern :mode :scope :listener}
                   :waiting   {}     ; id -> subscribe! callback
@@ -110,6 +116,25 @@
                                   :view (sync/view (:client state) id)}
                         done)
         (sync/remove-item store id done)))))
+
+(defn- after-ms [ms f]
+  #?(:clj  (.execute (java.util.concurrent.CompletableFuture/delayedExecutor
+                      ms java.util.concurrent.TimeUnit/MILLISECONDS) f)
+     :cljs (js/setTimeout f ms)))
+
+(defn- persist-soon!
+  "Save subscription `id` within `:persist-ms`, once however often this is
+   called meanwhile."
+  [conn id]
+  (when (::store conn)
+    (let [ms (::persist-ms conn)]
+      (if (pos? ms)
+        (let [[old _] (swap-vals! (::scheduled conn) conj id)]
+          (when-not (contains? old id)
+            (after-ms ms (fn []
+                           (swap! (::scheduled conn) disj id)
+                           (persist! conn id)))))
+        (persist! conn id)))))
 
 (defn- current
   "The subscription's current result: from the server in `:view` mode, from
@@ -279,7 +304,10 @@
       (swap! (::state conn) update :changes dissoc change-id)
       (cb (if (= :reject type) {:error (:error msg)} {:result change-id})))
     (when (contains? (:subs new) sub)
-      (persist! conn sub)
+      ;; a push changes only the confirmed state: save it soon, not now
+      (if (#{:push :resumed} type)
+        (persist-soon! conn sub)
+        (persist! conn sub))
       (cond
         ;; resumed, but not to what a snapshot would give: get one, and
         ;; answer subscribe! with it
@@ -485,4 +513,29 @@
   (def nope (atom nil))
   (change! conn :posts identity #(reset! nope %))
   (-> @nope :error :type) ;=> :not-replica
+  )
+
+^:rct/test
+(comment
+  (require '[sg.flybot.pullable.sync :as sync]
+           '[sg.flybot.pullable.sync.store :as store])
+  (defn saved-version [s id]
+    (let [r (atom nil)] (sync/load-item s id #(reset! r %)) (get-in @r [:result :view :version])))
+
+  ;; pushes are saved once per :persist-ms, not one by one
+  (def n (atom 0))
+  (def reg (atom (sync/registry)))
+  (def disk (store/memory-store))
+  (def c (connect {:send (fn [m] (let [[r ms] (sync/handle @reg m {:data #(hash-map :n @n)})]
+                                   (reset! reg r) (run! #(receive! c %) ms)))
+                   :store disk :persist-ms 100}))
+  (subscribe! c :n '{:n ?n} (fn [_]) (fn [_]))
+  (saved-version disk :n) ;=> 1
+  (dotimes [_ 5]
+    (swap! n inc)
+    (let [[r ms] (sync/notify @reg)] (reset! reg r) (run! #(receive! c %) ms)))
+  (:version (view c :n)) ;=> 6
+  (saved-version disk :n) ;=> 1
+  (Thread/sleep 300)
+  (saved-version disk :n) ;=> 6
   )

@@ -489,6 +489,96 @@
                   [path cell])))
         changes))
 
+;;=============================================================================
+;; Checking client deltas
+;;=============================================================================
+
+(defn- entity-of
+  "The path of the entity of a declared collection that `path` is in (the
+   innermost), or nil."
+  [collections path]
+  (let [path (vec path)]
+    (some->> (keys collections)
+             (filter #(and (< (count %) (count path)) (= % (subvec path 0 (count %)))))
+             seq
+             (apply max-key count)
+             count
+             inc
+             (subvec path 0))))
+
+(defn- var-segment? [x]
+  (and (symbol? x) (= \? (first (name x)))))
+
+(defn- hlc? [h]
+  (and (vector? h) (= 2 (count h)) (every? #(and (int? %) (not (neg? %))) h)))
+
+(defn- tag? [t]
+  (and (vector? t) (= 2 (count t)) (hlc? (first t))))
+
+(defn- path-problem
+  "Why a client may not send a cell at `path`, or nil."
+  [collections path]
+  (cond
+    (not (vector? path))           "a path is a vector"
+    (empty? path)                  "no cell at the root"
+    (some var-segment? path)       "no ?_ or other variable segment in a change"
+    (some #(and (<= (count path) (count %)) (= path (subvec % 0 (count path)))) (keys collections))
+    "no cell at or above a collection"
+    :else
+    (some (fn [[c id-key]]
+            (when (and (< (count c) (count path)) (= c (subvec path 0 (count c))))
+              (let [seg (nth path (count c))]
+                (when-not (and (map? seg) (= [id-key] (keys seg)) (not (var-segment? (get seg id-key))))
+                  (str "an entity of " (pr-str c) " is addressed by " (pr-str {id-key '<id>}))))))
+          collections)))
+
+(defn- cell-problem
+  "Why `cell` is not one a client may send at `path`, or nil."
+  [types path cell]
+  (let [kinds (filter #(contains? cell %) [:value :deleted :counter :set])
+        actor (:actor cell)
+        t     (type-at types path)]
+    (cond
+      (not (map? cell))                       "a cell is a map"
+      (not= 1 (count kinds))                  "a cell has one of :value, :deleted, :counter, :set"
+      (not (hlc? (:hlc cell)))                ":hlc is [wall-ms counter]"
+      (not (or (string? actor) (keyword? actor) (uuid? actor) (int? actor))) ":actor is a string, keyword, uuid or int"
+      (and (contains? cell :deleted) (not= true (:deleted cell))) ":deleted is true"
+      (and t (not (contains? cell t)) (not (:deleted cell)))  (str "a " t " path takes a " t " cell")
+      (and (not t) (or (contains? cell :counter) (contains? cell :set))) "only declared paths take :counter or :set cells"
+      (contains? cell :counter)
+      (let [c (:counter cell)]
+        (when-not (and (map? c) (= [actor] (keys c))
+                       (every? #(and (number? %) (not (neg? %))) (vals (select-keys (get c actor) [:p :n])))
+                       (every? #{:p :n} (keys (get c actor))))
+          "a :counter cell holds this actor's totals only, {actor {:p n :n n}}"))
+      (contains? cell :set)
+      (let [s (:set cell)]
+        (when-not (and (map? s)
+                       (every? (fn [{:keys [add rem] :as ops}]
+                                 (and (map? ops) (every? #{:add :rem} (keys ops))
+                                      (or (nil? add) (and (set? add) (every? #(and (tag? %) (= actor (second %))) add)))
+                                      (or (nil? rem) (and (set? rem) (every? tag? rem)))))
+                               (vals s)))
+          "a :set cell adds only this actor's tags"))
+      :else nil)))
+
+(defn- validate-delta [collections types max-drift now delta]
+  (let [bad (fn [msg] {:error {:type :invalid-delta :message msg}})]
+    (if-not (map? delta)
+      (bad "a delta is a map of path to cell")
+      (let [problem (some (fn [[path cell]]
+                            (when-let [p (or (path-problem collections path) (cell-problem types path cell))]
+                              (str (pr-str path) ": " p)))
+                          delta)
+            actors  (set (map :actor (vals delta)))]
+        (cond
+          problem              (bad problem)
+          (< 1 (count actors)) (bad "a change comes from one actor")
+          (and max-drift (some #(hlc/too-far? (:hlc %) (now) max-drift) (vals delta)))
+          {:error {:type :clock-drift :message "Change stamped too far in the future"}}
+          :else {:actor (first actors)})))))
+
 (defn replica
   "An LWW `Replica` for one actor.
 
@@ -505,8 +595,20 @@
    - `:types`       — `{path-pattern type}` of merge types, `:counter` or
                       `:set`; `?_` in a pattern matches any one segment
    - `:now`         — no-arg fn returning wall time in ms (default
-                      `hlc/now-ms`)"
-  [{:keys [actor collections sort types now] :or {now hlc/now-ms}}]
+                      `hlc/now-ms`)
+   - `:max-drift`   — ms a client's change may be stamped ahead of `:now`
+                      (default 60000; nil to allow any)
+
+   `validate` refuses client deltas that are malformed, use variable
+   segments, have cells at or above a collection, address an entity other
+   than by `{id-key v}`, mix actors, put another actor's entries in a
+   `:counter` or `:set`, or are stamped too far ahead.
+
+   `restrict` holds back a removal inside a collection unless the
+   subscriber was sent that entity, so it never learns the ids of entities
+   it cannot see; it keeps the set of entity paths sent as its `seen`."
+  [{:keys [actor collections sort types now max-drift]
+    :or   {now hlc/now-ms max-drift 60000}}]
   (assert (some? actor) "lww/replica needs an :actor")
   (reify sync/Replica
     (empty-state [_]
@@ -536,15 +638,35 @@
     (slice [_ state paths]
       (into {} (mapcat #(slice-path (:cells state) [] (vec %))) paths))
 
-    (restrict [_ delta tree]
-      (into {} (filter (fn [[path cell]]
-                         (let [v (sync/get-path tree path ::absent)]
-                           (cond
-                             (:deleted cell) (= ::absent v)
-                             ;; a counter or set delta is not the whole value
-                             (typed? cell)   (not= ::absent v)
-                             :else           (= (:value cell) v)))))
-            delta))))
+    (restrict [_ delta shown seen]
+      (let [seen (or seen #{})
+            kept (into {}
+                       (filter (fn [[path cell]]
+                                 (let [v (shown path ::absent)]
+                                   (cond
+                                     ;; a removal: of something the tree no longer
+                                     ;; shows, in an entity the subscriber was sent
+                                     (:deleted cell) (and (= ::absent v)
+                                                          (if-let [e (entity-of collections path)]
+                                                            (contains? seen e)
+                                                            true))
+                                     ;; a counter or set delta is not the whole value
+                                     (typed? cell)   (not= ::absent v)
+                                     :else           (= (:value cell) v)))))
+                       delta)]
+        [kept
+         (reduce-kv (fn [seen path cell]
+                      (if-let [e (entity-of collections path)]
+                        (cond
+                          (and (:deleted cell) (= e (vec path))) (disj seen e)
+                          (:deleted cell)                        seen
+                          :else                                  (conj seen e))
+                        seen))
+                    seen
+                    kept)]))
+
+    (validate [_ delta]
+      (validate-delta collections types max-drift now delta))))
 
 (defn drift-check
   "A registry `:check` refusing deltas stamped more than `max-drift` ms
@@ -659,13 +781,36 @@
   (keys (sync/slice a sa2 [[:posts {:id 1} :title]])) ;=> [[:posts {:id 1} :title]]
 
   ;; restrict keeps a cell only where the subscriber's tree shows the same value
-  (sync/restrict a da {:posts {{:id 1} {:title "A"}}}) ;=> da
-  (sync/restrict a da {:posts {{:id 1} {:title "redacted"}}}) ;=> {}
-  (sync/restrict a da {:posts {{:id 1} {:tags [:y]}}}) ;=> {}
+  (defn rt
+    ([r d tree] (rt r d tree nil))
+    ([r d tree seen] (first (sync/restrict r d (sync/shown-by tree) seen))))
+  (rt a da {:posts {{:id 1} {:title "A"}}}) ;=> da
+  (rt a da {:posts {{:id 1} {:title "redacted"}}}) ;=> {}
+  (rt a da {:posts {{:id 1} {:tags [:y]}}}) ;=> {}
   ;; and a tombstone only where the path is gone
   (def tomb {[:posts {:id 1} :title] {:deleted true :hlc [1 0] :actor "a"}})
-  (sync/restrict a tomb {:posts {{:id 1} {}}}) ;=> tomb
-  (sync/restrict a tomb {:posts {{:id 1} {:title "still here"}}}) ;=> {}
+  (rt a tomb {:posts {{:id 1} {}}}) ;=> tomb
+  (rt a tomb {:posts {{:id 1} {:title "still here"}}}) ;=> {}
+
+  ;; with declared collections, restrict remembers the entities it let
+  ;; through, and passes a removal inside an entity only when it was sent
+  (def ac (replica {:actor "a" :collections {[:posts] :id} :now #(deref clock)}))
+  (second (sync/restrict ac da (sync/shown-by {:posts {{:id 1} {:title "A"}}}) nil)) ;=> #{[:posts {:id 1}]}
+  (rt ac tomb {:posts {{:id 1} {}}} #{[:posts {:id 1}]}) ;=> tomb
+  (rt ac tomb {:posts {}} #{}) ;=> {}
+  ;; removing the entity itself forgets it
+  (second (sync/restrict ac {[:posts {:id 1}] {:deleted true :hlc [1 0] :actor "a"}}
+                         (sync/shown-by {:posts {}}) #{[:posts {:id 1}]}))
+  ;=> #{}
+
+  ;; validate: what a client may send
+  (sync/validate ac da) ;=> {:actor "a"}
+  (-> (sync/validate ac {[:posts] {:value [] :hlc [1 0] :actor "a"}}) :error :message) ;=>> #"above a collection"
+  (-> (sync/validate ac {[:posts {:title "x"} :title] {:value 1 :hlc [1 0] :actor "a"}}) :error :message)
+  ;=>> #"addressed by"
+  (-> (sync/validate ac {['?_ :x] {:value 1 :hlc [1 0] :actor "a"}}) :error :message) ;=>> #"variable"
+  (-> (sync/validate ac {[:x] {:value 1 :hlc [1] :actor "a"}}) :error :message) ;=>> #":hlc"
+  (-> (sync/validate ac {[:x] {:value 1 :hlc [999999999 0] :actor "a"}}) :error :type) ;=> :clock-drift
 
   ;;---------------------------------------------------------------------------
   ;; collections
@@ -756,8 +901,15 @@
   (sync/local-delta x base (assoc-in (sync/as-data x base) [:posts {:post/id 1} :tags] [:a])) ;=> {}
 
   ;; restrict keeps a counter or set delta wherever the subscriber sees the attribute
-  (count (sync/restrict x lx {:posts {{:post/id 1} {:likes 99}}})) ;=> 1
-  (count (sync/restrict x lx {:posts {{:post/id 1} {}}})) ;=> 0
+  (count (first (sync/restrict x lx (sync/shown-by {:posts {{:post/id 1} {:likes 99}}}) nil))) ;=> 1
+  (count (first (sync/restrict x lx (sync/shown-by {:posts {{:post/id 1} {}}}) nil))) ;=> 0
+
+  ;; a :counter path takes counter cells, with this actor's totals only
+  (-> (sync/validate x {[:posts {:post/id 1} :likes] {:value 5 :hlc [1 0] :actor "x"}}) :error :message)
+  ;=>> #"takes a :counter"
+  (-> (sync/validate x {[:posts {:post/id 1} :likes] {:counter {"y" {:p 9 :n 0}} :hlc [1 0] :actor "x"}}) :error :type)
+  ;=> :invalid-delta
+  (:actor (sync/validate x lx)) ;=> "x"
 
   ;; a counter must be a number
   (try (edit x base #(assoc % :likes "many")) (catch Exception e (ex-message e)))

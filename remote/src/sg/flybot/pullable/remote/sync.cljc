@@ -25,7 +25,9 @@
    Each client names its own subscriptions. The server keeps them as
    `[client-id sub]`, so two clients can both use `:mine`, and a client can
    only address its own. A client's id comes from the `client` query
-   parameter, scoped to its Ring session (see `default-client-id`).
+   parameter, scoped to its Ring session (see `default-client-id`). Tying
+   the id to authenticated state is a requirement on you: use Ring sessions
+   or pass `:client-id`.
 
    When a socket closes, its client's subscriptions are detached: they keep
    recording history so a reconnecting client resumes from the version it
@@ -197,9 +199,14 @@
 #?(:clj
    (defn default-client-id
      "The client's id: the `client` query parameter, scoped to the Ring
-      session key when there is one, so a client cannot take over another
-      session's subscriptions by guessing its id. Nil without a `client`
-      parameter."
+      session key when there is one. Nil without a `client` parameter.
+
+      The client id must be tied to authenticated state: whoever connects
+      with a client's id takes over its socket, receives its pushes
+      (computed with its tree) and can send changes as it. Without a Ring
+      session (`wrap-session` before the handler), the id is only what the
+      client sent; then pass `:client-id` to `start`, deriving it from your
+      authentication, e.g. `(str user-id \"/\" client-param)`."
      [request]
      (when-let [client (some-> (:query-string request) codec/form-decode (as-> p (when (map? p) (get p "client"))))]
        (if-let [session (:session/key request)]

@@ -254,7 +254,7 @@
             {:data role-tree})
   (swap! inbox dissoc :bob1)
   (receive! srv {:type :change :sub :bob1 :change-id :x
-                 :delta {[:posts {:post/id 2} :title] {:value "hijack" :hlc [999999 0] :actor "bob"}}})
+                 :delta {[:posts {:post/id 2} :title] {:value "hijack" :hlc [1 0] :actor "bob"}}})
   (-> (get @inbox :bob1) first ((juxt :type (comp :type :error)))) ;=> [:reject :forbidden]
 
   ;;---------------------------------------------------------------------------

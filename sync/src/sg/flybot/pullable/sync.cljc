@@ -249,13 +249,19 @@
   [p q]
   (every? true? (map segments-overlap? p q)))
 
+(defn- query-match [coll q]
+  (some #(when (and (map? %) (every? (fn [[k v]] (= v (get % k))) q)) %) coll))
+
 (defn get-path
   "The value at `path` in `tree`, through maps and any `ILookup`, or
-   `not-found`."
+   `not-found`. A query segment, e.g. `{:post/id 1}`, also finds the first
+   matching entity of a plain sequential collection, by scanning it."
   [tree path not-found]
   (loop [node tree [k & ks :as path] (seq path)]
     (cond
       (empty? path) node
+      (and (map? k) (sequential? node))
+      (if-let [v (query-match node k)] (recur v ks) not-found)
       (not (or (map? node)
                #?(:clj (instance? clojure.lang.ILookup node)
                   :cljs (satisfies? ILookup node)))) not-found
@@ -263,6 +269,54 @@
               (if (= ::absent v)
                 not-found
                 (recur v ks))))))
+
+(defn shown-by
+  "A `shown` fn for `restrict`: the value `tree` shows at a path, as plain
+   data, with `realize` applied (default `identity`)."
+  ([tree]
+   (shown-by tree identity))
+  ([tree realize]
+   (fn [path not-found]
+     (let [v (get-path tree path ::absent)]
+       (if (= ::absent v) not-found (plain realize v))))))
+
+(defn- var-symbol? [x]
+  (and (symbol? x) (= \? (first (name x)))))
+
+(defn- covers?
+  "Does read path `read` cover change path `path`: is `path` at or below it,
+   segment by segment? A query segment of the read covers an entity that
+   matches it in `before` or `after` (the change may create or alter it)."
+  [read path before after]
+  (and (<= (count read) (count path))
+       (every? true?
+               (map-indexed
+                (fn [i r]
+                  (let [s (nth path i)]
+                    (cond
+                      (var-symbol? r) true
+                      (= r s)         true
+                      (and (map? r) (map? s))
+                      (let [prefix (subvec (vec path) 0 (inc i))
+                            match? (fn [data]
+                                     (let [e (get-path data prefix nil)]
+                                       (and (map? e)
+                                            (every? (fn [[k v]] (or (var-symbol? v) (= v (get e k)))) r))))]
+                        (or (match? before) (match? after)))
+                      :else false)))
+                read))))
+
+(defn- tree-allows?
+  "May a subscriber whose scoped tree is `tree` change `path`? The deepest
+   part of `path` the canonical data has (the path itself, or the entity a
+   new attribute goes on, or the collection a new entity goes in) must be
+   shown by the tree."
+  [tree before path]
+  (let [deepest (loop [p (vec path)]
+                  (if (or (empty? p) (not= ::absent (get-path before p ::absent)))
+                    p
+                    (recur (pop p))))]
+    (or (empty? deepest) (not= ::absent (get-path tree deepest ::absent)))))
 
 (defn affected?
   "Can a change at any of `changes` affect a pattern with read-set `rs`?
@@ -404,9 +458,18 @@
   (slice [r state paths]
     "A delta holding the part of `state` that overlaps `paths` (see
      `overlap?`), e.g. a subscriber's read-set.")
-  (restrict [r delta tree]
-    "The part of `delta` that `tree`, one subscriber's own data tree, shows.
-     Whatever the tree hides never reaches that subscriber."))
+  (restrict [r delta shown seen]
+    "What of `delta` one subscriber may receive. `shown` is a fn of
+     `[path not-found]` giving the plain value the subscriber's own tree
+     shows there (see `shown-by`); whatever the tree hides never reaches
+     the subscriber. `seen` is what this implementation returned for the
+     same subscriber last time (nil at first), e.g. the entities it was
+     sent, so that it can hold back removals of what the subscriber never
+     received. Returns `[delta seen]`.")
+  (validate [r delta]
+    "Check a delta a client sent: its shape, and that it only addresses
+     what a client may change. Returns `{:error {:type :message}}`, or
+     `{:actor a}` with the actor it comes from."))
 
 ;;=============================================================================
 ;; History and storage
@@ -599,6 +662,11 @@
       [state nil]
       [(merge-delta replica state delta) delta])))
 
+(defn- shown-for
+  "The `shown` fn of a subscription's scoped tree."
+  [opts sub]
+  (shown-by (scoped sub) (or (:realize opts) identity)))
+
 (defn- push-replica
   "Push `delta` to every `:replica` subscription it can affect, cut down to
    what each subscriber's own tree shows. Returns `[registry messages]`."
@@ -608,7 +676,8 @@
     (reduce-kv (fn [[reg msgs] id sub]
                  (if-not (and (replica? sub) (affected? (:reads sub) paths))
                    [reg msgs]
-                   (let [d (restrict replica delta (scoped sub))]
+                   (let [[d seen] (restrict replica delta (shown-for (::opts reg) sub) (:seen sub))
+                         reg      (assoc-in reg [::subs id :seen] seen)]
                      (if (empty? (delta-paths replica d))
                        [reg msgs]
                        (let [base (:version sub)
@@ -619,11 +688,16 @@
                [reg []]
                (::subs reg))))
 
-(defn- replica-snapshot [reg id]
-  (let [replica (:replica (::opts reg))
-        sub     (get-in reg [::subs id])
-        delta   (restrict replica (slice replica (::canonical reg) (:reads sub)) (scoped sub))]
-    {:type :snapshot :sub id :mode :replica :version (:version sub) :delta delta}))
+(defn- replica-snapshot
+  "A snapshot of subscription `id`, which starts what it has been sent
+   afresh. Returns `[registry message]`."
+  [reg id]
+  (let [replica      (:replica (::opts reg))
+        sub          (get-in reg [::subs id])
+        [delta seen] (restrict replica (slice replica (::canonical reg) (:reads sub))
+                               (shown-for (::opts reg) sub) nil)]
+    [(assoc-in reg [::subs id :seen] seen)
+     {:type :snapshot :sub id :mode :replica :version (:version sub) :delta delta}]))
 
 (defn- subscribe-replica [reg id {:keys [pattern data scope]}]
   (let [opts (::opts reg)]
@@ -636,8 +710,9 @@
                           [reg []])
             reg         (assoc-in reg [::subs id] (cond-> {:mode :replica :pattern pattern :data data
                                                                :scope (vec scope) :reads rs :version 1}
-                                                        (:history opts) (assoc :history (:history opts))))]
-        [reg (conj msgs (replica-snapshot reg id))]))))
+                                                        (:history opts) (assoc :history (:history opts))))
+            [reg snap]  (replica-snapshot reg id)]
+        [reg (conj msgs snap)]))))
 
 ;;-----------------------------------------------------------------------------
 ;; Digests
@@ -704,7 +779,7 @@
   "Digest of the data a `:replica` subscription would get in a snapshot now."
   [reg sub]
   (let [r     (:replica (::opts reg))
-        shown (restrict r (slice r (::canonical reg) (:reads sub)) (scoped sub))]
+        [shown _] (restrict r (slice r (::canonical reg) (:reads sub)) (shown-for (::opts reg) sub) nil)]
     (digest (as-data r (merge-delta r (empty-state r) shown)) (:handlers (::opts reg)))))
 
 (defn- recorded
@@ -795,6 +870,10 @@
 
       (not matcher)
       [reg [(error-msg id (:error compiled))]]
+
+      ;; an invalid pattern fails the same way on any data
+      (and (= :replica mode) (= :invalid-pattern (-> (evaluate matcher {} opts) :error :type)))
+      [reg [(error-msg id (:error (evaluate matcher {} opts)))]]
 
       (= :replica mode)
       (recorded (subscribe-replica reg id sub-opts))
@@ -897,8 +976,8 @@
        [reg [(error-msg id (:error (error :unknown-subscription (str "No subscription " (pr-str id)))))]]
 
        (replica? sub)
-       (let [reg (update-in reg [::subs id :version] inc)]
-         [reg [(replica-snapshot reg id)]])
+       (let [[reg snap] (replica-snapshot (update-in reg [::subs id :version] inc) id)]
+         [reg [snap]])
 
        :else
        (let [[sub msg] (refresh (::opts reg) sub id {:snapshot? true})]
@@ -930,14 +1009,23 @@
 
    The proposal:
    - `:sub`, `:scope`, `:change-id`, `:delta`
+   - `:actor`  — the replica actor the change comes from
+   - `:tree`   — the subscriber's own data tree under its scope; persist
+                 through it (e.g. its collections) so that your usual
+                 authorization applies to the write
    - `:paths`  — canonical paths whose value the change actually alters
                  (an edit that lost to a later one alters nothing)
-   - `:before` / `:after` — canonical data before and after the change;
-                 persist the values at `:paths` with your own mutations
+   - `:before` / `:after` — canonical data before and after the change
 
-   A change touching paths outside the subscription's read-set is refused
-   with `:forbidden`; anything finer, such as ownership, is for your accept
-   function."
+   Refused before your accept function sees them:
+   - `:invalid-delta` (or e.g. `:clock-drift`) — a delta the `Replica`'s
+     `validate` refuses: malformed cells, `?_` segments, cells at or above
+     a collection, and the like
+   - `:forbidden` — a path not at or below the subscription's read-set, or
+     one the subscriber's tree does not show: a field its role hides, or
+     anything of an entity it does not see. A new entity or attribute
+     under something the tree shows passes; deciding about those, and
+     anything finer such as ownership, is for your accept function."
   [reg id {:keys [change-id delta]}]
   (let [{:keys [replica check]} (::opts reg)
         sub (get-in reg [::subs id])]
@@ -948,23 +1036,33 @@
       (not (replica? sub))
       (error :not-replica (str "Subscription " (pr-str id) " is not a :replica subscription"))
 
-      (not-every? #(affected? (:reads sub) [%]) (delta-paths replica delta))
-      (error :forbidden "Change outside the subscription's read-set")
-
       :else
-      (if-let [err (when check (check delta))]
-        {:error err}
-        (let [state  (::canonical reg)
-              before (as-data replica state)
-              after  (as-data replica (merge-delta replica state delta))]
-          {:proposal {:sub       id
-                      :scope     (:scope sub)
-                      :change-id change-id
-                      :delta     delta
-                      :paths     (filterv #(not= (get-path before % ::absent) (get-path after % ::absent))
-                                          (delta-paths replica delta))
-                      :before    before
-                      :after     after}})))))
+      (let [{verr :error actor :actor} (validate replica delta)]
+        (if-let [err (or verr (when check (check delta)))]
+          {:error err}
+          (let [state  (::canonical reg)
+                before (as-data replica state)
+                after  (as-data replica (merge-delta replica state delta))
+                paths  (delta-paths replica delta)
+                tree   (scoped sub)]
+            (cond
+              (not-every? (fn [p] (some #(covers? % p before after) (:reads sub))) paths)
+              (error :forbidden "Change outside the subscription's read-set")
+
+              (not-every? #(tree-allows? tree before %) paths)
+              (error :forbidden "Change to what the subscriber's tree does not show")
+
+              :else
+              {:proposal {:sub       id
+                          :scope     (:scope sub)
+                          :change-id change-id
+                          :delta     delta
+                          :actor     actor
+                          :tree      tree
+                          :paths     (filterv #(not= (get-path before % ::absent) (get-path after % ::absent))
+                                              paths)
+                          :before    before
+                          :after     after}})))))))
 
 (defn commit
   "Apply an accepted proposal, after your accept function persisted it.
@@ -1120,6 +1218,7 @@
 
         (= :replica (:mode v))
         (-> c
+            (update-in [::views sub] dissoc :error)
             (assoc-in [::views sub :version] (:version msg))
             (update-in [::views sub :state] #(merge-delta (::replica c) % (:delta msg))))
 
