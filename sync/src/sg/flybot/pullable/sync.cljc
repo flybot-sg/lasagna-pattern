@@ -389,9 +389,11 @@
   (merge-delta [r state delta]
     "State after merging `delta`. Must be idempotent, commutative and
      associative, so duplicates and reordering are harmless.")
-  (local-delta [r state after]
+  (local-delta [r state after] [r state after paths]
     "Delta for a local edit: the user turned `(as-data r state)` into
-     `after`, however they liked.")
+     `after`, however they liked. With `paths`, `after` is known to differ
+     only at those paths, so only they need comparing; an implementation
+     may ignore the hint and compare everything.")
   (as-data [r state]
     "Data that patterns run against. Plain data, or a map whose parts are
      computed when read.")
@@ -525,7 +527,7 @@
                             (assoc-path data path (plain realize v)))))
                       (as-data replica state)
                       paths)
-        delta (local-delta replica state after)]
+        delta (local-delta replica state after paths)]
     (if (empty? (delta-paths replica delta))
       [state nil]
       [(merge-delta replica state delta) delta])))
@@ -808,14 +810,22 @@
    `(replica-data c id)` into `after`. Returns `[client message]`; the
    message, `{:type :change :sub :change-id :delta}`, goes to the server,
    and the change stays pending until the server acks or rejects it.
-   Message is nil when the edit changes nothing."
-  [c id change-id after]
-  (let [r (::replica c)
-        d (local-delta r (replica-state c id) after)]
-    (if (empty? (delta-paths r d))
-      [c nil]
-      [(assoc-in c [::views id :pending change-id] d)
-       {:type :change :sub id :change-id change-id :delta d}])))
+   Message is nil when the edit changes nothing.
+
+   `paths`, optional, are where `after` differs, e.g.
+   `[[:posts {:post/id 1}]]`: only they are compared, which matters for
+   large replicas."
+  ([c id change-id after]
+   (change c id change-id after nil))
+  ([c id change-id after paths]
+   (let [r (::replica c)
+         d (if paths
+             (local-delta r (replica-state c id) after paths)
+             (local-delta r (replica-state c id) after))]
+     (if (empty? (delta-paths r d))
+       [c nil]
+       [(assoc-in c [::views id :pending change-id] d)
+        {:type :change :sub id :change-id change-id :delta d}]))))
 
 (defn forget
   "Drop the client's view of subscription `id`."

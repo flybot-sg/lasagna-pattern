@@ -125,23 +125,28 @@
    the new data, and must be pure. The change shows in the listener at
    once. `cb` gets `{:result change-id}` when the server acks it, or
    `{:error ...}` when it rejects it, which rolls it back. An edit that
-   changes nothing calls `cb` with `{:result nil}` right away."
-  [conn id f cb]
-  (if-not (= :replica (get-in @(::state conn) [:subs id :mode]))
-    (cb {:error {:type :not-replica :message (str "Subscription " (pr-str id) " is not a :replica subscription")}})
-    (let [change-id (random-uuid)
-          msg       (volatile! nil)]
-      (swap! (::state conn)
-             (fn [state]
-               (let [c        (:client state)
-                     [c' m]   (sync/change c id change-id (f (sync/replica-data c id)))]
-                 (vreset! msg m)
-                 (cond-> (assoc state :client c')
-                   m (assoc-in [:changes change-id] cb)))))
-      (if-let [m @msg]
-        (do (deliver-changed! conn id)
-            (send! conn m))
-        (cb {:result nil})))))
+   changes nothing calls `cb` with `{:result nil}` right away.
+
+   `opts`: `{:paths [...]}`, where `f` changes the data, so that only they
+   are compared (see `sync/change`)."
+  ([conn id f cb]
+   (change! conn id f {} cb))
+  ([conn id f {:keys [paths]} cb]
+   (if-not (= :replica (get-in @(::state conn) [:subs id :mode]))
+     (cb {:error {:type :not-replica :message (str "Subscription " (pr-str id) " is not a :replica subscription")}})
+     (let [change-id (random-uuid)
+           msg       (volatile! nil)]
+       (swap! (::state conn)
+              (fn [state]
+                (let [c        (:client state)
+                      [c' m]   (sync/change c id change-id (f (sync/replica-data c id)) paths)]
+                  (vreset! msg m)
+                  (cond-> (assoc state :client c')
+                    m (assoc-in [:changes change-id] cb)))))
+       (if-let [m @msg]
+         (do (deliver-changed! conn id)
+             (send! conn m))
+         (cb {:result nil}))))))
 
 (defn resubscribe!
   "Subscribe every known subscription again, e.g. after reconnecting, and
@@ -309,6 +314,13 @@
   (pump!)
   (-> @no :error :type) ;=> :forbidden
   (-> (last @seen) :result (get 'all) first :text) ;=> "milk"
+
+  ;; a paths hint compares only where the edit is
+  (def hinted (atom nil))
+  (change! rconn :todos #(assoc-in % [:todos {:id 1} :done] false) {:paths [[:todos {:id 1}]]} #(reset! hinted %))
+  (pump!)
+  (uuid? (:result @hinted)) ;=> true
+  (get-in @store [:todos {:id 1} :done]) ;=> false
 
   ;; an edit that changes nothing
   (def same (atom nil))

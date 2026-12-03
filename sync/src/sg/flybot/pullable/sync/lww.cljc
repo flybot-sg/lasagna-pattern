@@ -182,48 +182,83 @@
     (nil? v)                 nil
     :else                    (put id-key {} nil (vec v))))
 
-(defn- normalize
-  "Turn the declared collections in `data` into plain `{id-query entity}`
-   maps, outermost first."
-  [collections data]
-  (reduce (fn [data [path id-key]]
-            (let [v (get-in data path)]
-              (if (some? v)
-                (assoc-in* data path (entities-map id-key v))
-                data)))
-          data
-          (sort-by (comp count key) collections)))
+(defn- normalize-at
+  "The value at `path` as stored: a declared collection becomes
+   `{id-query entity}`."
+  [collections path v]
+  (if-let [id-key (get collections path)]
+    (entities-map id-key v)
+    v))
 
-(defn- leaves
-  "`{path value}` for every non-map value, and for every empty map below the
-   root, in `data`."
-  ([data]
-   (if (= {} data)
-     {}
-     (into {} (leaves data []))))
-  ([data path]
-   (if (and (map? data) (seq data))
-     (mapcat (fn [[k v]] (leaves v (conj path k))) data)
-     [[path data]])))
+(defn- container?
+  "Is `v` at `path` walked into rather than stored as one leaf? Non-empty
+   maps are; so are the root and declared collections, even when empty."
+  [collections path v]
+  (and (map? v)
+       (or (seq v) (empty? path) (contains? collections path))))
 
-(defn- cell-order
-  "Total order of cells: by hlc, then actor, then shorter path first."
-  [[path {:keys [hlc actor]}]]
-  [hlc (str actor) (count path)])
+(defn- leaves-of
+  "`[[path value] ...]` for the leaves of `v` at `path`."
+  [collections path v]
+  (let [v (normalize-at collections path v)]
+    (if (container? collections path v)
+      (mapcat (fn [[k child]] (leaves-of collections (conj path k) child)) v)
+      [[path v]])))
 
-(defn- wins?
-  "Does cell `a` win over cell `b` for the same path?"
-  [a b]
-  (pos? (compare [(:hlc a) (str (:actor a))] [(:hlc b) (str (:actor b))])))
+(defn- diff-walk
+  "`[[path value-or-::gone] ...]` for the leaves that differ between `before`
+   (stored data) and `after`. Identical subtrees are skipped, so the cost
+   follows what changed, not the size of the data."
+  [collections path before after]
+  (if (identical? before after)
+    nil
+    (let [after (if (= ::absent after) after (normalize-at collections path after))]
+      (cond
+        (identical? before after)
+        nil
 
-(defn- merge-cells [cells delta]
-  (reduce-kv (fn [cells path cell]
-               (let [current (get cells path)]
-                 (if (or (nil? current) (wins? cell current))
-                   (assoc cells path cell)
-                   cells)))
-             cells
-             delta))
+        (and (not= ::absent before) (not= ::absent after)
+             (container? collections path before) (container? collections path after))
+        (let [[changes added]
+              (reduce-kv (fn [acc k a]
+                           (let [b (get before k ::absent)]
+                             (if (identical? a b)
+                               acc
+                               [(into (acc 0) (diff-walk collections (conj path k) b a))
+                                (cond-> (acc 1) (= ::absent b) inc)])))
+                         [[] 0]
+                         after)]
+          ;; keys only in `before` exist only if the counts say so
+          (if (> (count before) (- (count after) added))
+            (into changes (mapcat (fn [[k b]]
+                                    (when-not (contains? after k)
+                                      (diff-walk collections (conj path k) b ::absent))))
+                  before)
+            changes))
+
+        :else
+        (let [old (if (= ::absent before) {} (into {} (leaves-of collections path before)))
+              new (if (= ::absent after) {} (into {} (leaves-of collections path after)))]
+          (concat (for [[p v] new :when (not= v (get old p ::absent))] [p v])
+                  (for [p (keys old) :when (not (contains? new p))] [p ::gone])))))))
+
+(defn- diff-at
+  "`diff-walk` limited to the subtrees at `paths`, for an `after` that is
+   known to differ from `before` only there. Each walk starts at the
+   highest point on its path where `before` is not a map, since `after` may
+   have replaced a value there with a map."
+  [collections before after paths]
+  (mapcat (fn [path]
+            (let [start (loop [i 0]
+                          (let [p (subvec path 0 i)]
+                            (if (or (= i (count path))
+                                    (not (container? collections p (sync/get-path before p ::absent))))
+                              p
+                              (recur (inc i)))))]
+              (diff-walk collections start
+                         (sync/get-path before start ::absent)
+                         (sync/get-path after start ::absent))))
+          (distinct (map vec paths))))
 
 (defn- wrap-collections
   "Present the declared collections as `EntityColl`s, innermost first. A
@@ -240,11 +275,127 @@
           (sort-by (comp - count key) collections)))
 
 ;;=============================================================================
+;; Cells: a trie keyed by path segment
+;;=============================================================================
+
+(defn- cell-order
+  "Total order of cells: by hlc, then actor, then shorter path first."
+  [[path {:keys [hlc actor]}]]
+  [hlc (str actor) (count path)])
+
+(defn- wins?
+  "Does cell `a` win over cell `b` for the same path?"
+  [a b]
+  (pos? (compare [(:hlc a) (str (:actor a))] [(:hlc b) (str (:actor b))])))
+
+(defn- trie-cells
+  "`[[path cell] ...]` for every cell in trie `node`, which sits at `path`."
+  [node path]
+  (when (map? node)
+    (cond->> (mapcat (fn [[k child]]
+                       (when-not (= ::cell k)
+                         (trie-cells child (conj path k))))
+                     node)
+      (contains? node ::cell) (cons [path (::cell node)]))))
+
+(defn- merge-cells
+  "Merge `delta` into `trie`. Returns `[trie changed-paths]`."
+  [trie delta]
+  (reduce-kv (fn [[trie changed] path cell]
+               (let [path    (vec path)
+                     current (get-in trie (conj path ::cell))]
+                 (if (or (nil? current) (wins? cell current))
+                   [(assoc-in trie (conj path ::cell) cell) (conj changed path)]
+                   [trie changed])))
+             [trie []]
+             delta))
+
+(defn- top-with-cell
+  "The topmost path on `path`'s spine that holds a cell, or `path`: the
+   subtree to rebuild when a cell at `path` changes, since a cell above can
+   override what is below."
+  [trie path]
+  (loop [i 0]
+    (if (> i (count path))
+      path
+      (let [p (subvec path 0 i)]
+        (if (contains? (get-in trie p) ::cell)
+          p
+          (recur (inc i)))))))
+
+(defn- rebuild
+  "The data of the subtree at `path`, from its live cells applied in order,
+   or `::none` when nothing is live."
+  [trie path]
+  (->> (trie-cells (get-in trie path) [])
+       (remove (comp :deleted second))
+       (sort-by cell-order)
+       (reduce (fn [v [rel {:keys [value]}]]
+                 (if (empty? rel) value (assoc-in* v rel value)))
+               ::none)))
+
+(defn- remove-at
+  "Remove `path` from `data`, then any ancestors left empty, except the
+   root and declared collections."
+  [collections data path]
+  (loop [data data path path]
+    (if (empty? path)
+      data
+      (let [parent-path (pop path)
+            parent      (if (empty? parent-path) data (get-in data parent-path))]
+        (if-not (map? parent)
+          data
+          (let [parent (dissoc parent (peek path))
+                data   (if (empty? parent-path) parent (assoc-in data parent-path parent))]
+            (if (and (empty? parent) (seq parent-path) (not (contains? collections parent-path)))
+              (recur data parent-path)
+              data)))))))
+
+(defn- materialize
+  "Update stored `data` for cells changed at `paths`."
+  [collections trie data paths]
+  (reduce (fn [data top]
+            (let [v (rebuild trie top)]
+              (cond
+                (= ::none v)  (if (empty? top) {} (remove-at collections data top))
+                (empty? top)  v
+                :else         (assoc-in* data top v))))
+          data
+          (distinct (map #(top-with-cell trie %) paths))))
+
+(defn- slice-path
+  "Cells of trie `node` (at `path`) overlapping `rest-path`: those on the
+   way down and all those below its end."
+  [node path rest-path]
+  (if (empty? rest-path)
+    (trie-cells node path)
+    (let [[seg & more] rest-path
+          own      (when (contains? node ::cell) [[path (::cell node)]])
+          children (cond
+                     (contains? node seg) [seg]
+                     (map? seg)           (filter #(and (map? %) (sync/overlap? [seg] [%])) (keys node))
+                     :else                [])]
+      (concat own (mapcat #(slice-path (get node %) (conj path %) more) children)))))
+
+;;=============================================================================
 ;; Replica
 ;;=============================================================================
 
+(defn- cells-for [ts actor changes]
+  (into {}
+        (map (fn [[path v]]
+               [path (if (= ::gone v)
+                       {:deleted true :hlc ts :actor actor}
+                       {:value v :hlc ts :actor actor})]))
+        changes))
+
 (defn replica
   "An LWW `Replica` for one actor.
+
+   State is `{:clock ts :cells trie :data plain-data}`: the cells as a trie
+   keyed by path segment, and the data they make, kept up to date on every
+   merge so that `as-data` and local edits cost what changed rather than
+   the size of the state.
 
    Options:
    - `:actor`       — this replica's id, unique among replicas (required)
@@ -257,47 +408,31 @@
   (assert (some? actor) "lww/replica needs an :actor")
   (reify sync/Replica
     (empty-state [_]
-      {:clock hlc/zero :cells {}})
+      {:clock hlc/zero :cells {} :data {}})
 
     (merge-delta [_ state delta]
-      (let [latest (reduce hlc/later (:clock state) (map :hlc (vals delta)))]
-        (-> state
-            (update :cells merge-cells delta)
-            (assoc :clock (hlc/observe (:clock state) latest (now))))))
+      (let [latest          (reduce hlc/later (:clock state) (map :hlc (vals delta)))
+            [cells changed] (merge-cells (:cells state) delta)]
+        {:clock (hlc/observe (:clock state) latest (now))
+         :cells cells
+         :data  (materialize collections cells (:data state) changed)}))
 
-    (local-delta [this state after]
-      (let [leaves (fn [data]
-                     ;; declared collections are always present: not leaves
-                     (into {} (remove (fn [[path v]] (and (= {} v) (contains? collections path))))
-                           (leaves (normalize collections data))))
-            before (leaves (sync/as-data this state))
-            after  (leaves after)
-            ts     (hlc/tick (:clock state) (now))
-            cell   (fn [v] {:value v :hlc ts :actor actor})]
-        (merge
-         (into {} (for [[path v] after
-                        :when (or (not (contains? before path))
-                                  (not= v (get before path)))]
-                    [path (cell v)]))
-         (into {} (for [path (keys before)
-                        :when (not (contains? after path))]
-                    [path {:deleted true :hlc ts :actor actor}])))))
+    (local-delta [_ state after]
+      (cells-for (hlc/tick (:clock state) (now)) actor
+                 (diff-walk collections [] (:data state) after)))
+
+    (local-delta [_ state after paths]
+      (cells-for (hlc/tick (:clock state) (now)) actor
+                 (diff-at collections (:data state) after paths)))
 
     (as-data [_ state]
-      (->> (:cells state)
-           (remove (comp :deleted val))
-           (sort-by cell-order)
-           (reduce (fn [data [path {:keys [value]}]]
-                     (if (empty? path) value (assoc-in* data path value)))
-                   {})
-           (wrap-collections collections sort)))
+      (wrap-collections collections sort (:data state)))
 
     (delta-paths [_ delta]
       (set (keys delta)))
 
     (slice [_ state paths]
-      (into {} (filter (fn [[path _]] (some #(sync/overlap? path %) paths)))
-            (:cells state)))
+      (into {} (mapcat #(slice-path (:cells state) [] (vec %))) paths))
 
     (restrict [_ delta tree]
       (into {} (filter (fn [[path cell]]
@@ -371,11 +506,46 @@
   (every? :deleted (vals dd)) ;=> true
   (sync/as-data a (sync/merge-delta a sa2 dd)) ;=> {}
 
-  ;; a later write below a value overrides it
-  (def s3 (sync/merge-delta a (sync/empty-state a)
-                            {[:a]    {:value 5 :hlc [1 0] :actor "a"}
-                             [:a :b] {:value 1 :hlc [2 0] :actor "b"}}))
-  (sync/as-data a s3) ;=> {:a {:b 1}}
+  ;; a later write below a value overrides it, in either merge order
+  (def above {[:a] {:value 5 :hlc [1 0] :actor "a"}})
+  (def below {[:a :b] {:value 1 :hlc [2 0] :actor "b"}})
+  (sync/as-data a (-> (sync/empty-state a) (#(sync/merge-delta a % above)) (#(sync/merge-delta a % below))))
+  ;=> {:a {:b 1}}
+  (sync/as-data a (-> (sync/empty-state a) (#(sync/merge-delta a % below)) (#(sync/merge-delta a % above))))
+  ;=> {:a {:b 1}}
+  ;; and a later write above a value overrides what is below
+  (sync/as-data a (-> (sync/empty-state a)
+                      (#(sync/merge-delta a % below))
+                      (#(sync/merge-delta a % {[:a] {:value 7 :hlc [3 0] :actor "a"}}))))
+  ;=> {:a 7}
+  ;; deleting it shows what was below again
+  (sync/as-data a (-> (sync/empty-state a)
+                      (#(sync/merge-delta a % below))
+                      (#(sync/merge-delta a % {[:a] {:value 7 :hlc [3 0] :actor "a"}}))
+                      (#(sync/merge-delta a % {[:a] {:deleted true :hlc [4 0] :actor "a"}}))))
+  ;=> {:a {:b 1}}
+
+  ;; removing the last attribute removes the emptied maps above it
+  (def one (sync/merge-delta a (sync/empty-state a) {[:x :y :z] {:value 1 :hlc [1 0] :actor "a"}}))
+  (sync/as-data a (sync/merge-delta a one {[:x :y :z] {:deleted true :hlc [2 0] :actor "a"}})) ;=> {}
+
+  ;; the stored data always equals a rebuild from all cells
+  (defn rebuilt [st] (let [v (rebuild (:cells st) [])] (if (= ::none v) {} v)))
+  (every? #(= (:data %) (rebuilt %)) [sa sa2 sb2 one]) ;=> true
+
+  ;; a local edit costs what changed: untouched subtrees are not walked
+  (def big (sync/merge-delta a (sync/empty-state a)
+                             (sync/local-delta a (sync/empty-state a)
+                                               {:big (into {} (map (fn [i] [i {:v i}])) (range 1000))
+                                                :small {:v 0}})))
+  (count (sync/local-delta a big (assoc-in (sync/as-data a big) [:small :v] 1))) ;=> 1
+
+  ;; with a paths hint, only those subtrees are compared
+  (def edited (assoc-in (sync/as-data a big) [:big 5 :v] -5))
+  (= (keys (sync/local-delta a big edited)) (keys (sync/local-delta a big edited [[:big 5]]))) ;=> true
+  ;; a hint below a replaced value starts where the value was
+  (def leafy (sync/merge-delta a (sync/empty-state a) {[:a] {:value 5 :hlc [1 0] :actor "a"}}))
+  (set (keys (sync/local-delta a leafy {:a {:b 1}} [[:a :b]]))) ;=> #{[:a] [:a :b]}
 
   ;; the clock moves past every timestamp it has seen
   (:clock (sync/merge-delta a (sync/empty-state a) {[:x] {:value 1 :hlc [999999 0] :actor "z"}}))

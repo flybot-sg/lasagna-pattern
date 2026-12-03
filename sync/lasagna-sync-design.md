@@ -39,7 +39,7 @@ Sync never changes the user's source data. Mutations and storage belong to the u
 
 **The entity model is up to the `Replica` implementation.** Sync core does not define an entity, an ID or an attribute; those belong to the `Replica` protocol, which keeps it flexible. Merging is delta-state, so it is idempotent, commutative and associative.
 
-**The default, `sync.lww`.** Data splits into leaves, the non-map values found by walking nested maps, and each leaf holds a cell `{:value :hlc :actor}`; a removed leaf holds a tombstone. The higher `[hlc actor]` wins. Entity maps therefore merge attribute by attribute. Collections of entities are declared with their id key, `{:collections {[:posts] :post/id}}`: their entities are stored by id (`[:posts {:post/id 1} :title]`), and `as-data` presents each as an `EntityColl` that looks entities up by query and iterates over them in a configurable sort order (by id by default), so a pattern can read the collection whole or by key. `lww/drift-check` refuses changes stamped too far ahead of the server's clock.
+**The default, `sync.lww`.** Data splits into leaves, the non-map values found by walking nested maps, and each leaf holds a cell `{:value :hlc :actor}`; a removed leaf holds a tombstone. The higher `[hlc actor]` wins. Entity maps therefore merge attribute by attribute. Collections of entities are declared with their id key, `{:collections {[:posts] :post/id}}`: their entities are stored by id (`[:posts {:post/id 1} :title]`), and `as-data` presents each as an `EntityColl` that looks entities up by query and iterates over them in a configurable sort order (by id by default), so a pattern can read the collection whole or by key. `lww/drift-check` refuses changes stamped too far ahead of the server's clock. The state is `{:clock :cells :data}`: the cells as a trie keyed by path segment, and the plain data they make, kept up to date on every merge by rebuilding only the subtree under the topmost cell on each changed path.
 
 Protocols (all methods pure; `History` is still a draft):
 
@@ -47,7 +47,8 @@ Protocols (all methods pure; `History` is still a draft):
 (defprotocol Replica
   (empty-state [r])                     ;; initial replica state
   (merge-delta [r state delta])         ;; => state'
-  (local-delta [r state after])         ;; the user edited `(as-data r state)` into `after` => delta
+  (local-delta [r state after]          ;; the user edited `(as-data r state)` into `after` => delta
+               [r state after paths])   ;; ... and `after` differs only at `paths` (a hint; may be ignored)
   (as-data     [r state])               ;; map the pattern runs against; plain, or lazy with fun-map
   (delta-paths [r delta])               ;; paths in `as-data` that the delta touches; empty when nothing changes
   (slice       [r state paths])         ;; the part of `state` overlapping `paths`, as a delta
@@ -135,3 +136,14 @@ Protocols (all methods pure; `History` is still a draft):
 - Variable bindings (`?x`) are derived values. In `:replica` mode, sync the underlying entities.
 - In `:replica` mode, a collection iterates in its sort order, not the source's order, and collections that are not declared are one leaf, so concurrent edits inside them conflict.
 - The server keeps the canonical replica state in memory, covering everything any replica subscription has read.
+
+**Costs** of the default replica, with C the number of canonical cells, R the size of the source data under the read paths being re-read, and D the size of a delta. Measured on the JVM with one changed post among 1k to 100k:
+
+| Operation | Cost | 100k posts |
+|---|---|---|
+| `notify` for changed paths (`incorporate`) | O(R + D log C): reads the source only under the affected read-sets, and diffs only those paths, passed to `local-delta` as a hint | 0.05 ms |
+| `propose` | O(D log C) | 0.02 ms |
+| `merge-delta`, `as-data`, `slice` for one entity | O(D log C), O(collections), O(size of the slice) | under 0.01 ms |
+| A client edit with a `:paths` hint | O(D log C) | under 0.1 ms |
+| A client edit without a hint | O(keys of each map on the changed spine): one hash lookup per untouched key, since Clojure maps cannot be diffed structurally | 11 ms |
+| A read of a whole collection | O(collection size), as for any pull of it | |
