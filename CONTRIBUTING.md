@@ -30,7 +30,7 @@ Show, do not describe. A block someone can paste beats a paragraph. Two sections
 Lasagna Pattern is a monorepo. Every issue carries one or more labels naming the
 components it touches, and the label matches the commit scope:
 
-- `comp:<component>` for each of: `pattern`, `collection`, `remote`, `flybot-site`, `pull-playground`
+- `comp:<component>` for each of: `pattern`, `collection`, `remote`, `sync`, `flybot-site`, `pull-playground`
 
 ## Pull requests
 
@@ -91,7 +91,7 @@ bb cljr-test
 - One line, under 100 characters.
 - Lowercase description, no trailing period.
 - Imperative mood: `add feature`, not `added feature`.
-- The scope is required and names the component: `pattern`, `collection`, `remote`, `flybot-site`, `pull-playground`, or `repo` for a repo-wide change.
+- The scope is required and names the component: `pattern`, `collection`, `remote`, `sync`, `flybot-site`, `pull-playground`, or `repo` for a repo-wide change.
 - Details belong in the PR description, not the commit.
 
 Keep the body to a few plain sentences: the what and the non-obvious why. Do not list the files touched, narrate the steps taken, or report test results; the diff and CI already show those. LLM-generated messages tend to include all three, so trim them before committing.

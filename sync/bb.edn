@@ -1,0 +1,4 @@
+{:tasks
+ {test
+  {:doc "Run RCT (no kaocha needed)"
+   :task (clojure "-X:dev:rct")}}}

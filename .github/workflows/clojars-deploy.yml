@@ -6,6 +6,7 @@ on:
       - 'pattern-v*'
       - 'collection-v*'
       - 'remote-v*'
+      - 'sync-v*'
 
 jobs:
   deploy:

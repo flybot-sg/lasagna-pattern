@@ -250,6 +250,7 @@ Each component versions and releases independently, so each keeps its own change
 | [pattern](./pattern) | Core pattern DSL for matching and transforming data | [CHANGELOG](./pattern/CHANGELOG.md) |
 | [collection](./collection) | CRUD collection abstraction with DataSource protocol | [CHANGELOG](./collection/CHANGELOG.md) |
 | [remote](./remote) | HTTP transport layer using pattern language | [CHANGELOG](./remote/CHANGELOG.md) |
+| [sync](./sync) | Pattern subscriptions, view deltas and replicas (under design, unreleased) | [CHANGELOG](./sync/CHANGELOG.md) |
 | [flybot-site](./examples/flybot-site) | Production blog demonstrating pull pattern in web development | [CHANGELOG](./examples/flybot-site/CHANGELOG.md) |
 | [pull-playground](./examples/pull-playground) | Interactive browser playground | [CHANGELOG](./examples/pull-playground/CHANGELOG.md) |
 
@@ -274,6 +275,7 @@ lasagna-pattern/
 ├── pattern/              # Core pattern DSL
 ├── collection/           # CRUD collection abstraction
 ├── remote/               # HTTP transport layer
+├── sync/                 # Pattern subscriptions and replicas (under design)
 ├── examples/
 │   ├── flybot-site/      # Production blog example
 │   └── pull-playground/  # Interactive playground
