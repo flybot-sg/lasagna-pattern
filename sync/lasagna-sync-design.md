@@ -16,14 +16,15 @@ Sync never changes the user's source data. Mutations and storage belong to the u
 ## 2. Core functions (pure)
 
 ```clojure
-(sync/run pattern data opts)       ;=> {:result vars :reads read-set} or {:error e}
+(sync/run pattern data opts)       ;=> {:result vars} or {:error e}
+(sync/reads pattern)               ;=> read-set, e.g. #{[:posts {:post/id 1}]}
 (sync/affected? read-set changes)  ;=> boolean
 (sync/diff delta-impl old new)     ;=> delta
 (sync/patch delta-impl old delta)  ;=> new
 ```
 
-- **Read-set.** `run` matches the pattern against a tracking wrapper over maps and `ILookup`, and records the keys and lookup queries the match touched. A `:when` filter or `?x*` over a sequence reads the whole sequence, so the read-set covers all of it. That is coarse but correct.
-- **Changes.** The user describes a change as paths into their data tree, e.g. `[[:posts {:post/id 1}]]`. If no paths are given, every subscription is treated as affected, which is slower but still correct.
+- **Read-set.** `reads` works out the read-set from the pattern alone, without running it or wrapping the user's data. Nested map patterns, including indexed lookups like `{{:post/id 1} ?p}`, extend a path; the path stops at the first part that isn't a map pattern (a variable, literal, predicate or sequence pattern), which depends on the whole subtree there. A pattern over a sequence therefore reads all of it. That is coarse but correct.
+- **Changes.** The user describes a change as paths into their data tree, e.g. `[[:posts {:post/id 1}]]`. A change covers everything under its path, and a change above a read (e.g. `[[:posts]]`) affects it too. `?_` matches any one segment, so `[?_ :posts {:post/id 1}]` reaches the same collection under every role. Two lookup queries are treated as disjoint only when they disagree on a shared key (`{:id 1}` and `{:id 2}`); `{:id 1}` and `{:author "bob"}` may select the same entity. If no paths are given, every subscription is treated as affected, which is slower but still correct.
 - **Plain data.** A result is converted to plain data before it is diffed: lazy seqs become vectors, and values that aren't plain data go through a `:realize` option (for example `collection`'s `->wire`). `sync` depends only on `pattern`.
 
 ## 3. Protocols and defaults
@@ -110,7 +111,7 @@ Draft protocols (all methods pure; method names not final):
 ## 7. Rollout
 
 1. Core `run`, `diff` and `patch`, the replacement `ViewDelta`, the optional editscript namespace, and `:view` mode with the registry and version checks. **Done:** `registry`, `subscribe`, `notify`, `resync`, `unsubscribe` on the server and a pure `client`/`receive` on the client.
-2. Read-set tracking and `affected?`.
+2. Read-sets and `affected?`. **Done:** `reads`, `affected?`, and `notify` with `:changes`.
 3. The `Replica` protocol with the LWW/HLC default, `:replica` mode, and the async client.
 4. `Store`, the offline outbox, and more merge types (counter, OR-set, text).
 

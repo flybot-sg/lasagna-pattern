@@ -12,6 +12,8 @@
    - `ViewDelta`                — diff/patch/combine results; `replace-delta`
                                   is the default, editscript is in
                                   `sg.flybot.pullable.sync.editscript`
+   - `reads` / `affected?`      — what a pattern depends on, and whether a
+                                  change can affect it
    - `registry` and friends     — server side of `:view` subscriptions; pure,
                                   every call returns `[registry messages]`
    - `client` / `receive`       — client side of `:view` subscriptions; pure
@@ -159,6 +161,128 @@
   )
 
 ;;=============================================================================
+;; Read-sets
+;;=============================================================================
+
+(defn- rewrite
+  "Rewrite `pattern` to core `(? :type ...)` forms, as `compile-pattern`
+   does. Purely syntactic: no symbol is resolved."
+  [pattern {:keys [rules only]}]
+  (cond
+    only  (impl/rewrite-pattern pattern only)
+    rules (-> pattern
+              (impl/rewrite-pattern rules)
+              (impl/rewrite-pattern impl/default-rewrite-rules))
+    :else (impl/rewrite-pattern pattern impl/default-rewrite-rules)))
+
+(defn- map-form-entries
+  "Key/matcher pairs of a core `(? :map k m ...)` form, or nil."
+  [form]
+  (when (and (seq? form) (= '? (first form)) (= :map (second form)))
+    (partition 2 (nnext form))))
+
+(defn- form-reads [form path]
+  (let [entries (map-form-entries form)]
+    (if (seq entries)
+      (mapcat (fn [[k m]] (form-reads m (conj path k))) entries)
+      [path])))
+
+(defn reads
+  "The read-set of `pattern`: the set of paths into the data whose subtrees
+   the pattern can depend on. Worked out from the pattern alone, without
+   running it.
+
+   Nested map patterns, including indexed lookups such as `{{:id 1} ?x}`,
+   extend the path. The path stops at the first part that is not a map
+   pattern: a variable, a literal, a predicate or a sequence pattern depends
+   on the whole subtree there, so a pattern over a sequence depends on all
+   of it.
+
+   Takes the `:rules` / `:only` options of `run`. A pattern that cannot be
+   analysed reads everything: `#{[]}`."
+  ([pattern]
+   (reads pattern {}))
+  ([pattern opts]
+   (try
+     (set (form-reads (rewrite pattern opts) []))
+     (catch #?(:clj Exception :cljs :default) _
+       #{[]}))))
+
+(defn- segments-overlap?
+  "Can path segments `a` and `b` address the same data?
+
+   - `?_` (in a change path) matches any segment.
+   - Two map segments are lookup queries. They are disjoint only when they
+     disagree on a shared key, e.g. `{:id 1}` and `{:id 2}`; `{:id 1}` and
+     `{:author \"bob\"}` may select the same entity.
+   - A map against a non-map segment may overlap.
+   - Anything else overlaps only when equal."
+  [a b]
+  (cond
+    (or (= '?_ a) (= '?_ b)) true
+    (= a b)                  true
+    (and (map? a) (map? b))  (not-any? (fn [[k v]] (and (contains? b k) (not= v (get b k)))) a)
+    (or (map? a) (map? b))   true
+    :else                    false))
+
+(defn- paths-overlap?
+  "One path is a prefix of the other, segment by segment."
+  [p q]
+  (every? true? (map segments-overlap? p q)))
+
+(defn affected?
+  "Can a change at any of `changes` affect a pattern with read-set `rs`?
+
+   `changes` is a collection of paths into the data, written like the
+   pattern's keys, e.g. `[[:posts {:post/id 1}]]`. A change at a path
+   covers everything under it, and `?_` matches any one segment, e.g.
+   `[?_ :posts {:post/id 1}]` for a collection that appears under every role.
+
+   nil `changes` means unknown, so every pattern is affected."
+  [rs changes]
+  (if (nil? changes)
+    true
+    (boolean (some (fn [r] (some #(paths-overlap? r %) changes)) rs))))
+
+^:rct/test
+(comment
+  (reads '{:posts ?all}) ;=> #{[:posts]}
+  (reads '{:member {:posts {{:post/id 1} ?post}} :me {:name ?n}})
+  ;=> #{[:member :posts {:post/id 1}] [:me :name]}
+
+  ;; sequence patterns depend on the whole sequence
+  (reads '{:posts [{:title ?t} ?_*]}) ;=> #{[:posts]}
+
+  ;; literals, predicates and wildcards are reads too
+  (reads '{:a 1 :b (?b :when even?) :c ?_}) ;=> #{[:a] [:b] [:c]}
+
+  ;; a pattern that is not a map reads everything
+  (reads '[?x ?y]) ;=> #{[]}
+
+  (def rs (reads '{:posts {{:post/id 1} ?post}}))
+  (affected? rs [[:posts {:post/id 1}]]) ;=> true
+  (affected? rs [[:posts {:post/id 1} :title]]) ;=> true
+  (affected? rs [[:posts {:post/id 2}]]) ;=> false
+  (affected? rs [[:users {:user/id 1}]]) ;=> false
+
+  ;; a change above the read covers it: the collection as a whole changed
+  (affected? rs [[:posts]]) ;=> true
+
+  ;; queries on different keys may select the same entity
+  (affected? rs [[:posts {:post/author "bob"}]]) ;=> true
+
+  ;; reading a whole collection is affected by any entity in it
+  (affected? (reads '{:posts ?all}) [[:posts {:post/id 9}]]) ;=> true
+
+  ;; ?_ matches any segment, e.g. any role
+  (affected? (reads '{:member {:posts ?all}}) [['?_ :posts {:post/id 1}]]) ;=> true
+  (affected? (reads '{:member {:users ?all}}) [['?_ :posts {:post/id 1}]]) ;=> false
+
+  (affected? rs nil) ;=> true
+  (affected? rs []) ;=> false
+  )
+
+;;=============================================================================
 ;; View deltas
 ;;=============================================================================
 
@@ -289,7 +413,9 @@
         {:keys [matcher] :as compiled} (compile* pattern opts)]
     (if-not matcher
       [(update reg ::subs dissoc id) [(error-msg id (:error compiled))]]
-      (let [[sub msg] (refresh opts {:pattern pattern :data data :matcher matcher :version 0} id {})]
+      (let [sub       {:pattern pattern :data data :matcher matcher :version 0
+                       :reads (reads pattern opts)}
+            [sub msg] (refresh opts sub id {})]
         (if (= :invalid-pattern (get-in sub [:error :type]))
           [(update reg ::subs dissoc id) [msg]]
           [(assoc-in reg [::subs id] sub) [msg]])))))
@@ -305,18 +431,20 @@
    or `:error` messages where those apply.
 
    Options:
-   - `:origin` — id of the change that caused this, copied into every push so
-                 the client that made it can recognise its own change.
-
-   Every subscription is re-run for now; using the changed paths to skip
-   unaffected ones comes with read-sets."
+   - `:changes` — paths that changed, as for `affected?`. Only subscriptions
+                  whose read-set they can affect are re-run. Omitted or nil
+                  means unknown: every subscription is re-run.
+   - `:origin`  — id of the change that caused this, copied into every push
+                  so the client that made it can recognise its own change."
   ([reg]
    (notify reg {}))
-  ([reg {:keys [origin]}]
+  ([reg {:keys [changes origin]}]
    (let [opts (::opts reg)]
      (reduce-kv (fn [[reg msgs] id sub]
-                  (let [[sub msg] (refresh opts sub id {:origin origin})]
-                    [(assoc-in reg [::subs id] sub) (cond-> msgs msg (conj msg))]))
+                  (if-not (affected? (:reads sub) changes)
+                    [reg msgs]
+                    (let [[sub msg] (refresh opts sub id {:origin origin})]
+                      [(assoc-in reg [::subs id] sub) (cond-> msgs msg (conj msg))])))
                 [reg []]
                 (::subs reg)))))
 
@@ -434,4 +562,17 @@
   ;=>> [{:type :error :sub :nope :error {:type :unknown-subscription}}]
 
   (subscriptions (unsubscribe (first step1) :s1)) ;=> #{}
+
+  ;; :changes skips subscriptions they cannot affect
+  (def src (atom {:posts {1 {:title "a"} 2 {:title "b"}}}))
+  (def runs (atom 0))
+  (def data #(do (swap! runs inc) @src))
+  (def r0 (-> (registry)
+              (subscribe :p1 {:pattern '{:posts {1 ?p}} :data data}) first
+              (subscribe :p2 {:pattern '{:posts {2 ?p}} :data data}) first))
+  (reset! runs 0)
+  (swap! src assoc-in [:posts 2 :title] "B")
+  (let [[_ msgs] (notify r0 {:changes [[:posts 2]]})]
+    [@runs (map :sub msgs)])
+  ;=> [1 [:p2]]
   )

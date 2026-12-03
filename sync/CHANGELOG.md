@@ -13,4 +13,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ViewDelta` protocol with `diff`, `patch` and `combine`; `replace-delta` is the dependency-free default.
 - `sg.flybot.pullable.sync.editscript`: edit-script view deltas, enabled by adding the optional `juji/editscript` dependency.
 - Patterns are sandboxed by default with `sg.flybot.pullable.sandbox`, as in `remote`.
+- `reads` and `affected?`: a pattern's read-set, worked out from the pattern alone, and whether changed paths can affect it. `notify` takes `:changes` and re-runs only the affected subscriptions.
 - `:view` subscriptions: a pure server registry (`registry`, `subscribe`, `notify`, `resync`, `unsubscribe`) that returns messages to send, and a pure client (`client`, `receive`, `view`, `stale`) with version checks.
