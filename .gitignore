@@ -9,6 +9,7 @@
 .jj/
 .env
 .envrc
+.devenv/
 
 # Build artifacts
 target/
