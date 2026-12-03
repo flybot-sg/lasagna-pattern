@@ -8,7 +8,7 @@ Sync never changes the user's source data. Mutations and storage belong to the u
 
 - **Pull is the base.** Re-running a pattern and comparing results is always correct. Read-sets, deltas and replicas are optimizations on top, and every client can fall back to a full snapshot.
 - **Sync updates views, never sources.** The user owns mutations and storage. Sync is told about changes; it does not perform them.
-- **Data in, data out.** Deltas, messages, read-sets and errors are EDN. Sync does no I/O, and transport and persistence plug in through protocols.
+- **Data in, data out.** Deltas, messages, read-sets and errors are EDN. Sync does no I/O, and transport and persistence plug in through protocols. Types EDN has no syntax for go through EDN's own extension point, tagged elements: `sync.edn` takes a registry of `{tag {:type :write :read}}` handlers, used by the stores, the transport and the resume digests, without touching the global printer.
 - **Replaceable batteries.** Every moving part is a protocol with a default implementation. A default that needs an extra library lives in its own namespace and is an optional dependency, the same way `sg.flybot.pullable.malli` enables Malli in `pattern`.
 - **Authorization is structural.** Each subscriber's pattern runs against that subscriber's own data tree, exactly as a pull does.
 - **Async on the client, with callbacks.** Every client operation is asynchronous and takes a callback. Callbacks need no dependencies and work the same on CLJ and CLJS, with any store or transport.

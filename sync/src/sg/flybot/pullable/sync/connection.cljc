@@ -53,14 +53,15 @@
                   `sync/replace-delta`)
    - `:replica` — this client's `Replica`, for `:replica` subscriptions
    - `:store`   — a `Store` to keep subscriptions across restarts
+   - `:handlers` — `sync.edn` handlers, the same as the registry's
    - `:on-store-error` — fn of a store error (default: ignore)"
-  [{:keys [send delta replica store on-store-error]
+  [{:keys [send delta replica store on-store-error handlers]
     :or   {delta sync/replace-delta on-store-error (fn [_])}}]
   (assert (fn? send) "connect needs a :send function")
   {::send  send
    ::store store
    ::on-store-error on-store-error
-   ::state (atom {:client    (sync/client {:delta delta :replica replica})
+   ::state (atom {:client    (sync/client {:delta delta :replica replica :handlers handlers})
                   :subs      {}     ; id -> {:pattern :mode :scope :listener}
                   :waiting   {}     ; id -> subscribe! callback
                   :changes   {}     ; change-id -> change! callback
@@ -208,7 +209,9 @@
    the new data, and must be pure. The change shows in the listener at
    once. `cb` gets `{:result change-id}` when the server acks it, or
    `{:error ...}` when it rejects it, which rolls it back. An edit that
-   changes nothing calls `cb` with `{:result nil}` right away.
+   changes nothing calls `cb` with `{:result nil}` right away. A change
+   that `:send` throws on, e.g. holding a value the transport cannot
+   encode, is rolled back too, and `cb` gets `{:error {:type :send}}`.
 
    `opts`: `{:paths [...]}`, where `f` changes the data, so that only they
    are compared (see `sync/change`)."
@@ -229,7 +232,14 @@
        (if-let [m @msg]
          (do (deliver-changed! conn id)
              (persist! conn id)
-             (send! conn m))
+             (when-let [e (try (send! conn m) nil
+                               (catch #?(:clj Exception :cljs :default) e e))]
+               (swap! (::state conn) #(-> %
+                                          (update :client sync/receive {:type :reject :sub id :change-id change-id})
+                                          (update :changes dissoc change-id)))
+               (deliver-changed! conn id)
+               (persist! conn id)
+               (cb {:error {:type :send :message (ex-message e)}})))
          (cb {:result nil}))))))
 
 (defn resubscribe!

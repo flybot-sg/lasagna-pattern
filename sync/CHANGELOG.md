@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `sync.edn`: EDN with handlers, `{tag {:type :write :read}}`, for types EDN has no syntax for, written as tagged elements. The file and `localStorage` stores, `registry` and `client` (for resume digests) take `:handlers`. Writing an unhandled value throws.
+- `connection/change!` rolls a change back when `:send` throws, with `{:error {:type :send}}`.
 - `digest`: a hash of data, the same on CLJ and CLJS. Resuming checks it: `:resumed` for a `:replica` subscription carries the digest of a fresh snapshot under the subscriber's current tree, and a client whose data differs resyncs, dropping what it may no longer see. A resumed `:view` subscription re-runs against its new tree.
 - A `clojure.test` suite that runs on the JVM (with the RCT blocks, under kaocha) and on ClojureScript under node: `bb cljs-test sync`.
 - `run`: run a pattern and get its variable bindings as plain data, with errors as data.

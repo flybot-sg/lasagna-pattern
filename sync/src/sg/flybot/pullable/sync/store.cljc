@@ -7,11 +7,12 @@
 
    The file and `localStorage` stores write values as EDN, so they hold
    anything EDN can: keywords, symbols, maps with any keys, `#uuid` and
-   `#inst`. A regex inside a pattern is not EDN and cannot be stored."
+   `#inst`. For other types, e.g. `java.time` values, pass `:handlers` (see
+   `sync.edn`): they are written as tagged elements. A regex inside a
+   pattern is not EDN and cannot be stored."
   (:require
    [sg.flybot.pullable.sync :as sync]
-   #?(:clj [clojure.edn :as edn]
-      :cljs [cljs.reader :as reader])
+   [sg.flybot.pullable.sync.edn :as sync-edn]
    #?(:clj [clojure.java.io :as io])))
 
 (defn- ok [cb v] (cb {:result v}))
@@ -41,15 +42,17 @@
    (defn file-store
      "A `Store` in one EDN file at `path`, read once and rewritten on every
       change (written to a temporary file, then renamed). Callbacks are
-      called synchronously."
-     [path]
+      called synchronously. Options: `:handlers`."
+     ([path]
+      (file-store path {}))
+     ([path opts]
      (let [file  (io/file path)
-           items (atom (if (.exists file) (edn/read-string (slurp file)) {}))
+           items (atom (if (.exists file) (sync-edn/read (slurp file) opts) {}))
            write (fn [m]
                    (locking items
                      (when-let [dir (.getParentFile file)] (.mkdirs dir))
                      (let [tmp (io/file (str path ".tmp"))]
-                       (spit tmp (pr-str m))
+                       (spit tmp (sync-edn/write m opts))
                        (.renameTo tmp file))))]
        (reify sync/Store
          (load-item [_ k cb] (ok cb (get @items k)))
@@ -59,7 +62,7 @@
          (remove-item [_ k cb]
            (try (write (swap! items dissoc k)) (ok cb k)
                 (catch Exception e (failed cb e))))
-         (item-keys [_ cb] (ok cb (set (keys @items))))))))
+         (item-keys [_ cb] (ok cb (set (keys @items)))))))))
 
 ;;=============================================================================
 ;; localStorage (CLJS)
@@ -69,18 +72,20 @@
    (defn local-storage-store
      "A `Store` in the browser's `localStorage`, one entry per key under
       `prefix` (default \"lasagna-sync/\"). Callbacks are called
-      synchronously."
+      synchronously. Options: `:handlers`."
      ([]
       (local-storage-store "lasagna-sync/"))
      ([prefix]
+      (local-storage-store prefix {}))
+     ([prefix opts]
       (let [ls     js/localStorage
-            ->name #(str prefix (pr-str %))]
+            ->name #(str prefix (sync-edn/write % opts))]
         (reify sync/Store
           (load-item [_ k cb]
-            (try (ok cb (some-> (.getItem ls (->name k)) reader/read-string))
+            (try (ok cb (some-> (.getItem ls (->name k)) (sync-edn/read opts)))
                  (catch :default e (failed cb e))))
           (save-item [_ k v cb]
-            (try (.setItem ls (->name k) (pr-str v)) (ok cb k)
+            (try (.setItem ls (->name k) (sync-edn/write v opts)) (ok cb k)
                  (catch :default e (failed cb e))))
           (remove-item [_ k cb]
             (.removeItem ls (->name k))
@@ -89,7 +94,7 @@
             (ok cb (set (for [i (range (.-length ls))
                               :let [n (.key ls i)]
                               :when (.startsWith n prefix)]
-                          (reader/read-string (subs n (count prefix))))))))))))
+                          (sync-edn/read (subs n (count prefix)) opts))))))))))
 
 ^:rct/test
 (comment

@@ -202,6 +202,31 @@ On the server, keep a dropped connection's subscriptions resumable for a while:
 
 Stores: `memory-store`, `file-store` (CLJ, one EDN file), `local-storage-store` (CLJS).
 
+### Types EDN has no syntax for
+
+Messages and stores are EDN. For other types, e.g. `java.time` values, use EDN's extension point, the tagged element `#tag form`. Name a write and read pair per tag, for each platform:
+
+```clojure
+;; CLJ
+(def handlers
+  {'time/date {:type java.time.LocalDate :write str :read #(java.time.LocalDate/parse %)}})
+
+;; CLJS: the same tag, any type you like on this side
+(def handlers
+  {'time/date {:type goog.date.Date :write #(.toIsoString % true) :read #(goog.date.Date.fromIsoString %)}})
+
+(sync.edn/write {:on (java.time.LocalDate/of 2026 12 3)} {:handlers handlers})
+;=> "{:on #time/date \"2026-12-03\"}"
+```
+
+Pass the same handlers wherever sync data is written or compared:
+
+- the transport: `remote-sync/start` and `remote-sync/connect`;
+- the stores: `(store/file-store path {:handlers handlers})`, `(store/local-storage-store prefix {:handlers handlers})`;
+- `sync/registry` and `sync/client` (or `conn/connect`): resume digests compare values by their tagged form, so a `LocalDate` and its `goog.date.Date` count as equal.
+
+A type matches its handler exactly, not through subclasses. Writing a value that is neither EDN nor handled throws where it is written: a client's `change!` fails with `{:error {:type :send}}` and is rolled back, and a server message becomes an `:encode` error for that subscription.
+
 ### Permission changes
 
 Replica pushes only ever add what a tree shows. Reconnecting takes care of a role that changed in the meantime (see above). For a client that stays connected, send its subscriptions fresh snapshots; the client replaces its replica with the snapshot:

@@ -46,7 +46,8 @@
   (:require
    [clojure.walk :as walk]
    [sg.flybot.pullable.impl :as impl]
-   [sg.flybot.pullable.sandbox :as sandbox]))
+   [sg.flybot.pullable.sandbox :as sandbox]
+   [sg.flybot.pullable.sync.edn :as sync-edn]))
 
 ;;=============================================================================
 ;; Errors
@@ -493,7 +494,9 @@
                   member-posts}}`. Sync reads it to learn about changes;
                   it never writes to it.
    - `:check`   — optional fn of an incoming delta, returning nil or an
-                  error `{:type :message}`, e.g. a clock-drift check"
+                  error `{:type :message}`, e.g. a clock-drift check
+   - `:handlers` — `sync.edn` handlers for values EDN has no syntax for,
+                  the same as the transport's; resume digests use them"
   ([]
    (registry {}))
   ([opts]
@@ -662,10 +665,12 @@
     (number? x)     (str "d" (canon-number x))
     (uuid? x)       (str "u" x)
     (inst? x)       (str "t" (inst-ms x))
+    (tagged-literal? x) (str "#" (:tag x) " " (canon (:form x)))
     (map? x)        (str "{" (apply str (sort (map (fn [[k v]] (str (canon k) "=" (canon v) ",")) x))) "}")
     (set? x)        (str "#{" (apply str (sort (map #(str (canon %) ",") x))) "}")
     (sequential? x) (str "[" (apply str (map #(str (canon %) ",") x)) "]")
-    :else           (str "?" (pr-str x))))
+    ;; by type and text, not pr-str, which may print an identity hash
+    :else           (str "?" #?(:clj (.getName (class x)) :cljs (pr-str (type x))) ":" x)))
 
 (defn- u32 [x]
   #?(:clj (bit-and x 0xffffffff) :cljs (unsigned-bit-shift-right x 0)))
@@ -677,9 +682,15 @@
 (defn digest
   "A digest of data, the same on CLJ and CLJS: equal data gives equal
    digests, whatever the order of map and set entries, and collection
-   objects count as the vectors of their entries. Not cryptographic."
-  [x]
-  (let [^String s (canon (plain identity x))
+   objects count as the vectors of their entries. With `handlers` (see
+   `sync.edn`), a value with a handler counts as its tagged form, so a
+   value and its counterpart on the other platform digest the same. Not
+   cryptographic."
+  ([x]
+   (digest x nil))
+  ([x handlers]
+   (let [^String s (canon (cond-> (plain identity x)
+                            (seq handlers) (sync-edn/tagged handlers false)))
         n         (count s)]
     (loop [i 0 h1 2166136261 h2 0]
       (if (< i n)
@@ -687,14 +698,14 @@
           (recur (inc i)
                  (mul32 (bit-xor h1 c) 16777619)   ; FNV-1a
                  (u32 (+ (mul32 h2 31) c))))       ; polynomial
-        (str (u32 h1) "-" (u32 h2) "-" n)))))
+        (str (u32 h1) "-" (u32 h2) "-" n))))))
 
 (defn- snapshot-digest
   "Digest of the data a `:replica` subscription would get in a snapshot now."
   [reg sub]
   (let [r     (:replica (::opts reg))
         shown (restrict r (slice r (::canonical reg) (:reads sub)) (scoped sub))]
-    (digest (as-data r (merge-delta r (empty-state r) shown)))))
+    (digest (as-data r (merge-delta r (empty-state r) shown)) (:handlers (::opts reg)))))
 
 (defn- recorded
   "Record every `:push` in `msgs` in its subscription's history."
@@ -1009,12 +1020,14 @@
    - `:delta`   — `ViewDelta` implementation, the same as the server's
                   (default `replace-delta`)
    - `:replica` — this client's `Replica`, for `:replica` subscriptions,
-                  with its own `:actor` and the server's layout options"
+                  with its own `:actor` and the server's layout options
+   - `:handlers` — `sync.edn` handlers, the same as the registry's"
   ([]
    (client {}))
-  ([{:keys [delta replica] :or {delta replace-delta}}]
-   {::delta   delta
-    ::replica replica
+  ([{:keys [delta replica handlers] :or {delta replace-delta}}]
+   {::delta    delta
+    ::handlers handlers
+    ::replica  replica
     ::views   {}}))
 
 (defn view
@@ -1124,7 +1137,7 @@
         ;; holding what its tree no longer shows: needs a resync
         (and (= :replica (:mode v))
              (contains? msg :digest)
-             (not= (:digest msg) (digest (as-data (::replica c) (:state v)))))
+             (not= (:digest msg) (digest (as-data (::replica c) (:state v)) (::handlers c))))
         (assoc-in c [::views sub :stale?] true)
 
         :else

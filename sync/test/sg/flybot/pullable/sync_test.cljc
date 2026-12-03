@@ -5,6 +5,7 @@
    [clojure.test :refer [deftest is testing]]
    [sg.flybot.pullable.sync :as sync]
    [sg.flybot.pullable.sync.connection :as conn]
+   [sg.flybot.pullable.sync.edn :as sync-edn]
    [sg.flybot.pullable.sync.editscript :as es]
    [sg.flybot.pullable.sync.hlc :as hlc]
    [sg.flybot.pullable.sync.lww :as lww]
@@ -200,6 +201,23 @@
     (is (= (sync/digest sample) (sync/digest (into {} (reverse (seq sample))))))
     (is (= (sync/digest {:a [1 2]}) (sync/digest {:a (lookup-coll (constantly [1 2]))})))
     (is (not= (sync/digest {:a 1}) (sync/digest {:a 2})))))
+
+(defrecord Money [cents currency])
+
+(def ^:private handlers
+  {'test/money {:type Money :write (juxt :cents :currency) :read (fn [[c cur]] (->Money c cur))}})
+
+(deftest edn-handlers-test
+  (let [msg {:price (->Money 500 "SGD") :tags #{(->Money 1 "USD")} :at #inst "2026-12-03T00:00:00.000-00:00"}
+        s   (sync-edn/write msg {:handlers handlers})]
+    (testing "tagged elements, read back on either platform"
+      (is (re-find #"#test/money \[500 \"SGD\"\]" s))
+      (is (= msg (sync-edn/read s {:handlers handlers}))))
+    (testing "a value without a handler fails when written"
+      (is (= :no-edn-handler (try (sync-edn/write msg) nil
+                                  (catch #?(:clj Exception :cljs :default) e (:type (ex-data e))))))))
+  (testing "digests use the tagged form, the same on CLJ and CLJS"
+    (is (= "384610449-630961654-36" (sync/digest {:price (->Money 500 "SGD")} handlers)))))
 
 (deftest replica-resume-test
   (let [db       (atom {1 {:post/id 1 :title "one"}
