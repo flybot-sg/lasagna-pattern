@@ -77,6 +77,16 @@
               (apply! srv #(sync/reject % proposal error))
               (apply! srv #(sync/commit % proposal))))))))))
 
+(defn resync!
+  "Send fresh snapshots to the subscriptions whose id satisfies `pred`, e.g.
+   those of a session whose role changed; see `sync/resync-where`.
+   `opts`: `{:data tree-or-fn-of-id}` for subscriptions whose data is not a
+   function."
+  ([srv pred]
+   (resync! srv pred {}))
+  ([srv pred opts]
+   (apply! srv #(sync/resync-where % pred opts))))
+
 (defn detach!
   "Mark subscriptions `ids` as disconnected now, e.g. when their connection
    closes. They can be resumed until `expire!` removes them."
@@ -107,13 +117,18 @@
   ;;---------------------------------------------------------------------------
   (def db (atom {{:post/id 1} {:post/id 1 :title "one" :secret "s1"}
                  {:post/id 2} {:post/id 2 :title "two" :secret "s2"}}))
-  (defn posts-tree [redact?]
-    (reify
-      clojure.lang.ILookup
-      (valAt [this q] (.valAt this q nil))
-      (valAt [_ q nf] (if-let [p (get @db q)] (cond-> p redact? (dissoc :secret)) nf))
-      clojure.lang.Seqable
-      (seq [_] (seq (map #(cond-> % redact? (dissoc :secret)) (sort-by :post/id (vals @db)))))))
+  (defn posts-tree
+    ([redact?] (posts-tree redact? (constantly true)))
+    ([redact? visible?]
+     (reify
+       clojure.lang.ILookup
+       (valAt [this q] (.valAt this q nil))
+       (valAt [_ q nf] (if-let [p (get @db q)]
+                         (if (visible? p) (cond-> p redact? (dissoc :secret)) nf)
+                         nf))
+       clojure.lang.Seqable
+       (seq [_] (seq (map #(cond-> % redact? (dissoc :secret))
+                          (filter visible? (sort-by :post/id (vals @db)))))))))
   (def source {:posts (posts-tree false)})
   (def role-tree {:admin  {:posts (posts-tree false)}
                   :member {:posts (posts-tree true)}})
@@ -242,10 +257,57 @@
                  :delta {[:posts {:post/id 2} :title] {:value "hijack" :hlc [999999 0] :actor "bob"}}})
   (-> (get @inbox :bob1) first ((juxt :type (comp :type :error)))) ;=> [:reject :forbidden]
 
+  ;;---------------------------------------------------------------------------
+  ;; A permission change: bob loses access to post 2. Resyncing his
+  ;; subscription with his new tree makes his replica drop it.
+  ;;---------------------------------------------------------------------------
+  (def bob (deliver! bob :bob))
+  (mapv :post/id (:posts (sync/replica-data bob :bob))) ;=> [1 2]
+  (resync! srv #{:bob} {:data {:member {:posts (posts-tree true #(not= 2 (:post/id %)))}}})
+  (def bob (deliver! bob :bob))
+  (mapv :post/id (:posts (sync/replica-data bob :bob))) ;=> [1]
+
   ;; a closed connection's subscriptions are detached, then expire
   (detach! srv [:bob1])
   (contains? (sync/subscriptions (registry srv)) :bob1) ;=> true
   (expire! srv -1)
   (contains? (sync/subscriptions (registry srv)) :bob1) ;=> false
   (contains? (sync/subscriptions (registry srv)) :ann) ;=> true
+
+  ;;---------------------------------------------------------------------------
+  ;; Counters end to end: two clients like the same post at the same time
+  ;;---------------------------------------------------------------------------
+  (def likes (atom {{:id 1} {:id 1 :likes 0}}))
+  (def likes-tree (reify
+                    clojure.lang.ILookup
+                    (valAt [this q] (.valAt this q nil))
+                    (valAt [_ q nf] (get @likes q nf))
+                    clojure.lang.Seqable
+                    (seq [_] (seq (vals @likes)))))
+  (def counted {:collections {[:items] :id} :types {'[:items ?_ :likes] :counter}})
+  (defn counted-replica [actor] (lww/replica (assoc counted :actor actor)))
+  (def out (atom {}))
+  (def srv2 (start {:registry (sync/registry {:replica (counted-replica "server") :source {:items likes-tree}})
+                    :send     #(swap! out update (:sub %) (fnil conj []) %)
+                    :accept   (fn [{:keys [paths after]} cb]
+                                (doseq [[_ q attr :as p] paths]
+                                  (swap! likes assoc-in [q attr] (sync/get-path after p nil)))
+                                (cb {:result :ok}))}))
+  (defn take! [c sub] (let [msgs (get @out sub)] (swap! out dissoc sub) (reduce sync/receive c msgs)))
+  (doseq [sub [:u1 :u2]]
+    (receive! srv2 {:type :subscribe :sub sub :mode :replica :scope [] :pattern '{:items ?all}}
+              {:data {:items likes-tree}}))
+  (def u1 (take! (sync/client {:replica (counted-replica "u1")}) :u1))
+  (def u2 (take! (sync/client {:replica (counted-replica "u2")}) :u2))
+  (defn like [c sub cid] (sync/change c sub cid (update-in (sync/replica-data c sub) [:items {:id 1} :likes] inc)))
+  (def l1 (like u1 :u1 :l1))
+  (def l2 (like u2 :u2 :l2))
+  (receive! srv2 (second l1))
+  (receive! srv2 (second l2))
+  (get-in @likes [{:id 1} :likes]) ;=> 2
+  (def u1 (take! (first l1) :u1))
+  (def u2 (take! (first l2) :u2))
+  [(get-in (sync/replica-data u1 :u1) [:items {:id 1} :likes])
+   (get-in (sync/replica-data u2 :u2) [:items {:id 1} :likes])]
+  ;=> [2 2]
   )

@@ -8,9 +8,7 @@
                      nrepl/nrepl {:mvn/version "1.5.2"}
                      cider/cider-nrepl {:mvn/version "0.58.0"}
                      ;; Optional: editscript view deltas (require sg.flybot.pullable.sync.editscript to enable)
-                     juji/editscript {:mvn/version "0.8.0"}
-                     ;; Optional: lazy replica data (require sg.flybot.pullable.sync.fun-map to enable)
-                     io.github.robertluo/fun-map {:mvn/version "0.5.124"}}}
+                     juji/editscript {:mvn/version "0.8.0"}}}
   :rct {:extra-paths ["test"]
         :exec-fn com.mjdowney.rich-comment-tests.test-runner/run-tests-in-file-tree!
         :exec-args {:dirs #{"src" "test"}}}

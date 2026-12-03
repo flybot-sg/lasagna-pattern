@@ -15,4 +15,3 @@ Optional dependencies, each enabled by requiring its namespace:
 | Dependency | Namespace | Enables |
 |---|---|---|
 | `juji/editscript` | `sg.flybot.pullable.sync.editscript` | Minimal edit-script view deltas instead of full replacement |
-| `io.github.robertluo/fun-map` | `sg.flybot.pullable.sync.fun-map` | Lazy replica data for patterns |

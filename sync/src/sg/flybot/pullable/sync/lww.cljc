@@ -28,8 +28,23 @@
      `(conj posts entity)` adds one, `(assoc posts query nil)` removes the
      matching entities.
 
+   ## Merge types
+
+   Leaves are last-writer-wins unless declared otherwise with `:types`,
+   by path, with `?_` for any one segment:
+   `{:types {[:posts ?_ :likes] :counter, [:posts ?_ :tags] :set}}`.
+
+   - `:counter` — a number; concurrent increments and decrements all count.
+     Each actor's totals are kept, `{actor {:p ups :n downs}}`, merged by
+     maximum.
+   - `:set`     — a set; an element added by one replica and removed by
+     another at the same time stays (add wins). Each add carries a unique
+     tag, and a remove removes only the tags it has seen.
+
+   Deleting the attribute itself is still last-writer-wins against them.
+
    Limits:
-   - Concurrent edits to the same leaf keep one of them.
+   - Concurrent edits to the same last-writer-wins leaf keep one of them.
    - Collections that are not declared are one leaf.
    - Deleting an entity tombstones its leaves; a concurrent, later edit of
      one attribute brings back an entity with only that attribute.
@@ -278,6 +293,31 @@
 ;; Cells: a trie keyed by path segment
 ;;=============================================================================
 
+(defn- type-at
+  "The merge type declared for `path`, or nil for last-writer-wins."
+  [types path]
+  (some (fn [[pattern t]]
+          (when (and (= (count pattern) (count path))
+                     (every? true? (map #(or (= '?_ %1) (= %1 %2)) pattern path)))
+            t))
+        types))
+
+(defn- typed? [cell]
+  (or (contains? cell :counter) (contains? cell :set)))
+
+(defn- cell-value [cell]
+  (cond
+    (contains? cell :counter)
+    (reduce + 0 (map (fn [{:keys [p n]}] (- (or p 0) (or n 0))) (vals (:counter cell))))
+
+    (contains? cell :set)
+    (set (for [[e {:keys [add rem]}] (:set cell)
+               :when (seq (remove (or rem #{}) add))]
+           e))
+
+    :else
+    (:value cell)))
+
 (defn- cell-order
   "Total order of cells: by hlc, then actor, then shorter path first."
   [[path {:keys [hlc actor]}]]
@@ -298,15 +338,39 @@
                      node)
       (contains? node ::cell) (cons [path (::cell node)]))))
 
+(defn- merge-cell
+  "Merge two cells for the same path. Two counters or two sets merge their
+   contents, stamped with the later of the two; anything else is
+   last-writer-wins."
+  [current cell]
+  (let [later (if (or (nil? current) (wins? cell current)) cell current)]
+    (cond
+      (nil? current)
+      cell
+
+      (and (contains? current :counter) (contains? cell :counter))
+      (assoc later :counter (merge-with (fn [a b] {:p (max (:p a 0) (:p b 0))
+                                                   :n (max (:n a 0) (:n b 0))})
+                                        (:counter current) (:counter cell)))
+
+      (and (contains? current :set) (contains? cell :set))
+      (assoc later :set (merge-with (fn [a b] {:add (into (or (:add a) #{}) (:add b))
+                                               :rem (into (or (:rem a) #{}) (:rem b))})
+                                    (:set current) (:set cell)))
+
+      :else
+      later)))
+
 (defn- merge-cells
   "Merge `delta` into `trie`. Returns `[trie changed-paths]`."
   [trie delta]
   (reduce-kv (fn [[trie changed] path cell]
                (let [path    (vec path)
-                     current (get-in trie (conj path ::cell))]
-                 (if (or (nil? current) (wins? cell current))
-                   [(assoc-in trie (conj path ::cell) cell) (conj changed path)]
-                   [trie changed])))
+                     current (get-in trie (conj path ::cell))
+                     merged  (merge-cell current cell)]
+                 (if (= merged current)
+                   [trie changed]
+                   [(assoc-in trie (conj path ::cell) merged) (conj changed path)])))
              [trie []]
              delta))
 
@@ -330,8 +394,9 @@
   (->> (trie-cells (get-in trie path) [])
        (remove (comp :deleted second))
        (sort-by cell-order)
-       (reduce (fn [v [rel {:keys [value]}]]
-                 (if (empty? rel) value (assoc-in* v rel value)))
+       (reduce (fn [v [rel cell]]
+                 (let [value (cell-value cell)]
+                   (if (empty? rel) value (assoc-in* v rel value))))
                ::none)))
 
 (defn- remove-at
@@ -381,12 +446,47 @@
 ;; Replica
 ;;=============================================================================
 
-(defn- cells-for [ts actor changes]
+(defn- live-cell [trie path]
+  (let [cell (get-in trie (conj (vec path) ::cell))]
+    (when-not (:deleted cell) cell)))
+
+(defn- counter-cell
+  "This actor's new totals after the counter at `cur` became `v`."
+  [cur actor ts v]
+  (when-not (number? v)
+    (throw (ex-info "A :counter must be a number" {:value v})))
+  (let [before (if (contains? cur :counter) (cell-value cur) 0)
+        own    (get-in cur [:counter actor] {:p 0 :n 0})
+        d      (- v before)]
+    ;; a new counter needs a cell even at zero
+    (when (or (not (zero? d)) (not (contains? cur :counter)))
+      {:counter {actor (if (pos? d) (update own :p + d) (update own :n + (- d)))}
+       :hlc ts :actor actor})))
+
+(defn- set-cell
+  "Tags for the elements added to, and removed from, the set at `cur` when
+   it became `v`."
+  [cur actor ts v]
+  (let [v      (set v)
+        before (if (contains? cur :set) (cell-value cur) #{})
+        tag    [ts actor]
+        ops    (merge (into {} (for [e v :when (not (contains? before e))]
+                                 [e {:add #{tag}}]))
+                      (into {} (for [e before :when (not (contains? v e))]
+                                 [e {:rem (set (get-in cur [:set e :add]))}])))]
+    (when (seq ops)
+      {:set ops :hlc ts :actor actor})))
+
+(defn- cells-for [types trie ts actor changes]
   (into {}
-        (map (fn [[path v]]
-               [path (if (= ::gone v)
-                       {:deleted true :hlc ts :actor actor}
-                       {:value v :hlc ts :actor actor})]))
+        (keep (fn [[path v]]
+                (when-let [cell (cond
+                                  (= ::gone v) {:deleted true :hlc ts :actor actor}
+                                  :else (case (type-at types path)
+                                          :counter (counter-cell (live-cell trie path) actor ts v)
+                                          :set     (set-cell (live-cell trie path) actor ts v)
+                                          {:value v :hlc ts :actor actor}))]
+                  [path cell])))
         changes))
 
 (defn replica
@@ -402,9 +502,11 @@
    - `:collections` — `{path id-key}` of collections of entities
    - `:sort`        — `{path key-fn}`: iteration order of a collection
                       (default its id key)
+   - `:types`       — `{path-pattern type}` of merge types, `:counter` or
+                      `:set`; `?_` in a pattern matches any one segment
    - `:now`         — no-arg fn returning wall time in ms (default
                       `hlc/now-ms`)"
-  [{:keys [actor collections sort now] :or {now hlc/now-ms}}]
+  [{:keys [actor collections sort types now] :or {now hlc/now-ms}}]
   (assert (some? actor) "lww/replica needs an :actor")
   (reify sync/Replica
     (empty-state [_]
@@ -418,11 +520,11 @@
          :data  (materialize collections cells (:data state) changed)}))
 
     (local-delta [_ state after]
-      (cells-for (hlc/tick (:clock state) (now)) actor
+      (cells-for types (:cells state) (hlc/tick (:clock state) (now)) actor
                  (diff-walk collections [] (:data state) after)))
 
     (local-delta [_ state after paths]
-      (cells-for (hlc/tick (:clock state) (now)) actor
+      (cells-for types (:cells state) (hlc/tick (:clock state) (now)) actor
                  (diff-at collections (:data state) after paths)))
 
     (as-data [_ state]
@@ -437,9 +539,11 @@
     (restrict [_ delta tree]
       (into {} (filter (fn [[path cell]]
                          (let [v (sync/get-path tree path ::absent)]
-                           (if (:deleted cell)
-                             (= ::absent v)
-                             (= (:value cell) v)))))
+                           (cond
+                             (:deleted cell) (= ::absent v)
+                             ;; a counter or set delta is not the whole value
+                             (typed? cell)   (not= ::absent v)
+                             :else           (= (:value cell) v)))))
             delta))))
 
 (defn drift-check
@@ -607,4 +711,55 @@
 
   ;; an empty collection is still there
   (vec (:posts (sync/as-data c (sync/empty-state c)))) ;=> []
+
+  ;;---------------------------------------------------------------------------
+  ;; merge types
+  ;;---------------------------------------------------------------------------
+  (def typed {:collections {[:posts] :post/id}
+              :types       {'[:posts ?_ :likes] :counter
+                            '[:posts ?_ :tags]  :set}})
+  (def x (replica (assoc typed :actor "x" :now #(deref clock))))
+  (def y (replica (assoc typed :actor "y" :now #(deref clock))))
+  (def base (sync/merge-delta x (sync/empty-state x)
+                              (sync/local-delta x (sync/empty-state x)
+                                                {:posts [{:post/id 1 :likes 0 :tags #{:a}}]})))
+  (defn edit [r st f] (sync/local-delta r st (update-in (sync/as-data r st) [:posts {:post/id 1}] f)))
+  (defn both [r st & deltas] (reduce #(sync/merge-delta r %1 %2) st deltas))
+
+  ;; counters: concurrent increments all count, in any order
+  (swap! clock inc)
+  (def lx (edit x base #(update % :likes + 2)))
+  (def ly (edit y base #(update % :likes inc)))
+  (get-in (sync/as-data x (both x base lx ly)) [:posts {:post/id 1} :likes]) ;=> 3
+  (get-in (sync/as-data y (both y base ly lx)) [:posts {:post/id 1} :likes]) ;=> 3
+  ;; decrements too, and merging twice changes nothing
+  (def s3 (both x base lx ly))
+  (def lx2 (edit x s3 #(update % :likes - 1)))
+  (get-in (sync/as-data x (both x s3 lx2 lx2 ly)) [:posts {:post/id 1} :likes]) ;=> 2
+
+  ;; sets: concurrent adds both stay
+  (def tx (edit x base #(update % :tags conj :b)))
+  (def ty (edit y base #(update % :tags conj :c)))
+  (get-in (sync/as-data x (both x base tx ty)) [:posts {:post/id 1} :tags]) ;=> #{:a :b :c}
+  ;; x adds :q and later removes it; y, not having seen x's add, adds :q
+  ;; too. The remove only covers the add it saw, so :q stays (add wins).
+  (def xq (edit x base #(update % :tags conj :q)))
+  (def sx (both x base xq))
+  (def rx (edit x sx #(update % :tags disj :q)))
+  (def ay (edit y base #(update % :tags conj :q)))
+  (get-in (sync/as-data x (both x sx rx ay)) [:posts {:post/id 1} :tags]) ;=> #{:a :q}
+  (get-in (sync/as-data y (both y base ay rx xq)) [:posts {:post/id 1} :tags]) ;=> #{:a :q}
+  ;; a remove that saw every add removes the element
+  (get-in (sync/as-data x (both x sx rx)) [:posts {:post/id 1} :tags]) ;=> #{:a}
+
+  ;; a source giving a vector for a set is the same set: no change
+  (sync/local-delta x base (assoc-in (sync/as-data x base) [:posts {:post/id 1} :tags] [:a])) ;=> {}
+
+  ;; restrict keeps a counter or set delta wherever the subscriber sees the attribute
+  (count (sync/restrict x lx {:posts {{:post/id 1} {:likes 99}}})) ;=> 1
+  (count (sync/restrict x lx {:posts {{:post/id 1} {}}})) ;=> 0
+
+  ;; a counter must be a number
+  (try (edit x base #(assoc % :likes "many")) (catch Exception e (ex-message e)))
+  ;=> "A :counter must be a number"
   )

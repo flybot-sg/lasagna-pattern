@@ -789,20 +789,47 @@
 
 (defn resync
   "Send subscription `id` a fresh snapshot, e.g. after the client reports a
-   version mismatch. Returns `[registry messages]`."
-  [reg id]
-  (let [sub (get-in reg [::subs id])]
-    (cond
-      (nil? sub)
-      [reg [(error-msg id (:error (error :unknown-subscription (str "No subscription " (pr-str id)))))]]
+   version mismatch. Returns `[registry messages]`.
 
-      (replica? sub)
-      (let [reg (update-in reg [::subs id :version] inc)]
-        [reg [(replica-snapshot reg id)]])
+   Options:
+   - `:data` — a new data tree for the subscriber, e.g. after its role
+               changed (not needed when `:data` is a function)"
+  ([reg id]
+   (resync reg id {}))
+  ([reg id opts]
+   (let [reg (if (contains? opts :data)
+               (cond-> reg (get-in reg [::subs id]) (assoc-in [::subs id :data] (:data opts)))
+               reg)
+         sub (get-in reg [::subs id])]
+     (cond
+       (nil? sub)
+       [reg [(error-msg id (:error (error :unknown-subscription (str "No subscription " (pr-str id)))))]]
 
-      :else
-      (let [[sub msg] (refresh (::opts reg) sub id {:snapshot? true})]
-        [(assoc-in reg [::subs id] sub) [msg]]))))
+       (replica? sub)
+       (let [reg (update-in reg [::subs id :version] inc)]
+         [reg [(replica-snapshot reg id)]])
+
+       :else
+       (let [[sub msg] (refresh (::opts reg) sub id {:snapshot? true})]
+         [(assoc-in reg [::subs id] sub) [msg]])))))
+
+(defn resync-where
+  "`resync` every subscription whose id satisfies `pred`, e.g. those of a
+   session whose role changed. A `:replica` client replaces its state with
+   the snapshot, so it drops whatever its tree no longer shows. Returns
+   `[registry messages]`.
+
+   Options: as for `resync`; `:data` may also be a fn of the subscription
+   id returning its new tree."
+  ([reg pred]
+   (resync-where reg pred {}))
+  ([reg pred {:keys [data] :as opts}]
+   (reduce (fn [[reg msgs] id]
+             (let [opts (if (fn? data) (assoc opts :data (data id)) opts)
+                   [reg more] (resync reg id opts)]
+               [reg (into msgs more)]))
+           [reg []]
+           (filter pred (keys (::subs reg))))))
 
 (defn propose
   "Prepare a change from a `:replica` client: `{:change-id :delta}` from
