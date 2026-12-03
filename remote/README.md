@@ -238,5 +238,6 @@ All commands are run from the **repository root** (see [root README](../README.m
 ```bash
 bb rct remote     # Run RCT tests only
 bb test remote    # Run full Kaocha test suite (RCT + integration)
+bb cljs-test remote  # Run the sync WebSocket client on node, against a JVM server
 bb dev remote     # Start REPL
 ```

@@ -1,0 +1,21 @@
+{:tasks
+ {:requires ([babashka.process :as p]
+             [clojure.java.io :as io]
+             [clojure.string :as str])
+
+  cljs-test
+  {:doc "Run the ClojureScript suite on node, against a JVM sync server"
+   :task (do (shell "npm install --no-audit --no-fund --silent")
+             (shell "npx shadow-cljs compile test")
+             (let [srv (p/process ["clojure" "-M:dev" "-m" "sg.flybot.pullable.remote.sync-test-server"]
+                                  {:err :inherit})
+                   url (->> (io/reader (:out srv))
+                            line-seq
+                            (some (fn [line] (when (str/starts-with? line "ws://") line))))]
+               (try
+                 (when-not url
+                   (throw (ex-info "The sync test server did not start" {})))
+                 (shell {:extra-env {"SYNC_URL" url}} "node target/test.js")
+                 (finally
+                   (p/destroy-tree srv)
+                   (deref srv 10000 nil)))))}}}

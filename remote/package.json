@@ -1,0 +1,8 @@
+{
+  "name": "lasagna-remote",
+  "private": true,
+  "description": "ClojureScript test runner for remote (shadow-cljs :node-test)",
+  "devDependencies": {
+    "shadow-cljs": "^3.3.5"
+  }
+}

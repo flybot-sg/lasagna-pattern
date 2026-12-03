@@ -21,6 +21,13 @@
   :rct {:exec-fn com.mjdowney.rich-comment-tests.test-runner/run-tests-in-file-tree!
         :exec-args {:dirs #{"src"}}}
   :kaocha {:main-opts ["-m" "kaocha.runner"]}
+  ;; bb cljs-test: shadow-cljs compiles test/ to a node test runner; the
+  ;; sync server it talks to runs with :dev
+  :cljs {:extra-paths ["test"]
+         :override-deps {sg.flybot/lasagna-pattern {:local/root "../pattern"}
+                         sg.flybot/lasagna-collection {:local/root "../collection"}}
+         :extra-deps {thheller/shadow-cljs {:mvn/version "3.3.5"}
+                      sg.flybot/lasagna-sync {:local/root "../sync"}}}
   :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.12"}
                  slipset/deps-deploy {:mvn/version "0.2.2"}}
           :ns-default build}}}
