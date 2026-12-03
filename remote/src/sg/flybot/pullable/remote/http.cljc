@@ -6,6 +6,7 @@
    [clojure.string :as str]
    [clojure.walk]
    [sg.flybot.pullable.impl :as pattern]
+   [sg.flybot.pullable.sandbox :as sandbox]
    [sg.flybot.pullable.util :refer [contains-variables? variable?]]
    [sg.flybot.pullable.collection :as coll]
    #?(:clj [cognitect.transit :as transit])
@@ -32,82 +33,6 @@
           (or (instance? (:on-interface protocol#) v#)
               (contains? impls# cls#)
               (boolean (some impls# (supers cls#))))))))
-
-;;=============================================================================
-;; Security: Safe Pattern Evaluation
-;;=============================================================================
-
-(def ^:private max-pattern-depth
-  "Maximum nesting depth for patterns. Prevents stack overflow DoS."
-  100)
-
-(def ^:private safe-predicates
-  "Whitelist of safe predicate functions for (? :pred ...) patterns.
-   Only type-checking predicates - no side effects, no I/O."
-  {'string?   string?
-   'number?   number?
-   'integer?  integer?
-   'float?    float?
-   'keyword?  keyword?
-   'symbol?   symbol?
-   'ident?    ident?
-   'map?      map?
-   'vector?   vector?
-   'list?     list?
-   'set?      set?
-   'seq?      seq?
-   'coll?     coll?
-   'nil?      nil?
-   'some?     some?
-   'true?     true?
-   'false?    false?
-   'boolean?  boolean?
-   'empty?    empty?
-   'pos?      pos?
-   'neg?      neg?
-   'zero?     zero?
-   'even?     even?
-   'odd?      odd?
-   'pos-int?  pos-int?
-   'neg-int?  neg-int?
-   'nat-int?  nat-int?
-   'uuid?     uuid?
-   'inst?     inst?})
-
-(defn- safe-resolve
-  "Sandboxed symbol resolver. Only allows whitelisted predicates."
-  [sym]
-  (or (get safe-predicates sym)
-      (throw (ex-info "Predicate not allowed in remote patterns"
-                      {:symbol sym
-                       :allowed (keys safe-predicates)}))))
-
-(defn- safe-eval
-  "Sandboxed evaluator. Blocks all fn/fn* forms to prevent code execution."
-  [form]
-  (throw (ex-info "Code evaluation not allowed in remote patterns"
-                  {:form form})))
-
-(defn- pattern-depth
-  "Calculate the nesting depth of a pattern."
-  [pattern]
-  (cond
-    (map? pattern)
-    (inc (reduce max 0 (map pattern-depth (vals pattern))))
-
-    (sequential? pattern)
-    (inc (reduce max 0 (map pattern-depth pattern)))
-
-    :else 0))
-
-(defn- validate-pattern-depth!
-  "Throws if pattern exceeds maximum depth."
-  [pattern]
-  (let [depth (pattern-depth pattern)]
-    (when (> depth max-pattern-depth)
-      (throw (ex-info "Pattern too deeply nested"
-                      {:depth depth
-                       :max-depth max-pattern-depth})))))
 
 ;;=============================================================================
 ;; Content Types & Negotiation
@@ -850,8 +775,8 @@
           (let [compiled (pattern/compile-pattern
                           trimmed
                           (cond-> (select-keys opts [:resolve :eval-fn])
-                            (not (:resolve opts)) (assoc :resolve safe-resolve)
-                            (not (:eval-fn opts)) (assoc :eval-fn safe-eval)
+                            (not (:resolve opts)) (assoc :resolve sandbox/safe-resolve)
+                            (not (:eval-fn opts)) (assoc :eval-fn sandbox/safe-eval)
                             schema (assoc :schema schema)))
                 result   (compiled (pattern/vmr data))
                 {:keys [kept-vars val-errs]}
@@ -891,7 +816,7 @@
    (let [ctx (or (:context opts) {})]
      (try
        (let [resolved (resolve-params pattern (:params opts))
-             _        (validate-pattern-depth! resolved)]
+             _        (sandbox/check-depth! resolved)]
          (if-let [mutation (parse-mutation resolved)]
            (execute-mutation api-fn ctx mutation)
            (execute-read api-fn ctx resolved opts)))
@@ -1006,15 +931,14 @@
 
 ^:rct/test
 (comment
-  ;; Security: safe-resolve allows only whitelisted predicates
-  (safe-resolve 'string?) ;=>> fn?
-  (try (safe-resolve 'slurp) (catch Exception e (:symbol (ex-data e)))) ;=> 'slurp
-
-  ;; Security: safe-eval blocks all code evaluation
-  (try (safe-eval '(fn [x] x)) (catch Exception e (:form (ex-data e)))) ;=> '(fn [x] x)
-
-  ;; Security: pattern depth validation
-  (pattern-depth '{:a {:b {:c 1}}}) ;=> 3
+  ;; Security: patterns are sandboxed (sg.flybot.pullable.sandbox) by default
+  (let [api (fn [_] {:data {:xs [1 2]}})]
+    [(execute api '{:xs (?x :when vector?)})
+     (-> (execute api '{:xs (?x :when slurp)}) :errors first :reason)
+     (-> (execute api (reduce (fn [p _] {:a p}) '?x (range 101))) :errors first :reason)])
+  ;=> ['{x [1 2]}
+  ;    "Predicate not allowed in sandboxed patterns"
+  ;    "Pattern too deeply nested"]
 
   ;; Protocol error codes
   (get protocol-error-codes :invalid-request) ;=> 400
