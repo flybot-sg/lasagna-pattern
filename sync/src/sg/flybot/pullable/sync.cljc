@@ -38,7 +38,8 @@
    Messages are data, and sending them is the caller's job."
   (:require
    [clojure.walk :as walk]
-   [sg.flybot.pullable.impl :as impl]))
+   [sg.flybot.pullable.impl :as impl]
+   [sg.flybot.pullable.sandbox :as sandbox]))
 
 ;;=============================================================================
 ;; Errors
@@ -64,13 +65,15 @@
   [:schema :resolve :eval-fn :rules :only])
 
 (defn- compile*
-  "Compile `pattern`. Returns `{:matcher f}` or an error map. Most invalid
-   patterns do not throw here: pattern compiles them to a matcher that always
-   fails with matcher type `:schema`, which `evaluate` reports as
+  "Compile `pattern`, sandboxed unless `opts` give their own `:resolve` /
+   `:eval-fn`. Returns `{:matcher f}` or an error map. Most invalid patterns
+   do not throw here: pattern compiles them to a matcher that always fails
+   with matcher type `:schema`, which `evaluate` reports as
    `:invalid-pattern`."
   [pattern opts]
   (try
-    {:matcher (impl/compile-pattern pattern (select-keys opts compile-opt-keys))}
+    (sandbox/check-depth! pattern)
+    {:matcher (impl/compile-pattern pattern (merge sandbox/opts (select-keys opts compile-opt-keys)))}
     (catch #?(:clj Exception :cljs :default) e
       (error :invalid-pattern (ex-message* e)))))
 
@@ -117,9 +120,12 @@
    - `:realize` — fn applied to every node of the result before diffing,
                   e.g. to turn a bound collection into wire data
                   (default `identity`). Seqs always become vectors.
-   - `:schema`, `:resolve`, `:eval-fn`, `:rules`, `:only` — passed to the
-     pattern compiler. Patterns from untrusted clients need a sandboxed
-     `:resolve` / `:eval-fn`, as `remote` does."
+   - `:schema`, `:rules`, `:only` — passed to the pattern compiler.
+   - `:resolve`, `:eval-fn` — symbol resolution for `:when` predicates.
+     Patterns are sandboxed by default, as in `remote`: only the
+     predicates in `sg.flybot.pullable.sandbox/safe-predicates`, no code
+     evaluation, and a nesting limit. Pass your own (e.g.
+     `sandbox/resolver`) to allow more for trusted patterns."
   ([pattern data]
    (run pattern data {}))
   ([pattern data opts]
@@ -140,6 +146,11 @@
 
   ;; :realize transforms nodes before they are made plain
   (run '{:a ?a} {:a 1} {:realize #(if (number? %) (* 10 %) %)}) ;=> {:result '{a 10}}
+
+  ;; patterns are sandboxed: whitelisted predicates only
+  (run '{:a (?a :when even?)} {:a 2}) ;=> {:result '{a 2}}
+  (-> (run '{:a (?a :when slurp)} {:a "/etc/passwd"}) :error :type) ;=> :invalid-pattern
+  (-> (run (reduce (fn [p _] {:a p}) '?x (range 101)) {}) :error :message) ;=> "Pattern too deeply nested"
 
   ;; failures are data
   (-> (run '{:a {:b ?b}} {:a 1}) :error :type) ;=> :match-failure
