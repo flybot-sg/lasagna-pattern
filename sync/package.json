@@ -1,0 +1,8 @@
+{
+  "name": "lasagna-sync",
+  "private": true,
+  "description": "ClojureScript test runner for sync (shadow-cljs :node-test)",
+  "devDependencies": {
+    "shadow-cljs": "^3.3.5"
+  }
+}

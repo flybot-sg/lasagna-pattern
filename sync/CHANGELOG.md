@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A `clojure.test` suite that runs on the JVM (with the RCT blocks, under kaocha) and on ClojureScript under node: `bb cljs-test sync`.
 - `run`: run a pattern and get its variable bindings as plain data, with errors as data.
 - `ViewDelta` protocol with `diff`, `patch` and `combine`; `replace-delta` is the dependency-free default.
 - `sg.flybot.pullable.sync.editscript`: edit-script view deltas, enabled by adding the optional `juji/editscript` dependency.

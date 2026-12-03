@@ -1,4 +1,6 @@
 {:tasks
- {test
-  {:doc "Run RCT (no kaocha needed)"
-   :task (clojure "-X:dev:rct")}}}
+ {cljs-test
+  {:doc "Run the clojure.test suite on ClojureScript (node)"
+   :task (do (shell "npm install --no-audit --no-fund --silent")
+             (shell "npx shadow-cljs compile test")
+             (shell "node target/test.js"))}}}

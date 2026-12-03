@@ -1,0 +1,201 @@
+(ns sg.flybot.pullable.sync-test
+  "clojure.test suite, runs on CLJ and CLJS (node). The RCT blocks in the
+   source cover the details; this suite runs every piece on both platforms."
+  (:require
+   [clojure.test :refer [deftest is testing]]
+   [sg.flybot.pullable.sync :as sync]
+   [sg.flybot.pullable.sync.connection :as conn]
+   [sg.flybot.pullable.sync.editscript :as es]
+   [sg.flybot.pullable.sync.hlc :as hlc]
+   [sg.flybot.pullable.sync.lww :as lww]
+   [sg.flybot.pullable.sync.server :as server]
+   [sg.flybot.pullable.sync.store :as store]))
+
+;;=============================================================================
+;; Helpers
+;;=============================================================================
+
+(defn- lookup-coll
+  "A lasagna-like collection over `(entities)`: lookup by query and seq."
+  [entities]
+  (let [find-q (fn [q] (first (filter #(every? (fn [[k v]] (= v (get % k))) q) (entities))))]
+    (reify
+      #?@(:clj  [clojure.lang.ILookup
+                 (valAt [_ q] (find-q q))
+                 (valAt [_ q nf] (or (find-q q) nf))
+                 clojure.lang.Seqable
+                 (seq [_] (seq (entities)))]
+          :cljs [ILookup
+                 (-lookup [_ q] (find-q q))
+                 (-lookup [_ q nf] (or (find-q q) nf))
+                 ISeqable
+                 (-seq [_] (seq (entities)))]))))
+
+(defn- callback-result
+  "Run an async operation with a callback and return what it was called
+   with (the stores and in-memory transports here call back synchronously)."
+  [f & args]
+  (let [r (atom ::none)]
+    (apply f (concat args [#(reset! r %)]))
+    @r))
+
+;;=============================================================================
+;; Patterns
+;;=============================================================================
+
+(deftest run-test
+  (testing "bindings as plain data"
+    (is (= {:result '{a 1}} (sync/run '{:a ?a} {:a 1})))
+    (is (= {:result '{rest [2 3]}} (sync/run '{:xs [?_ ?rest*]} {:xs '(1 2 3)}))))
+  (testing "a bound collection object becomes a vector"
+    (is (= {:result '{all [{:id 1}]}} (sync/run '{:c ?all} {:c (lookup-coll (constantly [{:id 1}]))}))))
+  (testing "sandboxed by default"
+    (is (= {:result '{a 2}} (sync/run '{:a (?a :when even?)} {:a 2})))
+    (is (= :invalid-pattern (-> (sync/run '{:a (?a :when slurp)} {:a 1}) :error :type))))
+  (testing "failures are data"
+    (is (= :match-failure (-> (sync/run '{:a {:b ?b}} {:a 1}) :error :type)))))
+
+(deftest reads-test
+  (let [rs (sync/reads '{:member {:posts {{:post/id 1} ?p}}})]
+    (is (= #{[:member :posts {:post/id 1}]} rs))
+    (is (sync/affected? rs [['?_ :posts {:post/id 1} :title]]))
+    (is (not (sync/affected? rs [['?_ :posts {:post/id 2}]])))
+    (is (sync/affected? rs nil))))
+
+;;=============================================================================
+;; :view mode
+;;=============================================================================
+
+(deftest view-mode-test
+  (doseq [delta [sync/replace-delta (es/delta)]]
+    (testing (str "with " (if (= delta sync/replace-delta) "replace" "editscript") " deltas")
+      (let [db         (atom {:posts [{:id 1}]})
+            data       #(deref db)
+            [reg msgs] (sync/subscribe (sync/registry {:delta delta :history (sync/memory-history)})
+                                       :s {:pattern '{:posts ?p} :data data})
+            c          (reduce sync/receive (sync/client {:delta delta}) msgs)
+            _          (swap! db update :posts conj {:id 2})
+            [reg msgs] (sync/notify reg {:changes [[:posts]]})
+            c          (reduce sync/receive c msgs)]
+        (is (= '{p [{:id 1} {:id 2}]} (:result (sync/view c :s))))
+        (testing "a gap is detected"
+          (is (= #{:s} (sync/stale (sync/receive c {:type :push :sub :s :base 99 :version 100 :delta nil})))))
+        (testing "reconnecting with a version resumes from history"
+          (swap! db update :posts conj {:id 3})
+          (let [[reg _]    (sync/notify reg)
+                [_ msgs]   (sync/subscribe reg :s {:pattern '{:posts ?p} :data data :version 2})
+                c          (reduce sync/receive c msgs)]
+            (is (= [:push :resumed] (map :type msgs)))
+            (is (= '{p [{:id 1} {:id 2} {:id 3}]} (:result (sync/view c :s))))))))))
+
+;;=============================================================================
+;; Replicas
+;;=============================================================================
+
+(deftest hlc-test
+  (is (= [200 0] (hlc/tick [100 0] 200)))
+  (is (= [100 1] (hlc/tick [100 0] 50)))
+  (is (= [150 3] (hlc/observe [100 0] [150 2] 120))))
+
+(def ^:private layout
+  {:collections {[:posts] :post/id}
+   :types       {'[:posts ?_ :likes] :counter
+                 '[:posts ?_ :tags]  :set}})
+
+(defn- replica [actor]
+  (lww/replica (assoc layout :actor actor)))
+
+(defn- edit [r st f]
+  (sync/local-delta r st (f (sync/as-data r st))))
+
+(deftest lww-test
+  (let [a    (replica "a")
+        b    (replica "b")
+        st   (sync/merge-delta a (sync/empty-state a)
+                               (edit a (sync/empty-state a)
+                                     (constantly {:posts [{:post/id 1 :title "one" :likes 0 :tags #{:x}}
+                                                          {:post/id 2 :title "two" :likes 0 :tags #{}}]})))
+        both (fn [r & ds] (reduce #(sync/merge-delta r %1 %2) st ds))
+        post #(get-in (sync/as-data a %) [:posts {:post/id 1}])]
+    (testing "collections read whole or by key"
+      (let [posts (:posts (sync/as-data a st))]
+        (is (= [1 2] (map :post/id posts)))
+        (is (= "two" (:title (get posts {:post/id 2}))))
+        (is (= '{t "one"} (:result (sync/run '{:posts {{:post/id 1} {:title ?t}}} (sync/as-data a st)))))))
+    (testing "concurrent edits to different attributes both survive"
+      (let [da (edit a st #(assoc-in % [:posts {:post/id 1} :title] "A"))
+            db (edit b st #(update-in % [:posts {:post/id 1} :tags] conj :y))]
+        (is (= (post (both a da db)) (post (both a db da))))
+        (is (= {:title "A" :tags #{:x :y}} (select-keys (post (both a da db)) [:title :tags])))))
+    (testing "counters add up"
+      (let [da (edit a st #(update-in % [:posts {:post/id 1} :likes] + 2))
+            db (edit b st #(update-in % [:posts {:post/id 1} :likes] inc))]
+        (is (= 3 (:likes (post (both a da db)))))))
+    (testing "removing an entity"
+      (let [d (edit a st #(update % :posts assoc {:post/id 2} nil))]
+        (is (= [1] (map :post/id (:posts (sync/as-data a (both a d))))))))))
+
+(deftest replica-end-to-end-test
+  (let [db       (atom {1 {:post/id 1 :title "one" :secret "s"}
+                        2 {:post/id 2 :title "two" :secret "s"}})
+        posts    (fn [redact?] (lookup-coll #(map (fn [p] (cond-> p redact? (dissoc :secret)))
+                                                  (sort-by :post/id (vals @db)))))
+        tree     {:admin {:posts (posts false)} :member {:posts (posts true)}}
+        to-conn  (atom [])
+        srv      (server/start
+                  {:registry (sync/registry {:replica (replica "server") :source {:posts (posts false)}})
+                   :send     #(swap! to-conn conj %)
+                   :accept   (fn [{:keys [paths after]} cb]
+                               (if (some #(= "" (sync/get-path after % nil)) paths)
+                                 (cb {:error {:type :invalid :message "empty"}})
+                                 (do (doseq [[_ q attr :as p] paths]
+                                       (swap! db assoc-in [(:post/id q) attr] (sync/get-path after p nil)))
+                                     (cb {:result :ok}))))})
+        online?  (atom true)
+        disk     (store/memory-store)
+        connect  #(conn/connect {:send    (fn [m] (when @online? (server/receive! srv m {:data tree})))
+                                 :replica (replica "member")
+                                 :store   disk})
+        pump!    (fn [c] (let [ms @to-conn] (reset! to-conn []) (doseq [m ms] (conn/receive! c m))))
+        titles   (fn [r] (map :title (get-in r [:result 'all])))
+        c1       (connect)
+        seen     (atom nil)]
+    (conn/subscribe! c1 :mine '{:posts ?all} {:mode :replica :scope [:member]}
+                     #(reset! seen %) #(reset! seen %))
+    (pump! c1)
+    (testing "the member never receives :secret"
+      (is (= ["one" "two"] (titles @seen)))
+      (is (not-any? :secret (get-in @seen [:result 'all]))))
+    (testing "an accepted change reaches storage"
+      (let [r (atom nil)]
+        (conn/change! c1 :mine #(assoc-in % [:posts {:post/id 1} :title] "ONE") #(reset! r %))
+        (is (= ["ONE" "two"] (titles @seen)) "shown at once")
+        (pump! c1)
+        (is (uuid? (:result @r)))
+        (is (= "ONE" (get-in @db [1 :title])))))
+    (testing "a rejected change rolls back"
+      (let [r (atom nil)]
+        (conn/change! c1 :mine #(assoc-in % [:posts {:post/id 2} :title] "") #(reset! r %))
+        (pump! c1)
+        (is (= :invalid (-> @r :error :type)))
+        (is (= ["ONE" "two"] (titles @seen)))))
+    (testing "offline edits survive a restart and reach storage on reconnect"
+      (reset! online? false)
+      (conn/change! c1 :mine #(assoc-in % [:posts {:post/id 2} :title] "TWO") (fn [_]))
+      (let [c2 (connect)]
+        (is (= {:result #{:mine}} (callback-result conn/restore! c2)))
+        (conn/listen! c2 :mine #(reset! seen %))
+        (is (= ["ONE" "TWO"] (titles @seen)))
+        (reset! online? true)
+        (conn/resubscribe! c2 (fn [_]))
+        (pump! c2)
+        (is (= "TWO" (get-in @db [2 :title])))
+        (is (= {} (:pending (conn/view c2 :mine))))))))
+
+(deftest memory-store-test
+  (let [s (store/memory-store)]
+    (is (= {:result :k} (callback-result sync/save-item s :k {:v 1})))
+    (is (= {:result {:v 1}} (callback-result sync/load-item s :k)))
+    (is (= {:result #{:k}} (callback-result sync/item-keys s)))
+    (is (= {:result :k} (callback-result sync/remove-item s :k)))
+    (is (= {:result nil} (callback-result sync/load-item s :k)))))
