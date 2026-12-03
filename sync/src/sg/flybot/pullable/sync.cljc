@@ -408,6 +408,67 @@
      Whatever the tree hides never reaches that subscriber."))
 
 ;;=============================================================================
+;; History and storage
+;;=============================================================================
+
+(defprotocol History
+  "Recent pushes of one subscription, so that a client reconnecting with
+   the version it holds can catch up without a snapshot. Values are
+   immutable: `record` returns a new history."
+  (record [h push]
+    "History after recording `push`, a `:push` message with `:base` and
+     `:version`.")
+  (since [h version]
+    "The pushes after `version`, oldest first, forming an unbroken chain;
+     nil when the history does not reach back that far."))
+
+(defrecord MemoryHistory [limit pushes]
+  History
+  (record [h push]
+    (let [pushes (conj pushes push)]
+      (assoc h :pushes (if (> (count pushes) limit)
+                         (subvec pushes (- (count pushes) limit))
+                         pushes))))
+  (since [_ version]
+    (let [tail (vec (drop-while #(not= version (:base %)) pushes))]
+      (when (and (seq tail)
+                 (every? true? (map #(= (:version %1) (:base %2)) tail (rest tail))))
+        tail))))
+
+(defn memory-history
+  "An in-memory `History` keeping the last `:limit` pushes (default 100)."
+  ([]
+   (memory-history {}))
+  ([{:keys [limit] :or {limit 100}}]
+   (->MemoryHistory limit [])))
+
+^:rct/test
+(comment
+  (def h (reduce record (memory-history {:limit 3})
+                 (for [v (range 1 6)] {:type :push :base v :version (inc v)})))
+  (map :version (since h 3)) ;=> [4 5 6]
+  (map :version (since h 5)) ;=> [6]
+  ;; too old: trimmed away
+  (since h 1) ;=> nil
+  ;; a gap (a snapshot in between) breaks the chain
+  (since (record h {:type :push :base 9 :version 10}) 4) ;=> nil
+  )
+
+(defprotocol Store
+  "Async key-value storage for a client's subscriptions, so they survive a
+   restart. Every operation calls `cb` once with `{:result ...}` or
+   `{:error ...}`. Values are plain data. Implementations are in
+   `sg.flybot.pullable.sync.store`."
+  (load-item [s k cb]
+    "`{:result value}`, or `{:result nil}` when there is none.")
+  (save-item [s k v cb]
+    "Store `v` under `k`; `{:result k}`.")
+  (remove-item [s k cb]
+    "Remove `k`; `{:result k}`.")
+  (item-keys [s cb]
+    "`{:result #{keys}}`."))
+
+;;=============================================================================
 ;; Server: subscription registry
 ;;=============================================================================
 
@@ -417,6 +478,9 @@
 
    Options (apply to every subscription):
    - `:delta`   — `ViewDelta` implementation (default `replace-delta`)
+   - `:history` — an empty `History`, e.g. `(memory-history)`, copied for
+                  each subscription; lets a reconnecting client catch up
+                  (default none: reconnecting means a snapshot)
    - the options of `run`
 
    For `:replica` subscriptions:
@@ -567,9 +631,39 @@
             [reg msgs]  (if d
                           (push-replica (assoc reg ::canonical state) d nil)
                           [reg []])
-            reg         (assoc-in reg [::subs id] {:mode :replica :pattern pattern :data data
-                                                   :scope (vec scope) :reads rs :version 1})]
+            reg         (assoc-in reg [::subs id] (cond-> {:mode :replica :pattern pattern :data data
+                                                               :scope (vec scope) :reads rs :version 1}
+                                                        (:history opts) (assoc :history (:history opts))))]
         [reg (conj msgs (replica-snapshot reg id))]))))
+
+(defn- recorded
+  "Record every `:push` in `msgs` in its subscription's history."
+  [[reg msgs]]
+  [(reduce (fn [reg {:keys [type sub] :as msg}]
+             (if (and (= :push type) (get-in reg [::subs sub :history]))
+               (update-in reg [::subs sub :history] record msg)
+               reg))
+           reg
+           msgs)
+   msgs])
+
+(defn- resume
+  "Messages that bring a client holding `version` of existing subscription
+   `id` up to date without a snapshot: the pushes it missed, then
+   `:resumed`. Nil when that is not possible."
+  [reg id {:keys [pattern mode scope version]}]
+  (let [sub (get-in reg [::subs id])]
+    (when (and sub
+               (some? version)
+               (= pattern (:pattern sub))
+               (= (or mode :view) (or (:mode sub) :view))
+               (= (vec scope) (vec (:scope sub))))
+      (let [missed (cond
+                     (= version (:version sub)) []
+                     (:history sub)             (since (:history sub) version))]
+        (when (and missed
+                   (or (empty? missed) (= (:version sub) (:version (peek missed)))))
+          (conj missed {:type :resumed :sub id :version (:version sub)}))))))
 
 (defn subscribe
   "Add subscription `id` and evaluate it once. Returns `[registry messages]`,
@@ -587,26 +681,37 @@
                   paths are relative to it, so every role shares the
                   canonical layout of the registry's `:source`.
 
+   - `:version` — the version the client already holds, when it is
+                  reconnecting. If the subscription still exists with the
+                  same pattern, mode and scope, and its history reaches
+                  back, the client gets the pushes it missed and a
+                  `:resumed` message instead of a snapshot.
+
    A `:view` subscription is sent results and `ViewDelta`s. A `:replica`
    subscription is sent the canonical replica state under its read-set,
    then replica deltas, each cut down to what its own scoped tree shows;
    the client runs the pattern locally.
 
-   An existing subscription with the same id is replaced."
+   An existing subscription with the same id is otherwise replaced."
   [reg id {:keys [pattern data mode] :as sub-opts}]
-  (let [opts (::opts reg)
-        {:keys [matcher] :as compiled} (compile* pattern opts)
-        reg  (update reg ::subs dissoc id)]
+  (let [opts    (::opts reg)
+        resumed (resume reg id sub-opts)
+        {:keys [matcher] :as compiled} (when-not resumed (compile* pattern opts))
+        reg     (if resumed reg (update reg ::subs dissoc id))]
     (cond
+      resumed
+      [(update-in reg [::subs id] #(-> % (assoc :data data) (dissoc :detached-at))) resumed]
+
       (not matcher)
       [reg [(error-msg id (:error compiled))]]
 
       (= :replica mode)
-      (subscribe-replica reg id sub-opts)
+      (recorded (subscribe-replica reg id sub-opts))
 
       :else
-      (let [sub       {:pattern pattern :data data :matcher matcher :version 0
-                       :reads (reads pattern opts)}
+      (let [sub       (cond-> {:pattern pattern :data data :matcher matcher :version 0
+                               :reads (reads pattern opts)}
+                        (:history opts) (assoc :history (:history opts)))
             [sub msg] (refresh opts sub id {})]
         (if (= :invalid-pattern (get-in sub [:error :type]))
           [reg [msg]]
@@ -616,6 +721,29 @@
   "Remove subscription `id`. Returns the registry."
   [reg id]
   (update reg ::subs dissoc id))
+
+(defn detach
+  "Mark subscription `id` as having lost its connection at time `now` (ms).
+   It keeps running and recording its history, so the client can resume it
+   by subscribing again with its `:version`, until `expire` removes it.
+   Returns the registry."
+  [reg id now]
+  (if (get-in reg [::subs id])
+    (assoc-in reg [::subs id :detached-at] now)
+    reg))
+
+(defn expire
+  "Remove subscriptions detached more than `ttl` ms before `now`. Returns
+   the registry."
+  [reg now ttl]
+  (update reg ::subs
+          (fn [subs]
+            (into {} (remove (fn [[_ sub]]
+                               (when-let [t (:detached-at sub)]
+                                 (> (- now t) ttl))))
+                  subs))))
+
+(declare notify*)
 
 (defn notify
   "Tell sync that data may have changed. Re-runs the subscriptions and returns
@@ -634,27 +762,30 @@
   ([reg]
    (notify reg {}))
   ([reg {:keys [changes origin]}]
-   (let [opts           (::opts reg)
-         [reg msgs]     (reduce-kv (fn [[reg msgs] id sub]
-                                     (if (or (replica? sub) (not (affected? (:reads sub) changes)))
-                                       [reg msgs]
-                                       (let [[sub msg] (refresh opts sub id {:origin origin})]
-                                         [(assoc-in reg [::subs id] sub) (cond-> msgs msg (conj msg))])))
-                                   [reg []]
-                                   (::subs reg))
-         ;; replica subscriptions: re-read the source under their read-sets
-         replica-paths  (into #{}
-                              (comp (filter replica?)
-                                    (filter #(affected? (map (partial into (:scope %)) (:reads %)) changes))
-                                    (mapcat :reads))
-                              (vals (::subs reg)))]
-     (if (empty? replica-paths)
-       [reg msgs]
-       (let [[state d] (incorporate opts (::canonical reg) replica-paths)]
-         (if-not d
-           [reg msgs]
-           (let [[reg more] (push-replica (assoc reg ::canonical state) d origin)]
-             [reg (into msgs more)])))))))
+   (recorded (notify* reg changes origin))))
+
+(defn- notify* [reg changes origin]
+  (let [opts           (::opts reg)
+        [reg msgs]     (reduce-kv (fn [[reg msgs] id sub]
+                                    (if (or (replica? sub) (not (affected? (:reads sub) changes)))
+                                      [reg msgs]
+                                      (let [[sub msg] (refresh opts sub id {:origin origin})]
+                                        [(assoc-in reg [::subs id] sub) (cond-> msgs msg (conj msg))])))
+                                  [reg []]
+                                  (::subs reg))
+        ;; replica subscriptions: re-read the source under their read-sets
+        replica-paths  (into #{}
+                             (comp (filter replica?)
+                                   (filter #(affected? (map (partial into (:scope %)) (:reads %)) changes))
+                                   (mapcat :reads))
+                             (vals (::subs reg)))]
+    (if (empty? replica-paths)
+      [reg msgs]
+      (let [[state d] (incorporate opts (::canonical reg) replica-paths)]
+        (if-not d
+          [reg msgs]
+          (let [[reg more] (push-replica (assoc reg ::canonical state) d origin)]
+            [reg (into msgs more)]))))))
 
 (defn resync
   "Send subscription `id` a fresh snapshot, e.g. after the client reports a
@@ -731,7 +862,7 @@
         reg        (assoc reg ::canonical state)
         [reg m1]   (push-replica reg delta change-id)
         [reg m2]   (if d2 (push-replica reg d2 change-id) [reg []])]
-    [reg (-> m1 (into m2) (conj {:type :ack :sub sub :change-id change-id}))]))
+    (recorded [reg (-> m1 (into m2) (conj {:type :ack :sub sub :change-id change-id}))])))
 
 (defn reject
   "Refuse a proposal. Returns `[registry messages]` with a `:reject` for the
@@ -743,7 +874,7 @@
   "Apply a message from a client. Returns `[registry messages]`.
 
    Client messages:
-   - `{:type :subscribe :sub id :pattern p :mode m? :scope s?}` — needs
+   - `{:type :subscribe :sub id :pattern p :mode m? :scope s? :version v?}` — needs
      `:data`, the subscriber's own data tree (or a no-arg fn returning it)
    - `{:type :unsubscribe :sub id}`
    - `{:type :resync :sub id}`
@@ -752,9 +883,9 @@
    `sg.flybot.pullable.sync.server`, which does that for you."
   ([reg msg]
    (handle reg msg {}))
-  ([reg {:keys [type sub pattern mode scope]} {:keys [data]}]
+  ([reg {:keys [type sub pattern mode scope version]} {:keys [data]}]
    (case type
-     :subscribe   (subscribe reg sub {:pattern pattern :data data :mode mode :scope scope})
+     :subscribe   (subscribe reg sub {:pattern pattern :data data :mode mode :scope scope :version version})
      :unsubscribe [(unsubscribe reg sub) []]
      :resync      (resync reg sub)
      [reg [(error-msg sub (:error (error :unknown-message (str "Unknown message type " (pr-str type)))))]])))
@@ -827,6 +958,12 @@
        [(assoc-in c [::views id :pending change-id] d)
         {:type :change :sub id :change-id change-id :delta d}]))))
 
+(defn restore
+  "Put back a view of subscription `id` saved earlier (see `view`), e.g.
+   from a `Store` after a restart."
+  [c id v]
+  (assoc-in c [::views id] v))
+
 (defn forget
   "Drop the client's view of subscription `id`."
   [c id]
@@ -869,6 +1006,11 @@
         :else
         (assoc-in c [::views sub] {:version (:version msg)
                                    :result  (patch (::delta c) (:result v) (:delta msg))})))
+
+    :resumed
+    (if (view c sub)
+      (update-in c [::views sub] dissoc :stale?)
+      c)
 
     (:ack :reject)
     (if (view c sub)
@@ -954,4 +1096,33 @@
   (let [[_ msgs] (notify r0 {:changes [[:posts 2]]})]
     [@runs (map :sub msgs)])
   ;=> [1 [:p2]]
+
+  ;; with a history, a reconnecting client catches up without a snapshot
+  (def feed (atom {:n 0}))
+  (def h0 (first (subscribe (registry {:history (memory-history)}) :f
+                            {:pattern '{:n ?n} :data #(deref feed)})))
+  (def h1 (reduce (fn [reg i] (swap! feed assoc :n i) (first (notify reg))) h0 [1 2 3]))
+  (map :type (second (subscribe h1 :f {:pattern '{:n ?n} :data #(deref feed) :version 2})))
+  ;=> [:push :push :resumed]
+  (map (juxt :base :version) (butlast (second (subscribe h1 :f {:pattern '{:n ?n} :data #(deref feed) :version 2}))))
+  ;=> [[2 3] [3 4]]
+  ;; already up to date
+  (second (subscribe h1 :f {:pattern '{:n ?n} :data #(deref feed) :version 4}))
+  ;=> [{:type :resumed :sub :f :version 4}]
+  ;; an unknown version, or a different pattern, gets a snapshot
+  (map :type (second (subscribe h1 :f {:pattern '{:n ?n} :data #(deref feed) :version 99}))) ;=> [:snapshot]
+  (map :type (second (subscribe h1 :f {:pattern '{:n ?m} :data #(deref feed) :version 4}))) ;=> [:snapshot]
+  ;; without a history, only an up-to-date client resumes
+  (def nh (reduce (fn [reg i] (swap! feed assoc :n i) (first (notify reg)))
+                  (first (subscribe (registry) :f {:pattern '{:n ?n} :data #(deref feed)}))
+                  [4 5]))
+  (map :type (second (subscribe nh :f {:pattern '{:n ?n} :data #(deref feed) :version 2}))) ;=> [:snapshot]
+
+  ;; detached subscriptions live until they expire
+  (def d0 (detach h1 :f 1000))
+  (subscriptions (expire d0 5000 10000)) ;=> #{:f}
+  (subscriptions (expire d0 20000 10000)) ;=> #{}
+  ;; resuming clears the detachment
+  (:detached-at (get-in (first (subscribe d0 :f {:pattern '{:n ?n} :data #(deref feed) :version 4})) [::subs :f]))
+  ;=> nil
   )

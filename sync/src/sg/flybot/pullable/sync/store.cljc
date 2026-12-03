@@ -1,0 +1,115 @@
+(ns sg.flybot.pullable.sync.store
+  "`Store` implementations for a client's subscriptions.
+
+   - `memory-store`        — an atom; lost on restart (CLJ and CLJS)
+   - `file-store`          — one EDN file (CLJ)
+   - `local-storage-store` — the browser's `localStorage` (CLJS)
+
+   The file and `localStorage` stores write values as EDN, so they hold
+   anything EDN can: keywords, symbols, maps with any keys, `#uuid` and
+   `#inst`. A regex inside a pattern is not EDN and cannot be stored."
+  (:require
+   [sg.flybot.pullable.sync :as sync]
+   #?(:clj [clojure.edn :as edn]
+      :cljs [cljs.reader :as reader])
+   #?(:clj [clojure.java.io :as io])))
+
+(defn- ok [cb v] (cb {:result v}))
+
+(defn- failed [cb e]
+  (cb {:error {:type :store :message (or (ex-message e) (str e))}}))
+
+;;=============================================================================
+;; Memory
+;;=============================================================================
+
+(defn memory-store
+  "A `Store` in an atom. Callbacks are called synchronously."
+  []
+  (let [items (atom {})]
+    (reify sync/Store
+      (load-item [_ k cb] (ok cb (get @items k)))
+      (save-item [_ k v cb] (swap! items assoc k v) (ok cb k))
+      (remove-item [_ k cb] (swap! items dissoc k) (ok cb k))
+      (item-keys [_ cb] (ok cb (set (keys @items)))))))
+
+;;=============================================================================
+;; File (CLJ)
+;;=============================================================================
+
+#?(:clj
+   (defn file-store
+     "A `Store` in one EDN file at `path`, read once and rewritten on every
+      change (written to a temporary file, then renamed). Callbacks are
+      called synchronously."
+     [path]
+     (let [file  (io/file path)
+           items (atom (if (.exists file) (edn/read-string (slurp file)) {}))
+           write (fn [m]
+                   (locking items
+                     (when-let [dir (.getParentFile file)] (.mkdirs dir))
+                     (let [tmp (io/file (str path ".tmp"))]
+                       (spit tmp (pr-str m))
+                       (.renameTo tmp file))))]
+       (reify sync/Store
+         (load-item [_ k cb] (ok cb (get @items k)))
+         (save-item [_ k v cb]
+           (try (write (swap! items assoc k v)) (ok cb k)
+                (catch Exception e (failed cb e))))
+         (remove-item [_ k cb]
+           (try (write (swap! items dissoc k)) (ok cb k)
+                (catch Exception e (failed cb e))))
+         (item-keys [_ cb] (ok cb (set (keys @items))))))))
+
+;;=============================================================================
+;; localStorage (CLJS)
+;;=============================================================================
+
+#?(:cljs
+   (defn local-storage-store
+     "A `Store` in the browser's `localStorage`, one entry per key under
+      `prefix` (default \"lasagna-sync/\"). Callbacks are called
+      synchronously."
+     ([]
+      (local-storage-store "lasagna-sync/"))
+     ([prefix]
+      (let [ls     js/localStorage
+            ->name #(str prefix (pr-str %))]
+        (reify sync/Store
+          (load-item [_ k cb]
+            (try (ok cb (some-> (.getItem ls (->name k)) reader/read-string))
+                 (catch :default e (failed cb e))))
+          (save-item [_ k v cb]
+            (try (.setItem ls (->name k) (pr-str v)) (ok cb k)
+                 (catch :default e (failed cb e))))
+          (remove-item [_ k cb]
+            (.removeItem ls (->name k))
+            (ok cb k))
+          (item-keys [_ cb]
+            (ok cb (set (for [i (range (.-length ls))
+                              :let [n (.key ls i)]
+                              :when (.startsWith n prefix)]
+                          (reader/read-string (subs n (count prefix))))))))))))
+
+^:rct/test
+(comment
+  (require '[sg.flybot.pullable.sync :as sync])
+  (defn sync-call [f & args] (let [r (atom nil)] (apply f (concat args [#(reset! r %)])) @r))
+
+  (def m (memory-store))
+  (sync-call sync/save-item m :a {:x 1}) ;=> {:result :a}
+  (sync-call sync/load-item m :a) ;=> {:result {:x 1}}
+  (sync-call sync/item-keys m) ;=> {:result #{:a}}
+  (sync-call sync/remove-item m :a) ;=> {:result :a}
+  (sync-call sync/load-item m :a) ;=> {:result nil}
+
+  ;; the file store survives a restart, with EDN values of any shape
+  (def path (str (System/getProperty "java.io.tmpdir") "/lasagna-sync-store-test-" (random-uuid) ".edn"))
+  (def value {:pattern '{:posts {{:post/id 1} ?p}} :state {:cells {[:a {:id 1}] 1}} :id (random-uuid)})
+  (sync-call sync/save-item (file-store path) [:sub 1] value) ;=> {:result [:sub 1]}
+  (= value (:result (sync-call sync/load-item (file-store path) [:sub 1]))) ;=> true
+  (sync-call sync/item-keys (file-store path)) ;=> {:result #{[:sub 1]}}
+  (sync-call sync/remove-item (file-store path) [:sub 1]) ;=> {:result [:sub 1]}
+  (sync-call sync/item-keys (file-store path)) ;=> {:result #{}}
+  (.delete (clojure.java.io/file path)) ;=> true
+  )

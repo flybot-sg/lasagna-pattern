@@ -23,7 +23,8 @@
    Routing a message to its client by `:sub` is the transport's job, so
    subscription ids must be unique across connections."
   (:require
-   [sg.flybot.pullable.sync :as sync]))
+   [sg.flybot.pullable.sync :as sync]
+   [sg.flybot.pullable.sync.hlc :as hlc]))
 
 (defn start
   "A server. Options:
@@ -75,6 +76,19 @@
             (if error
               (apply! srv #(sync/reject % proposal error))
               (apply! srv #(sync/commit % proposal))))))))))
+
+(defn detach!
+  "Mark subscriptions `ids` as disconnected now, e.g. when their connection
+   closes. They can be resumed until `expire!` removes them."
+  [srv ids]
+  (let [now (hlc/now-ms)]
+    (swap! (::registry srv) #(reduce (fn [reg id] (sync/detach reg id now)) % ids))))
+
+(defn expire!
+  "Remove subscriptions detached more than `ttl` ms ago. Call it
+   periodically."
+  [srv ttl]
+  (swap! (::registry srv) sync/expire (hlc/now-ms) ttl))
 
 (defn notify!
   "Tell sync that data changed outside it; see `sync/notify`."
@@ -227,4 +241,11 @@
   (receive! srv {:type :change :sub :bob1 :change-id :x
                  :delta {[:posts {:post/id 2} :title] {:value "hijack" :hlc [999999 0] :actor "bob"}}})
   (-> (get @inbox :bob1) first ((juxt :type (comp :type :error)))) ;=> [:reject :forbidden]
+
+  ;; a closed connection's subscriptions are detached, then expire
+  (detach! srv [:bob1])
+  (contains? (sync/subscriptions (registry srv)) :bob1) ;=> true
+  (expire! srv -1)
+  (contains? (sync/subscriptions (registry srv)) :bob1) ;=> false
+  (contains? (sync/subscriptions (registry srv)) :ann) ;=> true
   )

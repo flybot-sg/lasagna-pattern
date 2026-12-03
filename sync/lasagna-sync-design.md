@@ -33,15 +33,15 @@ Sync never changes the user's source data. Mutations and storage belong to the u
 |---|---|---|
 | `ViewDelta` | `diff`, `patch` and `combine` on pattern results | Core: full replacement, which has no dependencies and is always correct. Optional: editscript, in `sg.flybot.pullable.sync.editscript` |
 | `Replica` | The entity model, merging, turning local edits into deltas, and the data that patterns run against | `sync.lww`: per-leaf last-writer-wins (LWW) with a hybrid logical clock (HLC), in `sync.hlc`. Planned: lazy data through fun-map, in `sg.flybot.pullable.sync.fun-map` |
-| `History` | Deltas by version, catch-up for reconnecting clients, retention | Not built yet. In-memory, bounded |
-| `Store` | Async persistence of the replica state and the outbox on the client | Not built yet. In-memory |
+| `History` | Recent pushes per subscription, so a reconnecting client catches up without a snapshot | `memory-history`: in memory, bounded by count |
+| `Store` | Async persistence of a client's subscriptions: views, replica state and pending changes | `sync.store`: `memory-store`, `file-store` (CLJ, one EDN file), `local-storage-store` (CLJS) |
 | Transport | Moving messages | None in `sync`. A WebSocket or SSE adapter belongs in `remote`, which already owns HTTP and Ring |
 
 **The entity model is up to the `Replica` implementation.** Sync core does not define an entity, an ID or an attribute; those belong to the `Replica` protocol, which keeps it flexible. Merging is delta-state, so it is idempotent, commutative and associative.
 
 **The default, `sync.lww`.** Data splits into leaves, the non-map values found by walking nested maps, and each leaf holds a cell `{:value :hlc :actor}`; a removed leaf holds a tombstone. The higher `[hlc actor]` wins. Entity maps therefore merge attribute by attribute. Collections of entities are declared with their id key, `{:collections {[:posts] :post/id}}`: their entities are stored by id (`[:posts {:post/id 1} :title]`), and `as-data` presents each as an `EntityColl` that looks entities up by query and iterates over them in a configurable sort order (by id by default), so a pattern can read the collection whole or by key. `lww/drift-check` refuses changes stamped too far ahead of the server's clock. The state is `{:clock :cells :data}`: the cells as a trie keyed by path segment, and the plain data they make, kept up to date on every merge by rebuilding only the subtree under the topmost cell on each changed path.
 
-Protocols (all methods pure; `History` is still a draft):
+Protocols (all methods pure, except `Store`, which is async):
 
 ```clojure
 (defprotocol Replica
@@ -55,16 +55,21 @@ Protocols (all methods pure; `History` is still a draft):
   (restrict    [r delta tree]))         ;; keep only the parts the subscriber's own tree shows
 
 (defprotocol History
-  (record [h version delta])            ;; => h'
-  (since  [h version])                  ;; combined catch-up delta, or nil to force a snapshot
-  (trim   [h version]))                 ;; drop history older than `version`
+  (record [h push])                     ;; => h', after recording a :push message
+  (since  [h version]))                 ;; the pushes after `version` as an unbroken chain, or nil
+
+(defprotocol Store                      ;; every operation calls cb once with {:result} or {:error}
+  (load-item   [s k cb])
+  (save-item   [s k v cb])
+  (remove-item [s k cb])
+  (item-keys   [s cb]))
 ```
 
 **Data for patterns can be a lazy map.** `as-data` returns a map that patterns treat as plain data. By default it is an ordinary, fully computed map. With the optional `fun-map` dependency, `sg.flybot.pullable.sync.fun-map` makes it lazy: parts of the map are computed only when read, so a pattern reads only the entities it touches without building the whole data tree first.
 
 **Projection goes through the subscriber's own tree.** For a replica delta, the server calls `restrict` with the subscriber's own tree. The default keeps a cell only where that tree shows an equal value, and a tombstone only where the path is absent, so a field a role redacts is never sent in raw form. Whatever the subscriber's tree hides, including what collection decorators hide, never reaches that subscriber. The `Replica` implementation needs no separate notion of visibility.
 
-**History is separate from merging.** `Replica` only knows how to merge state. Keeping deltas by version and serving catch-up is the job of `History`, so it can be replaced on its own, for example by a persistent log.
+**History is separate from merging.** `Replica` only knows how to merge state. Keeping recent pushes and serving catch-up is the job of `History`, so it can be replaced on its own, for example by a persistent log. It works the same for both modes, since it stores push messages: a chain of `:base`/`:version` pairs that a snapshot breaks.
 
 **editscript as the view delta** (`juji/editscript`, CLJ and CLJS):
 
@@ -88,7 +93,8 @@ Protocols (all methods pure; `History` is still a draft):
 
 | Message | Shape |
 |---|---|
-| Subscribe | `{:type :subscribe :sub id :pattern p :mode m? :scope s?}` |
+| Subscribe | `{:type :subscribe :sub id :pattern p :mode m? :scope s? :version v?}`; `:version` when reconnecting |
+| Resumed | `{:type :resumed :sub id :version v}`, after the pushes a reconnecting client missed, instead of a snapshot |
 | Unsubscribe, resync | `{:type :unsubscribe :sub id}`, `{:type :resync :sub id}` |
 | Snapshot | `{:type :snapshot :sub id :version v :result r}`, or `{... :mode :replica :delta d}` with the canonical state under the read-set |
 | Push | `{:type :push :sub id :base v0 :version v1 :delta d :origin change-id?}` |
@@ -105,14 +111,14 @@ Protocols (all methods pure; `History` is still a draft):
 3. **Source changes.** For `:replica` subscriptions, `notify` re-reads the `:source` under the affected read-sets, turns the differences into a server delta (entities appearing become cells, entities leaving become tombstones), merges it into the canonical state and pushes it. Constrained patterns (`:when`, filters) run on the client, so entities entering or leaving them need nothing extra.
 4. **Changes from replica clients.** `propose` merges an incoming change into a copy of the canonical state and returns a proposal with the paths it actually alters and the canonical data before and after. A change outside the subscription's read-set is refused with `:forbidden`, and the registry's `:check` (e.g. `lww/drift-check`) can refuse others. The user's accept function persists the proposal with their own mutations and answers through the single callback; `commit` then merges the delta into the current state (merging is commutative, so changes committed meanwhile are kept), re-reads the source at those paths to pick up anything storage changed, pushes, and acks; `reject` sends a `:reject`. A change that lost to a later one alters nothing and is acked without calling the accept function. `sync.server` wraps this: it holds the registry, calls the accept function and sends the messages. Cross-entity invariants such as uniqueness are checked in the accept function.
 5. **Permission changes (not built yet).** If a subscriber's tree stops exposing a path, the server should push a forbidden error as data for that branch. A role change closes the subscription, and the client resubscribes.
-6. **Retention.** The server keeps recent deltas in `History`. When `since` returns nil for an older version, the server sends a snapshot.
+6. **Reconnecting.** With a registry `:history`, each subscription records its pushes. A client subscribing again with the same pattern, mode and scope and the `:version` it holds gets the pushes it missed and `:resumed`; when the history does not reach back, it gets a snapshot. `detach` marks a subscription whose connection closed, which keeps running and recording, and `expire` removes those detached longer than a time-to-live. `sync.server` has `detach!` and `expire!`.
 
 ## 6. Client (`.cljc`, async)
 
 - **Callbacks.** Every operation is asynchronous and takes a single callback as its last argument: subscribe, unsubscribe, local change, resync, and load and save through `Store`. The callback receives one value, either the result or an error as data (`{:error {:type ... :message ...}}`), matching how `pattern` and `collection` return failures. An operation calls its callback exactly once. Subscription pushes reach the client through a listener callback registered when it subscribes. Adapters for core.async or promises can be added later as optional namespaces.
 - **Confirmed state plus pending changes.** A replica client keeps the confirmed state, which server deltas merge into, separate from its pending changes keyed by change ID. Its data is the confirmed state with the pending changes merged on top, so a change shows at once. An `:ack` drops the pending entry (the push before it already carried the change); a `:reject` drops it too, which rolls the change back.
 - **`sync.connection`.** The async client: `subscribe!` (`:view` or `:replica`), `change!` with a pure edit function, `unsubscribe!`, `resubscribe!` after a reconnect (which also resends pending changes), and `receive!` for server messages. Listeners get a new result whenever it changes; in `:replica` mode the result comes from running the pattern on the replica.
-- **Offline (not built yet).** A replica client persists its state and pending changes through `Store`, and replays them when it reconnects.
+- **Offline.** With a `:store`, `sync.connection` saves each subscription's view and pending changes whenever they change, and removes them on unsubscribe. After a restart, `restore!` loads them and `listen!` attaches listeners, so the app works from the replica while offline; edits stay pending. `resubscribe!` sends each subscription's version, so the server can resume it, and resends pending changes. A pending change that lost to a later edit meanwhile is acked without effect.
 - **Role scope.** A replica is a projection of the role's tree. Clear it on logout or a role change.
 
 ## 7. Rollout
@@ -120,11 +126,12 @@ Protocols (all methods pure; `History` is still a draft):
 1. Core `run`, `diff` and `patch`, the replacement `ViewDelta`, the optional editscript namespace, and `:view` mode with the registry and version checks. **Done:** `registry`, `subscribe`, `notify`, `resync`, `unsubscribe` on the server and a pure `client`/`receive` on the client.
 2. Read-sets and `affected?`. **Done:** `reads`, `affected?`, and `notify` with `:changes`.
 3. The `Replica` protocol with the LWW/HLC default, `:replica` mode, and the async client. **Done:** the `Replica` protocol, `sync.hlc`, the LWW default with declared collections in `sync.lww`, `:replica` subscriptions with scopes and a canonical source, `propose`/`commit`/`reject`, `sync.server`, and `sync.connection` for both modes.
-4. `Store`, the offline outbox, `History`, permission changes, and more merge types (counter, OR-set, text).
+4. `Store`, the offline outbox, `History`, permission changes, and more merge types (counter, OR-set, text). **Done:** `History` with `memory-history`, resuming, `detach`/`expire`; `Store` with memory, file and `localStorage` stores; offline support in `sync.connection`. **Open:** permission changes, more merge types, the fun-map namespace.
 
 ## 8. Open questions
 
-- **The `History` method set.** The draft in section 3 is a starting point.
+- **Permission changes.** How a subscriber learns that its tree no longer shows something it holds (section 5).
+- **More merge types.** Which of counter, OR-set and text are worth building into the default replica.
 
 ## 9. Risks and limits
 

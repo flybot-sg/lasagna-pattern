@@ -27,8 +27,21 @@
    A replica change shows in the listener at once and stays pending until
    the server acks it, or rolls back if the server rejects it. A push that
    does not apply to the version held triggers a `:resync` automatically.
-   After reconnecting, call `resubscribe!`, which also resends pending
-   changes."
+   After reconnecting, call `resubscribe!`: it sends the version each
+   subscription holds, so the server can send just what was missed, and
+   resends pending changes.
+
+   Offline: with a `:store`, every subscription's view and pending changes
+   are saved as they change. After a restart, `restore!` loads them, and
+   `listen!` attaches listeners; edits made offline stay pending until
+   `resubscribe!`.
+
+   ```clojure
+   (def conn (connect {:send ... :replica ... :store (store/local-storage-store)}))
+   (restore! conn (fn [{ids :result}]
+                    (listen! conn :mine render!)
+                    (when online? (resubscribe! conn (fn [_])))))
+   ```"
   (:require
    [sg.flybot.pullable.sync :as sync]))
 
@@ -38,10 +51,15 @@
                   (required)
    - `:delta`   — `ViewDelta`, the same as the server's (default
                   `sync/replace-delta`)
-   - `:replica` — this client's `Replica`, for `:replica` subscriptions"
-  [{:keys [send delta replica] :or {delta sync/replace-delta}}]
+   - `:replica` — this client's `Replica`, for `:replica` subscriptions
+   - `:store`   — a `Store` to keep subscriptions across restarts
+   - `:on-store-error` — fn of a store error (default: ignore)"
+  [{:keys [send delta replica store on-store-error]
+    :or   {delta sync/replace-delta on-store-error (fn [_])}}]
   (assert (fn? send) "connect needs a :send function")
   {::send  send
+   ::store store
+   ::on-store-error on-store-error
    ::state (atom {:client    (sync/client {:delta delta :replica replica})
                   :subs      {}     ; id -> {:pattern :mode :scope :listener}
                   :waiting   {}     ; id -> subscribe! callback
@@ -61,10 +79,30 @@
 (defn- send! [conn msg]
   ((::send conn) msg))
 
-(defn- subscribe-msg [id {:keys [pattern mode scope]}]
+(defn- subscribe-msg [id {:keys [pattern mode scope]} version]
   (cond-> {:type :subscribe :sub id :pattern pattern}
-    mode  (assoc :mode mode)
-    scope (assoc :scope scope)))
+    mode    (assoc :mode mode)
+    scope   (assoc :scope scope)
+    version (assoc :version version)))
+
+(defn- held-version
+  "The version the client holds for `id`, unless it is stale."
+  [state id]
+  (let [v (sync/view (:client state) id)]
+    (when-not (:stale? v) (:version v))))
+
+(defn- persist!
+  "Save subscription `id` to the store, or remove it when it is gone."
+  [conn id]
+  (when-let [store (::store conn)]
+    (let [state @(::state conn)
+          sub   (get-in state [:subs id])
+          done  (fn [{:keys [error]}] (when error ((::on-store-error conn) error)))]
+      (if sub
+        (sync/save-item store id {:sub  (select-keys sub [:pattern :mode :scope])
+                                  :view (sync/view (:client state) id)}
+                        done)
+        (sync/remove-item store id done)))))
 
 (defn- current
   "The subscription's current result: from the server in `:view` mode, from
@@ -103,7 +141,51 @@
      (swap! (::state conn) #(-> %
                                 (assoc-in [:subs id] sub)
                                 (assoc-in [:waiting id] cb)))
-     (send! conn (subscribe-msg id sub)))))
+     (persist! conn id)
+     (send! conn (subscribe-msg id sub (held-version @(::state conn) id))))))
+
+(defn listen!
+  "Set the listener of subscription `id`, e.g. after `restore!`, and call
+   it at once with the current result when there is one."
+  [conn id listener]
+  (let [state  (swap! (::state conn) #(-> %
+                                          (assoc-in [:subs id :listener] listener)
+                                          (assoc-in [:delivered id] (current % id))))
+        result (get-in state [:delivered id])]
+    (when result (listener result))))
+
+(defn restore!
+  "Load the subscriptions saved in the store, with their views and pending
+   changes, e.g. after a restart. They have no listeners until `listen!`,
+   and reach the server with `resubscribe!`. `cb` gets `{:result #{ids}}`.
+   Subscriptions already in the connection are kept as they are."
+  [conn cb]
+  (if-let [store (::store conn)]
+    (sync/item-keys
+     store
+     (fn [{ids :result err :error}]
+       (if err
+         (cb {:error err})
+         (let [loaded    (atom #{})
+               remaining (atom (count ids))
+               finish    #(when (zero? (swap! remaining dec)) (cb {:result @loaded}))]
+           (if (empty? ids)
+             (cb {:result #{}})
+             (doseq [id ids]
+               (sync/load-item
+                store id
+                (fn [{item :result err :error}]
+                  (if (or err (nil? item))
+                    (when err ((::on-store-error conn) err))
+                    (do (swap! (::state conn)
+                               (fn [state]
+                                 (if (contains? (:subs state) id)
+                                   state
+                                   (cond-> (assoc-in state [:subs id] (:sub item))
+                                     (:view item) (update :client sync/restore id (:view item))))))
+                        (swap! loaded conj id)))
+                  (finish)))))))))
+    (cb {:result #{}})))
 
 (defn- forget [state id]
   (-> state
@@ -117,6 +199,7 @@
    sent."
   [conn id cb]
   (swap! (::state conn) forget id)
+  (persist! conn id)
   (send! conn {:type :unsubscribe :sub id})
   (cb {:result id}))
 
@@ -145,6 +228,7 @@
                     m (assoc-in [:changes change-id] cb)))))
        (if-let [m @msg]
          (do (deliver-changed! conn id)
+             (persist! conn id)
              (send! conn m))
          (cb {:result nil}))))))
 
@@ -156,7 +240,7 @@
   [conn cb]
   (let [state @(::state conn)]
     (doseq [[id sub] (:subs state)]
-      (send! conn (subscribe-msg id sub))
+      (send! conn (subscribe-msg id sub (held-version state id)))
       (doseq [[change-id delta] (:pending (sync/view (:client state) id))]
         (send! conn {:type :change :sub id :change-id change-id :delta delta})))
     (cb {:result (set (keys (:subs state)))})))
@@ -179,16 +263,22 @@
       (swap! (::state conn) update :changes dissoc change-id)
       (cb (if (= :reject type) {:error (:error msg)} {:result change-id})))
     (when (contains? (:subs new) sub)
+      (persist! conn sub)
       (cond
-        ;; first answer to subscribe!
-        waiting
+        ;; first answer to subscribe!: a snapshot, :resumed, or an error;
+        ;; catch-up pushes before :resumed are applied quietly
+        (and waiting (#{:snapshot :resumed :error} type))
         (do (swap! (::state conn) update :waiting dissoc sub)
             (if (= :error type)
               (do (swap! (::state conn) forget sub)
+                  (persist! conn sub)
                   (waiting {:error (:error msg)}))
               (let [result (current @(::state conn) sub)]
                 (swap! (::state conn) assoc-in [:delivered sub] result)
                 (waiting result))))
+
+        waiting
+        nil
 
         (and (= :push type) (:stale? after) (not (:stale? before)))
         (send! conn {:type :resync :sub sub})
@@ -326,6 +416,49 @@
   (def same (atom nil))
   (change! rconn :todos identity #(reset! same %))
   @same ;=> {:result nil}
+
+  ;;---------------------------------------------------------------------------
+  ;; Offline: a store keeps subscriptions and pending changes across restarts
+  ;;---------------------------------------------------------------------------
+  (require '[sg.flybot.pullable.sync.store :as store])
+  (def disk (store/memory-store))
+  (def online? (atom true))
+  (defn conn-with-store []
+    (connect {:send    #(when @online? (server/receive! srv % {:data {:me {:todos todos-tree}}}))
+              :replica (lww/replica (assoc layout :actor "me"))
+              :store   disk}))
+  (def c1 (conn-with-store))
+  (subscribe! c1 :t '{:todos ?all} {:mode :replica :scope [:me]} (fn [_]) (fn [_]))
+  (doseq [m @to-client] (receive! c1 m))
+  (reset! to-client [])
+
+  ;; offline: an edit stays pending and is saved
+  (reset! online? false)
+  (change! c1 :t #(assoc-in % [:todos {:id 1} :done] true) (fn [_]))
+  (count (:pending (:view (:result (let [r (atom nil)] (sync/load-item disk :t #(reset! r %)) @r)))))
+  ;=> 1
+
+  ;; restart: a new connection restores the view and the pending edit
+  (def c2 (conn-with-store))
+  (def restored (atom nil))
+  (restore! c2 #(reset! restored %))
+  @restored ;=> {:result #{:t}}
+  (def heard (atom nil))
+  (listen! c2 :t #(reset! heard %))
+  (-> @heard :result (get 'all) first :done) ;=> true
+  (get-in @store [:todos {:id 1} :done]) ;=> false
+
+  ;; back online: resubscribe! resumes and sends the pending edit
+  (reset! online? true)
+  (resubscribe! c2 (fn [_]))
+  (doseq [m @to-client] (receive! c2 m))
+  (reset! to-client [])
+  (get-in @store [:todos {:id 1} :done]) ;=> true
+  (:pending (view c2 :t)) ;=> {}
+
+  ;; unsubscribing removes it from the store
+  (unsubscribe! c2 :t (fn [_]))
+  (let [r (atom nil)] (sync/item-keys disk #(reset! r %)) @r) ;=> {:result #{}}
 
   ;; change! needs a :replica subscription
   (def nope (atom nil))
