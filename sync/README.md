@@ -2,16 +2,228 @@
 
 Part of the [Lasagna Pattern](https://github.com/flybot-sg/lasagna-pattern) toolbox.
 
-Keeps the result of a pattern up to date somewhere else as the underlying data changes: subscriptions, view deltas and optional CRDT replicas, built on `pattern`. Pure data, no I/O, CLJ and CLJS (no ClojureCLR). Sync never changes your source data; you own mutations and storage and tell sync what changed.
+Keeps the result of a pattern up to date somewhere else as the underlying data changes: subscriptions, deltas, and optional offline-capable replicas, built on `pattern`.
 
-> **Status:** under design, not yet released. See [lasagna-sync-design.md](./lasagna-sync-design.md).
+- **Pull is the base.** Re-running a pattern is always correct; deltas, read-sets and replicas only make it cheaper.
+- **Sync never writes your data.** You own mutations and storage and tell sync what changed. Changes from replica clients go through an accept function you write.
+- **Data in, data out.** Messages, deltas and errors are EDN. Sync does no I/O: you move the messages.
+- **Batteries included, all replaceable.** Every moving part is a protocol with a default.
+- **Authorization stays structural.** Each subscriber's pattern runs against its own data tree, as a pull does.
+
+CLJ and CLJS. Not ClojureCLR. **Status:** unreleased. The design and its rationale are in [lasagna-sync-design.md](./lasagna-sync-design.md).
 
 ## Installation
 
-Not yet published. The planned coordinates are `sg.flybot/lasagna-sync`.
+Not yet published. The planned coordinates:
 
-Optional dependencies, each enabled by requiring its namespace:
+```clojure
+{:deps {sg.flybot/lasagna-sync {:mvn/version "RELEASE"}}}
+```
 
-| Dependency | Namespace | Enables |
+The only required dependency is `sg.flybot/lasagna-pattern`. Optional:
+
+| Dependency | Require | Enables |
 |---|---|---|
-| `juji/editscript` | `sg.flybot.pullable.sync.editscript` | Minimal edit-script view deltas instead of full replacement |
+| `juji/editscript` | `sg.flybot.pullable.sync.editscript` | Edit-script view deltas instead of sending the whole new result |
+
+## Two modes
+
+| | `:view` | `:replica` |
+|---|---|---|
+| Who runs the pattern | The server | The client, against its replica |
+| What is sent | Results, then view deltas | Entity state, then replica deltas |
+| Client writes | Your usual mutation path (e.g. `remote`) | `change!`: optimistic, merged, accepted by you |
+| Offline | Shows the last result | Reads and edits; edits sent on reconnect |
+
+## `:view` mode
+
+The server keeps a registry, a plain value. Every operation returns `[registry messages]`; sending the messages is your job.
+
+```clojure
+(require '[sg.flybot.pullable.sync :as sync])
+
+(def db (atom {:posts [{:id 1 :title "Hello"}]}))
+
+;; server: subscribe returns a snapshot message
+(def step1 (sync/subscribe (sync/registry) :s1 {:pattern '{:posts ?posts}
+                                                :data    #(deref db)}))
+(second step1)
+;=> [{:type :snapshot :sub :s1 :version 1 :result {posts [{:id 1 :title "Hello"}]}}]
+
+;; you change the data, then tell sync where
+(swap! db update :posts conj {:id 2 :title "World"})
+(def step2 (sync/notify (first step1) {:changes [[:posts]]}))
+(second step2)
+;=> [{:type :push :sub :s1 :base 1 :version 2 :delta {:replace {posts [...]}}}]
+
+;; client: a pure value too
+(def c (reduce sync/receive (sync/client) (concat (second step1) (second step2))))
+(sync/view c :s1)
+;=> {:version 2 :result {posts [{:id 1 :title "Hello"} {:id 2 :title "World"}]}}
+```
+
+`:data` is the subscriber's own tree, or a no-arg function returning it, called on every run, so a role tree can be rebuilt from the session.
+
+### Telling sync what changed
+
+`notify` re-runs only the subscriptions a change can affect. Sync works out each pattern's read-set from the pattern itself:
+
+```clojure
+(sync/reads '{:member {:posts {{:post/id 1} ?p}}})
+;=> #{[:member :posts {:post/id 1}]}
+
+(sync/affected? #{[:member :posts {:post/id 1}]} [['?_ :posts {:post/id 1} :title]]) ;=> true
+(sync/affected? #{[:member :posts {:post/id 1}]} [['?_ :posts {:post/id 2}]])        ;=> false
+```
+
+- A change covers everything below its path.
+- `?_` matches any one segment, e.g. any role.
+- Without `:changes`, everything is re-run, which is slower but still correct.
+
+### Smaller deltas
+
+```clojure
+(require '[sg.flybot.pullable.sync.editscript :as es])
+
+(sync/registry {:delta (es/delta {:algo :quick})})
+(sync/client   {:delta (es/delta)})
+;; a push's :delta is then an edit vector, e.g. [[[posts 1] :+ {:id 2 ...}]]
+```
+
+## `:replica` mode
+
+Clients hold a CRDT replica of the entities their pattern reads, run the pattern locally, and edit offline.
+
+### Layout and scope
+
+The registry keeps one canonical replica of a `:source` tree with no role restrictions. A replica subscription names the part of its role tree it works in, its `:scope`, and its pattern is relative to that scope:
+
+```clojure
+(require '[sg.flybot.pullable.sync.lww :as lww])
+
+;; shared by the server and every client
+(def layout {:collections {[:posts] :post/id}               ; entities stored by id
+             :types       {'[:posts ?_ :likes] :counter     ; concurrent increments add up
+                           '[:posts ?_ :tags]  :set}})      ; observed-remove set
+
+(def role-tree  {:member {:posts member-posts}  :admin {:posts posts}})
+(def source     {:posts posts})                             ; same layout, no restrictions
+```
+
+Each subscriber receives only what its own tree shows. A cell is sent only where that tree shows an equal value, so a field a role hides or redacts is never sent.
+
+### Server
+
+`sync.server` holds the registry, runs your accept function, and sends messages.
+
+```clojure
+(require '[sg.flybot.pullable.sync.server :as server])
+
+(def srv
+  (server/start
+   {:registry (sync/registry {:replica (lww/replica (assoc layout :actor "server"))
+                              :source  source
+                              :check   (lww/drift-check)        ; refuse far-future clocks
+                              :history (sync/memory-history)})  ; resume on reconnect
+    :send     (fn [msg] (send-to-client! (:sub msg) msg))
+    :accept   (fn [{:keys [paths after]} cb]
+                ;; persist the values at `paths` in `after` with your own mutations
+                (doseq [[_ q attr :as path] paths]
+                  (update-post! q attr (sync/get-path after path nil)))
+                (cb {:result :ok}))}))                    ; or (cb {:error {:type ...}})
+
+;; for every message from a client
+(server/receive! srv msg {:data (role-tree-for session)})
+
+;; after you change data outside sync
+(server/notify! srv {:changes [['?_ :posts {:post/id 1}]]})
+```
+
+A proposal carries `:paths` (the canonical paths the change actually alters) and `:before`/`:after` (the canonical data). Some changes are settled before your accept function sees them:
+
+- A change outside the subscriber's read-set is refused with `:forbidden`.
+- A change that lost to a later edit alters nothing, so it is acked without calling you.
+
+The pure functions underneath are `sync/propose`, `sync/commit` and `sync/reject`.
+
+### Client
+
+`sync.connection` wraps the pure client in an async API. Every operation takes a single callback, called once with `{:result ...}` or `{:error ...}`. A listener is called each time the result changes.
+
+```clojure
+(require '[sg.flybot.pullable.sync.connection :as conn])
+
+(def c (conn/connect {:send    #(ws-send! socket %)
+                      :replica (lww/replica (assoc layout :actor client-id))}))
+;; your transport: (conn/receive! c msg) for every server message
+
+(conn/subscribe! c :mine '{:posts ?all} {:mode :replica :scope [:member]}
+                 render!                          ; listener
+                 (fn [{:keys [result error]}]))   ; first result, once
+
+;; edit the data however you like; it shows at once and stays pending
+(conn/change! c :mine #(update-in % [:posts {:post/id 1} :likes] inc)
+              (fn [{:keys [result error]}]))     ; acked, or rejected and rolled back
+```
+
+In replica data, a declared collection reads like a lasagna collection: `(get posts {:post/id 1})`, `(seq posts)`. You edit it with `assoc-in`, `conj` to add an entity, and `(assoc posts query nil)` to remove one.
+
+### Offline and reconnecting
+
+```clojure
+(require '[sg.flybot.pullable.sync.store :as store])
+
+(def c (conn/connect {:send ... :replica ... :store (store/local-storage-store)}))
+
+;; at start-up, online or not
+(conn/restore! c (fn [_]
+                   (conn/listen! c :mine render!)))   ; works from the saved replica
+
+;; whenever the connection (re)opens
+(conn/resubscribe! c (fn [_]))   ; resumes from its version, resends pending edits
+```
+
+On the server, keep a dropped connection's subscriptions resumable for a while:
+
+```clojure
+(server/detach! srv sub-ids)   ; when a connection closes
+(server/expire! srv 60000)     ; periodically: drop those detached over a minute ago
+```
+
+Stores: `memory-store`, `file-store` (CLJ, one EDN file), `local-storage-store` (CLJS).
+
+### Permission changes
+
+Replica pushes only ever add what a tree shows. When a session's role changes, send its subscriptions fresh snapshots; the client replaces its replica with the snapshot:
+
+```clojure
+(server/resync! srv (set (sub-ids-of session)) {:data (role-tree-for session)})
+```
+
+## Replacing the batteries
+
+| Protocol | Default | Replace it to |
+|---|---|---|
+| `ViewDelta` | `replace-delta`; `editscript/delta` | Use another diff format |
+| `Replica` | `lww/replica` | Use another CRDT, e.g. for collaborative text |
+| `History` | `memory-history` | Keep catch-up history in a persistent log |
+| `Store` | `memory-store`, `file-store`, `local-storage-store` | Store replicas in IndexedDB, SQLite, ... |
+
+Transport is yours: anything that delivers EDN messages both ways.
+
+## Limits
+
+- Concurrent edits to the same last-writer-wins attribute keep one of them. Declare a `:counter` or `:set` where that matters.
+- In `:replica` mode, a collection iterates in its sort order (by id by default), not the source's order.
+- The server keeps the canonical replica in memory.
+- Text editing needs a sequence CRDT: use a replacement `Replica`.
+
+Costs and the remaining limits are in the [design](./lasagna-sync-design.md#9-risks-and-limits).
+
+## Development
+
+```bash
+bb test sync        # JVM: clojure.test suite and RCT (kaocha)
+bb rct sync         # JVM: RCT only
+bb cljs-test sync   # CLJS: clojure.test suite on node
+```
