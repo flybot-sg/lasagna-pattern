@@ -61,24 +61,38 @@
 ;; Encoding
 ;;=============================================================================
 
-(defn- format-of [fmt]
-  (or (some #(when (= fmt (format/id %)) %) default-formats)
-      (throw (ex-info (str "Unknown format " fmt) {:format fmt}))))
+(defn format-of
+  "`fmt` when it is a `remote.format/Format`; when it is a keyword
+   (:transit-json, :edn, or on the JVM :transit-msgpack), that default
+   format, not strict, with `handlers`."
+  ([fmt] (format-of fmt nil))
+  ([fmt handlers]
+   (if-not (keyword? fmt)
+     fmt
+     (or (some #(when (= fmt (format/id %)) %)
+               (if (seq handlers)
+                 (format/formats {:handlers handlers :strict? false})
+                 default-formats))
+         (throw (ex-info (str "Unknown format " fmt) {:format fmt}))))))
 
 (defn encode
-  "Encode value to bytes. Format: :transit-json, :edn, or (CLJ)
-   :transit-msgpack."
-  [value fmt]
-  (format/encode-bytes (format-of fmt) value))
+  "Encode value to bytes. `fmt`: a `remote.format/Format`, or a keyword
+   for one of `default-formats` (see `format-of`). Options: `:handlers`,
+   with a keyword."
+  ([value fmt] (encode value fmt {}))
+  ([value fmt {:keys [handlers]}]
+   (format/encode-bytes (format-of fmt handlers) value)))
 
 (defn decode
-  "Decode bytes (on the JVM, or a ByteArrayInputStream) to Clojure data."
-  [input fmt]
-  (format/decode-bytes (format-of fmt)
-                       #?(:clj  (if (instance? ByteArrayInputStream input)
-                                  (.readAllBytes ^ByteArrayInputStream input)
-                                  input)
-                          :cljs input)))
+  "Decode bytes (on the JVM, or a ByteArrayInputStream) to Clojure data.
+   `fmt` and options as for `encode`."
+  ([input fmt] (decode input fmt {}))
+  ([input fmt {:keys [handlers]}]
+   (format/decode-bytes (format-of fmt handlers)
+                        #?(:clj  (if (instance? ByteArrayInputStream input)
+                                   (.readAllBytes ^ByteArrayInputStream input)
+                                   input)
+                           :cljs input))))
 
 ;;=============================================================================
 ;; Pattern Parameterization
@@ -254,6 +268,7 @@
   "HTTP status codes for protocol-level errors (not app-specific)."
   {:invalid-request    400
    :decode-error       400
+   :encode-error       500
    :schema-violation   403
    :binding-conflict   422
    :match-failure      422
@@ -298,16 +313,22 @@
                (.readAllBytes in)))
      :cljs body))
 
-(defn- ring-response [status body-bytes content-type]
-  {:status status
-   :headers {"Content-Type" content-type}
-   :body #?(:clj (ByteArrayInputStream. body-bytes) :cljs body-bytes)})
-
-(defn- encode-response [response fmt]
+(defn- respond
+  "The Ring response with `status` and `response` encoded in `fmt`. A
+   response that does not encode (e.g. a value a strict format has no
+   handler for) becomes an `:encode-error`, 500."
+  [status response fmt]
   ;; Wireable conversion already happened in `success` via `normalize-value`
   ;; (and in `handle-schema` for schema responses). No need to re-walk here.
-  {:body (format/encode-bytes fmt response)
-   :content-type (format/media-type fmt)})
+  (let [[status body]
+        ;; recovered here: the client gets an error it can read, not a bare 500
+        (try [status (format/encode-bytes fmt response)]
+             (catch #?(:clj Exception :cljs :default) e
+               [500 (format/encode-bytes fmt (failure (error :encode-error
+                                                             (str "Failed to encode the response: " (ex-message e)))))]))]
+    {:status  status
+     :headers {"Content-Type" (format/media-type fmt)}
+     :body    #?(:clj (ByteArrayInputStream. body) :cljs body)}))
 
 (defn parse-mutation
   "Detect if pattern is a mutation. Returns {:path :query :value} or nil.
@@ -817,9 +838,8 @@
         error-codes (::error-codes (meta response))
         detected-errors (::detected-errors (meta response))
         wire-response (cond-> response
-                        (seq detected-errors) (assoc :errors detected-errors))
-        {:keys [body content-type]} (encode-response wire-response res-fmt)]
-    (ring-response (response->http-status response error-codes) body content-type)))
+                        (seq detected-errors) (assoc :errors detected-errors))]
+    (respond (response->http-status response error-codes) wire-response res-fmt)))
 
 (defn- handle-schema [fs api-fn ring-request]
   (let [res-fmt (negotiate-format fs (get-in ring-request [:headers "accept"]))
@@ -827,25 +847,17 @@
         response (if schema
                    (normalize-value (cond-> {:schema schema}
                                       sample (assoc :sample sample)))
-                   (failure (error :not-found "No schema available")))
-        {:keys [body content-type]} (encode-response response res-fmt)]
-    (ring-response (if (success? response) 200 404) body content-type)))
+                   (failure (error :not-found "No schema available")))]
+    (respond (if (success? response) 200 404) response res-fmt)))
 
 (defn- handle-not-found [fs ring-request]
-  (let [res-fmt (negotiate-format fs (get-in ring-request [:headers "accept"]))
-        {:keys [body content-type]} (encode-response
-                                     (failure (error :not-found "Not found"))
-                                     res-fmt)]
-    (ring-response 404 body content-type)))
+  (respond 404 (failure (error :not-found "Not found"))
+           (negotiate-format fs (get-in ring-request [:headers "accept"]))))
 
 (defn- handle-method-not-allowed [fs allowed ring-request]
-  (let [res-fmt (negotiate-format fs (get-in ring-request [:headers "accept"]))
-        {:keys [body content-type]} (encode-response
-                                     (failure (error :method-not-allowed
-                                                     (str "Allowed: " allowed)))
-                                     res-fmt)]
-    (-> (ring-response 405 body content-type)
-        (assoc-in [:headers "Allow"] allowed))))
+  (-> (respond 405 (failure (error :method-not-allowed (str "Allowed: " allowed)))
+               (negotiate-format fs (get-in ring-request [:headers "accept"])))
+      (assoc-in [:headers "Allow"] allowed)))
 
 ;;=============================================================================
 ;; Public Handler Constructor
@@ -872,6 +884,8 @@
                   (default `default-formats`)"
   ([api-fn] (make-handler api-fn {}))
   ([api-fn {:keys [path ex->error formats] :or {path "/api"}}]
+   (when (and (some? formats) (empty? formats))
+     (throw (ex-info "make-handler needs at least one format in :formats" {:formats formats})))
    (let [schema-path (str path "/_schema")
          fs          (vec (or formats default-formats))]
      (fn [request]
@@ -1205,6 +1219,28 @@
         [e hctx] @seen]
     [(:status resp) (ex-message e) (:uri (:context hctx))])
   ;=> [500 "Service unavailable" "/api"]
+
+  ;; a response a format cannot encode: an :encode-error the client can read
+  (let [api     (fn [_] {:data {:at (java.time.LocalDate/of 2026 12 3)}})
+        handler (make-handler api {:formats [(format/edn)]})
+        resp    (handler {:request-method :post :uri "/api"
+                          :headers {"content-type" "application/edn"}
+                          :body (encode {:pattern '{:at ?at}} :edn)})]
+    [(:status resp) (-> (decode (:body resp) :edn) :errors first :code)])
+  ;=> [500 :encode-error]
+
+  ;; :formats must have one
+  (make-handler (fn [_] {}) {:formats []}) ;throws=>> #:error{:message #"at least one format"}
+
+  ;; encode/decode with handlers, or with a Format
+  (def date-handlers {'time/date {:type  java.time.LocalDate
+                                  :write str
+                                  :read  #(java.time.LocalDate/parse %)}})
+  (= {:at (java.time.LocalDate/of 2026 12 3)}
+     (decode (encode {:at (java.time.LocalDate/of 2026 12 3)} :transit-json {:handlers date-handlers})
+             :transit-json {:handlers date-handlers}))
+  ;=> true
+  (decode (encode {:a 1} (format/edn)) (format/edn)) ;=> {:a 1}
 
   ;; throwing hook escapes the handler — not mislabeled :decode-error 400
   (let [handler (make-handler test-crashing-api-fn

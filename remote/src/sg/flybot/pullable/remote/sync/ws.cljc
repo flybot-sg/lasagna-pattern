@@ -66,7 +66,8 @@
                   (catch java.io.IOException _ nil))))))
      (close! [_ reason]
        (when (ws/open? socket)
-         (ws/close socket 1000 reason)))))
+         (ws/close socket 1000 reason)))
+     (wire-format [_] fmt)))
 
 #?(:clj
    (defn negotiate
@@ -308,7 +309,8 @@
                                                                 (.sendText ws ^String % true)))
                                                       fs))))
                                           (close! [_ reason]
-                                            (.sendClose ws WebSocket/NORMAL_CLOSURE (str reason))))))
+                                            (.sendClose ws WebSocket/NORMAL_CLOSURE (str reason)))
+                                          (wire-format [_] f))))
                                    (do (.abort ws) (close!))))
                                (onText [_ ws data last?]
                                  (.append text data)
@@ -347,7 +349,8 @@
                               (on-open
                                (reify transport/Channel
                                  (send! [_ msg] (run! #(.send ws %) (frames msg)))
-                                 (close! [_ reason] (.close ws 1000 (str reason))))))
+                                 (close! [_ reason] (.close ws 1000 (str reason)))
+                                 (wire-format [_] f))))
                           (.close ws 1000 "No format in common"))))
                 (set! (.-onmessage ws)
                       (fn [e]

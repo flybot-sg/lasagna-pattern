@@ -90,6 +90,13 @@
    (defn- own? [cid id]
      (and (vector? id) (= 2 (count id)) (= cid (first id)))))
 
+(defn- formats-of
+  "`formats`, or the defaults with `handlers`; throws for an empty one."
+  [who formats handlers]
+  (when (and (some? formats) (empty? formats))
+    (throw (ex-info (str who " needs at least one format in :formats") {:formats formats})))
+  (vec (or formats (format/formats {:handlers handlers}))))
+
 (defprotocol Clients
   "The connected clients of a server made by `start`."
   (clients [srv]
@@ -125,7 +132,7 @@
       Subscription ids in the registry are `[client-id sub]`."
      [{:keys [registry data accept formats handlers]}]
      (assert (fn? data) "start needs a :data function of the request")
-     (let [formats (vec (or formats (format/formats {:handlers handlers})))
+     (let [formats (formats-of "start" formats handlers)
            clients (atom {}) ; client-id -> {:channel :request}, held here only
            channel #(get-in @clients [% :channel])
            send    (fn [{id :sub :as msg}]
@@ -228,7 +235,8 @@
   (defrecord FakeChannel [sent]
     transport/Channel
     (send! [_ msg] (swap! sent conj msg))
-    (close! [_ _] (reset! sent ::closed)))
+    (close! [_ _] (reset! sent ::closed))
+    (wire-format [_] (format/edn)))
   (defn channel [] (->FakeChannel (atom [])))
   (def db (atom {:n 1}))
   (def srv (start {:registry (sync/registry) :data (fn [req] {:n (:n @db) :who (:who req)})}))
@@ -284,6 +292,9 @@
   ;; disconnect! closes the client's channel
   (disconnect! srv "a")
   @(:sent a2) ;=> ::closed
+
+  ;; :formats must have one
+  (start {:registry (sync/registry) :data (constantly {}) :formats []}) ;throws=>> #:error{:message #"at least one format"}
   )
 
 ;;=============================================================================
@@ -323,7 +334,8 @@
    - `:formats`    — the `remote.format/Format`s to offer, preferred
                      first; the transport settles on one the server has
                      (default `format/formats` with `:handlers`: transit+json
-                     first)
+                     first). While closed, a message is checked against the
+                     format last used, or before any against each of them.
    - `:handlers`   — handlers, the same as the server's (see
                      `remote.format`); used by the default formats and for
                      resume digests
@@ -336,11 +348,12 @@
   [transport {:keys [client-id retry-ms on-status on-restore handlers formats]
               :or   {retry-ms [500 30000] on-status (fn [_]) on-restore (fn [_])}
               :as   opts}]
-  (let [formats        (vec (or formats (format/formats {:handlers handlers})))
+  (let [formats        (formats-of "connect" formats handlers)
         client-id      (or client-id (str (random-uuid)))
         [first-ms max-ms] retry-ms
         ;; the connection's state, held here only
         channel        (atom nil)   ; the channel while open
+        last-format    (atom nil)   ; the format the last channel used
         stopped        (atom false)
         delay-ms       (atom first-ms)
         c              (conn/connect
@@ -349,8 +362,11 @@
                                        (if-let [ch @channel]
                                          (transport/send! ch msg)
                                          ;; encoded even when closed, so that a
-                                         ;; value with no handler always throws
-                                         (format/encode (first formats) msg)))))
+                                         ;; value with no handler always throws:
+                                         ;; in the format last used, or before
+                                         ;; any, in each the transport may take
+                                         (run! #(format/encode % msg)
+                                               (if-let [f @last-format] [f] formats))))))
         close-channel! #(some-> @channel (transport/close! "Closed by the client"))]
     (letfn [(open! []
               (transport/open! transport client-id formats
@@ -358,6 +374,7 @@
                                             (if @stopped
                                               (transport/close! ch "Closed by the client")
                                               (do (reset! channel ch)
+                                                  (reset! last-format (transport/wire-format ch))
                                                   (reset! delay-ms first-ms)
                                                   (on-status :open)
                                                   (conn/resubscribe! c (fn [_])))))
@@ -394,3 +411,38 @@
       (close! [_]
         (reset! stopped true)
         (close-channel!)))))
+
+^:rct/test
+(comment
+  (require '[sg.flybot.pullable.sync.connection :as conn])
+
+  ;; a fake transport: what open! is given
+  (defrecord R [a])
+  (def opens (atom []))
+  (def t (reify transport/Transport (open! [_ _ _ cbs] (swap! opens conj cbs))))
+  (def lenient (format/transit-json {:strict? false}))
+  (def c (connect t {:formats [lenient (format/edn)] :retry-ms [60000 60000]}))
+  (defn sub! [id] (conn/subscribe! c id {:x (->R 1)} (fn [_]) (fn [_])))
+
+  ;; while closed, before any channel: checked in each format the
+  ;; transport may take, so strict EDN refuses the record
+  (sub! :a) ;throws=>> #:error{:message "No handler for sg.flybot.pullable.remote.sync.R"}
+
+  ;; once the channel took the lenient format, the record goes
+  (def sent (atom []))
+  ((:on-open (first @opens)) (reify transport/Channel
+                               (send! [_ m] (swap! sent conj m))
+                               (close! [_ _])
+                               (wire-format [_] lenient)))
+  (sub! :b)
+  (-> @sent peek :sub) ;=> :b
+
+  ;; and is checked in that format while closed again
+  ((:on-close (first @opens)))
+  (open? c) ;=> false
+  (sub! :c) ;=> nil
+  (close! c)
+
+  ;; :formats must have one
+  (connect t {:formats []}) ;throws=>> #:error{:message #"at least one format"}
+  )

@@ -16,6 +16,7 @@
    (schema api)
    ```"
   (:require
+   [sg.flybot.pullable.remote.format :as format]
    [sg.flybot.pullable.remote.http :as http])
   (:import
    [java.net URI]
@@ -66,23 +67,28 @@
      (api '{:post {:title ?t}} {:post-id 1})
 
    Options:
-   - :format - Wire format (:transit-json, :transit-msgpack, :edn). Default :transit-json
-   - :client - Custom HttpClient instance"
+   - :format   - Wire format: :transit-json (default), :transit-msgpack,
+                 :edn, or a `remote.format/Format`, e.g. CBOR
+   - :handlers - `remote.format` handlers for types the format has no
+                 syntax for, the same as the server's; with a keyword
+                 :format. A tag with no handler fails to decode.
+   - :client   - Custom HttpClient instance"
   ([url]
    (connect url {}))
-  ([url {:keys [format client] :or {format :transit-json}}]
+  ([url {:keys [format handlers client] :or {format :transit-json}}]
    (let [client (or client @default-client)
-         content-type (get http/content-types format)
+         fmt (http/format-of format handlers)
+         content-type (format/media-type fmt)
          schema-url (str url "/_schema")]
      (with-meta
        (fn pull
          ([pattern]
           (pull pattern {}))
          ([pattern params]
-          (let [request-body (http/encode {:pattern pattern :params params} format)
+          (let [request-body (format/encode-bytes fmt {:pattern pattern :params params})
                 request (make-request :post url content-type request-body)
                 {:keys [status body]} (send-request client request)
-                response (http/decode body format)]
+                response (format/decode-bytes fmt body)]
             (if (< status 400)
               response
               (throw (ex-info "Pull request failed"
@@ -90,6 +96,7 @@
        {:url url
         :schema-url schema-url
         :format format
+        ::format fmt
         :client client}))))
 
 (defn schema
@@ -97,11 +104,11 @@
 
    (schema api)"
   [api-fn]
-  (let [{:keys [schema-url format client]} (meta api-fn)
-        content-type (get http/content-types format)
+  (let [{:keys [schema-url client] fmt ::format} (meta api-fn)
+        content-type (format/media-type fmt)
         request (make-request :get schema-url content-type nil)
         {:keys [status body]} (send-request client request)
-        response (http/decode body format)]
+        response (format/decode-bytes fmt body)]
     (if (< status 400)
       response
       (throw (ex-info "Schema request failed"

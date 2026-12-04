@@ -11,7 +11,8 @@
    [sg.flybot.pullable.sync :as sync]
    [sg.flybot.pullable.sync.connection :as conn]
    [sg.flybot.pullable.sync.lww :as lww]
-   [sg.flybot.pullable.sync.server :as server]))
+   [sg.flybot.pullable.sync.server :as server]
+   [ring.core.protocols :as ring-protocols]))
 
 (defn- eventually
   "Wait up to 5s for `(f)` to be truthy; returns its last value."
@@ -89,3 +90,30 @@
           (testing "a client gone is noticed at the next heartbeat"
             (remote-sync/close! c)
             (is (eventually #(empty? (remote-sync/clients srv))))))))))
+
+(deftest sse-line-limit-test
+  (testing "a stream whose line never ends is closed by the client"
+    (let [done  (promise)
+          jetty (jetty/run-jetty
+                 (fn [_]
+                   {:status  200
+                    :headers {"Content-Type" "text/event-stream"}
+                    :body    (reify ring-protocols/StreamableResponseBody
+                               (write-body-to-stream [_ _ out]
+                                 (.write out (.getBytes "event: format\ndata: edn\n\ndata: "))
+                                 (.write out (.getBytes (apply str (repeat 10000 "x"))))
+                                 (.flush out)
+                                 (deref done 5000 nil)))})
+                 {:port 0 :join? false})
+          statuses (atom [])
+          c (remote-sync/connect (sse/transport (str "http://localhost:" (.getPort (.getURI jetty)) "/sse")
+                                                {:max-size 100})
+                                 {:formats   [(format/edn)]
+                                  :retry-ms  [60000 60000]
+                                  :on-status #(swap! statuses conj %)})]
+      (try
+        (is (eventually #(= [:open :closed] @statuses)))
+        (finally
+          (remote-sync/close! c)
+          (deliver done true)
+          (.stop jetty))))))

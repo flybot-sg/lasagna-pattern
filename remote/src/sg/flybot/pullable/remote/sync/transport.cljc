@@ -29,7 +29,9 @@
      channel that is closed or closing drops it.")
   (close! [ch reason]
     "Close the connection; `reason` is a string for the peer. Does nothing
-     when it is closed already."))
+     when it is closed already.")
+  (wire-format [ch]
+    "The `remote.format/Format` it encodes and decodes messages with."))
 
 (defprotocol Hub
   "What a server transport reports to; `remote.sync/start` makes one."

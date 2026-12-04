@@ -175,6 +175,17 @@
         (map (fn [[tag {r :read}]] [(str tag) (transit/read-handler r)]))
         handlers))
 
+#?(:cljs
+   (defn- refuse-tagged-values!
+     "Throws when `x` holds a value of a tag with no handler. transit-js
+      calls its default handler only for scalar tags: a composite one (how a
+      handled value is written) comes back as a tagged value."
+     [x]
+     (cond
+       (transit/tagged-value? x) (reader-of {} (symbol (.-tag ^js x)))
+       (map? x)                  (run! (fn [[k v]] (refuse-tagged-values! k) (refuse-tagged-values! v)) x)
+       (coll? x)                 (run! refuse-tagged-values! x))))
+
 (defn- transit-format
   [kind type {:keys [handlers strict?] :or {strict? true}}]
   (let [rh      (transit-read-handlers handlers)
@@ -198,14 +209,19 @@
              (let [in (ByteArrayInputStream. (if binary ^bytes data (.getBytes ^String data "UTF-8")))]
                (transit/read (transit/reader in type {:handlers rh :default-handler default}))))))
        :cljs
-       (let [w (transit/writer type {:handlers {TaggedLiteral tagged-handler}})
-             r (transit/reader type {:handlers rh :default default})]
+       ;; a reader and a writer per message: transit-js clears its cache
+       ;; only after a read or write that succeeds, so one that fails
+       ;; would leave entries that the next message's references resolve to
+       (let [wopts {:handlers {TaggedLiteral tagged-handler}}
+             ropts {:handlers (assoc rh :default default)}]   ; transit-cljs's place for it
          (reify Format
            (id [_] kind)
            (media-type [_] (str "application/transit+" (name type)))
            (binary? [_] binary)
-           (encode [_ v] (transit/write w (tagged v handlers strict?)))
-           (decode [_ data] (transit/read r data)))))))
+           (encode [_ v] (transit/write (transit/writer type wopts) (tagged v handlers strict?)))
+           (decode [_ data]
+             (doto (transit/read (transit/reader type ropts) data)
+               (refuse-tagged-values!))))))))
 
 (defn transit-json
   "Transit, JSON encoding: text. Options: `:handlers`, `:strict?` (default
