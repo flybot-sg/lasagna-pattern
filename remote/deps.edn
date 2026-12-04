@@ -3,6 +3,7 @@
         sg.flybot/lasagna-pattern {:mvn/version "0.1.4"}
         sg.flybot/lasagna-collection {:mvn/version "0.1.5"}
         com.cognitect/transit-clj {:mvn/version "1.1.347"}
+        com.cognitect/transit-cljs {:mvn/version "0.8.280"}
         ring/ring-core {:mvn/version "1.15.3"}}
  :aliases
  {:dev {:extra-paths ["notebook" "dev" "test"]
@@ -10,6 +11,8 @@
                         sg.flybot/lasagna-collection {:local/root "../collection"}}
         ;; Optional: sync between processes (require sg.flybot.pullable.remote.sync)
         :extra-deps {sg.flybot/lasagna-sync {:local/root "../sync"}
+                     ;; Optional: CBOR (require sg.flybot.pullable.remote.format.cbor)
+                     org.replikativ/boring {:mvn/version "0.1.31"}
                      ring/ring-jetty-adapter {:mvn/version "1.15.3"}
                      lambdaisland/kaocha {:mvn/version "1.91.1392"}
                      io.github.robertluo/rich-comment-tests {:mvn/version "1.1.78"}
@@ -27,7 +30,8 @@
          :override-deps {sg.flybot/lasagna-pattern {:local/root "../pattern"}
                          sg.flybot/lasagna-collection {:local/root "../collection"}}
          :extra-deps {thheller/shadow-cljs {:mvn/version "3.3.5"}
-                      sg.flybot/lasagna-sync {:local/root "../sync"}}}
+                      sg.flybot/lasagna-sync {:local/root "../sync"}
+                      org.replikativ/boring {:mvn/version "0.1.31"}}}
   :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.12"}
                  slipset/deps-deploy {:mvn/version "0.2.2"}}
           :ns-default build}}}

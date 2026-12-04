@@ -34,10 +34,12 @@
 
    ## Wire Format
 
-   Content negotiation via Accept/Content-Type headers:
+   Content negotiation via Accept/Content-Type headers, among the formats
+   of `sg.flybot.pullable.remote.format`:
    - `application/transit+json` (default)
    - `application/transit+msgpack`
    - `application/edn`
+   - others given with `:formats`, e.g. `application/cbor`
 
    ## Request/Response
 
@@ -68,6 +70,8 @@
    - :ex->error - (fn [throwable {:pattern p :context ring-request}]) →
                   {:code _ :reason _}; default `default-ex->error`;
                   must not throw.
+   - :formats   - `remote.format/Format`s to speak (default
+                  `http/default-formats`)
 
    Example:
    ```clojure
@@ -89,6 +93,7 @@
    Options:
    - :path      - Base path for API (default \"/api\")
    - :ex->error - Exception → wire-error conversion, see `make-handler`
+   - :formats   - Formats to speak, see `make-handler`
 
    ```clojure
    (def app

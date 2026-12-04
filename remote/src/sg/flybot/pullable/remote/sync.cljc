@@ -4,8 +4,10 @@
 
    This namespace knows no transport and no wire format; they plug in:
    - transport: `remote.sync.transport` (the protocols), `remote.sync.ws`
-     (WebSocket, the one provided)
-   - wire format: `remote.sync.codec` (EDN by default)
+     (WebSocket) and `remote.sync.sse` (Server-Sent Events and POSTs)
+   - wire format: `remote.format` (transit+json by default, EDN,
+     transit+msgpack; CBOR in `remote.format.cbor`), negotiated by the
+     transport for each connection
    - framing: `remote.sync.chunk`, used by a transport
 
    ## Server (CLJ)
@@ -21,6 +23,7 @@
               :data     (fn [request] (role-tree (:session request)))}))
 
    (def app (ws/wrap-sync my-handler srv {:path \"/sync\"}))
+   ;; or over Server-Sent Events: (sse/wrap-sync my-handler srv {:path \"/sync\"})
 
    ;; srv is a sync.server: notify!, expire! and the rest work on it
    (server/notify! srv {:changes [['?_ :posts {:post/id 1}]]})
@@ -54,7 +57,7 @@
   (:require
    [sg.flybot.pullable.sync :as sync]
    [sg.flybot.pullable.sync.connection :as conn]
-   [sg.flybot.pullable.remote.sync.codec :as codec]
+   [sg.flybot.pullable.remote.format :as format]
    [sg.flybot.pullable.remote.sync.transport :as transport]
    #?(:clj [sg.flybot.pullable.sync.server :as server])
    #?(:clj [ring.util.codec :as ring-codec]))
@@ -112,28 +115,29 @@
                       the client's subscriptions; if it throws, the client
                       sees nothing.
       - `:accept`   — as for `server/start`
-      - `:codec`    — a `codec/Codec`, the same as the clients' (default
-                      `codec/edn-codec` with `:handlers`)
-      - `:handlers` — `sync.edn` handlers for the default codec; the same as
-                      the clients' and the registry's
+      - `:formats`  — the `remote.format/Format`s it speaks, preferred
+                      first; each client's transport settles on one of them
+                      (default `format/formats` with `:handlers`)
+      - `:handlers` — handlers for the default formats (see
+                      `remote.format`); the same as the clients' and the
+                      registry's
 
       Subscription ids in the registry are `[client-id sub]`."
-     [{:keys [registry data accept codec handlers]}]
+     [{:keys [registry data accept formats handlers]}]
      (assert (fn? data) "start needs a :data function of the request")
-     (let [codec   (or codec (codec/edn-codec {:handlers handlers}))
+     (let [formats (vec (or formats (format/formats {:handlers handlers})))
            clients (atom {}) ; client-id -> {:channel :request}, held here only
            channel #(get-in @clients [% :channel])
            send    (fn [{id :sub :as msg}]
                      (when (and (vector? id) (= 2 (count id)))
                        (when-let [ch (channel (first id))]
-                         (let [msg  (assoc msg :sub (second id))
-                               text (try (codec/encode codec msg)
-                                         ;; e.g. a value with no handler: the
-                                         ;; client hears of it, nothing else fails
-                                         (catch Exception e
-                                           (codec/encode codec {:type :error :sub (:sub msg)
-                                                                :error {:type :encode :message (ex-message e)}})))]
-                           (transport/send! ch text)))))
+                         (let [msg (assoc msg :sub (second id))]
+                           (try (transport/send! ch msg)
+                                ;; e.g. a value with no handler: the client
+                                ;; hears of it, nothing else fails
+                                (catch Exception e
+                                  (transport/send! ch {:type :error :sub (:sub msg)
+                                                       :error {:type :encode :message (ex-message e)}})))))))
            inner   (server/start (cond-> {:registry registry :send send}
                                    accept (assoc :accept accept)))
            ;; the subscriber's data: rebuilt from the request on every run
@@ -162,24 +166,26 @@
            (some-> (channel cid) (transport/close! "Disconnected by the server")))
 
          transport/Hub
+         (formats [_] formats)
          (opened! [_ cid request ch]
            (let [[old _] (swap-vals! clients assoc cid {:channel ch :request request})]
              ;; the same client on a new channel: the old one is done
              (when-let [prev (get-in old [cid :channel])]
                (when (not= prev ch)
                  (transport/close! prev "Replaced by a new connection")))))
-         (received! [_ cid text]
-           (when-let [{ch :channel request :request} (get @clients cid)]
-             ;; the text is untrusted: whatever fails to decode is refused
-             (let [msg (try (codec/decode codec text) (catch Exception _ ::unreadable))]
-               (if-not (and (map? msg) (keyword? (:type msg)))
-                 (transport/send! ch (codec/encode codec {:type :error :sub (when (map? msg) (:sub msg))
-                                                          :error {:type :bad-message :message "Not a sync message"}}))
-                 ;; malformed fields are refused by sync's own message check
-                 (server/receive! inner
-                                  (assoc msg :sub [cid (:sub msg)])
-                                  (cond-> {}
-                                    (= :subscribe (:type msg)) (assoc :data (data-thunk request))))))))
+         (received! [_ cid msg]
+           (if-let [{ch :channel request :request} (get @clients cid)]
+             ;; untrusted: what did not decode, or is not a message, is refused
+             (do (if-not (and (map? msg) (keyword? (:type msg)))
+                   (transport/send! ch {:type :error :sub (when (map? msg) (:sub msg))
+                                        :error {:type :bad-message :message "Not a sync message"}})
+                   ;; malformed fields are refused by sync's own message check
+                   (server/receive! inner
+                                    (assoc msg :sub [cid (:sub msg)])
+                                    (cond-> {}
+                                      (= :subscribe (:type msg)) (assoc :data (data-thunk request)))))
+                 true)
+             false))
          (closed! [_ cid ch]
            (let [[old _] (swap-vals! clients (fn [m] (if (= ch (get-in m [cid :channel])) (dissoc m cid) m)))]
              (when (= ch (get-in old [cid :channel]))
@@ -219,15 +225,15 @@
   (default-client-id {}) ;=> nil
 
   ;; a server with fake channels, as a transport would report them
-  (def edn (codec/edn-codec))
   (defrecord FakeChannel [sent]
     transport/Channel
-    (send! [_ text] (swap! sent conj (codec/decode edn text)))
+    (send! [_ msg] (swap! sent conj msg))
     (close! [_ _] (reset! sent ::closed)))
   (defn channel [] (->FakeChannel (atom [])))
   (def db (atom {:n 1}))
   (def srv (start {:registry (sync/registry) :data (fn [req] {:n (:n @db) :who (:who req)})}))
-  (defn say [cid msg] (transport/received! srv cid (codec/encode edn msg)))
+  (map format/id (transport/formats srv)) ;=> [:transit-json :edn :transit-msgpack]
+  (defn say [cid msg] (transport/received! srv cid msg))
 
   ;; two clients use the same subscription id, each with its own data
   (def a (channel))
@@ -248,13 +254,13 @@
   (map (juxt :type :sub) @(:sent a)) ;=> [[:snapshot :mine] [:snapshot :n] [:push :n]]
 
   ;; a message that is not one gets an error, nothing else happens
-  (transport/received! srv "b" "{:no-type 1")
+  (transport/received! srv "b" ::transport/unreadable) ;=> true
   (-> @(:sent b) peek :error :type) ;=> :bad-message
-  (transport/received! srv "b" "{:no-type 1}")
+  (transport/received! srv "b" {:no-type 1})
   (-> @(:sent b) peek :error :type) ;=> :bad-message
 
-  ;; and text from a client that is not connected is dropped
-  (say "nobody" {:type :subscribe :sub :x :pattern '{:n ?n}})
+  ;; and a message from a client that is not connected is dropped
+  (say "nobody" {:type :subscribe :sub :x :pattern '{:n ?n}}) ;=> false
   (contains? (sync/subscriptions (server/registry srv)) ["nobody" :x]) ;=> false
 
   ;; the same client on a new channel replaces the old one
@@ -314,20 +320,23 @@
    - `:on-status`  — fn called with `:open` or `:closed`
    - `:on-restore` — with a `:store`, called with `restore!`'s result
                      before the channel opens: attach listeners here
-   - `:codec`      — a `codec/Codec`, the same as the server's (default
-                     `codec/edn-codec` with `:handlers`)
-   - `:handlers`   — `sync.edn` handlers, the same as the server's; used by
-                     the default codec and for resume digests
+   - `:formats`    — the `remote.format/Format`s to offer, preferred
+                     first; the transport settles on one the server has
+                     (default `format/formats` with `:handlers`: transit+json
+                     first)
+   - `:handlers`   — handlers, the same as the server's (see
+                     `remote.format`); used by the default formats and for
+                     resume digests
 
    Sending a message that cannot be encoded (e.g. a value with no handler)
    throws to the caller, e.g. of `change!`.
 
    Returns a `conn/Connection` and a `Client`. Use `close!` to stop it,
    `reconnect!` after the session changed."
-  [transport {:keys [client-id retry-ms on-status on-restore handlers codec]
+  [transport {:keys [client-id retry-ms on-status on-restore handlers formats]
               :or   {retry-ms [500 30000] on-status (fn [_]) on-restore (fn [_])}
               :as   opts}]
-  (let [codec          (or codec (codec/edn-codec {:handlers handlers}))
+  (let [formats        (vec (or formats (format/formats {:handlers handlers})))
         client-id      (or client-id (str (random-uuid)))
         [first-ms max-ms] retry-ms
         ;; the connection's state, held here only
@@ -337,13 +346,14 @@
         c              (conn/connect
                         (assoc (select-keys opts [:replica :delta :store :on-store-error :handlers :resolve])
                                :send (fn [msg]
-                                       ;; encoded even when closed, so that a
-                                       ;; value with no handler always throws
-                                       (let [text (codec/encode codec msg)]
-                                         (some-> @channel (transport/send! text))))))
+                                       (if-let [ch @channel]
+                                         (transport/send! ch msg)
+                                         ;; encoded even when closed, so that a
+                                         ;; value with no handler always throws
+                                         (format/encode (first formats) msg)))))
         close-channel! #(some-> @channel (transport/close! "Closed by the client"))]
     (letfn [(open! []
-              (transport/open! transport client-id
+              (transport/open! transport client-id formats
                                {:on-open  (fn [ch]
                                             (if @stopped
                                               (transport/close! ch "Closed by the client")
@@ -351,7 +361,7 @@
                                                   (reset! delay-ms first-ms)
                                                   (on-status :open)
                                                   (conn/resubscribe! c (fn [_])))))
-                                :on-text  (fn [text] (conn/receive! c (codec/decode codec text)))
+                                :on-message (fn [msg] (conn/receive! c msg))
                                 :on-close (fn []
                                             (let [was-open (some? @channel)]
                                               (reset! channel nil)

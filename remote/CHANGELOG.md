@@ -9,10 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `sg.flybot.pullable.remote.sync`: `lasagna-sync` between processes, with `lasagna-sync` on the classpath. The server (`start`) and the client (`connect`, CLJ and CLJS, reconnecting with backoff and resuming) know no transport or wire format: transports implement `remote.sync.transport`, codecs `remote.sync.codec` (EDN by default, with `:handlers` for types EDN lacks), framings `remote.sync.chunk`. `remote.sync.ws` is the WebSocket transport: a Ring handler (`wrap-sync`) on any adapter with Ring's WebSocket API, and clients for the JVM and JS, sending messages of any size in chunks. `disconnect!` closes a client's channel from the server - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
+- `sg.flybot.pullable.remote.sync`: `lasagna-sync` between processes, with `lasagna-sync` on the classpath. The server (`start`) and the client (`connect`, CLJ and CLJS, reconnecting with backoff and resuming) know no transport or wire format: transports implement `remote.sync.transport`, wire formats are `remote.format`s, and framings implement `remote.sync.chunk`. `remote.sync.ws` is the WebSocket transport: a Ring handler (`wrap-sync`) on any adapter with Ring's WebSocket API, and clients for the JVM and JS, sending messages of any size in chunks. `disconnect!` closes a client's channel from the server - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
+- `sg.flybot.pullable.remote.format`: the wire formats shared by the pull API and sync. These are transit+json (the default), EDN and transit+msgpack (JVM), plus CBOR through the optional `org.replikativ/boring` (`remote.format.cbor`, JVM and JS). Each takes the same `:handlers` for types it has no syntax for, and `negotiate` ranks an `Accept` header. Sync negotiates the format for each connection: over WebSockets through subprotocols (binary formats in binary frames, chunked when long), and over SSE through the stream's `format` parameter and each POST's `Content-Type`.
+- `sg.flybot.pullable.remote.sync.sse`: a Server-Sent Events transport. The server pushes on an event stream and the client POSTs its messages. The Ring handler has sync and async arities and heartbeats, and the clients are the JDK's `HttpClient` and `fetch` (browsers and Node).
+- `make-handler` and `wrap-api` take `:formats`, e.g. to speak CBOR or to use `:handlers`.
 
 ### Changed
 
+- The pull API's formats now come from `remote.format`, and `Accept` q-values are honoured. Ties between equally weighted entries still go to the one listed first. A request body with an EDN or transit tag that has no handler is now a `:decode-error`, where transit used to pass it through.
 - The pattern sandbox now comes from `sg.flybot.pullable.sandbox` in `lasagna-pattern`; behaviour is unchanged, but its error messages say "sandboxed patterns" instead of "remote patterns". Needs the next `lasagna-pattern` release - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
 
 ## [0.1.8] - 2026-09-25
