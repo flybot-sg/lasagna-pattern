@@ -1,0 +1,386 @@
+(ns sg.flybot.pullable.remote.sync
+  "`lasagna-sync` between processes. Optional: needs `sg.flybot/lasagna-sync`
+   on the classpath.
+
+   This namespace knows no transport and no wire format; they plug in:
+   - transport: `remote.sync.transport` (the protocols), `remote.sync.ws`
+     (WebSocket, the one provided)
+   - wire format: `remote.sync.codec` (EDN by default)
+   - framing: `remote.sync.chunk`, used by a transport
+
+   ## Server (CLJ)
+
+   ```clojure
+   (require '[sg.flybot.pullable.remote.sync :as remote-sync]
+            '[sg.flybot.pullable.remote.sync.ws :as ws]
+            '[sg.flybot.pullable.sync.server :as server])
+
+   (def srv (remote-sync/start
+             {:registry (sync/registry {:replica ... :source ...})
+              :accept   (fn [proposal cb] ... (cb {:result :ok}))
+              :data     (fn [request] (role-tree (:session request)))}))
+
+   (def app (ws/wrap-sync my-handler srv {:path \"/sync\"}))
+
+   ;; srv is a sync.server: notify!, expire! and the rest work on it
+   (server/notify! srv {:changes [['?_ :posts {:post/id 1}]]})
+   ```
+
+   Each client names its own subscriptions. The server keeps them as
+   `[client-id sub]`, so two clients can both use `:mine`, and a client can
+   only address its own. The transport derives a client's id from its
+   request (see `default-client-id`); tying it to authenticated state is a
+   requirement on you.
+
+   When a client's channel closes, its subscriptions are detached: they
+   keep recording history so a reconnecting client resumes from the
+   version it holds. Call `server/expire!` periodically to drop the ones
+   that never come back.
+
+   ## Client (CLJ and CLJS)
+
+   ```clojure
+   (def c (remote-sync/connect (ws/transport \"wss://example.com/sync\")
+                               {:replica (lww/replica {...})}))
+   ;; c is a sync.connection: subscribe!, change! and the rest work on it
+   (conn/subscribe! c :mine '{:posts ?all} {:mode :replica :scope [:member]}
+                    render! (fn [_]))
+   ```
+
+   The connection reconnects with backoff and, each time it opens, calls
+   `resubscribe!`: subscriptions resume from the version they hold and
+   pending changes are resent. Messages sent while it is closed are dropped;
+   `resubscribe!` covers them."
+  (:require
+   [sg.flybot.pullable.sync :as sync]
+   [sg.flybot.pullable.sync.connection :as conn]
+   [sg.flybot.pullable.remote.sync.codec :as codec]
+   [sg.flybot.pullable.remote.sync.transport :as transport]
+   #?(:clj [sg.flybot.pullable.sync.server :as server])
+   #?(:clj [ring.util.codec :as ring-codec]))
+  #?(:clj
+     (:import
+      [java.util.concurrent CompletableFuture TimeUnit])))
+
+;;=============================================================================
+;; Server (CLJ)
+;;=============================================================================
+
+#?(:clj
+   (defn default-client-id
+     "The client's id: the `client` query parameter, scoped to the Ring
+      session key when there is one. Nil without a `client` parameter.
+
+      The client id must be tied to authenticated state: whoever connects
+      with a client's id takes over its channel, receives its pushes
+      (computed with its tree) and can send changes as it. Without a Ring
+      session (`wrap-session` before the handler), the id is only what the
+      client sent; then give the transport a `:client-id` fn deriving it
+      from your authentication, e.g. `(str user-id \"/\" client-param)`."
+     [request]
+     (when-let [client (some-> (:query-string request) ring-codec/form-decode (as-> p (when (map? p) (get p "client"))))]
+       (if-let [session (:session/key request)]
+         (str session "/" client)
+         client))))
+
+#?(:clj
+   (defn- own? [cid id]
+     (and (vector? id) (= 2 (count id)) (= cid (first id)))))
+
+(defprotocol Clients
+  "The connected clients of a server made by `start`."
+  (clients [srv]
+    "Connected clients: `{client-id request}`.")
+  (disconnect! [srv client-id]
+    "Close the client's channel, e.g. when its session ends. Its
+     subscriptions are detached, and the client reconnects (with a new
+     request) unless it was closed for good."))
+
+#?(:clj
+   (defn start
+     "A sync server for remote clients. It is:
+      - a `server/Server`: `server/notify!`, `server/expire!` and the rest
+        work on it
+      - a `Clients`: `clients`, `disconnect!`
+      - a `transport/Hub`, for a transport to serve it, e.g.
+        `remote.sync.ws/wrap-sync`
+
+      Options:
+      - `:registry` — a `sync/registry` (required)
+      - `:data`     — fn of the client's request returning its data tree,
+                      e.g. its role tree (required). Called on every run of
+                      the client's subscriptions; if it throws, the client
+                      sees nothing.
+      - `:accept`   — as for `server/start`
+      - `:codec`    — a `codec/Codec`, the same as the clients' (default
+                      `codec/edn-codec` with `:handlers`)
+      - `:handlers` — `sync.edn` handlers for the default codec; the same as
+                      the clients' and the registry's
+
+      Subscription ids in the registry are `[client-id sub]`."
+     [{:keys [registry data accept codec handlers]}]
+     (assert (fn? data) "start needs a :data function of the request")
+     (let [codec   (or codec (codec/edn-codec {:handlers handlers}))
+           clients (atom {}) ; client-id -> {:channel :request}, held here only
+           channel #(get-in @clients [% :channel])
+           send    (fn [{id :sub :as msg}]
+                     (when (and (vector? id) (= 2 (count id)))
+                       (when-let [ch (channel (first id))]
+                         (let [msg  (assoc msg :sub (second id))
+                               text (try (codec/encode codec msg)
+                                         ;; e.g. a value with no handler: the
+                                         ;; client hears of it, nothing else fails
+                                         (catch Exception e
+                                           (codec/encode codec {:type :error :sub (:sub msg)
+                                                                :error {:type :encode :message (ex-message e)}})))]
+                           (transport/send! ch text)))))
+           inner   (server/start (cond-> {:registry registry :send send}
+                                   accept (assoc :accept accept)))
+           ;; the subscriber's data: rebuilt from the request on every run
+           data-thunk
+           (fn [request]
+             (fn []
+               ;; recovered here, failing closed: a tree that fails to build
+               ;; shows nothing, and cannot stop the pushes to others
+               (try (data request)
+                    (catch Exception _ nil))))]
+       (reify
+         server/Server
+         (registry [_] (server/registry inner))
+         (receive! [_ msg] (server/receive! inner msg))
+         (receive! [_ msg opts] (server/receive! inner msg opts))
+         (resync! [_ pred] (server/resync! inner pred))
+         (resync! [_ pred opts] (server/resync! inner pred opts))
+         (detach! [_ ids] (server/detach! inner ids))
+         (expire! [_ ttl] (server/expire! inner ttl))
+         (notify! [_] (server/notify! inner))
+         (notify! [_ opts] (server/notify! inner opts))
+
+         Clients
+         (clients [_] (update-vals @clients :request))
+         (disconnect! [_ cid]
+           (some-> (channel cid) (transport/close! "Disconnected by the server")))
+
+         transport/Hub
+         (opened! [_ cid request ch]
+           (let [[old _] (swap-vals! clients assoc cid {:channel ch :request request})]
+             ;; the same client on a new channel: the old one is done
+             (when-let [prev (get-in old [cid :channel])]
+               (when (not= prev ch)
+                 (transport/close! prev "Replaced by a new connection")))))
+         (received! [_ cid text]
+           (when-let [{ch :channel request :request} (get @clients cid)]
+             ;; the text is untrusted: whatever fails to decode is refused
+             (let [msg (try (codec/decode codec text) (catch Exception _ ::unreadable))]
+               (if-not (and (map? msg) (keyword? (:type msg)))
+                 (transport/send! ch (codec/encode codec {:type :error :sub (when (map? msg) (:sub msg))
+                                                          :error {:type :bad-message :message "Not a sync message"}}))
+                 ;; malformed fields are refused by sync's own message check
+                 (server/receive! inner
+                                  (assoc msg :sub [cid (:sub msg)])
+                                  (cond-> {}
+                                    (= :subscribe (:type msg)) (assoc :data (data-thunk request))))))))
+         (closed! [_ cid ch]
+           (let [[old _] (swap-vals! clients (fn [m] (if (= ch (get-in m [cid :channel])) (dissoc m cid) m)))]
+             (when (= ch (get-in old [cid :channel]))
+               (server/detach! inner (filter #(own? cid %) (sync/subscriptions (server/registry inner)))))))))))
+
+#?(:clj
+   (defn resync!
+     "Send fresh snapshots to every subscription of the connected clients
+      for which `(pred client-id request)` is true, e.g. those of a session
+      whose role changed; see `sync/resync-where`. With `:data`, a fn of
+      `[client-id request]`, each one's data becomes its result; otherwise
+      the server's `:data` fn keeps rebuilding it.
+
+      A client that is not connected is not resynced: resubscribing gives
+      it its new data tree but, if it resumes, keeps what it holds. Close
+      the channels of sessions whose access shrinks (`disconnect!`), or
+      resync on reconnect."
+     ([srv pred]
+      (resync! srv pred {}))
+     ([srv pred {:keys [data]}]
+      (let [cs  (clients srv)
+            hit (set (for [[cid request] cs :when (pred cid request)] cid))]
+        (server/resync! srv
+                        (fn [id] (and (vector? id) (contains? hit (first id))))
+                        (if data
+                          {:data (fn [[cid _]] (data cid (get cs cid)))}
+                          {}))))))
+
+^:rct/test
+(comment
+  (require '[sg.flybot.pullable.sync.server :as server])
+
+  ;; client ids
+  (default-client-id {:query-string "client=abc"}) ;=> "abc"
+  (default-client-id {:query-string "client=abc" :session/key "s1"}) ;=> "s1/abc"
+  (default-client-id {:query-string "other=1"}) ;=> nil
+  (default-client-id {}) ;=> nil
+
+  ;; a server with fake channels, as a transport would report them
+  (def edn (codec/edn-codec))
+  (defrecord FakeChannel [sent]
+    transport/Channel
+    (send! [_ text] (swap! sent conj (codec/decode edn text)))
+    (close! [_ _] (reset! sent ::closed)))
+  (defn channel [] (->FakeChannel (atom [])))
+  (def db (atom {:n 1}))
+  (def srv (start {:registry (sync/registry) :data (fn [req] {:n (:n @db) :who (:who req)})}))
+  (defn say [cid msg] (transport/received! srv cid (codec/encode edn msg)))
+
+  ;; two clients use the same subscription id, each with its own data
+  (def a (channel))
+  (def b (channel))
+  (transport/opened! srv "a" {:who "a"} a)
+  (transport/opened! srv "b" {:who "b"} b)
+  (say "a" {:type :subscribe :sub :mine :pattern '{:who ?w}})
+  (say "b" {:type :subscribe :sub :mine :pattern '{:who ?w}})
+  (map :result @(:sent a)) ;=> '[{w "a"}]
+  (map :result @(:sent b)) ;=> '[{w "b"}]
+  (sync/subscriptions (server/registry srv)) ;=> #{["a" :mine] ["b" :mine]}
+  (clients srv) ;=> {"a" {:who "a"} "b" {:who "b"}}
+
+  ;; pushes reach the right channel, with the client's own id
+  (say "a" {:type :subscribe :sub :n :pattern '{:n ?n}})
+  (swap! db update :n inc)
+  (server/notify! srv)
+  (map (juxt :type :sub) @(:sent a)) ;=> [[:snapshot :mine] [:snapshot :n] [:push :n]]
+
+  ;; a message that is not one gets an error, nothing else happens
+  (transport/received! srv "b" "{:no-type 1")
+  (-> @(:sent b) peek :error :type) ;=> :bad-message
+  (transport/received! srv "b" "{:no-type 1}")
+  (-> @(:sent b) peek :error :type) ;=> :bad-message
+
+  ;; and text from a client that is not connected is dropped
+  (say "nobody" {:type :subscribe :sub :x :pattern '{:n ?n}})
+  (contains? (sync/subscriptions (server/registry srv)) ["nobody" :x]) ;=> false
+
+  ;; the same client on a new channel replaces the old one
+  (def a2 (channel))
+  (transport/opened! srv "a" {:who "a"} a2)
+  @(:sent a) ;=> ::closed
+  ;; the old channel closing then does not detach the new one's subscriptions
+  (transport/closed! srv "a" a)
+  (get-in (server/registry srv) [::sync/subs ["a" :mine] :detached-at]) ;=> nil
+
+  ;; the current channel closing detaches them, so the client can resume
+  (transport/closed! srv "b" b)
+  (number? (get-in (server/registry srv) [::sync/subs ["b" :mine] :detached-at])) ;=> true
+  (keys (clients srv)) ;=> ["a"]
+
+  ;; resync! by client
+  (reset! (:sent a2) [])
+  (resync! srv (fn [cid _] (= "a" cid)))
+  (map (juxt :type :sub) @(:sent a2)) ;=>> (fn [ms] (= #{[:snapshot :mine] [:snapshot :n]} (set ms)))
+
+  ;; disconnect! closes the client's channel
+  (disconnect! srv "a")
+  @(:sent a2) ;=> ::closed
+  )
+
+;;=============================================================================
+;; Client (CLJ and CLJS)
+;;=============================================================================
+
+(defn- after-ms [ms f]
+  #?(:clj  (.execute (CompletableFuture/delayedExecutor ms TimeUnit/MILLISECONDS) f)
+     :cljs (js/setTimeout f ms)))
+
+(defprotocol Client
+  "The transport side of a connection made by `connect`."
+  (open? [c]
+    "Whether the connection's channel is open.")
+  (client-id [c]
+    "The connection's client id.")
+  (reconnect! [c]
+    "Close the channel and open a new one, e.g. after a login, logout or
+     role change: the server builds the client's data tree from the
+     connection's request, so a new one carries the new session. Resuming
+     then drops what the new tree no longer shows.")
+  (close! [c]
+    "Close the connection for good: no more reconnecting."))
+
+(defn connect
+  "A `sync.connection` over `transport`, a `transport/Transport`, e.g.
+   `(remote.sync.ws/transport url)`. Options: those of `conn/connect` except
+   `:send` (`:replica`, `:delta`, `:store`, `:on-store-error`, `:resolve`),
+   and:
+   - `:client-id`  — this client's id (default a random UUID); keep it
+                     across restarts, with the store, to resume after one
+   - `:retry-ms`   — `[first max]` reconnect delays, doubling (default
+                     `[500 30000]`)
+   - `:on-status`  — fn called with `:open` or `:closed`
+   - `:on-restore` — with a `:store`, called with `restore!`'s result
+                     before the channel opens: attach listeners here
+   - `:codec`      — a `codec/Codec`, the same as the server's (default
+                     `codec/edn-codec` with `:handlers`)
+   - `:handlers`   — `sync.edn` handlers, the same as the server's; used by
+                     the default codec and for resume digests
+
+   Sending a message that cannot be encoded (e.g. a value with no handler)
+   throws to the caller, e.g. of `change!`.
+
+   Returns a `conn/Connection` and a `Client`. Use `close!` to stop it,
+   `reconnect!` after the session changed."
+  [transport {:keys [client-id retry-ms on-status on-restore handlers codec]
+              :or   {retry-ms [500 30000] on-status (fn [_]) on-restore (fn [_])}
+              :as   opts}]
+  (let [codec          (or codec (codec/edn-codec {:handlers handlers}))
+        client-id      (or client-id (str (random-uuid)))
+        [first-ms max-ms] retry-ms
+        ;; the connection's state, held here only
+        channel        (atom nil)   ; the channel while open
+        stopped        (atom false)
+        delay-ms       (atom first-ms)
+        c              (conn/connect
+                        (assoc (select-keys opts [:replica :delta :store :on-store-error :handlers :resolve])
+                               :send (fn [msg]
+                                       ;; encoded even when closed, so that a
+                                       ;; value with no handler always throws
+                                       (let [text (codec/encode codec msg)]
+                                         (some-> @channel (transport/send! text))))))
+        close-channel! #(some-> @channel (transport/close! "Closed by the client"))]
+    (letfn [(open! []
+              (transport/open! transport client-id
+                               {:on-open  (fn [ch]
+                                            (if @stopped
+                                              (transport/close! ch "Closed by the client")
+                                              (do (reset! channel ch)
+                                                  (reset! delay-ms first-ms)
+                                                  (on-status :open)
+                                                  (conn/resubscribe! c (fn [_])))))
+                                :on-text  (fn [text] (conn/receive! c (codec/decode codec text)))
+                                :on-close (fn []
+                                            (let [was-open (some? @channel)]
+                                              (reset! channel nil)
+                                              (when was-open (on-status :closed)))
+                                            (when-not @stopped
+                                              (let [ms @delay-ms]
+                                                (swap! delay-ms #(min max-ms (* 2 %)))
+                                                (after-ms ms open!))))}))]
+      (if (:store opts)
+        (conn/restore! c (fn [r] (on-restore r) (open!)))
+        (open!)))
+    (reify
+      conn/Connection
+      (view [_ id] (conn/view c id))
+      (data [_ id] (conn/data c id))
+      (subscribe! [_ id pattern listener cb] (conn/subscribe! c id pattern listener cb))
+      (subscribe! [_ id pattern opts listener cb] (conn/subscribe! c id pattern opts listener cb))
+      (listen! [_ id listener] (conn/listen! c id listener))
+      (restore! [_ cb] (conn/restore! c cb))
+      (unsubscribe! [_ id cb] (conn/unsubscribe! c id cb))
+      (change! [_ id f cb] (conn/change! c id f cb))
+      (change! [_ id f opts cb] (conn/change! c id f opts cb))
+      (resubscribe! [_ cb] (conn/resubscribe! c cb))
+      (receive! [_ msg] (conn/receive! c msg))
+
+      Client
+      (open? [_] (some? @channel))
+      (client-id [_] client-id)
+      (reconnect! [_] (close-channel!))
+      (close! [_]
+        (reset! stopped true)
+        (close-channel!)))))

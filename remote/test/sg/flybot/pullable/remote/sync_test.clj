@@ -1,0 +1,260 @@
+(ns sg.flybot.pullable.remote.sync-test
+  "sync over real WebSockets: Jetty and the JVM client."
+  (:require
+   [clojure.test :refer [deftest is testing use-fixtures]]
+   [ring.adapter.jetty :as jetty]
+   [sg.flybot.pullable.remote.sync :as remote-sync]
+   [sg.flybot.pullable.remote.sync.ws :as ws]
+   [sg.flybot.pullable.sync :as sync]
+   [sg.flybot.pullable.sync.connection :as conn]
+   [sg.flybot.pullable.sync.lww :as lww]
+   [sg.flybot.pullable.sync.server :as server]))
+
+;;=============================================================================
+;; Fixture: data, a sync server, Jetty
+;;=============================================================================
+
+(def ^:private db (atom nil))
+(def ^:private hidden (atom #{}))   ; post ids the member's tree does not show
+
+(defn- posts
+  "A lasagna-like collection of the posts in `db`, without :secret when
+   `redact?`."
+  [redact?]
+  (let [shown #(cond-> % redact? (dissoc :secret))]
+    (reify
+      clojure.lang.ILookup
+      (valAt [this q] (.valAt this q nil))
+      (valAt [_ q nf] (let [p (get @db (:post/id q))]
+                        (if (and p (not (and redact? (@hidden (:post/id p))))) (shown p) nf)))
+      clojure.lang.Seqable
+      (seq [_] (seq (map shown (remove #(and redact? (@hidden (:post/id %)))
+                                       (sort-by :post/id (vals @db)))))))))
+
+(def ^:private handlers
+  {'time/instant {:type  java.time.Instant
+                  :write str
+                  :read  #(java.time.Instant/parse %)}})
+
+(def ^:private epoch (java.time.Instant/ofEpochMilli 0))
+
+(def ^:private layout
+  {:collections {[:posts] :post/id}
+   :types       {'[:posts ?_ :likes] :counter}})
+
+(def ^:private srv (atom nil))
+(def ^:private url (atom nil))
+
+(use-fixtures :each
+  (fn [t]
+    (reset! hidden #{})
+    (reset! db {1 {:post/id 1 :title "one" :likes 0 :secret "s" :at epoch}
+                2 {:post/id 2 :title "two" :likes 0 :secret "s"}})
+    (reset! srv (remote-sync/start
+                 {:registry (sync/registry {:replica  (lww/replica (assoc layout :actor "server"))
+                                            :source   {:posts (posts false)}
+                                            :history  (sync/memory-history)
+                                            :handlers handlers})
+                  :handlers handlers
+                  ;; a member's tree, whatever the request
+                  :data     (fn [_request] {:member {:posts (posts true)}})
+                  :accept   (fn [{:keys [paths before after]} cb]
+                              (doseq [[_ q attr :as p] paths
+                                      :let [v (sync/get-path after p nil)]]
+                                (cond
+                                  ;; the entity was deleted
+                                  (nil? attr)
+                                  (swap! db dissoc (:post/id q))
+                                  ;; a counter: store this change's difference,
+                                  ;; since other changes may be stored meanwhile
+                                  (= :likes attr)
+                                  (swap! db update-in [(:post/id q) attr] + (- v (sync/get-path before p 0)))
+                                  :else
+                                  (swap! db assoc-in [(:post/id q) attr] v)))
+                              (cb {:result :ok}))}))
+    (let [jetty (jetty/run-jetty (ws/wrap-sync (fn [_] {:status 404}) @srv)
+                                 {:port 0 :join? false})]
+      (reset! url (str "ws://localhost:" (.getPort (.getURI jetty)) "/sync"))
+      (try (t) (finally (.stop jetty))))))
+
+;;=============================================================================
+;; Helpers
+;;=============================================================================
+
+(defn- eventually
+  "Wait up to 5s for `(f)` to be truthy; returns its last value."
+  [f]
+  (loop [n 250]
+    (let [v (f)]
+      (if (or v (zero? n)) v (do (Thread/sleep 20) (recur (dec n)))))))
+
+(defn- call
+  "Run an async op and wait for its callback's argument."
+  [f & args]
+  (let [p (promise)]
+    (apply f (concat args [#(deliver p %)]))
+    (deref p 5000 ::timeout)))
+
+(defn- client [actor opts]
+  (let [c (remote-sync/connect (ws/transport @url)
+                               (merge {:replica  (lww/replica (assoc layout :actor actor))
+                                       :retry-ms [50 200]
+                                       :handlers handlers}
+                                      opts))]
+    (eventually #(remote-sync/open? c))
+    c))
+
+(defn- post [seen id]
+  (some #(when (= id (:post/id %)) %) (get-in @seen [:result 'all])))
+
+(defn- subscribe! [c seen]
+  (call conn/subscribe! c :mine '{:posts ?all} {:mode :replica :scope [:member]}
+        #(reset! seen %)))
+
+;;=============================================================================
+;; Tests
+;;=============================================================================
+
+(deftest replica-over-websocket-test
+  (let [seen (atom nil)
+        c    (client "c1" {})]
+    (reset! seen (subscribe! c seen))
+    (testing "the member's replica, without what its tree hides"
+      (is (= ["one" "two"] (map :title (get-in @seen [:result 'all]))))
+      (is (not-any? :secret (get-in @seen [:result 'all]))))
+    (testing "a change reaches storage"
+      (is (uuid? (:result (call conn/change! c :mine #(assoc-in % [:posts {:post/id 1} :title] "ONE")))))
+      (is (= "ONE" (get-in @db [1 :title]))))
+    (testing "a change made outside sync reaches the client"
+      (swap! db assoc-in [2 :title] "TWO")
+      (server/notify! @srv {:changes [['?_ :posts {:post/id 2}]]})
+      (is (= "TWO" (eventually #(#{"TWO"} (:title (post seen 2)))))))
+    (remote-sync/close! c)))
+
+(deftest clients-are-separate-test
+  (let [s1 (atom nil) s2 (atom nil)
+        c1 (client "c1" {})
+        c2 (client "c2" {})]
+    (reset! s1 (subscribe! c1 s1))
+    (reset! s2 (subscribe! c2 s2))
+    (testing "both use :mine, each gets its own subscription"
+      (is (= #{[(remote-sync/client-id c1) :mine] [(remote-sync/client-id c2) :mine]}
+             (sync/subscriptions (server/registry @srv)))))
+    (testing "concurrent likes from two clients both count"
+      ;; sent together, so the server may accept them at the same time
+      (let [like (fn [c] (let [p (promise)]
+                           (conn/change! c :mine #(update-in % [:posts {:post/id 1} :likes] inc) #(deliver p %))
+                           p))
+            acks (mapv like [c1 c2])]
+        (is (every? #(uuid? (:result (deref % 5000 nil))) acks)))
+      (is (= 2 (get-in @db [1 :likes])))
+      (is (= 2 (eventually #(let [a (:likes (post s1 1)) b (:likes (post s2 1))] (when (= 2 a b) a))))))
+    (remote-sync/close! c1)
+    (remote-sync/close! c2)))
+
+(deftest delete-test
+  (let [s1 (atom nil) s2 (atom nil)
+        c1 (client "c1" {})
+        c2 (client "c2" {})]
+    (reset! s1 (subscribe! c1 s1))
+    (reset! s2 (subscribe! c2 s2))
+    (testing "a member deletes a post whose :secret its role hides"
+      (is (uuid? (:result (call conn/change! c1 :mine #(update % :posts assoc {:post/id 1} nil)))))
+      (is (nil? (get @db 1)) "gone from storage, :secret included"))
+    (testing "and it is gone for the other client"
+      (is (eventually #(and (nil? (post s2 1)) (some? (post s2 2))))))
+    (remote-sync/close! c1)
+    (remote-sync/close! c2)))
+
+(deftest reconnect-test
+  (let [seen (atom nil)
+        c    (client "c1" {:retry-ms [300 300]})
+        cid  (remote-sync/client-id c)]
+    (reset! seen (subscribe! c seen))
+    (testing "a dropped connection detaches the client's subscriptions"
+      (remote-sync/disconnect! @srv cid)
+      (is (eventually #(not (remote-sync/open? c))))
+      (is (eventually #(get-in (server/registry @srv) [::sync/subs [cid :mine] :detached-at]))))
+    (testing "changes while disconnected arrive after reconnecting"
+      (swap! db assoc-in [1 :title] "while away")
+      (server/notify! @srv {:changes [['?_ :posts {:post/id 1}]]})
+      (is (eventually #(remote-sync/open? c)))
+      (is (= "while away" (eventually #(#{"while away"} (:title (post seen 1))))))
+      (is (nil? (get-in (server/registry @srv) [::sync/subs [cid :mine] :detached-at]))))
+    (testing "an edit made offline reaches storage after reconnecting"
+      (remote-sync/disconnect! @srv cid)
+      (is (eventually #(not (remote-sync/open? c))))
+      (let [r (promise)]
+        (conn/change! c :mine #(assoc-in % [:posts {:post/id 2} :title] "offline") #(deliver r %))
+        (is (= "offline" (:title (post seen 2))) "shown at once")
+        (is (uuid? (:result (deref r 5000 ::timeout))))
+        (is (= "offline" (get-in @db [2 :title])))))
+    (remote-sync/close! c)
+    (testing "closing for good: subscriptions are detached, then expire"
+      (is (eventually #(get-in (server/registry @srv) [::sync/subs [cid :mine] :detached-at])))
+      (Thread/sleep 5)
+      (server/expire! @srv 1)
+      (is (empty? (sync/subscriptions (server/registry @srv)))))))
+
+(deftest revoke-on-reconnect-test
+  (let [seen (atom nil)
+        c    (client "c1" {:retry-ms [300 300]})
+        cid  (remote-sync/client-id c)]
+    (reset! seen (subscribe! c seen))
+    (is (some? (post seen 2)))
+    (testing "the member loses post 2 while disconnected: resuming drops it"
+      (remote-sync/disconnect! @srv cid)
+      (is (eventually #(not (remote-sync/open? c))))
+      (reset! hidden #{2})
+      (is (eventually #(remote-sync/open? c)))
+      (is (eventually #(nil? (post seen 2))))
+      (is (= [1] (map :post/id (get-in @seen [:result 'all])))))
+    (testing "reconnect! does the same for a connected client"
+      (reset! hidden #{1 2})
+      (remote-sync/reconnect! c)
+      (is (eventually #(empty? (get-in @seen [:result 'all])))))
+    (remote-sync/close! c)))
+
+(deftest large-messages-test
+  ;; Jetty's text message limit is 64 KB by default, left as it is here
+  (let [big  (apply str (repeat 50000 "é😀x"))   ; 200k chars, 350 KB of UTF-8
+        seen (atom nil)]
+    (swap! db assoc-in [1 :title] big)
+    (let [c (client "c1" {})]
+      (reset! seen (subscribe! c seen))
+      (testing "a snapshot larger than a frame arrives whole"
+        (is (= big (:title (post seen 1)))))
+      (testing "so does a large change from the client"
+        (let [bigger (str big big)]
+          (is (uuid? (:result (call conn/change! c :mine #(assoc-in % [:posts {:post/id 2} :title] bigger)))))
+          (is (= bigger (get-in @db [2 :title])))))
+      (remote-sync/close! c))))
+
+(deftest handlers-test
+  (let [seen (atom nil)
+        c    (client "c1" {})
+        later (java.time.Instant/ofEpochSecond 86400)]
+    (reset! seen (subscribe! c seen))
+    (testing "an Instant arrives as an Instant"
+      (is (= epoch (:at (post seen 1)))))
+    (testing "and goes back as one"
+      (is (uuid? (:result (call conn/change! c :mine #(assoc-in % [:posts {:post/id 1} :at] later)))))
+      (is (= later (get-in @db [1 :at]))))
+    (testing "a change holding a type with no handler fails at once and is rolled back"
+      (let [r (call conn/change! c :mine #(assoc-in % [:posts {:post/id 1} :at] (java.time.Duration/ofSeconds 1)))]
+        (is (= :send (-> r :error :type)))
+        (is (re-find #"No EDN handler for java.time.Duration" (-> r :error :message)))
+        (is (= later (:at (post seen 1))))
+        (is (= {} (:pending (conn/view c :mine))))))
+    (remote-sync/close! c))
+  (testing "a server value with no handler: the subscription gets an error"
+    (swap! db assoc-in [2 :took] (java.time.Duration/ofSeconds 1))
+    (let [seen (atom nil)
+          c    (client "c2" {})
+          r    (subscribe! c seen)]
+      (is (= :encode (-> r :error :type)))
+      (remote-sync/close! c))))
+
+(deftest not-a-websocket-test
+  (let [h (ws/handler @srv)]
+    (is (= 400 (:status (h {:uri "/sync" :headers {}}))))))

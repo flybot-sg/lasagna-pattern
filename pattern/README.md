@@ -248,6 +248,17 @@ Schemas also act as **visibility control** — only declared keys are accessible
 | `:resolve` | Custom symbol resolver `(fn [sym])` |
 | `:eval-fn` | Custom form evaluator `(fn [form])` |
 
+### Untrusted patterns (`sg.flybot.pullable.sandbox`)
+
+A pattern from an untrusted source, such as a client, must not resolve arbitrary symbols or evaluate code. Merge `sandbox/opts` into the compile options: `:when` predicates are limited to `safe-predicates` (type and value checks) and `fn` forms are refused. `check-depth!` rejects patterns nested deeper than 100 levels.
+
+| Var | Description |
+|-----|-------------|
+| `opts` | `{:resolve safe-resolve :eval-fn safe-eval}` |
+| `safe-predicates` | Whitelisted predicate symbols |
+| `resolver` | `[allowed]` → a `:resolve` fn for a custom whitelist |
+| `check-depth!` | `[pattern]` or `[pattern limit]`, throws when too deep |
+
 ### Extension
 
 | Function | Signature | Description |

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `sg.flybot.pullable.remote.sync`: `lasagna-sync` between processes, with `lasagna-sync` on the classpath. The server (`start`) and the client (`connect`, CLJ and CLJS, reconnecting with backoff and resuming) know no transport or wire format: transports implement `remote.sync.transport`, codecs `remote.sync.codec` (EDN by default, with `:handlers` for types EDN lacks), framings `remote.sync.chunk`. `remote.sync.ws` is the WebSocket transport: a Ring handler (`wrap-sync`) on any adapter with Ring's WebSocket API, and clients for the JVM and JS, sending messages of any size in chunks. `disconnect!` closes a client's channel from the server - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
+
+### Changed
+
+- The pattern sandbox now comes from `sg.flybot.pullable.sandbox` in `lasagna-pattern`; behaviour is unchanged, but its error messages say "sandboxed patterns" instead of "remote patterns". Needs the next `lasagna-pattern` release - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
+
 ## [0.1.8] - 2026-09-25
 
 ### Changed

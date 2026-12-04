@@ -1,0 +1,24 @@
+{:paths ["src"]
+ :deps {org.clojure/clojure {:mvn/version "1.12.4"}
+        sg.flybot/lasagna-pattern {:mvn/version "0.1.4"}}
+ :aliases
+ {:dev {:extra-paths ["notebook" "test"]
+        :override-deps {sg.flybot/lasagna-pattern {:local/root "../pattern"}}
+        :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}
+                     io.github.robertluo/rich-comment-tests {:mvn/version "1.1.82"}
+                     nrepl/nrepl {:mvn/version "1.5.2"}
+                     cider/cider-nrepl {:mvn/version "0.58.0"}
+                     ;; Optional: editscript view deltas (require sg.flybot.pullable.sync.editscript to enable)
+                     juji/editscript {:mvn/version "0.8.0"}}}
+  :rct {:extra-paths ["test"]
+        :exec-fn com.mjdowney.rich-comment-tests.test-runner/run-tests-in-file-tree!
+        :exec-args {:dirs #{"src" "test"}}}
+  :kaocha {:main-opts ["-m" "kaocha.runner"]}
+  ;; bb cljs-test: shadow-cljs compiles test/ to a node test runner
+  :cljs {:extra-paths ["test"]
+         :override-deps {sg.flybot/lasagna-pattern {:local/root "../pattern"}}
+         :extra-deps {thheller/shadow-cljs {:mvn/version "3.3.5"}
+                      juji/editscript {:mvn/version "0.8.0"}}}
+  :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.12"}
+                 slipset/deps-deploy {:mvn/version "0.2.2"}}
+          :ns-default build}}}

@@ -51,3 +51,6 @@ jobs:
 
       - name: Run all suites on ClojureCLR
         run: bb cljr-test
+
+      - name: Run ClojureScript suites
+        run: bb cljs-test

@@ -1,0 +1,18 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- First release. Keeps the result of a pattern up to date somewhere else as the data changes, without writing your data: every server operation returns messages for you to send - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
+- `:view` subscriptions: the server re-runs only the subscriptions a change can affect (`notify` with `:changes`, read-sets worked out from the pattern) and pushes view deltas; `editscript` deltas are optional - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
+- `:replica` subscriptions: the client holds a replica of what its pattern reads, runs it locally and edits offline. Pushes are cut down to what each subscriber's own tree shows, and your accept function persists changes. Writes are checked as strictly as reads: a client can change only what its tree shows, and malformed or far-future deltas are refused. The default replica is last-writer-wins per attribute with `:counter` and `:set` merge types and collections stored by id - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
+- Patterns from clients are sandboxed, as in `remote`; named predicates registered with `:resolve` work in both modes - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
+- Reconnecting resumes from the client's version with `:history`, and drops what the subscriber's current tree no longer shows. `resync-where` sends fresh snapshots after a role change - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
+- `sync.server` and `sync.connection`: the `Server` and `Connection` protocols, made by `start` and `connect`, each holding its own state. The connection is an async client with single callbacks, listeners, and offline support through a `Store` (memory, file, `localStorage`). Malformed client messages are refused with `:bad-message` (`message-problem`) - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
+- `sync.edn`: handlers for types EDN has no syntax for, e.g. `java.time` values, written as tagged elements - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
