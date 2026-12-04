@@ -4,6 +4,7 @@
    [clojure.test :refer [deftest is testing use-fixtures]]
    [ring.adapter.jetty :as jetty]
    [sg.flybot.pullable.remote.sync :as remote-sync]
+   [sg.flybot.pullable.remote.sync.ws :as ws]
    [sg.flybot.pullable.sync :as sync]
    [sg.flybot.pullable.sync.connection :as conn]
    [sg.flybot.pullable.sync.lww :as lww]
@@ -71,7 +72,7 @@
                                   :else
                                   (swap! db assoc-in [(:post/id q) attr] v)))
                               (cb {:result :ok}))}))
-    (let [jetty (jetty/run-jetty (remote-sync/wrap-sync (fn [_] {:status 404}) @srv)
+    (let [jetty (jetty/run-jetty (ws/wrap-sync (fn [_] {:status 404}) @srv)
                                  {:port 0 :join? false})]
       (reset! url (str "ws://localhost:" (.getPort (.getURI jetty)) "/sync"))
       (try (t) (finally (.stop jetty))))))
@@ -95,10 +96,11 @@
     (deref p 5000 ::timeout)))
 
 (defn- client [actor opts]
-  (let [c (remote-sync/connect @url (merge {:replica  (lww/replica (assoc layout :actor actor))
-                                            :retry-ms [50 200]
-                                            :handlers handlers}
-                                           opts))]
+  (let [c (remote-sync/connect (ws/transport @url)
+                               (merge {:replica  (lww/replica (assoc layout :actor actor))
+                                       :retry-ms [50 200]
+                                       :handlers handlers}
+                                      opts))]
     (eventually #(remote-sync/open? c))
     c))
 
@@ -254,5 +256,5 @@
       (remote-sync/close! c))))
 
 (deftest not-a-websocket-test
-  (let [h (remote-sync/handler @srv)]
+  (let [h (ws/handler @srv)]
     (is (= 400 (:status (h {:uri "/sync" :headers {}}))))))

@@ -7,6 +7,7 @@
    [clojure.string :as str]
    [ring.adapter.jetty :as jetty]
    [sg.flybot.pullable.remote.sync :as remote-sync]
+   [sg.flybot.pullable.remote.sync.ws :as ws]
    [sg.flybot.pullable.sync :as sync]
    [sg.flybot.pullable.sync.lww :as lww]))
 
@@ -71,7 +72,7 @@
                                 :else
                                 (swap! db assoc-in [(:post/id q) attr] v)))
                             (cb {:result :ok}))})
-        jetty (jetty/run-jetty (remote-sync/wrap-sync (fn [req] (case (:uri req) "/hide" (hide req) "/date" (date-of req) {:status 404})) srv)
+        jetty (jetty/run-jetty (ws/wrap-sync (fn [req] (case (:uri req) "/hide" (hide req) "/date" (date-of req) {:status 404})) srv)
                                {:port 0 :join? false})]
     (println (str "ws://localhost:" (.getPort (.getURI jetty)) "/sync"))
     (flush)

@@ -8,7 +8,7 @@
  {:dev {:extra-paths ["notebook" "dev" "test"]
         :override-deps {sg.flybot/lasagna-pattern {:local/root "../pattern"}
                         sg.flybot/lasagna-collection {:local/root "../collection"}}
-        ;; Optional: sync over WebSockets (require sg.flybot.pullable.remote.sync)
+        ;; Optional: sync between processes (require sg.flybot.pullable.remote.sync)
         :extra-deps {sg.flybot/lasagna-sync {:local/root "../sync"}
                      ring/ring-jetty-adapter {:mvn/version "1.15.3"}
                      lambdaisland/kaocha {:mvn/version "1.91.1392"}

@@ -5,6 +5,7 @@
   (:require
    [cljs.test :refer [deftest is testing async]]
    [sg.flybot.pullable.remote.sync :as remote-sync]
+   [sg.flybot.pullable.remote.sync.ws :as ws]
    [sg.flybot.pullable.sync.connection :as conn]
    [sg.flybot.pullable.sync.lww :as lww]
    [goog.date :as gdate]))
@@ -53,11 +54,12 @@
   ([actor] (client actor {}))
   ([actor opts]
    (swap! statuses assoc actor [])
-   (remote-sync/connect url (merge {:replica   (lww/replica (assoc layout :actor actor))
-                                    :retry-ms  [50 200]
-                                    :handlers  handlers
-                                    :on-status #(swap! statuses update actor conj %)}
-                                   opts))))
+   (remote-sync/connect (ws/transport url)
+                        (merge {:replica   (lww/replica (assoc layout :actor actor))
+                                :retry-ms  [50 200]
+                                :handlers  handlers
+                                :on-status #(swap! statuses update actor conj %)}
+                               opts))))
 
 (defn- subscribe
   "Step: subscribe `c` to its member posts, results into `seen`."

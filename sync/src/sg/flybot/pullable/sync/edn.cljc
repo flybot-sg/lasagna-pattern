@@ -18,9 +18,10 @@
    A type matches its handler exactly, not through subclasses. Writing a
    value that is neither EDN nor handled throws, so it fails where it is
    sent rather than where it is read. Handlers go wherever sync data is
-   written or read: `remote.sync`'s `start` and `connect`, the file and
-   `localStorage` stores, and `sync/registry` and `sync/client`, whose
-   resume digests compare values by their tagged form."
+   written or read: `remote.sync`'s `start` and `connect` (for their
+   default codec), the file and `localStorage` stores, and `sync/registry`
+   and `sync/client`, whose resume digests compare values by their tagged
+   form."
   (:refer-clojure :exclude [read])
   (:require
    [clojure.walk :as walk]

@@ -68,20 +68,33 @@ Building APIs typically requires defining schemas, writing resolvers, and mainta
 
 ### Sync over WebSockets (optional)
 
-With [`sync`](../sync) on the classpath, `sg.flybot.pullable.remote.sync` carries its messages over WebSockets. Each pattern subscription stays up to date as the data changes, and `:replica` clients work offline.
+With [`sync`](../sync) on the classpath, `sg.flybot.pullable.remote.sync` carries its messages between processes. Each pattern subscription stays up to date as the data changes, and `:replica` clients work offline.
+
+The core namespace has no transport or wire format; both plug in:
+
+| Namespace | Role | Provided |
+|---|---|---|
+| `remote.sync` | Server (`start`), client (`connect`): client ids, reconnecting, resuming | |
+| `remote.sync.transport` | `Channel`, `Hub` and `Transport`: the protocols a transport implements and calls | |
+| `remote.sync.ws` | WebSocket transport | Ring server, JVM and JS clients |
+| `remote.sync.codec` | `Codec`: messages to text and back | `edn-codec` |
+| `remote.sync.chunk` | `Framing`: text to frames and back, used by a transport | `chunked`, `whole` |
+
+Another transport, e.g. Server-Sent Events for pushes with POSTs for client messages, reports its connections to the server's `Hub` and gives clients a `Transport`.
 
 ```clojure
 (require '[sg.flybot.pullable.remote.sync :as remote-sync]
+         '[sg.flybot.pullable.remote.sync.ws :as ws]
          '[sg.flybot.pullable.sync :as sync]
          '[sg.flybot.pullable.sync.server :as server])
 
-;; server (CLJ): a sync.server that also serves WebSockets
+;; server (CLJ): a sync.server, served over WebSockets
 (def srv (remote-sync/start
           {:registry (sync/registry {:replica ... :source ...})
            :data     (fn [request] (role-tree (:session request)))   ; like api-fn's :data
            :accept   (fn [proposal cb] ... (cb {:result :ok}))}))
 
-(def app (remote-sync/wrap-sync other-handler srv {:path "/sync"}))
+(def app (ws/wrap-sync other-handler srv {:path "/sync"}))
 
 (server/notify! srv {:changes [['?_ :posts {:post/id 1}]]})   ; after you change data
 (server/expire! srv 60000)                                    ; periodically
@@ -91,18 +104,18 @@ With [`sync`](../sync) on the classpath, `sg.flybot.pullable.remote.sync` carrie
 (require '[sg.flybot.pullable.sync.connection :as conn])
 
 ;; client (CLJ and CLJS): a sync.connection that reconnects by itself
-(def c (remote-sync/connect "wss://example.com/sync" {:replica (lww/replica {...})}))
+(def c (remote-sync/connect (ws/transport "wss://example.com/sync") {:replica (lww/replica {...})}))
 (conn/subscribe! c :mine '{:posts ?all} {:mode :replica :scope [:member]} render! (fn [_]))
 (conn/change! c :mine #(update-in % [:posts {:post/id 1} :likes] inc) (fn [_]))
 ```
 
 - **Any Ring adapter with Ring's WebSocket API.** Jetty through `ring-jetty-adapter` 1.11+, or http-kit 2.8+.
-- **Messages of any size.** A message over `:chunk-size` characters (default 16384, at most 48 KB of UTF-8) goes in several frames and is put back together on the other side, so server limits such as Jetty's default 64 KB do not apply. `:max-message-size` (default 16M characters) bounds what a client can make the server buffer; over it, the socket is closed with 1009.
+- **Messages of any size.** With the default framing, `(chunk/chunked {:size 16384 :max-size 16777216})`, a message over `:size` characters (at most 48 KB of UTF-8) goes in several frames and is put back together on the other side, so server limits such as Jetty's default 64 KB do not apply. `:max-size` bounds what a client can make the server buffer; over it, the socket is closed with 1009, and a chunk out of order closes it with 1002. Pass the same `:framing` to `ws/wrap-sync` and `ws/transport`.
 - **Clients are kept apart.** Each client names its own subscriptions, so the server keeps them as `[client-id sub]`. The client id comes from the `client` query parameter and is scoped to the Ring session.
-- **Client ids must come from authenticated state. This is a requirement on you.** Whoever connects with a client's id takes over that client's socket: they receive its pushes, computed with its role tree, and can send changes as it. The default is only safe with `wrap-session` in front of the handler. Without Ring sessions, pass `:client-id` to `start`, built from your authentication, e.g. `(fn [req] (str (:user-id req) "/" (client-param req)))`.
+- **Client ids must come from authenticated state. This is a requirement on you.** Whoever connects with a client's id takes over that client's socket: they receive its pushes, computed with its role tree, and can send changes as it. The default is only safe with `wrap-session` in front of the handler. Without Ring sessions, pass `:client-id` to `ws/wrap-sync`, built from your authentication, e.g. `(fn [req] (str (:user-id req) "/" (client-param req)))`.
 - **The data tree comes from the upgrade request** and is rebuilt on every run, so a pattern sees exactly what the same session would see through `make-handler`. A tree that throws shows nothing.
 - **Reconnecting.** When a socket closes, the client's subscriptions are detached on the server. The client reconnects with backoff, resumes from the version it holds and resends pending changes. Resuming is checked against what a snapshot would give under the client's current tree, so anything it may no longer see is dropped.
-- **Wire format.** EDN text frames. Values EDN has no syntax for, e.g. `java.time` ones, travel as tagged elements (`#time/date "2026-12-03"`) with the same `:handlers` on both sides (see [sync's README](../sync#types-edn-has-no-syntax-for)); a value with no handler fails where it is sent. Pass `:encode`/`:decode` to both sides for another format.
+- **Wire format.** EDN text, by default. Values EDN has no syntax for, e.g. `java.time` ones, travel as tagged elements (`#time/date "2026-12-03"`) with the same `:handlers` on both sides (see [sync's README](../sync#types-edn-has-no-syntax-for)); a value with no handler fails where it is sent. Pass the same `:codec` to both sides for another format.
 - **Permission changes.** A socket serves the tree of its upgrade request. A client that was offline when its access shrank drops what it lost when it reconnects. After a login, logout or role change, call `reconnect!` on the client, or `remote-sync/resync!` on the server for the clients you pick.
 
 ## API Function Contract
@@ -225,16 +238,22 @@ Options: `{:format :transit-json, :client http-client}`
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `start` | `[opts]` | A `server/Server` serving WebSocket clients (CLJ) |
-| `handler` | `[srv]` | Ring handler upgrading requests (CLJ) |
-| `wrap-sync` | `[handler srv]` or `[handler srv opts]` | Ring middleware at `:path`, default `"/sync"` (CLJ) |
-| `clients` | `[srv]` | Connected clients: `{client-id upgrade-request}` (CLJ) |
-| `disconnect!` | `[srv client-id]` | Close a client's socket, e.g. when its session ends (CLJ) |
+| `start` | `[opts]` | A `server/Server` for remote clients, and the `transport/Hub` a transport serves (CLJ) |
+| `clients` | `[srv]` | Connected clients: `{client-id request}` (CLJ) |
+| `disconnect!` | `[srv client-id]` | Close a client's channel, e.g. when its session ends (CLJ) |
 | `resync!` | `[srv pred]` or `[srv pred opts]` | Fresh snapshots for clients where `(pred client-id request)` (CLJ) |
-| `connect` | `[url opts]` | A `conn/Connection` over a WebSocket (CLJ, CLJS) |
+| `connect` | `[transport opts]` | A `conn/Connection` over a `transport/Transport` (CLJ, CLJS) |
 | `open?` / `client-id` | `[c]` | Connection state and id |
-| `reconnect!` | `[c]` | A new socket now, e.g. after the session changed |
+| `reconnect!` | `[c]` | A new channel now, e.g. after the session changed |
 | `close!` | `[c]` | Close for good |
+
+WebSockets (`sg.flybot.pullable.remote.sync.ws`):
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `wrap-sync` | `[handler srv]` or `[handler srv opts]` | Ring middleware at `:path`, default `"/sync"`; also `:client-id`, `:framing` (CLJ) |
+| `handler` | `[srv]` or `[srv opts]` | Ring handler upgrading requests (CLJ) |
+| `transport` | `[url]` or `[url opts]` | A client `Transport`; also `:framing` (CLJ, CLJS) |
 
 ## Development
 
