@@ -61,10 +61,15 @@
                   :accept   (fn [{:keys [paths before after]} cb]
                               (doseq [[_ q attr :as p] paths
                                       :let [v (sync/get-path after p nil)]]
-                                (if (= :likes attr)
+                                (cond
+                                  ;; the entity was deleted
+                                  (nil? attr)
+                                  (swap! db dissoc (:post/id q))
                                   ;; a counter: store this change's difference,
                                   ;; since other changes may be stored meanwhile
+                                  (= :likes attr)
                                   (swap! db update-in [(:post/id q) attr] + (- v (sync/get-path before p 0)))
+                                  :else
                                   (swap! db assoc-in [(:post/id q) attr] v)))
                               (cb {:result :ok}))}))
     (let [jetty (jetty/run-jetty (remote-sync/wrap-sync (fn [_] {:status 404}) @srv)
@@ -143,6 +148,20 @@
         (is (every? #(uuid? (:result (deref % 5000 nil))) acks)))
       (is (= 2 (get-in @db [1 :likes])))
       (is (= 2 (eventually #(let [a (:likes (post s1 1)) b (:likes (post s2 1))] (when (= 2 a b) a))))))
+    (remote-sync/close! c1)
+    (remote-sync/close! c2)))
+
+(deftest delete-test
+  (let [s1 (atom nil) s2 (atom nil)
+        c1 (client "c1" {})
+        c2 (client "c2" {})]
+    (reset! s1 (subscribe! c1 s1))
+    (reset! s2 (subscribe! c2 s2))
+    (testing "a member deletes a post whose :secret its role hides"
+      (is (uuid? (:result (call conn/change! c1 :mine #(update % :posts assoc {:post/id 1} nil)))))
+      (is (nil? (get @db 1)) "gone from storage, :secret included"))
+    (testing "and it is gone for the other client"
+      (is (eventually #(and (nil? (post s2 1)) (some? (post s2 2))))))
     (remote-sync/close! c1)
     (remote-sync/close! c2)))
 

@@ -7,7 +7,8 @@
    vector or set is one value. Each leaf holds a cell
    `{:value v :hlc ts :actor a}`; a removed leaf holds a tombstone
    `{:deleted true :hlc ts :actor a}`. Between two cells for the same path,
-   the higher `[hlc actor]` wins.
+   the higher `[hlc actor]` wins. A tombstone also removes the cells below
+   its path that are older than it, so removing a map removes all of it.
 
    State is `{:clock ts :cells {path cell}}`, and a delta is a map
    `{path cell}`: a fragment of state, so merging is idempotent, commutative
@@ -46,8 +47,10 @@
    Limits:
    - Concurrent edits to the same last-writer-wins leaf keep one of them.
    - Collections that are not declared are one leaf.
-   - Deleting an entity tombstones its leaves; a concurrent, later edit of
-     one attribute brings back an entity with only that attribute.
+   - Deleting an entity puts one tombstone on it, which removes every cell
+     below it written earlier, including attributes the deleting replica
+     never saw; a concurrent, later edit of one attribute brings back an
+     entity with only that attribute.
    - A collection's order is its sort key, not the source's order."
   (:require
    [sg.flybot.pullable.sync :as sync]
@@ -232,6 +235,12 @@
         (identical? before after)
         nil
 
+        ;; a removed entity is one tombstone, which also removes what this
+        ;; replica was never sent of it
+        (and (= ::absent after) (not= ::absent before)
+             (seq path) (contains? collections (pop path)))
+        [[path ::gone]]
+
         (and (not= ::absent before) (not= ::absent after)
              (container? collections path before) (container? collections path after))
         (let [[changes added]
@@ -387,16 +396,32 @@
           p
           (recur (inc i)))))))
 
+(defn- dissoc-in*
+  "`v` without what is at `rel`, and without the maps that leaves empty;
+   `::none` when nothing is left."
+  [v rel]
+  (cond
+    (empty? rel)                        ::none
+    (not (map? v))                      v
+    (not (contains? v (first rel)))     v
+    :else
+    (let [[k & more] rel
+          child      (if more (dissoc-in* (get v k) more) ::none)
+          v          (if (= ::none child) (dissoc v k) (assoc v k child))]
+      (if (empty? v) ::none v))))
+
 (defn- rebuild
-  "The data of the subtree at `path`, from its live cells applied in order,
-   or `::none` when nothing is live."
+  "The data of the subtree at `path`, from its cells applied in order: a
+   value writes, a tombstone removes what is at and below its path. Returns
+   `::none` when nothing is left."
   [trie path]
   (->> (trie-cells (get-in trie path) [])
-       (remove (comp :deleted second))
        (sort-by cell-order)
        (reduce (fn [v [rel cell]]
-                 (let [value (cell-value cell)]
-                   (if (empty? rel) value (assoc-in* v rel value))))
+                 (cond
+                   (:deleted cell) (dissoc-in* v rel)
+                   (empty? rel)    (cell-value cell)
+                   :else           (assoc-in* (if (= ::none v) {} v) rel (cell-value cell))))
                ::none)))
 
 (defn- remove-at
@@ -533,8 +558,9 @@
           collections)))
 
 (defn- cell-problem
-  "Why `cell` is not one a client may send at `path`, or nil."
-  [types path cell]
+  "Why `cell` is not one a client may send at `path` (`entity?` when it is
+   an entity's own path), or nil."
+  [types path entity? cell]
   (let [kinds (filter #(contains? cell %) [:value :deleted :counter :set])
         actor (:actor cell)
         t     (type-at types path)]
@@ -547,6 +573,7 @@
       ;; local edits split maps into leaves; a map value would replace
       ;; every attribute under it at once, seen or not
       (and (map? (:value cell)) (seq (:value cell))) "a :value is a leaf, not a map of attributes"
+      (and entity? (not (:deleted cell)))     "an entity takes attribute cells, or a tombstone to delete it"
       (and t (not (contains? cell t)) (not (:deleted cell)))  (str "a " t " path takes a " t " cell")
       (and (not t) (or (contains? cell :counter) (contains? cell :set))) "only declared paths take :counter or :set cells"
       (contains? cell :counter)
@@ -571,7 +598,8 @@
     (if-not (map? delta)
       (bad "a delta is a map of path to cell")
       (let [problem (some (fn [[path cell]]
-                            (when-let [p (or (path-problem collections path) (cell-problem types path cell))]
+                            (when-let [p (or (path-problem collections path)
+                                             (cell-problem types path (= (vec path) (entity-of collections path)) cell))]
                               (str (pr-str path) ": " p)))
                           delta)
             actors  (set (map :actor (vals delta)))]
@@ -749,12 +777,21 @@
                       (#(sync/merge-delta a % below))
                       (#(sync/merge-delta a % {[:a] {:value 7 :hlc [3 0] :actor "a"}}))))
   ;=> {:a 7}
-  ;; deleting it shows what was below again
+  ;; deleting it removes everything there written earlier
   (sync/as-data a (-> (sync/empty-state a)
                       (#(sync/merge-delta a % below))
                       (#(sync/merge-delta a % {[:a] {:value 7 :hlc [3 0] :actor "a"}}))
                       (#(sync/merge-delta a % {[:a] {:deleted true :hlc [4 0] :actor "a"}}))))
-  ;=> {:a {:b 1}}
+  ;=> {}
+  ;; a tombstone on a map removes the cells below it, in either merge
+  ;; order, but not those written after it
+  (def gone {[:a] {:deleted true :hlc [3 0] :actor "a"}})
+  (def after-gone {[:a :c] {:value 2 :hlc [4 0] :actor "b"}})
+  (sync/as-data a (-> (sync/empty-state a) (#(sync/merge-delta a % below)) (#(sync/merge-delta a % gone)))) ;=> {}
+  (sync/as-data a (-> (sync/empty-state a) (#(sync/merge-delta a % gone)) (#(sync/merge-delta a % below)))) ;=> {}
+  (sync/as-data a (-> (sync/empty-state a) (#(sync/merge-delta a % below))
+                      (#(sync/merge-delta a % after-gone)) (#(sync/merge-delta a % gone))))
+  ;=> {:a {:c 2}}
 
   ;; removing the last attribute removes the emptied maps above it
   (def one (sync/merge-delta a (sync/empty-state a) {[:x :y :z] {:value 1 :hlc [1 0] :actor "a"}}))
@@ -850,14 +887,23 @@
                   (update :posts conj {:post/id 3 :title "three"})
                   (update :posts assoc {:post/id 2} nil)))
   (def dc2 (sync/local-delta c sc edited))
+  ;; a removed entity is one tombstone
   (sort-by str (map (juxt key (comp :deleted val)) dc2))
   ;=> [[[:posts {:post/id 1} :title] nil]
-  ;    [[:posts {:post/id 2} :post/id] true]
-  ;    [[:posts {:post/id 2} :title] true]
+  ;    [[:posts {:post/id 2}] true]
   ;    [[:posts {:post/id 3} :post/id] nil]
   ;    [[:posts {:post/id 3} :title] nil]]
   (vec (:posts (sync/as-data c (sync/merge-delta c sc dc2))))
   ;=> [{:post/id 1 :title "ONE"} {:post/id 3 :title "three"}]
+
+  ;; which removes attributes this replica never had, e.g. hidden ones
+  (def with-secret (sync/merge-delta c sc {[:posts {:post/id 2} :secret] {:value "s" :hlc [1 0] :actor "server"}}))
+  (vec (:posts (sync/as-data c (sync/merge-delta c with-secret dc2))))
+  ;=> [{:post/id 1 :title "ONE"} {:post/id 3 :title "three"}]
+  ;; an entity takes attribute cells, or a tombstone, not a value
+  (-> (sync/validate c {[:posts {:post/id 2}] {:value 1 :hlc [1 0] :actor "c"}}) :error :message)
+  ;=>> #"an entity takes"
+  (sync/validate c {[:posts {:post/id 2}] {:deleted true :hlc [1 0] :actor "c"}}) ;=> {:actor "c"}
 
   ;; an empty collection is still there
   (vec (:posts (sync/as-data c (sync/empty-state c)))) ;=> []

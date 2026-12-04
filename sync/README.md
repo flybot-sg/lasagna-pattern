@@ -125,11 +125,14 @@ Each subscriber receives only what its own tree shows. A cell is sent only where
                               :source  source
                               :history (sync/memory-history)})  ; resume on reconnect
     :send     (fn [msg] (send-to-client! (:sub msg) msg))
-    :accept   (fn [{:keys [tree paths after]} cb]
+    :accept   (fn [{:keys [tree paths removed after]} cb]
                 ;; persist through the subscriber's own tree, so that its
                 ;; collections apply your usual authorization to the write
-                (doseq [[coll q attr :as path] paths]
-                  (update-in-collection! (get tree coll) q attr (sync/get-path after path nil)))
+                (let [removed (set removed)]
+                  (doseq [[coll q attr :as path] paths]
+                    (if (and (nil? attr) (removed path))
+                      (delete-from-collection! (get tree coll) q)  ; the entity was deleted
+                      (update-in-collection! (get tree coll) q attr (sync/get-path after path nil)))))
                 (cb {:result :ok}))}))                    ; or (cb {:error {:type ...}})
 
 ;; for every message from a client
@@ -139,7 +142,7 @@ Each subscriber receives only what its own tree shows. A cell is sent only where
 (server/notify! srv {:changes [['?_ :posts {:post/id 1}]]})
 ```
 
-A proposal carries `:paths` (the canonical paths the change actually alters), `:before`/`:after` (the canonical data), `:tree`, the subscriber's own data tree under its scope, and `:actor`, the replica actor the delta names. `:actor` is unverified, since any client can claim any actor, so tie it to the session if it matters. Accept functions can run at the same time, each with a proposal made from the state before the others were committed. So for a `:counter`, store the difference rather than the value in `:after`, or concurrent increments overwrite each other:
+A proposal carries `:paths` (the canonical paths the change actually alters), `:removed` (those it removes; a path ending in a query such as `[:posts {:post/id 1}]` deletes that entity), `:before`/`:after` (the canonical data), `:tree`, the subscriber's own data tree under its scope, and `:actor`, the replica actor the delta names. `:actor` is unverified, since any client can claim any actor, so tie it to the session if it matters. Accept functions can run at the same time, each with a proposal made from the state before the others were committed. So for a `:counter`, store the difference rather than the value in `:after`, or concurrent increments overwrite each other:
 
 ```clojure
 (swap! db update-in [id :likes] + (- (sync/get-path after path 0) (sync/get-path before path 0)))
@@ -148,7 +151,7 @@ A proposal carries `:paths` (the canonical paths the change actually alters), `:
 Some changes are settled before your accept function sees them:
 
 - **`:invalid-delta`**, from the replica's `validate`: malformed cells, a map as a cell's value (cells hold leaves), `?_` segments, a cell at or above a collection, an entity addressed by anything but its `{id-key v}`, mixed actors, or another actor's `:counter` or `:set` entries. lww also refuses changes stamped more than `:max-drift` ms ahead (`:clock-drift`, default 60 s).
-- **`:forbidden`**: a path not at or below the subscription's read-set, or one whose current value the subscriber's tree does not show exactly as it is. Writes follow the same rule as reads, so a client can only replace what it was sent: not a field its role hides or redacts, nothing of an entity it cannot see, not a collection its tree filters. A new entity, or a new attribute of an entity the tree shows, passes, so decide about those in the accept function, e.g. by writing through `:tree` with `validated` collections.
+- **`:forbidden`**: a path not at or below the subscription's read-set, or one whose current value the subscriber's tree does not show exactly as it is. Writes follow the same rule as reads, so a client can only replace what it was sent: not a field its role hides or redacts, nothing of an entity it cannot see, not a collection its tree filters. A new entity, or a new attribute of an entity the tree shows, passes, so decide about those in the accept function, e.g. by writing through `:tree` with `validated` collections. So does deleting an entity the tree shows, even when its role hides some of its fields: a delete reveals and writes nothing hidden, and whether this subscriber may delete it is again for the accept function.
 - A change that lost to a later edit alters nothing, so it is acked without calling you.
 
 Removals inside a declared collection are sent only to subscribers who were sent the entity, so a subscriber never learns the id of a hidden entity. Declare `:collections` wherever entities may be hidden: outside them, a removal is sent wherever the subscriber's tree shows nothing. Attribute names of entities it can see count as schema, not data.

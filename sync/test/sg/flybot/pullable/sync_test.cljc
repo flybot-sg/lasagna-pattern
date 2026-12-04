@@ -372,6 +372,42 @@
                                       :data {:member {:posts [{:id 1}]}}})]
       (is (#{:forbidden :invalid-delta} (proposal-error reg :m {[:posts] (cell [])}))))))
 
+;; later than the server's cells, as a client's clock is after seeing them
+(defn- tomb [] {:deleted true :hlc [(+ 1000 (hlc/now-ms)) 0] :actor "m"})
+
+(deftest delete-test
+  ;; third review of PR #42: deleting an entity whose role hides a field
+  (let [{:keys [reg]} (secured)]
+    (testing "H: a member deletes a post it sees, though its role hides :secret"
+      (let [{p :proposal e :error} (sync/propose reg :m {:change-id :c :delta {[:posts {:post/id 1}] (tomb)}})]
+        (is (nil? e))
+        (is (= ::gone (get (:posts (:after p)) {:post/id 1} ::gone)))
+        (is (= [[:posts {:post/id 1}]] (:removed p)))))
+    (testing "but not one it does not see"
+      (is (= :forbidden (proposal-error reg :m {[:posts {:post/id 42}] (tomb)}))))
+    (testing "and a field it does not see stays out of reach"
+      (is (= :forbidden (proposal-error reg :m {[:posts {:post/id 1} :secret] (tomb)})))))
+  (testing "a client's delete is one entity tombstone, and leaves no ghost"
+    (let [{:keys [reg]} (secured)
+          [reg msgs] (sync/resync reg :m)
+          c     (replica "m")
+          base  (sync/merge-delta c (sync/empty-state c) (:delta (first msgs)))
+          delta (sync/local-delta c base (update (sync/as-data c base) :posts assoc {:post/id 1} nil))
+          p     (:proposal (sync/propose reg :m {:change-id :d :delta delta}))]
+      (is (= [[:posts {:post/id 1}]] (keys delta)))
+      (is (= ::gone (get (:posts (:after p)) {:post/id 1} ::gone)))))
+  (testing "K: an entity tombstone removes the entity when nothing is hidden too"
+    (let [db      (atom {1 {:post/id 1 :title "one"}})
+          all     (lookup-coll #(vals @db))
+          [reg _] (sync/subscribe (sync/registry {:replica (replica "server") :source {:posts all}})
+                                  :m {:pattern '{:posts ?all} :mode :replica :scope [:member]
+                                      :data {:member {:posts all}}})
+          p       (:proposal (sync/propose reg :m {:change-id :c :delta {[:posts {:post/id 1}] (tomb)}}))]
+      (is (= [[:posts {:post/id 1}]] (:paths p) (:removed p)))))
+  (testing "an entity takes attribute cells or a tombstone, not a value"
+    (let [{:keys [reg]} (secured)]
+      (is (= :invalid-delta (proposal-error reg :m {[:posts {:post/id 1}] (cell "x")}))))))
+
 (deftest query-read-write-test
   ;; a read by query covers an existing entity only if it matched before
   ;; the change: a client cannot pull another entity into its read-set
@@ -447,9 +483,8 @@
       (swap! db dissoc 1)
       (let [[_ ms] (sync/notify reg {:changes [['?_ :posts]]})
             paths  (set (mapcat (comp keys :delta) (filter #(= :m (:sub %)) ms)))]
-        ;; tombstones for its attributes (names of a visible entity's
-        ;; fields count as schema, not as data)
-        (is (some #(= {:post/id 1} (second %)) paths))
+        ;; one tombstone, on the entity
+        (is (= #{[:posts {:post/id 1}]} paths))
         (is (not-any? #(= {:post/id 42} (second %)) paths))))))
 
 (deftest replica-subscription-checks-test

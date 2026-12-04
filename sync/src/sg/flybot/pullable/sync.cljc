@@ -317,15 +317,23 @@
    tree must show exactly that value, so a write never replaces anything
    the tree hides or shows differently. Both are read now (`shown` and
    `source`, see `shown-by`), so they differ only where the role does,
-   not because a concurrent change is not committed yet. Where the source
-   has nothing at `path` (a new entity or attribute), the deepest part of
-   `path` it has, the entity or collection it goes in, must be shown; what
-   may be created is then for the accept function, e.g. through
-   `validated` collections in the subscriber's tree."
-  [shown source path]
+   not because a concurrent change is not committed yet. One exception:
+   an entity (a path ending in a query, e.g. `[:posts {:post/id 1}]`) the
+   tree shows may be removed (`after` has nothing there) even if the tree
+   hides some of its fields, since a delete reveals and writes nothing
+   hidden; whether this subscriber may delete it is for the accept
+   function. Where the source has nothing at `path` (a new entity or
+   attribute), the deepest part of `path` it has, the entity or
+   collection it goes in, must be shown; what may be created is then for
+   the accept function, e.g. through `validated` collections in the
+   subscriber's tree."
+  [shown source after path]
   (let [v (source path ::absent)]
     (if (not= ::absent v)
-      (= v (shown path ::absent))
+      (let [s (shown path ::absent)]
+        (or (= v s)
+            (and (map? (peek path)) (map? s)
+                 (= ::absent (get-path after path ::absent)))))
       (let [deepest (loop [p (pop (vec path))]
                       (if (or (empty? p) (not= ::absent (source p ::absent)))
                         p
@@ -1033,6 +1041,10 @@
                  authorization applies to the write
    - `:paths`  — canonical paths whose value the change actually alters
                  (an edit that lost to a later one alters nothing)
+   - `:removed` — those of `:paths` the change removes. A path ending in a
+                 query, e.g. `[:posts {:post/id 1}]`, deletes that entity:
+                 delete it through `:tree`'s collection, so that your
+                 authorization decides whether this subscriber may
    - `:before` / `:after` — canonical data before and after the change
 
    Refused before your accept function sees them:
@@ -1042,7 +1054,8 @@
    - `:forbidden` — a path not at or below the subscription's read-set, or
      one whose current value the subscriber's tree does not show exactly:
      a field its role hides or redacts, anything of an entity it does not
-     see, a collection it filters. A new entity or attribute under
+     see, a collection it filters. Deleting an entity it sees passes even
+     when its role hides some fields. A new entity or attribute under
      something the tree shows passes; deciding about those, and anything
      finer such as ownership, is for your accept function."
   [reg id {:keys [change-id delta]}]
@@ -1071,20 +1084,22 @@
               (not-every? (fn [p] (some #(covers? % p before after) (:reads sub))) paths)
               (error :forbidden "Change outside the subscription's read-set")
 
-              (not-every? #(write-allowed? shown source %) paths)
+              (not-every? #(write-allowed? shown source after %) paths)
               (error :forbidden "Change to what the subscriber's tree does not show as it is")
 
               :else
-              {:proposal {:sub       id
-                          :scope     (:scope sub)
-                          :change-id change-id
-                          :delta     delta
-                          :actor     actor
-                          :tree      tree
-                          :paths     (filterv #(not= (get-path before % ::absent) (get-path after % ::absent))
-                                              paths)
-                          :before    before
-                          :after     after}})))))))
+              (let [paths (filterv #(not= (get-path before % ::absent) (get-path after % ::absent))
+                                   paths)]
+                {:proposal {:sub       id
+                            :scope     (:scope sub)
+                            :change-id change-id
+                            :delta     delta
+                            :actor     actor
+                            :tree      tree
+                            :paths     paths
+                            :removed   (filterv #(= ::absent (get-path after % ::absent)) paths)
+                            :before    before
+                            :after     after}}))))))))
 
 (defn commit
   "Apply an accepted proposal, after your accept function persisted it.

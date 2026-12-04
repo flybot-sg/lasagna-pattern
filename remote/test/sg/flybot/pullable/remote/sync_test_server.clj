@@ -60,10 +60,15 @@
                 :accept   (fn [{:keys [paths before after]} cb]
                             (doseq [[_ q attr :as p] paths
                                     :let [v (sync/get-path after p nil)]]
-                              (if (= :likes attr)
+                              (cond
+                                ;; the entity was deleted
+                                (nil? attr)
+                                (swap! db dissoc (:post/id q))
                                 ;; a counter: store this change's difference,
                                 ;; since other changes may be stored meanwhile
+                                (= :likes attr)
                                 (swap! db update-in [(:post/id q) attr] + (- v (sync/get-path before p 0)))
+                                :else
                                 (swap! db assoc-in [(:post/id q) attr] v)))
                             (cb {:result :ok}))})
         jetty (jetty/run-jetty (remote-sync/wrap-sync (fn [req] (case (:uri req) "/hide" (hide req) "/date" (date-of req) {:status 404})) srv)
