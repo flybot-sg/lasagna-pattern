@@ -114,7 +114,7 @@ Each subscriber receives only what its own tree shows. A cell is sent only where
 
 ### Server
 
-`sync.server` holds the registry, runs your accept function, and sends messages.
+`sync.server` holds the registry, runs your accept function, and sends messages. `start` returns a `Server`, which keeps the registry to itself: read it with `server/registry`, change it only through the functions below.
 
 ```clojure
 (require '[sg.flybot.pullable.sync.server :as server])
@@ -160,7 +160,7 @@ The pure functions underneath are `sync/propose`, `sync/commit` and `sync/reject
 
 ### Client
 
-`sync.connection` wraps the pure client in an async API. Every operation takes a single callback, called once with `{:result ...}` or `{:error ...}`. A listener is called each time the result changes.
+`sync.connection` wraps the pure client in an async API: `connect` returns a `Connection`, which keeps the client state to itself. Every operation takes a single callback, called once with `{:result ...}` or `{:error ...}`. A listener is called each time the result changes.
 
 ```clojure
 (require '[sg.flybot.pullable.sync.connection :as conn])

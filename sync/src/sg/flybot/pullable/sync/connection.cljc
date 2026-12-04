@@ -45,47 +45,56 @@
   (:require
    [sg.flybot.pullable.sync :as sync]))
 
-(defn connect
-  "A connection. Options:
-   - `:send`    — fn of one client message; delivers it to the server
-                  (required)
-   - `:delta`   — `ViewDelta`, the same as the server's (default
-                  `sync/replace-delta`)
-   - `:replica` — this client's `Replica`, for `:replica` subscriptions
-   - `:store`   — a `Store` to keep subscriptions across restarts
-   - `:handlers` — `sync.edn` handlers, the same as the registry's
-   - `:resolve` — symbol resolution for `:when` predicates when a
-                  `:replica` subscription's pattern runs here, the same as
-                  the registry's, e.g. `(sandbox/resolver (assoc
-                  sandbox/safe-predicates 'slug? slug?))`; default the
-                  sandbox's whitelist
-   - `:persist-ms` — with a `:store`, how long a subscription's state may
-                  wait before a push is saved (default 1000), so that a
-                  burst of pushes is written once; pending changes are
-                  saved at once. 0 saves every push.
-   - `:on-store-error` — fn of a store error (default: ignore)"
-  [{:keys [send delta replica store on-store-error handlers resolve persist-ms]
-    :or   {delta sync/replace-delta on-store-error (fn [_]) persist-ms 1000}}]
-  (assert (fn? send) "connect needs a :send function")
-  {::send  send
-   ::store store
-   ::on-store-error on-store-error
-   ::persist-ms persist-ms
-   ::scheduled (atom #{})
-   ::state (atom {:client    (sync/client {:delta delta :replica replica :handlers handlers})
-                  :subs      {}     ; id -> {:pattern :mode :scope :listener}
-                  :waiting   {}     ; id -> subscribe! callback
-                  :changes   {}     ; change-id -> change! callback
-                  :delivered {}     ; id -> last result given to the listener
-                  :run-opts  (cond-> {} resolve (assoc :resolve resolve))})})
+(defprotocol Connection
+  "A connection, made by `connect`. It holds the client state; nothing
+   else can change it."
+  (view [conn id]
+    "The pure client's view of subscription `id` (see `sync/view`), or nil.")
+  (data [conn id]
+    "Data of `:replica` subscription `id`, pending changes included.")
+  (subscribe! [conn id pattern listener cb] [conn id pattern opts listener cb]
+    "Subscribe `id` to `pattern`. `cb` gets the first result or an error,
+     once; `listener` gets every later change.
 
-(defn view
-  "The pure client's view of subscription `id` (see `sync/view`), or nil."
+     `opts`: `{:mode :replica :scope [...]}` for a replica subscription
+     (default `:view` mode).")
+  (listen! [conn id listener]
+    "Set the listener of subscription `id`, e.g. after `restore!`, and call
+     it at once with the current result when there is one.")
+  (restore! [conn cb]
+    "Load the subscriptions saved in the store, with their views and pending
+     changes, e.g. after a restart. They have no listeners until `listen!`,
+     and reach the server with `resubscribe!`. `cb` gets `{:result #{ids}}`.
+     Subscriptions already in the connection are kept as they are.")
+  (unsubscribe! [conn id cb]
+    "Stop subscription `id`. `cb` gets `{:result id}` once the message is
+     sent.")
+  (change! [conn id f cb] [conn id f opts cb]
+    "Edit `:replica` subscription `id`: `f` turns its data (see `data`) into
+     the new data, and must be pure. The change shows in the listener at
+     once. `cb` gets `{:result change-id}` when the server acks it, or
+     `{:error ...}` when it rejects it, which rolls it back. An edit that
+     changes nothing calls `cb` with `{:result nil}` right away. A change
+     that `:send` throws on, e.g. holding a value the transport cannot
+     encode, is rolled back too, and `cb` gets `{:error {:type :send}}`.
+
+     `opts`: `{:paths [...]}`, where `f` changes the data, so that only they
+     are compared (see `sync/change`).")
+  (resubscribe! [conn cb]
+    "Subscribe every known subscription again, e.g. after reconnecting, and
+     resend pending replica changes. Each subscription answers with a fresh
+     snapshot, delivered to its listener. `cb` gets `{:result #{ids}}` once
+     the messages are sent.")
+  (receive! [conn msg]
+    "Apply a server message. Calls the waiting `subscribe!` or `change!`
+     callback or the listener, and sends a `:resync` when a push did not
+     apply."))
+
+(defn- view*
   [conn id]
   (sync/view (:client @(::state conn)) id))
 
-(defn data
-  "Data of `:replica` subscription `id`, pending changes included."
+(defn- data*
   [conn id]
   (sync/replica-data (:client @(::state conn)) id))
 
@@ -160,14 +169,9 @@
       (when-let [listener (get-in new [:subs id :listener])]
         (listener result)))))
 
-(defn subscribe!
-  "Subscribe `id` to `pattern`. `cb` gets the first result or an error,
-   once; `listener` gets every later change.
-
-   `opts`: `{:mode :replica :scope [...]}` for a replica subscription
-   (default `:view` mode)."
+(defn- subscribe*!
   ([conn id pattern listener cb]
-   (subscribe! conn id pattern {} listener cb))
+   (subscribe*! conn id pattern {} listener cb))
   ([conn id pattern opts listener cb]
    (let [sub (assoc (select-keys opts [:mode :scope]) :pattern pattern :listener listener)]
      (swap! (::state conn) #(-> %
@@ -176,9 +180,7 @@
      (persist! conn id)
      (send! conn (subscribe-msg id sub (held-version @(::state conn) id))))))
 
-(defn listen!
-  "Set the listener of subscription `id`, e.g. after `restore!`, and call
-   it at once with the current result when there is one."
+(defn- listen*!
   [conn id listener]
   (let [state  (swap! (::state conn) #(-> %
                                           (assoc-in [:subs id :listener] listener)
@@ -186,11 +188,7 @@
         result (get-in state [:delivered id])]
     (when result (listener result))))
 
-(defn restore!
-  "Load the subscriptions saved in the store, with their views and pending
-   changes, e.g. after a restart. They have no listeners until `listen!`,
-   and reach the server with `resubscribe!`. `cb` gets `{:result #{ids}}`.
-   Subscriptions already in the connection are kept as they are."
+(defn- restore*!
   [conn cb]
   (if-let [store (::store conn)]
     (sync/item-keys
@@ -226,28 +224,16 @@
       (update :delivered dissoc id)
       (update :client sync/forget id)))
 
-(defn unsubscribe!
-  "Stop subscription `id`. `cb` gets `{:result id}` once the message is
-   sent."
+(defn- unsubscribe*!
   [conn id cb]
   (swap! (::state conn) forget id)
   (persist! conn id)
   (send! conn {:type :unsubscribe :sub id})
   (cb {:result id}))
 
-(defn change!
-  "Edit `:replica` subscription `id`: `f` turns its data (see `data`) into
-   the new data, and must be pure. The change shows in the listener at
-   once. `cb` gets `{:result change-id}` when the server acks it, or
-   `{:error ...}` when it rejects it, which rolls it back. An edit that
-   changes nothing calls `cb` with `{:result nil}` right away. A change
-   that `:send` throws on, e.g. holding a value the transport cannot
-   encode, is rolled back too, and `cb` gets `{:error {:type :send}}`.
-
-   `opts`: `{:paths [...]}`, where `f` changes the data, so that only they
-   are compared (see `sync/change`)."
+(defn- change*!
   ([conn id f cb]
-   (change! conn id f {} cb))
+   (change*! conn id f {} cb))
   ([conn id f {:keys [paths]} cb]
    (if-not (= :replica (get-in @(::state conn) [:subs id :mode]))
      (cb {:error {:type :not-replica :message (str "Subscription " (pr-str id) " is not a :replica subscription")}})
@@ -275,11 +261,7 @@
                (cb {:error {:type :send :message (ex-message e)}})))
          (cb {:result nil}))))))
 
-(defn resubscribe!
-  "Subscribe every known subscription again, e.g. after reconnecting, and
-   resend pending replica changes. Each subscription answers with a fresh
-   snapshot, delivered to its listener. `cb` gets `{:result #{ids}}` once
-   the messages are sent."
+(defn- resubscribe*!
   [conn cb]
   (let [state @(::state conn)]
     (doseq [[id sub] (:subs state)]
@@ -288,10 +270,7 @@
         (send! conn {:type :change :sub id :change-id change-id :delta delta})))
     (cb {:result (set (keys (:subs state)))})))
 
-(defn receive!
-  "Apply a server message. Calls the waiting `subscribe!` or `change!`
-   callback or the listener, and sends a `:resync` when a push did not
-   apply."
+(defn- receive*!
   [conn {:keys [type sub change-id] :as msg}]
   (let [[old new] (swap-vals! (::state conn)
                               (fn [state]
@@ -340,6 +319,54 @@
 
         :else
         (deliver-changed! conn sub)))))
+
+(defn connect
+  "A `Connection`. Its state is held inside it, so the functions here are
+   its only way in. Options:
+   - `:send`    — fn of one client message; delivers it to the server
+                  (required)
+   - `:delta`   — `ViewDelta`, the same as the server's (default
+                  `sync/replace-delta`)
+   - `:replica` — this client's `Replica`, for `:replica` subscriptions
+   - `:store`   — a `Store` to keep subscriptions across restarts
+   - `:handlers` — `sync.edn` handlers, the same as the registry's
+   - `:resolve` — symbol resolution for `:when` predicates when a
+                  `:replica` subscription's pattern runs here, the same as
+                  the registry's, e.g. `(sandbox/resolver (assoc
+                  sandbox/safe-predicates 'slug? slug?))`; default the
+                  sandbox's whitelist
+   - `:persist-ms` — with a `:store`, how long a subscription's state may
+                  wait before a push is saved (default 1000), so that a
+                  burst of pushes is written once; pending changes are
+                  saved at once. 0 saves every push.
+   - `:on-store-error` — fn of a store error (default: ignore)"
+  [{:keys [send delta replica store on-store-error handlers resolve persist-ms]
+    :or   {delta sync/replace-delta on-store-error (fn [_]) persist-ms 1000}}]
+  (assert (fn? send) "connect needs a :send function")
+  ;; `c` is the connection's own state; it never leaves this namespace
+  (let [c {::send           send
+           ::store          store
+           ::on-store-error on-store-error
+           ::persist-ms     persist-ms
+           ::scheduled      (atom #{})
+           ::state          (atom {:client    (sync/client {:delta delta :replica replica :handlers handlers})
+                                   :subs      {}     ; id -> {:pattern :mode :scope :listener}
+                                   :waiting   {}     ; id -> subscribe! callback
+                                   :changes   {}     ; change-id -> change! callback
+                                   :delivered {}     ; id -> last result given to the listener
+                                   :run-opts  (cond-> {} resolve (assoc :resolve resolve))})}]
+    (reify Connection
+      (view [_ id] (view* c id))
+      (data [_ id] (data* c id))
+      (subscribe! [_ id pattern listener cb] (subscribe*! c id pattern listener cb))
+      (subscribe! [_ id pattern opts listener cb] (subscribe*! c id pattern opts listener cb))
+      (listen! [_ id listener] (listen*! c id listener))
+      (restore! [_ cb] (restore*! c cb))
+      (unsubscribe! [_ id cb] (unsubscribe*! c id cb))
+      (change! [_ id f cb] (change*! c id f cb))
+      (change! [_ id f opts cb] (change*! c id f opts cb))
+      (resubscribe! [_ cb] (resubscribe*! c cb))
+      (receive! [_ msg] (receive*! c msg)))))
 
 ^:rct/test
 (comment

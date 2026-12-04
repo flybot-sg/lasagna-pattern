@@ -214,15 +214,12 @@
          client))))
 
 #?(:clj
-   (defonce ^:private frame-ids (atom 0)))
-
-#?(:clj
    (defn- send-text!
-     "Send `text` on `socket`, in chunks if it is long. Sends are
-      serialised per socket, since adapters do not allow concurrent sends,
-      and so are the chunks of one message."
-     [srv socket text]
-     (let [fs (frames text (swap! frame-ids inc) (::chunk-size srv))]
+     "Send `text` on `socket`, in frames of `chunk-size`, numbered by
+      `next-id` if chunked. Sends are serialised per socket, since adapters
+      do not allow concurrent sends, and so are the chunks of one message."
+     [socket next-id chunk-size text]
+     (let [fs (frames text (next-id) chunk-size)]
        (locking socket
          (when (ws/open? socket)
            ;; recovered here: a socket closing as we send has a client that
@@ -235,8 +232,22 @@
      (and (vector? id) (= 2 (count id)) (= cid (first id)))))
 
 #?(:clj
+   (defprotocol SocketServer
+     "The WebSocket side of a server made by `start`."
+     (clients [srv]
+       "Connected clients: `{client-id upgrade-request}`.")
+     (disconnect! [srv client-id]
+       "Close the client's socket, e.g. when its session ends. Its
+        subscriptions are detached, and the client reconnects (with a new
+        upgrade request) unless it was closed for good.")
+     (listener [srv request]
+       "The Ring WebSocket listener for upgrade `request`, or nil when it
+        has no client id. See `handler`.")))
+
+#?(:clj
    (defn start
-     "A `sync.server` that serves WebSocket clients. Options:
+     "A `server/Server` that serves WebSocket clients, and a `SocketServer`:
+      `server/notify!`, `server/expire!` and the rest work on it. Options:
       - `:registry`  — a `sync/registry` (required)
       - `:data`      — fn of the Ring upgrade request returning the client's
                        data tree, e.g. its role tree (required). Called on
@@ -262,8 +273,8 @@
      (assert (fn? data) "start needs a :data function of the request")
      (let [encode  (or encode #(write-edn % handlers))
            decode  (or decode #(read-edn % handlers))
-           clients (atom {}) ; client-id -> {:socket :request}
-           srv     (promise)
+           clients (atom {}) ; client-id -> {:socket :request}, held here only
+           next-id (let [n (atom 0)] #(swap! n inc))
            send    (fn [{id :sub :as msg}]
                      (when (and (vector? id) (= 2 (count id)))
                        (when-let [socket (get-in @clients [(first id) :socket])]
@@ -274,82 +285,77 @@
                                          (catch Exception e
                                            (encode {:type :error :sub (:sub msg)
                                                     :error {:type :encode :message (ex-message e)}})))]
-                           (send-text! @srv socket text)))))]
-       (deliver srv (assoc (server/start (cond-> {:registry registry :send send}
-                                           accept (assoc :accept accept)))
-                           ::clients clients
-                           ::data data
-                           ::client-id client-id
-                           ::encode encode
-                           ::decode decode
-                           ::chunk-size chunk-size
-                           ::max-message-size max-message-size))
-       @srv)))
+                           (send-text! socket next-id chunk-size text)))))
+           inner   (server/start (cond-> {:registry registry :send send}
+                                   accept (assoc :accept accept)))
+           bad-message
+           (fn [socket sub message]
+             (send-text! socket next-id chunk-size
+                         (encode {:type :error :sub sub :error {:type :bad-message :message message}})))
+           attach!
+           (fn [cid socket request]
+             (let [[old _] (swap-vals! clients assoc cid {:socket socket :request request})]
+               ;; the same client on a new socket: the old one is done
+               (when-let [prev (get-in old [cid :socket])]
+                 (when (and (not (identical? prev socket)) (ws/open? prev))
+                   (ws/close prev 1000 "Replaced by a new connection")))))
+           closed!
+           (fn [cid socket]
+             (let [[old _] (swap-vals! clients (fn [m] (if (identical? socket (get-in m [cid :socket])) (dissoc m cid) m)))]
+               (when (identical? socket (get-in old [cid :socket]))
+                 (server/detach! inner (filter #(own? cid %) (sync/subscriptions (server/registry inner)))))))
+           ;; the subscriber's data: rebuilt from the upgrade request on
+           ;; every run
+           data-thunk
+           (fn [request]
+             (fn []
+               ;; recovered here, failing closed: a tree that fails to build
+               ;; shows nothing, and cannot stop the pushes to others
+               (try (data request)
+                    (catch Exception _ nil))))
+           on-text
+           (fn [cid request socket text]
+             ;; the text is untrusted: whatever fails to decode is refused
+             (let [msg (try (decode text) (catch Exception _ ::unreadable))]
+               (if-not (and (map? msg) (keyword? (:type msg)))
+                 (bad-message socket (when (map? msg) (:sub msg)) "Not a sync message")
+                 ;; malformed fields are refused by sync's own message check
+                 (server/receive! inner
+                                  (assoc msg :sub [cid (:sub msg)])
+                                  (cond-> {}
+                                    (= :subscribe (:type msg)) (assoc :data (data-thunk request)))))))]
+       (reify
+         server/Server
+         (registry [_] (server/registry inner))
+         (receive! [_ msg] (server/receive! inner msg))
+         (receive! [_ msg opts] (server/receive! inner msg opts))
+         (resync! [_ pred] (server/resync! inner pred))
+         (resync! [_ pred opts] (server/resync! inner pred opts))
+         (detach! [_ ids] (server/detach! inner ids))
+         (expire! [_ ttl] (server/expire! inner ttl))
+         (notify! [_] (server/notify! inner))
+         (notify! [_ opts] (server/notify! inner opts))
 
-#?(:clj
-   (defn clients
-     "Connected clients: `{client-id upgrade-request}`."
-     [srv]
-     (update-vals @(::clients srv) :request)))
-
-#?(:clj
-   (defn- attach! [srv cid socket request]
-     (let [[old _] (swap-vals! (::clients srv) assoc cid {:socket socket :request request})]
-       ;; the same client on a new socket: the old one is done
-       (when-let [prev (get-in old [cid :socket])]
-         (when (and (not (identical? prev socket)) (ws/open? prev))
-           (ws/close prev 1000 "Replaced by a new connection"))))))
-
-#?(:clj
-   (defn- closed! [srv cid socket]
-     (let [[old _] (swap-vals! (::clients srv)
-                               (fn [m] (if (identical? socket (get-in m [cid :socket])) (dissoc m cid) m)))]
-       (when (identical? socket (get-in old [cid :socket]))
-         (server/detach! srv (filter #(own? cid %) (sync/subscriptions (server/registry srv))))))))
-
-#?(:clj
-   (defn- data-thunk
-     "The subscriber's data for sync: a no-arg fn rebuilding the tree from
-      the upgrade request on every run."
-     [srv cid request]
-     (let [data (::data srv)]
-       (fn []
-         ;; recovered here, failing closed: a tree that fails to build shows
-         ;; nothing, and cannot stop the pushes to other subscribers
-         (try (data request)
-              (catch Exception _ nil))))))
-
-#?(:clj
-   (defn- bad-message [srv socket sub message]
-     (send-text! srv socket ((::encode srv) {:type :error :sub sub
-                                         :error {:type :bad-message :message message}}))))
-
-#?(:clj
-   (defn- on-text
-     "A whole message, `text`, from client `cid`."
-     [srv cid request socket text]
-     ;; the text is untrusted: whatever it fails to decode as is refused
-     (let [msg (try ((::decode srv) text) (catch Exception _ ::unreadable))]
-       (if-not (and (map? msg) (keyword? (:type msg)))
-         (bad-message srv socket (when (map? msg) (:sub msg)) "Not a sync message")
-         ;; malformed fields are refused by sync's own message check
-         (server/receive! srv
-                          (assoc msg :sub [cid (:sub msg)])
-                          (cond-> {}
-                            (= :subscribe (:type msg)) (assoc :data (data-thunk srv cid request))))))))
-
-#?(:clj
-   (defn- on-frame
-     "One frame from client `cid`; `chunks` holds a message being
-      reassembled."
-     [srv cid request chunks socket frame]
-     (let [[state text] (reassemble @chunks (str frame) (::max-message-size srv))]
-       (reset! chunks state)
-       (case text
-         nil         nil
-         ::too-large (ws/close socket 1009 "Message too large")
-         ::bad-chunk (bad-message srv socket nil "Bad chunk")
-         (on-text srv cid request socket text)))))
+         SocketServer
+         (clients [_] (update-vals @clients :request))
+         (disconnect! [_ cid]
+           (when-let [socket (get-in @clients [cid :socket])]
+             (ws/close socket 1000 "Disconnected by the server")))
+         (listener [_ request]
+           (when-let [cid (client-id request)]
+             ;; a message being reassembled from chunks
+             (let [chunks (atom nil)]
+               {:on-open    (fn [socket] (attach! cid socket request))
+                :on-message (fn [socket frame]
+                              (let [[state text] (reassemble @chunks (str frame) max-message-size)]
+                                (reset! chunks state)
+                                (case text
+                                  nil         nil
+                                  ::too-large (ws/close socket 1009 "Message too large")
+                                  ::bad-chunk (bad-message socket nil "Bad chunk")
+                                  (on-text cid request socket text))))
+                :on-close   (fn [socket _ _] (closed! cid socket))
+                :on-error   (fn [socket _] (closed! cid socket))})))))))
 
 #?(:clj
    (defn handler
@@ -358,17 +364,11 @@
       has no client id."
      [srv]
      (letfn [(respond [request]
-               (let [cid (when (ws/upgrade-request? request) ((::client-id srv) request))]
-                 (if-not cid
-                   {:status  400
-                    :headers {"Content-Type" "text/plain"}
-                    :body    "Expected a WebSocket upgrade with a client id"}
-                   (let [chunks (atom nil)]
-                    {:ring.websocket/listener
-                    {:on-open    (fn [socket] (attach! srv cid socket request))
-                     :on-message (fn [socket frame] (on-frame srv cid request chunks socket frame))
-                     :on-close   (fn [socket _ _] (closed! srv cid socket))
-                     :on-error   (fn [socket _] (closed! srv cid socket))}}))))]
+               (if-let [l (when (ws/upgrade-request? request) (listener srv request))]
+                 {:ring.websocket/listener l}
+                 {:status  400
+                  :headers {"Content-Type" "text/plain"}
+                  :body    "Expected a WebSocket upgrade with a client id"}))]
        (fn
          ([request] (respond request))
          ([request respond-fn _raise] (respond-fn (respond request)))))))
@@ -399,16 +399,17 @@
 
       A client that is not connected is not resynced: resubscribing gives
       it its new data tree but, if it resumes, keeps what it holds. Close
-      the sockets of sessions whose access shrinks, or resync on reconnect."
+      the sockets of sessions whose access shrinks (`disconnect!`), or
+      resync on reconnect."
      ([srv pred]
       (resync! srv pred {}))
      ([srv pred {:keys [data]}]
-      (let [cs  @(::clients srv)
-            hit (set (for [[cid {:keys [request]}] cs :when (pred cid request)] cid))]
+      (let [cs  (clients srv)
+            hit (set (for [[cid request] cs :when (pred cid request)] cid))]
         (server/resync! srv
                         (fn [id] (and (vector? id) (contains? hit (first id))))
                         (if data
-                          {:data (fn [[cid _]] (data cid (get-in cs [cid :request])))}
+                          {:data (fn [[cid _]] (data cid (get cs cid)))}
                           {}))))))
 
 ^:rct/test
@@ -435,7 +436,7 @@
   (def h (handler srv))
   (defn upgrade [cid] {:headers {"connection" "Upgrade" "upgrade" "websocket"}
                        :query-string (str "client=" cid) :who cid})
-  (def listener (fn [cid] (:ring.websocket/listener (h (upgrade cid)))))
+  (def listen-as (fn [cid] (:ring.websocket/listener (h (upgrade cid)))))
 
   ;; not an upgrade, or no client id: 400
   (:status (h {:headers {}})) ;=> 400
@@ -444,8 +445,8 @@
   ;; two clients use the same subscription id, each with its own data
   (def a (socket))
   (def b (socket))
-  (def la (listener "a"))
-  (def lb (listener "b"))
+  (def la (listen-as "a"))
+  (def lb (listen-as "b"))
   ((:on-open la) a)
   ((:on-open lb) b)
   ((:on-message la) a (write-edn {:type :subscribe :sub :mine :pattern '{:who ?w}}))
@@ -467,7 +468,7 @@
 
   ;; the same client on a new socket replaces the old one
   (def a2 (socket))
-  ((:on-open (listener "a")) a2)
+  ((:on-open (listen-as "a")) a2)
   @(:sent a) ;=> ::closed
   ;; the old socket closing then does not detach the new one's subscriptions
   ((:on-close la) a 1000 "")
@@ -550,6 +551,20 @@
          (set! (.-onmessage ws) (fn [e] (on-text (.-data e))))
          (set! (.-onclose ws) (fn [_] (close!)))))))
 
+(defprotocol SocketClient
+  "The WebSocket side of a connection made by `connect`."
+  (open? [c]
+    "Whether the connection's socket is open.")
+  (client-id [c]
+    "The connection's client id.")
+  (reconnect! [c]
+    "Close the socket and open a new one, e.g. after a login, logout or
+     role change: the server builds the client's data tree from the upgrade
+     request, so a new one carries the new session. Resuming then drops
+     what the new tree no longer shows.")
+  (close! [c]
+    "Close the connection for good: no more reconnecting."))
+
 (defn connect
   "A `sync.connection` over a WebSocket to `url` (`ws://` or `wss://`).
    Options: those of `conn/connect` except `:send` (`:replica`, `:delta`,
@@ -570,7 +585,8 @@
    Sending a message that cannot be encoded (e.g. a value with no handler)
    throws to the caller, e.g. of `change!`.
 
-   Use `close!` to stop it, `reconnect!` after the session changed."
+   Returns a `conn/Connection` and a `SocketClient`. Use `close!` to stop
+   it, `reconnect!` after the session changed."
   [url {:keys [client-id retry-ms on-status on-restore handlers encode decode chunk-size max-message-size]
         :or   {retry-ms [500 30000] on-status (fn [_]) on-restore (fn [_])
                chunk-size default-chunk-size max-message-size default-max-message-size}
@@ -580,6 +596,7 @@
         client-id      (or client-id (str (random-uuid)))
         url            (with-client-id url client-id)
         [first-ms max-ms] retry-ms
+        ;; the transport's state, held here only
         socket         (atom nil)   ; {:send :close} while open
         stopped        (atom false)
         delay-ms       (atom first-ms)
@@ -593,7 +610,7 @@
                                        (let [text (encode msg)]
                                          (when-let [{:keys [send]} @socket]
                                            (send (frames text (swap! frame-id inc) chunk-size)))))))
-        c              (assoc c ::socket socket ::stopped stopped ::client-id client-id)]
+        close-socket!  #(when-let [{:keys [close]} @socket] (close))]
     (letfn [(open! []
               (open-socket url
                            {:on-open  (fn [s]
@@ -620,30 +637,24 @@
       (if (:store opts)
         (conn/restore! c (fn [r] (on-restore r) (open!)))
         (open!)))
-    c))
+    (reify
+      conn/Connection
+      (view [_ id] (conn/view c id))
+      (data [_ id] (conn/data c id))
+      (subscribe! [_ id pattern listener cb] (conn/subscribe! c id pattern listener cb))
+      (subscribe! [_ id pattern opts listener cb] (conn/subscribe! c id pattern opts listener cb))
+      (listen! [_ id listener] (conn/listen! c id listener))
+      (restore! [_ cb] (conn/restore! c cb))
+      (unsubscribe! [_ id cb] (conn/unsubscribe! c id cb))
+      (change! [_ id f cb] (conn/change! c id f cb))
+      (change! [_ id f opts cb] (conn/change! c id f opts cb))
+      (resubscribe! [_ cb] (conn/resubscribe! c cb))
+      (receive! [_ msg] (conn/receive! c msg))
 
-(defn open?
-  "Whether the connection's socket is open."
-  [c]
-  (some? @(::socket c)))
-
-(defn client-id
-  "The connection's client id."
-  [c]
-  (::client-id c))
-
-(defn reconnect!
-  "Close the socket and open a new one, e.g. after a login, logout or role
-   change: the server builds the client's data tree from the upgrade
-   request, so a new one carries the new session. Resuming then drops what
-   the new tree no longer shows."
-  [c]
-  (when-let [{:keys [close]} @(::socket c)]
-    (close)))
-
-(defn close!
-  "Close the connection for good: no more reconnecting."
-  [c]
-  (reset! (::stopped c) true)
-  (when-let [{:keys [close]} @(::socket c)]
-    (close)))
+      SocketClient
+      (open? [_] (some? @socket))
+      (client-id [_] client-id)
+      (reconnect! [_] (close-socket!))
+      (close! [_]
+        (reset! stopped true)
+        (close-socket!)))))

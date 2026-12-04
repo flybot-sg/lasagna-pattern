@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `sg.flybot.pullable.remote.sync`: `lasagna-sync` over WebSockets, with `lasagna-sync` on the classpath. The server is a Ring WebSocket handler (`wrap-sync`) on any adapter with Ring's WebSocket API; the client, on CLJ and CLJS, reconnects with backoff and resumes. Messages of any size are sent in chunks, and types EDN lacks travel with `:handlers` - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
+- `sg.flybot.pullable.remote.sync`: `lasagna-sync` over WebSockets, with `lasagna-sync` on the classpath. The server is a Ring WebSocket handler (`wrap-sync`) on any adapter with Ring's WebSocket API; the client, on CLJ and CLJS, reconnects with backoff and resumes. Messages of any size are sent in chunks, and types EDN lacks travel with `:handlers`. `disconnect!` closes a client's socket from the server - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
 
 ### Changed
 

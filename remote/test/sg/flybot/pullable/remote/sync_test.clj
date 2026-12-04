@@ -3,7 +3,6 @@
   (:require
    [clojure.test :refer [deftest is testing use-fixtures]]
    [ring.adapter.jetty :as jetty]
-   [ring.websocket :as ws]
    [sg.flybot.pullable.remote.sync :as remote-sync]
    [sg.flybot.pullable.sync :as sync]
    [sg.flybot.pullable.sync.connection :as conn]
@@ -171,7 +170,7 @@
         cid  (remote-sync/client-id c)]
     (reset! seen (subscribe! c seen))
     (testing "a dropped connection detaches the client's subscriptions"
-      (ws/close (get-in @(::remote-sync/clients @srv) [cid :socket]))
+      (remote-sync/disconnect! @srv cid)
       (is (eventually #(not (remote-sync/open? c))))
       (is (eventually #(get-in (server/registry @srv) [::sync/subs [cid :mine] :detached-at]))))
     (testing "changes while disconnected arrive after reconnecting"
@@ -181,7 +180,7 @@
       (is (= "while away" (eventually #(#{"while away"} (:title (post seen 1))))))
       (is (nil? (get-in (server/registry @srv) [::sync/subs [cid :mine] :detached-at]))))
     (testing "an edit made offline reaches storage after reconnecting"
-      (ws/close (get-in @(::remote-sync/clients @srv) [cid :socket]))
+      (remote-sync/disconnect! @srv cid)
       (is (eventually #(not (remote-sync/open? c))))
       (let [r (promise)]
         (conn/change! c :mine #(assoc-in % [:posts {:post/id 2} :title] "offline") #(deliver r %))
@@ -202,7 +201,7 @@
     (reset! seen (subscribe! c seen))
     (is (some? (post seen 2)))
     (testing "the member loses post 2 while disconnected: resuming drops it"
-      (ws/close (get-in @(::remote-sync/clients @srv) [cid :socket]))
+      (remote-sync/disconnect! @srv cid)
       (is (eventually #(not (remote-sync/open? c))))
       (reset! hidden #{2})
       (is (eventually #(remote-sync/open? c)))

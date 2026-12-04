@@ -44,17 +44,20 @@
                 :else                       (js/setTimeout poll 20)))]
       (poll))))
 
+(def ^:private statuses
+  "actor -> the :open/:closed events of its connection"
+  (atom {}))
+
 (defn- client
-  "A connection; `status` collects its :open/:closed events."
+  "A connection; its :open/:closed events go to `statuses`."
   ([actor] (client actor {}))
   ([actor opts]
-   (let [status (atom [])
-         c      (remote-sync/connect url (merge {:replica   (lww/replica (assoc layout :actor actor))
-                                                 :retry-ms  [50 200]
-                                                 :handlers  handlers
-                                                 :on-status #(swap! status conj %)}
-                                                opts))]
-     (assoc c ::status status))))
+   (swap! statuses assoc actor [])
+   (remote-sync/connect url (merge {:replica   (lww/replica (assoc layout :actor actor))
+                                    :retry-ms  [50 200]
+                                    :handlers  handlers
+                                    :on-status #(swap! statuses update actor conj %)}
+                                   opts))))
 
 (defn- subscribe
   "Step: subscribe `c` to its member posts, results into `seen`."
@@ -70,7 +73,7 @@
 (defn- drop-socket!
   "Close `c`'s socket as a network failure would; it reconnects."
   [c]
-  (when-let [{:keys [close]} @(::remote-sync/socket c)] (close)))
+  (remote-sync/reconnect! c))
 
 ;;=============================================================================
 ;; Tests
@@ -144,7 +147,7 @@
             (conn/change! c2 :mine #(assoc-in % [:posts {:post/id 3} :title] "while away") (fn [_]))
             (wait-for "c1 to see it" #(= "while away" (:title (post s1 3))) next)))
         (fn [next]
-          (is (= [:open :closed :open] @(::status c1)))
+          (is (= [:open :closed :open] (get @statuses "c1")))
           (drop-socket! c1)
           (wait-for "c1 to close again" #(not (remote-sync/open? c1)) next))
         (fn [next]
@@ -270,6 +273,6 @@
                             (fn []
                               ;; no reconnecting after close!
                               (js/setTimeout (fn []
-                                               (is (= [:open :closed] @(::status c)))
+                                               (is (= [:open :closed] (get @statuses "e1")))
                                                (done))
                                              300))))))))

@@ -225,12 +225,13 @@ Options: `{:format :transit-json, :client http-client}`
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `start` | `[opts]` | A `sync.server` serving WebSocket clients (CLJ) |
+| `start` | `[opts]` | A `server/Server` serving WebSocket clients (CLJ) |
 | `handler` | `[srv]` | Ring handler upgrading requests (CLJ) |
 | `wrap-sync` | `[handler srv]` or `[handler srv opts]` | Ring middleware at `:path`, default `"/sync"` (CLJ) |
 | `clients` | `[srv]` | Connected clients: `{client-id upgrade-request}` (CLJ) |
+| `disconnect!` | `[srv client-id]` | Close a client's socket, e.g. when its session ends (CLJ) |
 | `resync!` | `[srv pred]` or `[srv pred opts]` | Fresh snapshots for clients where `(pred client-id request)` (CLJ) |
-| `connect` | `[url opts]` | A `sync.connection` over a WebSocket (CLJ, CLJS) |
+| `connect` | `[url opts]` | A `conn/Connection` over a WebSocket (CLJ, CLJS) |
 | `open?` / `client-id` | `[c]` | Connection state and id |
 | `reconnect!` | `[c]` | A new socket now, e.g. after the session changed |
 | `close!` | `[c]` | Close for good |

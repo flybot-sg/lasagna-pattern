@@ -26,88 +26,87 @@
    [sg.flybot.pullable.sync :as sync]
    [sg.flybot.pullable.sync.hlc :as hlc]))
 
+(defprotocol Server
+  "A running server, made by `start`. It holds the registry; nothing else
+   can change it."
+  (registry [srv]
+    "The current registry, a value.")
+  (receive! [srv msg] [srv msg opts]
+    "Handle a client message. `opts` is `{:data tree}`, the subscriber's
+     own data tree, needed for `:subscribe`. A malformed message is
+     answered with a `:bad-message` error (see `sync/message-problem`).")
+  (resync! [srv pred] [srv pred opts]
+    "Send fresh snapshots to the subscriptions whose id satisfies `pred`,
+     e.g. those of a session whose role changed; see `sync/resync-where`.
+     `opts`: `{:data tree-or-fn-of-id}` for subscriptions whose data is not
+     a function.")
+  (detach! [srv ids]
+    "Mark subscriptions `ids` as disconnected now, e.g. when their
+     connection closes. They can be resumed until `expire!` removes them.")
+  (expire! [srv ttl]
+    "Remove subscriptions detached more than `ttl` ms ago. Call it
+     periodically.")
+  (notify! [srv] [srv opts]
+    "Tell sync that data changed outside it; see `sync/notify`."))
+
+(defn- apply!
+  "Swap the registry in `reg` with `f` returning `[registry messages]`, then
+   send the messages."
+  [reg send f]
+  (let [msgs (volatile! nil)]
+    (swap! reg (fn [r]
+                 (let [[r ms] (f r)]
+                   (vreset! msgs ms)
+                   r)))
+    (run! send @msgs)))
+
 (defn start
-  "A server. Options:
+  "A `Server`. Options:
    - `:registry` — a `sync/registry` (required)
    - `:send`     — fn of one server message (required)
    - `:accept`   — fn of `[proposal cb]` for `:replica` changes (default:
-                   accept everything)"
+                   accept everything). It must call `cb`; an exception it
+                   throws goes to the caller of `receive!`."
   [{:keys [registry send accept] :or {accept (fn [_ cb] (cb {:result :ok}))}}]
   (assert (fn? send) "start needs a :send function")
-  {::registry (atom registry)
-   ::send     send
-   ::accept   accept})
+  (let [reg    (atom registry)
+        apply! (partial apply! reg send)]
+    (reify Server
+      (registry [_] @reg)
 
-(defn registry
-  "The current registry."
-  [srv]
-  @(::registry srv))
+      (receive! [this msg] (receive! this msg {}))
+      (receive! [_ {:keys [type sub change-id] :as msg} opts]
+        (if (not= :change type)
+          (apply! #(sync/handle % msg opts))
+          (let [{:keys [proposal error]} (if-let [problem (sync/message-problem msg)]
+                                           {:error {:type :bad-message :message problem}}
+                                           (sync/propose @reg sub msg))]
+            (cond
+              error
+              (send {:type :reject :sub sub :change-id change-id :error error})
 
-(defn- apply!
-  "Swap the registry with `f` returning `[registry messages]`, then send the
-   messages."
-  [srv f]
-  (let [msgs (volatile! nil)]
-    (swap! (::registry srv) (fn [reg]
-                              (let [[reg ms] (f reg)]
-                                (vreset! msgs ms)
-                                reg)))
-    (run! (::send srv) @msgs)))
+              (empty? (:paths proposal))
+              (apply! #(sync/commit % proposal))
 
-(defn receive!
-  "Handle a client message. `opts` is `{:data tree}`, the subscriber's own
-   data tree, needed for `:subscribe`."
-  ([srv msg]
-   (receive! srv msg {}))
-  ([srv {:keys [type sub change-id] :as msg} opts]
-   (if (not= :change type)
-     (apply! srv #(sync/handle % msg opts))
-     (let [{:keys [proposal error]} (if-let [problem (sync/message-problem msg)]
-                                      {:error {:type :bad-message :message problem}}
-                                      (sync/propose (registry srv) sub msg))]
-       (cond
-         error
-         ((::send srv) {:type :reject :sub sub :change-id change-id :error error})
+              :else
+              (accept proposal
+                      (fn [{:keys [error]}]
+                        (if error
+                          (apply! #(sync/reject % proposal error))
+                          (apply! #(sync/commit % proposal)))))))))
 
-         (empty? (:paths proposal))
-         (apply! srv #(sync/commit % proposal))
+      (resync! [this pred] (resync! this pred {}))
+      (resync! [_ pred opts] (apply! #(sync/resync-where % pred opts)))
 
-         :else
-         ((::accept srv) proposal
-          (fn [{:keys [error]}]
-            (if error
-              (apply! srv #(sync/reject % proposal error))
-              (apply! srv #(sync/commit % proposal))))))))))
+      (detach! [_ ids]
+        (let [now (hlc/now-ms)]
+          (swap! reg #(reduce (fn [r id] (sync/detach r id now)) % ids))))
 
-(defn resync!
-  "Send fresh snapshots to the subscriptions whose id satisfies `pred`, e.g.
-   those of a session whose role changed; see `sync/resync-where`.
-   `opts`: `{:data tree-or-fn-of-id}` for subscriptions whose data is not a
-   function."
-  ([srv pred]
-   (resync! srv pred {}))
-  ([srv pred opts]
-   (apply! srv #(sync/resync-where % pred opts))))
+      (expire! [_ ttl]
+        (swap! reg sync/expire (hlc/now-ms) ttl))
 
-(defn detach!
-  "Mark subscriptions `ids` as disconnected now, e.g. when their connection
-   closes. They can be resumed until `expire!` removes them."
-  [srv ids]
-  (let [now (hlc/now-ms)]
-    (swap! (::registry srv) #(reduce (fn [reg id] (sync/detach reg id now)) % ids))))
-
-(defn expire!
-  "Remove subscriptions detached more than `ttl` ms ago. Call it
-   periodically."
-  [srv ttl]
-  (swap! (::registry srv) sync/expire (hlc/now-ms) ttl))
-
-(defn notify!
-  "Tell sync that data changed outside it; see `sync/notify`."
-  ([srv]
-   (notify! srv {}))
-  ([srv opts]
-   (apply! srv #(sync/notify % opts))))
+      (notify! [this] (notify! this {}))
+      (notify! [_ opts] (apply! #(sync/notify % opts))))))
 
 ^:rct/test
 (comment
