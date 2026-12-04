@@ -50,7 +50,9 @@
    - Deleting an entity puts one tombstone on it, which removes every cell
      below it written earlier, including attributes the deleting replica
      never saw; a concurrent, later edit of one attribute brings back an
-     entity with only that attribute.
+     entity with only that attribute. A `:counter` brought back this way
+     keeps its count from before the delete: its totals are per actor,
+     without timestamps, so a merge cannot tell old counts from new ones.
    - A collection's order is its sort key, not the source's order."
   (:require
    [sg.flybot.pullable.sync :as sync]

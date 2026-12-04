@@ -142,6 +142,7 @@ Protocols (all methods pure, except `Store`, which is async):
 
 - LWW silently drops one of two concurrent edits to the same attribute. Declare a `:counter` or `:set` where that matters, or replace the `Replica` implementation.
 - A `:set` keeps the tag of every add and remove, so it grows with its history.
+- Deleting an entity loses to a concurrent edit stamped later, which brings back the entity with only that attribute. A `:counter` brought back this way keeps its count from before the delete, since its per-actor totals carry no timestamps. Dropping old counts at merge time would make replicas disagree, depending on whether the tombstone or the edit arrived first.
 - Revoking access in `:replica` mode needs a `resync`; until then a client keeps what it already holds.
 - A client with a skewed clock can win every conflict. The default replica uses an HLC and refuses client timestamps more than `:max-drift` ahead, by default.
 - View deltas require an exact base. A mismatch costs a snapshot.

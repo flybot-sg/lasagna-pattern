@@ -273,6 +273,7 @@ Transport is yours: anything that delivers EDN messages both ways. [`remote`](..
 ## Limits
 
 - Concurrent edits to the same last-writer-wins attribute keep one of them. Declare a `:counter` or `:set` where that matters.
+- An edit made concurrently with deleting an entity, but stamped later, brings the entity back with only that attribute. A `:counter` brought back this way keeps its count from before the delete.
 - In `:replica` mode, a collection iterates in its sort order (by id by default), not the source's order.
 - The server keeps the canonical replica in memory.
 - Text editing needs a sequence CRDT: use a replacement `Replica`.

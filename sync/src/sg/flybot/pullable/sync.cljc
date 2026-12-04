@@ -332,6 +332,12 @@
     (if (not= ::absent v)
       (let [s (shown path ::absent)]
         (or (= v s)
+            ;; the delete exception. A path ending in a query is taken to
+            ;; be an entity; sync does not know the replica's collections.
+            ;; That is safe because the entity must be gone from `after`:
+            ;; a tombstone that removes nothing (stamped in the past, in an
+            ;; undeclared collection, or followed by a re-create) leaves
+            ;; it there, and the strict rule above applies
             (and (map? (peek path)) (map? s)
                  (= ::absent (get-path after path ::absent)))))
       (let [deepest (loop [p (pop (vec path))]
