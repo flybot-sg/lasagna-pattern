@@ -263,6 +263,8 @@
        (if-let [m @msg]
          (do (deliver-changed! conn id)
              (persist! conn id)
+             ;; recovered here: a change that cannot be sent is rolled
+             ;; back, so the view never shows what the server will not get
              (when-let [e (try (send! conn m) nil
                                (catch #?(:clj Exception :cljs :default) e e))]
                (swap! (::state conn) #(-> %

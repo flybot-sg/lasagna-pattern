@@ -100,14 +100,12 @@
   ;=> {:a [1 "x" #{:k}] :u #uuid "00000000-0000-0000-0000-000000000001"}
 
   ;; a value without a handler fails when written, saying which type
-  (try (write {:at at}) (catch Exception e (ex-message e)))
-  ;=> "No EDN handler for java.time.Instant"
+  (write {:at at}) ;throws=>> #:error{:message "No EDN handler for java.time.Instant"}
   (defrecord R [a])
-  (try (write {:r (->R 1)}) (catch Exception e (:type (ex-data e))))
-  ;=> :no-edn-handler
+  (write {:r (->R 1)}) ;throws=>> #:error{:data {:type :no-edn-handler}}
 
   ;; and a tag without a reader fails when read
-  (try (read "#time/instant \"x\"") (catch Exception e (some? (ex-message e)))) ;=> true
+  (read "#time/instant \"x\"") ;throws=>> #:error{:message string?}
 
   ;; not strict: unhandled values are left alone
   (= at (:at (tagged {:at at} {} false))) ;=> true

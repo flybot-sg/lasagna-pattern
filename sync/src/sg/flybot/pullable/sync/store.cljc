@@ -58,8 +58,9 @@
       change: written to a temporary file, then moved over it (atomically
       where the file system allows), so a crash leaves the old file or the
       new one. Concurrent saves are serialised and the last state wins.
-      Callbacks are called synchronously; a failed write gives
-      `{:error {:type :store}}`. Options: `:handlers`."
+      Callbacks are called synchronously; a write the file system refuses
+      (an `IOException`) gives `{:error {:type :store}}`. Options:
+      `:handlers`."
      ([path]
       (file-store path {}))
      ([path opts]
@@ -79,10 +80,10 @@
          (load-item [_ k cb] (ok cb (get @items k)))
          (save-item [_ k v cb]
            (try (update! #(assoc % k v)) (ok cb k)
-                (catch Exception e (failed cb e))))
+                (catch java.io.IOException e (failed cb e))))
          (remove-item [_ k cb]
            (try (update! #(dissoc % k)) (ok cb k)
-                (catch Exception e (failed cb e))))
+                (catch java.io.IOException e (failed cb e))))
          (item-keys [_ cb] (ok cb (set (keys @items)))))))))
 
 ;;=============================================================================
@@ -93,7 +94,9 @@
    (defn local-storage-store
      "A `Store` in the browser's `localStorage`, one entry per key under
       `prefix` (default \"lasagna-sync/\"). Callbacks are called
-      synchronously. Options: `:handlers`."
+      synchronously; a write the browser refuses (a `DOMException`, e.g.
+      over quota) gives `{:error {:type :store}}`. Options:
+      `:handlers`."
      ([]
       (local-storage-store "lasagna-sync/"))
      ([prefix]
@@ -103,11 +106,11 @@
             ->name #(str prefix (sync-edn/write % opts))]
         (reify sync/Store
           (load-item [_ k cb]
-            (try (ok cb (some-> (.getItem ls (->name k)) (sync-edn/read opts)))
-                 (catch :default e (failed cb e))))
+            (ok cb (some-> (.getItem ls (->name k)) (sync-edn/read opts))))
           (save-item [_ k v cb]
-            (try (.setItem ls (->name k) (sync-edn/write v opts)) (ok cb k)
-                 (catch :default e (failed cb e))))
+            (let [text (sync-edn/write v opts)]
+              (try (.setItem ls (->name k) text) (ok cb k)
+                   (catch js/DOMException e (failed cb e)))))
           (remove-item [_ k cb]
             (.removeItem ls (->name k))
             (ok cb k))

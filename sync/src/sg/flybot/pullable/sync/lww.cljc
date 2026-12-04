@@ -965,6 +965,5 @@
   (:actor (sync/validate x lx)) ;=> "x"
 
   ;; a counter must be a number
-  (try (edit x base #(assoc % :likes "many")) (catch Exception e (ex-message e)))
-  ;=> "A :counter must be a number"
+  (edit x base #(assoc % :likes "many")) ;throws=>> #:error{:message "A :counter must be a number"}
   )

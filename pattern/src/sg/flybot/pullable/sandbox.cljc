@@ -107,13 +107,13 @@
 ^:rct/test
 (comment
   ((:resolve opts) 'string?) ;=>> fn?
-  (try ((:resolve opts) 'slurp) (catch Exception e (:symbol (ex-data e)))) ;=> 'slurp
-  (try ((:eval-fn opts) '(fn [x] x)) (catch Exception e (:form (ex-data e)))) ;=> '(fn [x] x)
+  ((:resolve opts) 'slurp) ;throws=>> #:error{:data {:symbol 'slurp}}
+  ((:eval-fn opts) '(fn [x] x)) ;throws=>> #:error{:data {:form '(fn [x] x)}}
 
   ;; extend the whitelist
   (((resolver (assoc safe-predicates 'big? #(> % 100))) 'big?) 101) ;=> true
 
   (depth '{:a {:b [?x]}}) ;=> 3
   (check-depth! '{:a ?a}) ;=> '{:a ?a}
-  (try (check-depth! '{:a {:b ?b}} 1) (catch Exception e (ex-data e))) ;=> {:depth 2 :max-depth 1}
+  (check-depth! '{:a {:b ?b}} 1) ;throws=>> #:error{:data {:depth 2 :max-depth 1}}
   )

@@ -62,7 +62,9 @@
   ([srv {:keys [type sub change-id] :as msg} opts]
    (if (not= :change type)
      (apply! srv #(sync/handle % msg opts))
-     (let [{:keys [proposal error]} (sync/propose (registry srv) sub msg)]
+     (let [{:keys [proposal error]} (if-let [problem (sync/message-problem msg)]
+                                      {:error {:type :bad-message :message problem}}
+                                      (sync/propose (registry srv) sub msg))]
        (cond
          error
          ((::send srv) {:type :reject :sub sub :change-id change-id :error error})

@@ -218,15 +218,17 @@
 
 #?(:clj
    (defn- send-text!
-     "Send `text` on `socket`, in chunks if it is long; false when the
-      socket is gone. Sends are serialised per socket, since adapters do not
-      allow concurrent sends, and so are the chunks of one message."
+     "Send `text` on `socket`, in chunks if it is long. Sends are
+      serialised per socket, since adapters do not allow concurrent sends,
+      and so are the chunks of one message."
      [srv socket text]
-     (try
-       (let [fs (frames text (swap! frame-ids inc) (::chunk-size srv))]
-         (locking socket (run! #(ws/send socket %) fs)))
-       true
-       (catch Exception _ false))))
+     (let [fs (frames text (swap! frame-ids inc) (::chunk-size srv))]
+       (locking socket
+         (when (ws/open? socket)
+           ;; recovered here: a socket closing as we send has a client that
+           ;; is gone, and must not stop the messages to the others
+           (try (run! #(ws/send socket %) fs)
+                (catch java.io.IOException _ nil)))))))
 
 #?(:clj
    (defn- own? [cid id]
@@ -295,8 +297,8 @@
      (let [[old _] (swap-vals! (::clients srv) assoc cid {:socket socket :request request})]
        ;; the same client on a new socket: the old one is done
        (when-let [prev (get-in old [cid :socket])]
-         (when-not (identical? prev socket)
-           (try (ws/close prev 1000 "Replaced by a new connection") (catch Exception _)))))))
+         (when (and (not (identical? prev socket)) (ws/open? prev))
+           (ws/close prev 1000 "Replaced by a new connection"))))))
 
 #?(:clj
    (defn- closed! [srv cid socket]
@@ -308,11 +310,12 @@
 #?(:clj
    (defn- data-thunk
      "The subscriber's data for sync: a no-arg fn rebuilding the tree from
-      the upgrade request on every run. A tree that fails to build is nil,
-      which shows nothing."
+      the upgrade request on every run."
      [srv cid request]
      (let [data (::data srv)]
        (fn []
+         ;; recovered here, failing closed: a tree that fails to build shows
+         ;; nothing, and cannot stop the pushes to other subscribers
          (try (data request)
               (catch Exception _ nil))))))
 
@@ -325,16 +328,15 @@
    (defn- on-text
      "A whole message, `text`, from client `cid`."
      [srv cid request socket text]
+     ;; the text is untrusted: whatever it fails to decode as is refused
      (let [msg (try ((::decode srv) text) (catch Exception _ ::unreadable))]
        (if-not (and (map? msg) (keyword? (:type msg)))
          (bad-message srv socket (when (map? msg) (:sub msg)) "Not a sync message")
-         (try
-           (server/receive! srv
-                            (assoc msg :sub [cid (:sub msg)])
-                            (cond-> {}
-                              (= :subscribe (:type msg)) (assoc :data (data-thunk srv cid request))))
-           (catch Exception e
-             (bad-message srv socket (:sub msg) (or (ex-message e) (str e)))))))))
+         ;; malformed fields are refused by sync's own message check
+         (server/receive! srv
+                          (assoc msg :sub [cid (:sub msg)])
+                          (cond-> {}
+                            (= :subscribe (:type msg)) (assoc :data (data-thunk srv cid request))))))))
 
 #?(:clj
    (defn- on-frame
@@ -345,7 +347,7 @@
        (reset! chunks state)
        (case text
          nil         nil
-         ::too-large (try (ws/close socket 1009 "Message too large") (catch Exception _))
+         ::too-large (ws/close socket 1009 "Message too large")
          ::bad-chunk (bad-message srv socket nil "Bad chunk")
          (on-text srv cid request socket text)))))
 
@@ -590,8 +592,7 @@
                                        ;; value with no handler always throws
                                        (let [text (encode msg)]
                                          (when-let [{:keys [send]} @socket]
-                                           (try (send (frames text (swap! frame-id inc) chunk-size))
-                                                (catch #?(:clj Exception :cljs :default) _)))))))
+                                           (send (frames text (swap! frame-id inc) chunk-size)))))))
         c              (assoc c ::socket socket ::stopped stopped ::client-id client-id)]
     (letfn [(open! []
               (open-socket url
@@ -606,8 +607,7 @@
                                        (let [[state text] (reassemble @chunks frame max-message-size)]
                                          (reset! chunks state)
                                          (when (string? text)
-                                           (when-let [msg (try (decode text) (catch #?(:clj Exception :cljs :default) _ nil))]
-                                             (conn/receive! c msg)))))
+                                           (conn/receive! c (decode text)))))
                            :on-close (fn []
                                        (reset! chunks nil)
                                        (let [was-open (some? @socket)]

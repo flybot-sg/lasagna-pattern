@@ -79,6 +79,8 @@
    with matcher type `:schema`, which `evaluate` reports as
    `:invalid-pattern`."
   [pattern opts]
+  ;; a client's pattern is untrusted input: however it fails to compile, it
+  ;; is that subscription's :invalid-pattern, refused without harm
   (try
     (sandbox/check-depth! pattern)
     {:matcher (impl/compile-pattern pattern (merge sandbox/opts (select-keys opts compile-opt-keys)))}
@@ -110,6 +112,9 @@
 (defn- evaluate
   "Run a compiled matcher. Returns `{:result vars}` or an error map."
   [matcher data {:keys [realize] :or {realize identity}}]
+  ;; running a pattern runs your data source and the pattern's predicates;
+  ;; a failure there is this subscription's :exception, so that it cannot
+  ;; stop the other subscriptions re-run by the same notify
   (try
     (let [r (matcher (impl/vmr (data-of data)))]
       (cond
@@ -216,15 +221,12 @@
    on the whole subtree there, so a pattern over a sequence depends on all
    of it.
 
-   Takes the `:rules` / `:only` options of `run`. A pattern that cannot be
-   analysed reads everything: `#{[]}`."
+   Takes the `:rules` / `:only` options of `run`. A pattern that does not
+   compile throws, as it does in `run`."
   ([pattern]
    (reads pattern {}))
   ([pattern opts]
-   (try
-     (set (form-reads (rewrite pattern opts) []))
-     (catch #?(:clj Exception :cljs :default) _
-       #{[]}))))
+   (set (form-reads (rewrite pattern opts) []))))
 
 (defn- segments-overlap?
   "Can path segments `a` and `b` address the same data?
@@ -1129,6 +1131,20 @@
   [reg {:keys [sub change-id]} err]
   [reg [{:type :reject :sub sub :change-id change-id :error err}]])
 
+(defn message-problem
+  "Why client message `msg` is malformed, or nil. `handle` refuses such a
+   message with a `:bad-message` error instead of failing on it; use it
+   for messages handled elsewhere, e.g. `:change`."
+  [{:keys [type mode scope version] :as msg}]
+  (cond
+    (not (map? msg))                              "a message is a map"
+    (not (keyword? type))                         ":type is a keyword"
+    (and (= :subscribe type) (not (contains? msg :pattern))) "a :subscribe has a :pattern"
+    (not (contains? #{nil :view :replica} mode))  ":mode is :view or :replica"
+    (not (or (nil? scope) (sequential? scope)))   ":scope is a vector of keys"
+    (not (or (nil? version) (int? version)))      ":version is an integer"
+    :else                                         nil))
+
 (defn handle
   "Apply a message from a client. Returns `[registry messages]`.
 
@@ -1142,12 +1158,14 @@
    `sg.flybot.pullable.sync.server`, which does that for you."
   ([reg msg]
    (handle reg msg {}))
-  ([reg {:keys [type sub pattern mode scope version]} {:keys [data]}]
-   (case type
+  ([reg {:keys [type sub pattern mode scope version] :as msg} {:keys [data]}]
+   (if-let [problem (message-problem msg)]
+     [reg [(error-msg sub (:error (error :bad-message problem)))]]
+     (case type
      :subscribe   (subscribe reg sub {:pattern pattern :data data :mode mode :scope scope :version version})
      :unsubscribe [(unsubscribe reg sub) []]
      :resync      (resync reg sub)
-     [reg [(error-msg sub (:error (error :unknown-message (str "Unknown message type " (pr-str type)))))]])))
+     [reg [(error-msg sub (:error (error :unknown-message (str "Unknown message type " (pr-str type)))))]]))))
 
 ;;=============================================================================
 ;; Client

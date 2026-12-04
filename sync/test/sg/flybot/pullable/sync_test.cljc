@@ -500,6 +500,18 @@
                 (sync/receive {:type :push :sub :s :base 1 :version 2 :delta {}}))]
       (is (nil? (:error (sync/view c :s)))))))
 
+(deftest bad-message-test
+  ;; malformed fields are refused as data, not thrown on
+  (let [reg (sync/registry {:source {:a 1}})
+        err (fn [msg] (-> (sync/handle reg msg {:data {:a 1}}) second first :error :type))]
+    (is (= :bad-message (err {:type :subscribe :sub :s :pattern '{:a ?a} :scope 5})))
+    (is (= :bad-message (err {:type :subscribe :sub :s :pattern '{:a ?a} :mode :other})))
+    (is (= :bad-message (err {:type :subscribe :sub :s :pattern '{:a ?a} :version "1"})))
+    (is (= :bad-message (err {:type :subscribe :sub :s})))
+    (is (= :unknown-message (err {:type :what :sub :s})))
+    (is (= :snapshot (-> (sync/handle reg {:type :subscribe :sub :s :pattern '{:a ?a}} {:data {:a 1}})
+                         second first :type)))))
+
 (deftest memory-store-test
   (let [s (store/memory-store)]
     (is (= {:result :k} (callback-result sync/save-item s :k {:v 1})))
