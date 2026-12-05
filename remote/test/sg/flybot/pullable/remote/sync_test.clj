@@ -1,9 +1,14 @@
 (ns sg.flybot.pullable.remote.sync-test
-  "sync over real WebSockets: Jetty and the JVM client."
+  "sync over real connections: Jetty and the JVM client, every test once per
+   transport (WebSocket, SSE) and wire format. See `sync-transport-test`
+   for what is about the transports themselves."
   (:require
    [clojure.test :refer [deftest is testing use-fixtures]]
    [ring.adapter.jetty :as jetty]
+   [sg.flybot.pullable.remote.format :as format]
+   [sg.flybot.pullable.remote.format.cbor :as cbor]
    [sg.flybot.pullable.remote.sync :as remote-sync]
+   [sg.flybot.pullable.remote.sync.sse :as sse]
    [sg.flybot.pullable.remote.sync.ws :as ws]
    [sg.flybot.pullable.sync :as sync]
    [sg.flybot.pullable.sync.connection :as conn]
@@ -43,39 +48,63 @@
    :types       {'[:posts ?_ :likes] :counter}})
 
 (def ^:private srv (atom nil))
-(def ^:private url (atom nil))
+(def ^:private urls (atom nil))
+
+(def ^:private runs
+  "Each test runs once per transport and format: the client offers only
+   `:format`; the server has them all."
+  [{:transport :ws  :format #(format/transit-json {:handlers handlers})}
+   {:transport :ws  :format #(format/edn {:handlers handlers})}
+   {:transport :ws  :format #(format/transit-msgpack {:handlers handlers})}
+   {:transport :ws  :format #(cbor/cbor {:handlers handlers})}
+   {:transport :sse :format #(format/transit-json {:handlers handlers})}
+   {:transport :sse :format #(format/edn {:handlers handlers})}])
+
+(def ^:private ^:dynamic *run* nil)
+
+(defn- run-once [t]
+  (reset! hidden #{})
+  (reset! db {1 {:post/id 1 :title "one" :likes 0 :secret "s" :at epoch}
+              2 {:post/id 2 :title "two" :likes 0 :secret "s"}})
+  (reset! srv (remote-sync/start
+               {:registry (sync/registry {:replica  (lww/replica (assoc layout :actor "server"))
+                                          :source   {:posts (posts false)}
+                                          :history  (sync/memory-history)
+                                          :handlers handlers})
+                :handlers handlers
+                ;; a member's tree, whatever the request
+                :data     (fn [_request] {:member {:posts (posts true)}})
+                :accept   (fn [{:keys [paths before after]} cb]
+                            (doseq [[_ q attr :as p] paths
+                                    :let [v (sync/get-path after p nil)]]
+                              (cond
+                                ;; the entity was deleted
+                                (nil? attr)
+                                (swap! db dissoc (:post/id q))
+                                ;; a counter: store this change's difference,
+                                ;; since other changes may be stored meanwhile
+                                (= :likes attr)
+                                (swap! db update-in [(:post/id q) attr] + (- v (sync/get-path before p 0)))
+                                :else
+                                (swap! db assoc-in [(:post/id q) attr] v)))
+                            (cb {:result :ok}))
+                :formats  (conj (format/formats {:handlers handlers}) (cbor/cbor {:handlers handlers}))}))
+  (let [jetty (jetty/run-jetty (-> (fn [_] {:status 404})
+                                   (ws/wrap-sync @srv {:path "/ws"})
+                                   ;; heartbeats often: a client gone is noticed at once
+                                   (sse/wrap-sync @srv {:path "/sse" :heartbeat-ms 100}))
+                               {:port 0 :join? false})
+        port  (.getPort (.getURI jetty))]
+    (reset! urls {:ws  (str "ws://localhost:" port "/ws")
+                  :sse (str "http://localhost:" port "/sse")})
+    (try (t) (finally (.stop jetty)))))
 
 (use-fixtures :each
   (fn [t]
-    (reset! hidden #{})
-    (reset! db {1 {:post/id 1 :title "one" :likes 0 :secret "s" :at epoch}
-                2 {:post/id 2 :title "two" :likes 0 :secret "s"}})
-    (reset! srv (remote-sync/start
-                 {:registry (sync/registry {:replica  (lww/replica (assoc layout :actor "server"))
-                                            :source   {:posts (posts false)}
-                                            :history  (sync/memory-history)
-                                            :handlers handlers})
-                  :handlers handlers
-                  ;; a member's tree, whatever the request
-                  :data     (fn [_request] {:member {:posts (posts true)}})
-                  :accept   (fn [{:keys [paths before after]} cb]
-                              (doseq [[_ q attr :as p] paths
-                                      :let [v (sync/get-path after p nil)]]
-                                (cond
-                                  ;; the entity was deleted
-                                  (nil? attr)
-                                  (swap! db dissoc (:post/id q))
-                                  ;; a counter: store this change's difference,
-                                  ;; since other changes may be stored meanwhile
-                                  (= :likes attr)
-                                  (swap! db update-in [(:post/id q) attr] + (- v (sync/get-path before p 0)))
-                                  :else
-                                  (swap! db assoc-in [(:post/id q) attr] v)))
-                              (cb {:result :ok}))}))
-    (let [jetty (jetty/run-jetty (ws/wrap-sync (fn [_] {:status 404}) @srv)
-                                 {:port 0 :join? false})]
-      (reset! url (str "ws://localhost:" (.getPort (.getURI jetty)) "/sync"))
-      (try (t) (finally (.stop jetty))))))
+    (doseq [run runs]
+      (binding [*run* run]
+        (testing (str (name (:transport run)) " " (format/id ((:format run))))
+          (run-once t))))))
 
 ;;=============================================================================
 ;; Helpers
@@ -95,11 +124,18 @@
     (apply f (concat args [#(deliver p %)]))
     (deref p 5000 ::timeout)))
 
+(defn- transport []
+  (let [url (get @urls (:transport *run*))]
+    (case (:transport *run*)
+      :ws  (ws/transport url)
+      :sse (sse/transport url))))
+
 (defn- client [actor opts]
-  (let [c (remote-sync/connect (ws/transport @url)
+  (let [c (remote-sync/connect (transport)
                                (merge {:replica  (lww/replica (assoc layout :actor actor))
                                        :retry-ms [50 200]
-                                       :handlers handlers}
+                                       :handlers handlers
+                                       :formats  [((:format *run*))]}
                                       opts))]
     (eventually #(remote-sync/open? c))
     c))
@@ -243,7 +279,7 @@
     (testing "a change holding a type with no handler fails at once and is rolled back"
       (let [r (call conn/change! c :mine #(assoc-in % [:posts {:post/id 1} :at] (java.time.Duration/ofSeconds 1)))]
         (is (= :send (-> r :error :type)))
-        (is (re-find #"No EDN handler for java.time.Duration" (-> r :error :message)))
+        (is (re-find #"No handler for java.time.Duration" (-> r :error :message)))
         (is (= later (:at (post seen 1))))
         (is (= {} (:pending (conn/view c :mine))))))
     (remote-sync/close! c))
@@ -254,7 +290,3 @@
           r    (subscribe! c seen)]
       (is (= :encode (-> r :error :type)))
       (remote-sync/close! c))))
-
-(deftest not-a-websocket-test
-  (let [h (ws/handler @srv)]
-    (is (= 400 (:status (h {:uri "/sync" :headers {}}))))))

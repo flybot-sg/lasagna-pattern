@@ -2,7 +2,11 @@
   "Tests for HTTP transport implementation"
   (:require
    [clojure.test :refer [deftest is testing]]
+   [ring.adapter.jetty :as jetty]
    [sg.flybot.pullable.collection :as coll]
+   [sg.flybot.pullable.remote :as remote]
+   [sg.flybot.pullable.remote.client :as client]
+   [sg.flybot.pullable.remote.format :as format]
    [sg.flybot.pullable.remote.http :as http]))
 
 ;;=============================================================================
@@ -317,3 +321,21 @@
           handler (http/make-handler api)
           resp (handler (pull-request '{:role {:resource {:name ?n}}}))]
       (is (= 403 (:status resp))))))
+
+(deftest client-handlers-test
+  (let [at      (java.time.Instant/ofEpochMilli 0)
+        h       {'time/instant {:type  java.time.Instant
+                                :write str
+                                :read  #(java.time.Instant/parse %)}}
+        handler (remote/make-handler (fn [_] {:data {:at at}})
+                                     {:formats [(format/transit-json {:handlers h :strict? false})]})
+        jetty   (jetty/run-jetty handler {:port 0 :join? false})
+        url     (str "http://localhost:" (.getPort (.getURI jetty)) "/api")]
+    (try
+      (testing "the client reads a server's handled types with the same handlers"
+        (is (= {'at at} ((client/connect url {:handlers h}) '{:at ?at}))))
+      (testing "and without them, refuses the tag"
+        (is (thrown-with-msg? Exception #"No handler for tag time/instant"
+                              ((client/connect url) '{:at ?at}))))
+      (finally (.stop jetty)))))
+

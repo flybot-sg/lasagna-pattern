@@ -2,11 +2,15 @@
   "A sync server over Jetty for the ClojureScript suite (`bb cljs-test`):
    prints its URL as the first line on stdout, then serves until stdin
    closes. Post 1 has a large `:body`, so every snapshot goes in chunks.
-   `GET /hide?2,3` hides posts from the member's tree (`/hide?` shows all)."
+   `GET /hide?2,3` hides posts from the member's tree (`/hide?` shows all).
+   WebSockets at `/sync`, Server-Sent Events at `/sse`; CBOR too."
   (:require
    [clojure.string :as str]
    [ring.adapter.jetty :as jetty]
+   [sg.flybot.pullable.remote.format :as format]
+   [sg.flybot.pullable.remote.format.cbor :as cbor]
    [sg.flybot.pullable.remote.sync :as remote-sync]
+   [sg.flybot.pullable.remote.sync.sse :as sse]
    [sg.flybot.pullable.remote.sync.ws :as ws]
    [sg.flybot.pullable.sync :as sync]
    [sg.flybot.pullable.sync.lww :as lww]))
@@ -57,6 +61,7 @@
                                           :history  (sync/memory-history)
                                           :handlers handlers})
                 :handlers handlers
+                :formats  (conj (format/formats {:handlers handlers}) (cbor/cbor {:handlers handlers}))
                 :data     (fn [_request] {:member {:posts (posts true)}})
                 :accept   (fn [{:keys [paths before after]} cb]
                             (doseq [[_ q attr :as p] paths
@@ -72,7 +77,9 @@
                                 :else
                                 (swap! db assoc-in [(:post/id q) attr] v)))
                             (cb {:result :ok}))})
-        jetty (jetty/run-jetty (ws/wrap-sync (fn [req] (case (:uri req) "/hide" (hide req) "/date" (date-of req) {:status 404})) srv)
+        jetty (jetty/run-jetty (-> (fn [req] (case (:uri req) "/hide" (hide req) "/date" (date-of req) {:status 404}))
+                                   (ws/wrap-sync srv)
+                                   (sse/wrap-sync srv {:path "/sse" :heartbeat-ms 200}))
                                {:port 0 :join? false})]
     (println (str "ws://localhost:" (.getPort (.getURI jetty)) "/sync"))
     (flush)

@@ -66,7 +66,22 @@ Building APIs typically requires defining schemas, writing resolvers, and mainta
 (client/schema api)
 ```
 
-### Sync over WebSockets (optional)
+### Wire formats
+
+The pull API and sync share their wire formats (`sg.flybot.pullable.remote.format`), and pick one by content negotiation:
+
+| Format | Media type | Encodes to | Platforms |
+|---|---|---|---|
+| `transit-json` (default) | `application/transit+json` | text | CLJ, CLJS |
+| `edn` | `application/edn` | text | CLJ, CLJS |
+| `transit-msgpack` | `application/transit+msgpack` | bytes | CLJ |
+| `remote.format.cbor/cbor` | `application/cbor` | bytes | CLJ, CLJS; needs [`org.replikativ/boring`](https://github.com/replikativ/boring) |
+
+Each takes `:handlers` for types it has no syntax for, e.g. `java.time` values. The map has the same shape as `sync.edn` handlers, keyed by tag. A handled value travels as its tag and `:write` form in every format: an EDN tagged element, a transit tag, or a CBOR named tag. Sync formats are `:strict?`, so a value that is neither plain data nor handled fails where it is sent. The pull API's default formats are not strict and leave such values to the format, as before. Whatever the format, a tag with no handler fails to decode.
+
+CBOR comes from `boring`, a beta library. It does not check that the input it decodes is canonical. Here, it decodes with tags and records it has no handler for refused, and its nesting depth is bounded.
+
+### Sync over WebSockets or Server-Sent Events (optional)
 
 With [`sync`](../sync) on the classpath, `sg.flybot.pullable.remote.sync` carries its messages between processes. Each pattern subscription stays up to date as the data changes, and `:replica` clients work offline.
 
@@ -77,10 +92,9 @@ The core namespace has no transport or wire format; both plug in:
 | `remote.sync` | Server (`start`), client (`connect`): client ids, reconnecting, resuming | |
 | `remote.sync.transport` | `Channel`, `Hub` and `Transport`: the protocols a transport implements and calls | |
 | `remote.sync.ws` | WebSocket transport | Ring server, JVM and JS clients |
-| `remote.sync.codec` | `Codec`: messages to text and back | `edn-codec` |
-| `remote.sync.chunk` | `Framing`: text to frames and back, used by a transport | `chunked`, `whole` |
-
-Another transport, e.g. Server-Sent Events for pushes with POSTs for client messages, reports its connections to the server's `Hub` and gives clients a `Transport`.
+| `remote.sync.sse` | Server-Sent Events for pushes, a POST per client message | Ring server, JVM and JS clients |
+| `remote.format` | `Format`: messages to text or bytes and back, negotiated per connection | transit+json, EDN, transit+msgpack; CBOR |
+| `remote.sync.chunk` | `Framing`: messages to frames and back, used by a transport | `chunked`, `whole` |
 
 ```clojure
 (require '[sg.flybot.pullable.remote.sync :as remote-sync]
@@ -95,6 +109,7 @@ Another transport, e.g. Server-Sent Events for pushes with POSTs for client mess
            :accept   (fn [proposal cb] ... (cb {:result :ok}))}))
 
 (def app (ws/wrap-sync other-handler srv {:path "/sync"}))
+;; or over Server-Sent Events: (sse/wrap-sync other-handler srv {:path "/sync"})
 
 (server/notify! srv {:changes [['?_ :posts {:post/id 1}]]})   ; after you change data
 (server/expire! srv 60000)                                    ; periodically
@@ -105,18 +120,20 @@ Another transport, e.g. Server-Sent Events for pushes with POSTs for client mess
 
 ;; client (CLJ and CLJS): a sync.connection that reconnects by itself
 (def c (remote-sync/connect (ws/transport "wss://example.com/sync") {:replica (lww/replica {...})}))
+;; or (sse/transport "https://example.com/sync")
 (conn/subscribe! c :mine '{:posts ?all} {:mode :replica :scope [:member]} render! (fn [_]))
 (conn/change! c :mine #(update-in % [:posts {:post/id 1} :likes] inc) (fn [_]))
 ```
 
-- **Any Ring adapter with Ring's WebSocket API.** Jetty through `ring-jetty-adapter` 1.11+, or http-kit 2.8+.
-- **Messages of any size.** With the default framing, `(chunk/chunked {:size 16384 :max-size 16777216})`, a message over `:size` characters (at most 48 KB of UTF-8) goes in several frames and is put back together on the other side, so server limits such as Jetty's default 64 KB do not apply. `:max-size` bounds what a client can make the server buffer; over it, the socket is closed with 1009, and a chunk out of order closes it with 1002. Pass the same `:framing` to `ws/wrap-sync` and `ws/transport`.
+- **WebSockets: any Ring adapter with Ring's WebSocket API.** Jetty through `ring-jetty-adapter` 1.11+, or http-kit 2.8+.
+- **Server-Sent Events: plain HTTP**, for networks and proxies that do not pass WebSockets. The server pushes on an event stream (`GET`), and the client POSTs each message to the same URL. These are answered 202, or 409 when the client's stream is not open; the client then reconnects. The server needs an adapter that streams a `StreamableResponseBody`, such as Jetty. With the sync arity, each open stream holds a request thread. With the async arity (Jetty's `:async? true`), none. The server writes a comment every 15 s (`:heartbeat-ms`) so that a gone client is noticed and proxies keep the stream open. With several server processes, a client's POSTs must reach the one holding its stream, e.g. through sticky sessions. The JS client uses `fetch`, not `EventSource`, so it can send `:headers`. An event cannot carry a carriage return. The formats escape one inside a string, but EDN prints keywords and symbols as they are, so one with a carriage return in its name cannot be pushed in EDN over SSE; its subscription gets an `:encode` error. transit+json has no such limit.
+- **The wire format is negotiated per connection.** The client offers its `:formats`, preferred first (default: transit+json, EDN, and transit+msgpack on the JVM), and the server takes the first one it has among its own `:formats`. Over WebSockets the offer is made as subprotocols (`transit+json`, `edn`, …), and a binary format travels in binary frames. Over SSE, events are text, so the stream negotiates among text formats: the offer goes in the `format` query parameter, and the server names its choice in a first `event: format`. Each POST names its own format with `Content-Type`. Pass the same `:handlers` to `remote-sync/start` and `remote-sync/connect`.
+- **Messages of any size.** With the default framing, `(chunk/chunked {:size 16384 :byte-size 49152 :max-size 16777216})`, a message over `:size` characters (at most 48 KB of UTF-8), or over `:byte-size` bytes, goes in several frames and is put back together on the other side. Server limits such as Jetty's default 64 KB therefore do not apply. `:max-size` bounds what a client can make the server buffer; over it, the socket is closed with 1009. A chunk out of order closes it with 1002, and a frame of the wrong kind (text for a binary format) with 1003. Pass the same `:framing` to `ws/wrap-sync` and `ws/transport`. SSE events need no framing. A POST over `:max-size` bytes is answered 413, and a client closes a stream whose event, or a single line of it, goes over its `:max-size`.
 - **Clients are kept apart.** Each client names its own subscriptions, so the server keeps them as `[client-id sub]`. The client id comes from the `client` query parameter and is scoped to the Ring session.
-- **Client ids must come from authenticated state. This is a requirement on you.** Whoever connects with a client's id takes over that client's socket: they receive its pushes, computed with its role tree, and can send changes as it. The default is only safe with `wrap-session` in front of the handler. Without Ring sessions, pass `:client-id` to `ws/wrap-sync`, built from your authentication, e.g. `(fn [req] (str (:user-id req) "/" (client-param req)))`.
-- **The data tree comes from the upgrade request** and is rebuilt on every run, so a pattern sees exactly what the same session would see through `make-handler`. A tree that throws shows nothing.
+- **Client ids must come from authenticated state. This is a requirement on you.** Whoever connects with a client's id takes over that client's socket: they receive its pushes, computed with its role tree, and can send changes as it. The default is only safe with `wrap-session` in front of the handler. Without Ring sessions, pass `:client-id` to `ws/wrap-sync` or `sse/wrap-sync`, built from your authentication, e.g. `(fn [req] (str (:user-id req) "/" (client-param req)))`.
+- **The data tree comes from the connection's request** (the WebSocket upgrade, or the event stream's `GET`) and is rebuilt on every run, so a pattern sees exactly what the same session would see through `make-handler`. A tree that throws shows nothing.
 - **Reconnecting.** When a socket closes, the client's subscriptions are detached on the server. The client reconnects with backoff, resumes from the version it holds and resends pending changes. Resuming is checked against what a snapshot would give under the client's current tree, so anything it may no longer see is dropped.
-- **Wire format.** EDN text, by default. Values EDN has no syntax for, e.g. `java.time` ones, travel as tagged elements (`#time/date "2026-12-03"`) with the same `:handlers` on both sides (see [sync's README](../sync#types-edn-has-no-syntax-for)); a value with no handler fails where it is sent. Pass the same `:codec` to both sides for another format.
-- **Permission changes.** A socket serves the tree of its upgrade request. A client that was offline when its access shrank drops what it lost when it reconnects. After a login, logout or role change, call `reconnect!` on the client, or `remote-sync/resync!` on the server for the clients you pick.
+- **Permission changes.** A connection serves the tree of its request. A client that was offline when its access shrank drops what it lost when it reconnects. After a login, logout or role change, call `reconnect!` on the client, or `remote-sync/resync!` on the server for the clients you pick.
 
 ## API Function Contract
 
@@ -167,10 +184,12 @@ Example:
 - `POST /api` - Execute pull pattern
 - `GET /api/_schema` - Schema introspection
 
-**Content negotiation** via Accept/Content-Type:
+**Content negotiation** via Accept/Content-Type (see [Wire formats](#wire-formats)):
 - `application/transit+json` (default)
 - `application/transit+msgpack`
 - `application/edn`
+
+`Accept` is ranked by q, then by order. A request that names none of the handler's formats gets the first one. To speak others, e.g. CBOR, or to use `:handlers`, give `make-handler` or `wrap-api` its `:formats`. A response its format cannot encode (with a strict format, a value that has no handler) is answered 500 with an `:encode-error`.
 
 **Request format:**
 ```clojure
@@ -222,7 +241,7 @@ Patterns are sandboxed: `:when` predicates are limited to a whitelist of type ch
 | `encode` | `[value format]` | Encode to bytes (for custom clients) |
 | `decode` | `[bytes format]` | Decode from bytes (for custom clients) |
 
-`make-handler` and `wrap-api` take `:path` (default `"/api"`) and `:ex->error`, a `(fn [throwable {:keys [pattern context]}] {:code _ :reason _})` that turns an exception thrown during a pull into the wire error; it must not throw, and the default returns `:execution-error` (500). `execute` takes `:ex->error` plus `:params`, `:resolve`, `:eval-fn`, and `:context`.
+`make-handler` and `wrap-api` take `:path` (default `"/api"`), `:formats` (default `default-formats`, the `remote.format` ones) and `:ex->error`, a `(fn [throwable {:keys [pattern context]}] {:code _ :reason _})` that turns an exception thrown during a pull into the wire error; it must not throw, and the default returns `:execution-error` (500). `execute` takes `:ex->error` plus `:params`, `:resolve`, `:eval-fn`, and `:context`.
 
 ### Client (`sg.flybot.pullable.remote.client`)
 
@@ -232,17 +251,17 @@ Patterns are sandboxed: `:when` predicates are limited to a whitelist of type ch
 | `schema` | `[api-fn]` | Fetch schema from connected API |
 | `url` | `[api-fn]` | Get URL of connected API |
 
-Options: `{:format :transit-json, :client http-client}`
+Options: `{:format :transit-json, :handlers handlers, :client http-client}`. `:format` may also be a `remote.format/Format`, e.g. CBOR. `:handlers` are the same as the server's, for the types it sends. A tag with no handler fails to decode.
 
 ### Sync (`sg.flybot.pullable.remote.sync`, needs `lasagna-sync`)
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `start` | `[opts]` | A `server/Server` for remote clients, and the `transport/Hub` a transport serves (CLJ) |
+| `start` | `[opts]` | A `server/Server` for remote clients, and the `transport/Hub` a transport serves; also `:formats`, `:handlers` (CLJ) |
 | `clients` | `[srv]` | Connected clients: `{client-id request}` (CLJ) |
 | `disconnect!` | `[srv client-id]` | Close a client's channel, e.g. when its session ends (CLJ) |
 | `resync!` | `[srv pred]` or `[srv pred opts]` | Fresh snapshots for clients where `(pred client-id request)` (CLJ) |
-| `connect` | `[transport opts]` | A `conn/Connection` over a `transport/Transport` (CLJ, CLJS) |
+| `connect` | `[transport opts]` | A `conn/Connection` over a `transport/Transport`; also `:formats`, `:handlers` (CLJ, CLJS) |
 | `open?` / `client-id` | `[c]` | Connection state and id |
 | `reconnect!` | `[c]` | A new channel now, e.g. after the session changed |
 | `close!` | `[c]` | Close for good |
@@ -255,6 +274,24 @@ WebSockets (`sg.flybot.pullable.remote.sync.ws`):
 | `handler` | `[srv]` or `[srv opts]` | Ring handler upgrading requests (CLJ) |
 | `transport` | `[url]` or `[url opts]` | A client `Transport`; also `:framing` (CLJ, CLJS) |
 
+Server-Sent Events (`sg.flybot.pullable.remote.sync.sse`):
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `wrap-sync` | `[handler srv]` or `[handler srv opts]` | Ring middleware at `:path`, default `"/sync"`; also `:client-id`, `:max-size`, `:heartbeat-ms` (CLJ) |
+| `handler` | `[srv]` or `[srv opts]` | Ring handler: `GET` event stream, `POST` messages (CLJ) |
+| `transport` | `[url]` or `[url opts]` | A client `Transport`; also `:headers`, `:credentials` (CLJS), `:max-size` (CLJ, CLJS) |
+
+Formats (`sg.flybot.pullable.remote.format`):
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `formats` | `[]` or `[opts]` | The default formats, preferred first; `:handlers`, `:strict?` |
+| `transit-json` / `edn` / `transit-msgpack` | `[]` or `[opts]` | One format; `transit-msgpack` is CLJ only |
+| `cbor/cbor` | `[]` or `[opts]` | CBOR, in `remote.format.cbor`; needs `org.replikativ/boring` |
+| `negotiate` | `[formats accept]` | The format an `Accept` header asks for |
+| `by-media-type` / `by-token` | `[formats s]` | The format a `Content-Type`, or a subprotocol, names |
+
 ## Development
 
 All commands are run from the **repository root** (see [root README](../README.md) for full task list):
@@ -262,6 +299,6 @@ All commands are run from the **repository root** (see [root README](../README.m
 ```bash
 bb rct remote     # Run RCT tests only
 bb test remote    # Run full Kaocha test suite (RCT + integration)
-bb cljs-test remote  # Run the sync WebSocket client on node, against a JVM server
+bb cljs-test remote  # Run the sync WebSocket and SSE clients on node, against a JVM server
 bb dev remote     # Start REPL
 ```

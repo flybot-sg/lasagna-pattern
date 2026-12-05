@@ -245,7 +245,7 @@ Messages and stores are EDN. For other types, e.g. `java.time` values, use EDN's
 
 Pass the same handlers wherever sync data is written or compared:
 
-- the wire format: `remote-sync/start` and `remote-sync/connect`, for their default codec;
+- the wire format: `remote-sync/start` and `remote-sync/connect`, for their default formats (transit, EDN or CBOR take the same handlers; see [remote's wire formats](../remote#wire-formats));
 - the stores: `(store/file-store path {:handlers handlers})`, `(store/local-storage-store prefix {:handlers handlers})`;
 - `sync/registry` and `sync/client` (or `conn/connect`): resume digests compare values by their tagged form, so a `LocalDate` and its `goog.date.Date` count as equal.
 
@@ -268,7 +268,7 @@ Replica pushes only ever add what a tree shows. Reconnecting takes care of a rol
 | `History` | `memory-history` | Keep catch-up history in a persistent log |
 | `Store` | `memory-store`, `file-store`, `local-storage-store` | Store replicas in IndexedDB, SQLite, ... |
 
-Transport is yours: anything that delivers the messages both ways. [`remote`](../remote#sync-over-websockets-optional) has `sg.flybot.pullable.remote.sync`, a server and a reconnecting `connect` for CLJ and CLJS clients, with pluggable transports (WebSocket provided), wire formats (EDN) and framings (chunks).
+Transport is yours: anything that delivers the messages both ways. [`remote`](../remote#sync-over-websockets-or-server-sent-events-optional) has `sg.flybot.pullable.remote.sync`, a server and a reconnecting `connect` for CLJ and CLJS clients. Its transports (WebSocket and Server-Sent Events provided), wire formats (transit+json by default, EDN, transit+msgpack, CBOR) and framings (chunks) all plug in, and the format is negotiated for each connection.
 
 ## Limits
 

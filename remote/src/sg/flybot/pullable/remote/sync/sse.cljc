@@ -1,0 +1,549 @@
+(ns sg.flybot.pullable.remote.sync.sse
+  "The Server-Sent Events transport for `remote.sync`: the server pushes
+   on an event stream (a `GET`), the client sends each message in a
+   `POST` to the same URL. Plain HTTP, so it goes where WebSockets do not,
+   e.g. through proxies that only pass HTTP.
+
+   Server (CLJ): a Ring handler, `wrap-sync` or `handler`, on any adapter
+   that streams a `StreamableResponseBody` (Jetty does). With the sync
+   arity, each event stream holds a request thread until it closes; with
+   the async one (e.g. Jetty's `:async? true`), none.
+
+   Client (CLJ and CLJS): `transport`, for `remote.sync/connect`: the JDK's
+   `HttpClient` on the JVM, `fetch` in browsers and Node 18+ (not
+   `EventSource`, which cannot send headers).
+
+   The format is negotiated: events are text, so the client offers its text
+   formats in the stream's `format` query parameter, as `remote.format`
+   tokens preferred first (`transit+json,edn`); the server takes the first
+   it has, answering 406 when it has none, and names it in the stream's
+   first event, `event: format`. Each POST names its format with
+   `Content-Type`, Ring style, answered with 415 for one the server does
+   not have.
+
+   An event cannot carry a carriage return. The formats escape them in
+   strings, but EDN prints keywords and symbols as they are: one with a
+   carriage return in its name cannot be pushed in EDN over SSE, and the
+   subscription gets an `:encode` error instead. Prefer transit+json.
+
+   A POST is answered 202 once the server has the message, or 409 when the
+   client's event stream is not open (the client then reconnects). With
+   several server processes, a client's POSTs must reach the process that
+   holds its event stream, e.g. through sticky sessions."
+  (:require
+   [clojure.string :as str]
+   [sg.flybot.pullable.remote.format :as format]
+   [sg.flybot.pullable.remote.sync.chunk :as chunk]
+   [sg.flybot.pullable.remote.sync.transport :as transport]
+   #?(:clj [sg.flybot.pullable.remote.sync :as remote-sync])
+   #?(:clj [ring.core.protocols :as ring-protocols])
+   #?(:clj [ring.util.codec :as ring-codec]))
+  #?(:clj
+     (:import
+      [java.io ByteArrayOutputStream IOException InputStream OutputStream]
+      [java.nio ByteBuffer]
+      [java.net URI URLEncoder]
+      [java.net.http HttpClient HttpClient$Version HttpRequest HttpRequest$BodyPublishers
+       HttpResponse$BodyHandler HttpResponse$BodySubscribers HttpResponse$BodyHandlers]
+      [java.util.concurrent CountDownLatch Executors ExecutorService RejectedExecutionException
+       ScheduledExecutorService ThreadFactory TimeUnit Flow$Subscriber Flow$Subscription]
+      [java.util.function BiConsumer])))
+
+(def default-heartbeat-ms
+  "How often the server writes a comment on an idle stream, so that a gone
+   client is noticed and proxies keep the stream open."
+  15000)
+
+;;=============================================================================
+;; Events
+;;=============================================================================
+
+(defn event
+  "`text` as one event, named `ev` when given: a `data:` line per line of
+   it. Throws for a text with a carriage return, which an event cannot
+   carry; the text formats escape them."
+  ([text] (event nil text))
+  ([ev text]
+   (when (str/includes? text "\r")
+     (throw (ex-info "An event cannot carry a carriage return" {:type :bad-event})))
+   (str (when ev (str "event: " ev "\n"))
+        (apply str (map #(str "data: " % "\n") (str/split text #"\n" -1)))
+        "\n")))
+
+(defn read-line*
+  "Feed one line of an event stream, without its end of line. Returns
+   `[state ev]`: `ev` is the event the line ends, `{:event name :data
+   text}` (`name` is \"message\" when the event has none), or nil. `state`
+   starts nil. An event with over `max-size` characters gives
+   `[nil ::chunk/too-large]`."
+  [state line max-size]
+  (cond
+    (= "" line)
+    [nil (when (seq (:data state))
+           {:event (:event state "message") :data (str/join "\n" (:data state))})]
+
+    (str/starts-with? line ":")
+    [state nil]
+
+    :else
+    (let [i     (str/index-of line ":")
+          field (if i (subs line 0 i) line)
+          value (if i (subs line (inc i)) "")
+          value (if (str/starts-with? value " ") (subs value 1) value)]
+      (case field
+        "data"  (let [size (+ (:size state 0) (count value))]
+                  (if (> size max-size)
+                    [nil ::chunk/too-large]
+                    [(-> state (update :data (fnil conj []) value) (assoc :size size)) nil]))
+        "event" [(assoc state :event value) nil]
+        [state nil]))))
+
+(defn- text-formats [fs] (remove format/binary? fs))
+
+^:rct/test
+(comment
+  (event "{:a 1}") ;=> "data: {:a 1}\n\n"
+  (event "a\nb") ;=> "data: a\ndata: b\n\n"
+  (event "format" "edn") ;=> "event: format\ndata: edn\n\n"
+  (event "a\rb") ;throws=>> #:error{:data {:type :bad-event}}
+
+  (defn feed [lines]
+    (second (reduce (fn [[st out] l]
+                      (let [[st d] (read-line* st l 100)]
+                        [st (cond-> out d (conj d))]))
+                    [nil []] lines)))
+  (feed (butlast (str/split (str (event "format" "edn") (event "a\nb") ":\n\n" (event "c")) #"\n" -1)))
+  ;=> [{:event "format" :data "edn"} {:event "message" :data "a\nb"} {:event "message" :data "c"}]
+  (map :data (feed ["data:x" "id: 1" "" "event: y" "data:  z" ""])) ;=> ["x" " z"]
+  (feed ["" ""]) ;=> []
+  (read-line* nil (apply str "data: " (repeat 101 "x")) 100) ;=> [nil ::chunk/too-large]
+  )
+
+;;=============================================================================
+;; Server (CLJ)
+;;=============================================================================
+
+#?(:clj
+   (def ^:private daemons
+     (reify ThreadFactory
+       (newThread [_ r]
+         (doto (Thread. r "lasagna-sync-sse") (.setDaemon true))))))
+
+#?(:clj
+   (defonce ^:private scheduler
+     (delay (Executors/newSingleThreadScheduledExecutor daemons))))
+
+#?(:clj
+   (defonce ^:private writers
+     ;; heartbeats are written here: a slow stream cannot hold up the others
+     (delay (Executors/newCachedThreadPool daemons))))
+
+#?(:clj
+   (defn- query-param
+     "Query parameter `k`: a string, or a vector when it is repeated."
+     [request k]
+     (some-> (:query-string request) ring-codec/form-decode (as-> p (when (map? p) (get p k))))))
+
+#?(:clj
+   (defn offered-tokens
+     "The format tokens a stream's `format` parameter offers, in order: it
+      may be repeated, and lists them with commas. A `+` sent unencoded
+      (`?format=transit+json`) arrives as a space, read back as `+`."
+     [request]
+     (when-let [v (query-param request "format")]
+       (->> (if (string? v) [v] v)
+            (mapcat #(str/split % #","))
+            (map #(str/replace (str/trim %) " " "+"))
+            (remove str/blank?)))))
+
+#?(:clj
+   (defn- text-response [status body]
+     {:status status :headers {"Content-Type" "text/plain"} :body body}))
+
+#?(:clj
+   (defn- stream
+     "The event stream of client `cid`, in `fmt`: a channel reported to
+      `hub` while it is open."
+     [hub cid request fmt heartbeat-ms async?]
+     {:status  200
+      :headers {"Content-Type"      "text/event-stream; charset=utf-8"
+                "Cache-Control"     "no-cache"
+                "X-Accel-Buffering" "no"}
+      :body
+      (reify ring-protocols/StreamableResponseBody
+        (write-body-to-stream [_ _ out]
+          (let [^OutputStream out out
+                closed (atom false)
+                done   (CountDownLatch. 1)
+                beat   (atom nil)
+                ch     (volatile! nil)
+                end!   (fn []
+                         (when (compare-and-set! closed false true)
+                           (some-> ^java.util.concurrent.Future @beat (.cancel false))
+                           ;; recovered here: the stream may be broken already
+                           (try (.close out) (catch IOException _ nil))
+                           (.countDown done)
+                           (transport/closed! hub cid @ch)))
+                write! (fn [^String s]
+                         (locking out
+                           (when-not @closed
+                             ;; recovered here: a client gone as we write
+                             ;; ends its stream, and nothing else
+                             (try (.write out (format/utf8-bytes s))
+                                  (.flush out)
+                                  (catch IOException _ (end!))))))]
+            (vreset! ch (reify transport/Channel
+                          (send! [_ msg] (write! (event (format/encode fmt msg))))
+                          (close! [_ _] (end!))
+                          (wire-format [_] fmt)))
+            ;; reported before the headers go, so that the client's first
+            ;; POST finds it connected
+            (transport/opened! hub cid request @ch)
+            (write! (event "format" (format/token fmt)))
+            (reset! beat (.scheduleAtFixedRate ^ScheduledExecutorService @scheduler
+                                               (fn [] (.execute ^ExecutorService @writers #(write! ":\n\n")))
+                                               (long heartbeat-ms) (long heartbeat-ms) TimeUnit/MILLISECONDS))
+            (when @closed (some-> ^java.util.concurrent.Future @beat (.cancel false)))
+            ;; the sync arity holds the request until the stream ends; the
+            ;; async one returns, and closing `out` completes the response
+            (when-not async? (.await done)))))}))
+
+#?(:clj
+   (defn- read-limited
+     "The bytes of `body`, or nil when it has over `max-size`."
+     [body max-size]
+     (if (nil? body)
+       (byte-array 0)
+       (with-open [^InputStream in (if (bytes? body) (java.io.ByteArrayInputStream. body) body)]
+         (let [bs (.readNBytes in (int (min Integer/MAX_VALUE (inc max-size))))]
+           (when (<= (alength bs) max-size) bs))))))
+
+#?(:clj
+   (defn handler
+     "A Ring handler (sync and async arities) serving `hub` (a
+      `remote.sync/start` server): `GET` opens a client's event stream,
+      `POST` receives one of its messages. Answers 400 to a request with no
+      client id, 405 to another method, and as the namespace doc says.
+      Options:
+      - `:client-id`    — fn of the request returning the client's id
+                          (default `remote.sync/default-client-id`); the
+                          same for its stream and its POSTs
+      - `:max-size`     — bytes a POST may have (default
+                          `chunk/default-max-size`); over it, 413
+      - `:heartbeat-ms` — default `default-heartbeat-ms`"
+     ([hub] (handler hub {}))
+     ([hub {:keys [client-id max-size heartbeat-ms]
+            :or   {client-id    remote-sync/default-client-id
+                   max-size     chunk/default-max-size
+                   heartbeat-ms default-heartbeat-ms}}]
+      (letfn [(respond [request async?]
+                (let [cid (client-id request)
+                      fs  (transport/formats hub)]
+                  (cond
+                    (nil? cid)
+                    (text-response 400 "Expected a client id")
+
+                    (= :get (:request-method request))
+                    (let [offered (offered-tokens request)
+                          fmt     (if offered
+                                    (some #(format/by-token (text-formats fs) %) offered)
+                                    (first (text-formats fs)))]
+                      (if fmt
+                        (stream hub cid request fmt heartbeat-ms async?)
+                        (text-response 406 "No format offered is a text format this server has")))
+
+                    (= :post (:request-method request))
+                    (if-let [fmt (format/by-media-type fs (get-in request [:headers "content-type"]))]
+                      (if-let [bs (read-limited (:body request) max-size)]
+                        (let [data (if (format/binary? fmt) bs (format/utf8-string bs))]
+                          (if (transport/received! hub cid (transport/decode fmt data))
+                            {:status 202 :headers {} :body ""}
+                            (text-response 409 "The client's event stream is not open")))
+                        (text-response 413 "Message too large"))
+                      (text-response 415 "Not a format this server has"))
+
+                    :else
+                    (assoc-in (text-response 405 "Expected GET or POST") [:headers "Allow"] "GET, POST"))))]
+        (fn
+          ([request] (respond request false))
+          ([request respond-fn _raise] (respond-fn (respond request true))))))))
+
+#?(:clj
+   (defn wrap-sync
+     "Ring middleware serving `handler` at `:path` (default \"/sync\") and
+      delegating every other request. Other options as for `handler`."
+     ([next-handler hub]
+      (wrap-sync next-handler hub {}))
+     ([next-handler hub {:keys [path] :or {path "/sync"} :as opts}]
+      (let [h (handler hub opts)]
+        (fn
+          ([request]
+           (if (= path (:uri request)) (h request) (next-handler request)))
+          ([request respond raise]
+           (if (= path (:uri request))
+             (h request respond raise)
+             (next-handler request respond raise))))))))
+
+^:rct/test
+(comment
+  (require '[sg.flybot.pullable.sync :as sync])
+  (def srv (remote-sync/start {:registry (sync/registry) :data (constantly {:n 1})}))
+  (def h (handler srv {:heartbeat-ms 50}))
+  (def tj (format/transit-json))
+  (defn req [method & {:keys [q ct body]}]
+    {:request-method method :query-string (str "client=a" q)
+     :headers (cond-> {} ct (assoc "content-type" ct))
+     :body (some-> body .getBytes java.io.ByteArrayInputStream.)})
+
+  ;; no client id, another method, a binary or unknown stream format
+  (:status (h (assoc (req :get) :query-string ""))) ;=> 400
+  (:status (h (req :put))) ;=> 405
+  (:status (h (req :get :q "&format=transit%2Bmsgpack"))) ;=> 406
+  (:status (h (req :get :q "&format=xml,json"))) ;=> 406
+  ;; repeated, or with a + not encoded
+  (offered-tokens (req :get :q "&format=edn&format=xml,transit%2Bjson")) ;=> ["edn" "xml" "transit+json"]
+  (offered-tokens (req :get :q "&format=transit+json")) ;=> ["transit+json"]
+  (offered-tokens (req :get)) ;=> nil
+
+  ;; an event stream, in the server's first text format
+  (def res (h (req :get :q "&format=xml,transit%2Bjson,edn")))
+  ((juxt :status #(get-in % [:headers "Content-Type"])) res) ;=> [200 "text/event-stream; charset=utf-8"]
+  (def out (java.io.ByteArrayOutputStream.))
+  (def writing (future (ring-protocols/write-body-to-stream (:body res) res out)))
+  (Thread/sleep 100)
+  (keys (remote-sync/clients srv)) ;=> ["a"]
+
+  ;; POSTs: the format in Content-Type; the reply on the stream
+  (:status (h (req :post :ct "application/transit+json"
+                   :body (format/encode tj {:type :subscribe :sub :x :pattern '{:n ?n}})))) ;=> 202
+  (:status (h (req :post :ct "text/plain" :body "x"))) ;=> 415
+  (:status ((handler srv {:max-size 3}) (req :post :ct "application/edn" :body "{:a 1}"))) ;=> 413
+  (Thread/sleep 100)
+  (def events (keep #(second (re-matches #"data: (.*)" %)) (str/split-lines (str out))))
+  ;; first, the format it took
+  (str/starts-with? (str out) "event: format\ndata: transit+json\n\n") ;=> true
+  (format/decode tj (second events)) ;=>> {:type :snapshot :sub :x :result {'n 1}}
+  ;; with heartbeats between them
+  (str/includes? (str out) ":\n\n") ;=> true
+
+  ;; a client message that does not decode gets an error
+  (:status (h (req :post :ct "application/edn" :body "{:a"))) ;=> 202
+  (Thread/sleep 100)
+  (-> (str/split-lines (str out)) (->> (keep #(second (re-matches #"data: (.*)" %)))) last (->> (format/decode tj)))
+  ;=>> {:type :error :error {:type :bad-message}}
+
+  ;; closing from the server ends the stream (and the sync arity's wait)
+  (remote-sync/disconnect! srv "a")
+  (deref writing 1000 ::timeout) ;=> nil
+  (remote-sync/clients srv) ;=> {}
+  ;; a POST then: 409
+  (:status (h (req :post :ct "application/edn" :body "{:type :unsubscribe :sub :x}"))) ;=> 409
+  )
+
+;;=============================================================================
+;; Client (CLJ and CLJS)
+;;=============================================================================
+
+(defn- encode-param [s]
+  #?(:clj  (URLEncoder/encode (str s) "UTF-8")
+     :cljs (js/encodeURIComponent (str s))))
+
+(defn- with-params [url params]
+  (str url (if (re-find #"\?" url) "&" "?")
+       (str/join "&" (map (fn [[k v]] (str k "=" (encode-param v))) params))))
+
+#?(:clj
+   (defonce ^:private http-client
+     (delay (-> (HttpClient/newBuilder)
+                (.version HttpClient$Version/HTTP_1_1)
+                (.build)))))
+
+#?(:clj
+   (defn- with-headers ^java.net.http.HttpRequest$Builder [builder headers]
+     (reduce-kv (fn [^java.net.http.HttpRequest$Builder b k v] (.header b (str k) (str v))) builder headers)))
+
+(defn transport
+  "A `transport/Transport` reaching a `handler` at `url` (`http://` or
+   `https://`): an event stream, and a POST per message, in the format the
+   server took for the stream from the connection's text formats. POSTs
+   are sent one at a time, in order. Options:
+   - `:headers`     — a map of headers for every request, e.g. for
+                      authentication
+   - `:credentials` — CLJS: `fetch`'s, default `\"same-origin\"` (cookies
+                      to the same origin)
+   - `:max-size`    — characters an event may have (default
+                      `chunk/default-max-size`); over it, or with a line
+                      longer than that, the stream is closed"
+  ([url] (transport url {}))
+  ([url {:keys [headers credentials max-size]
+         :or   {credentials "same-origin" max-size chunk/default-max-size}}]
+   (reify transport/Transport
+     (open! [_ client-id formats {:keys [on-open on-message on-close]}]
+       (let [offered    (or (seq (text-formats formats))
+                            (throw (ex-info "Server-Sent Events carry text: none of the formats is"
+                                            {:type :no-text-format :formats (mapv format/id formats)})))
+             stream-url (with-params url [["client" client-id]
+                                          ["format" (str/join "," (map format/token offered))]])
+             post-url   (with-params url [["client" client-id]])
+             closed     (atom false)
+             fmt        (atom nil)   ; the one the server took
+             state      (atom nil)
+             ;; characters a line may have: a `data:` field of `max-size`;
+             ;; over it, a line that never ends cannot grow without bound
+             line-limit (+ max-size 64)
+             ;; a line of the stream: the format, then a message per event
+             line!      (fn [line channel close!]
+                          (let [[st ev] (read-line* @state line max-size)]
+                            (reset! state st)
+                            (cond
+                              (= ::chunk/too-large ev) (close!)
+                              (nil? ev) nil
+                              (= "format" (:event ev)) (if-let [f (format/by-token offered (:data ev))]
+                                                         (do (reset! fmt f) (on-open channel))
+                                                         (close!))
+                              @fmt (let [msg (transport/decode @fmt (:data ev))]
+                                     (when-not (= ::transport/unreadable msg)
+                                       (on-message msg))))))]
+         #?(:clj
+            (let [subscription (atom nil)
+                  poster       (Executors/newSingleThreadExecutor daemons)
+                  close!       (fn []
+                                 (when (compare-and-set! closed false true)
+                                   (.shutdownNow poster)
+                                   (some-> ^Flow$Subscription @subscription (.cancel))
+                                   (on-close)))
+                  post!        (fn [body]
+                                 ;; recovered here: a failed POST closes the
+                                 ;; channel, and the connection reconnects
+                                 (try
+                                   (let [req (-> (HttpRequest/newBuilder (URI. post-url))
+                                                 (with-headers headers)
+                                                 (.header "Content-Type" (format/media-type @fmt))
+                                                 (.POST (if (bytes? body)
+                                                          (HttpRequest$BodyPublishers/ofByteArray body)
+                                                          (HttpRequest$BodyPublishers/ofString body)))
+                                                 (.build))
+                                         res (.send ^HttpClient @http-client req (HttpResponse$BodyHandlers/discarding))]
+                                     (when-not (= 202 (.statusCode res)) (close!)))
+                                   (catch Exception _ (close!))))
+                  channel      (reify transport/Channel
+                                 (send! [_ msg]
+                                   (let [body (format/encode @fmt msg)]
+                                     (try (.execute poster #(post! body))
+                                          ;; closed: dropped, as on any channel
+                                          (catch RejectedExecutionException _ nil))))
+                                 (close! [_ _] (close!))
+                                 (wire-format [_] @fmt))
+                  ;; the stream's bytes, cut into lines at \r\n, \r or \n:
+                  ;; bytes that are never part of another character in UTF-8
+                  pending      (ByteArrayOutputStream.)
+                  after-cr     (atom false)   ; the last bytes ended a line at \r
+                  bytes!       (fn [^bytes bs]
+                                 (let [n (alength bs)]
+                                   (when (pos? n)
+                                     ;; a \r\n cut between two reads ends one line
+                                     (loop [start (if (and @after-cr (= 10 (aget bs 0))) 1 0)]
+                                       (reset! after-cr false)
+                                       (when-not @closed
+                                         (let [eol (loop [i start]
+                                                     (cond (= i n) -1
+                                                           (let [b (aget bs i)] (or (== 10 b) (== 13 b))) i
+                                                           :else (recur (inc i))))]
+                                           (if (neg? eol)
+                                             (do (.write pending bs start (- n start))
+                                                 ;; 3 bytes of UTF-8 at most per character
+                                                 (when (> (.size pending) (* 3 line-limit)) (close!)))
+                                             (let [_    (.write pending bs start (- eol start))
+                                                   line (.toString pending "UTF-8")
+                                                   nxt  (inc eol)]
+                                               (.reset pending)
+                                               (line! line channel close!)
+                                               (cond
+                                                 (== 10 (aget bs eol)) (recur nxt)
+                                                 (= nxt n)             (reset! after-cr true)
+                                                 (== 10 (aget bs nxt)) (recur (inc nxt))
+                                                 :else                 (recur nxt))))))))))
+                  subscriber   (reify Flow$Subscriber
+                                 (onSubscribe [_ s]
+                                   (reset! subscription s)
+                                   (if @closed
+                                     (.cancel s)
+                                     (.request s 1)))
+                                 (onNext [_ bufs]
+                                   (doseq [^ByteBuffer bb bufs]
+                                     (let [bs (byte-array (.remaining bb))]
+                                       (.get bb bs)
+                                       (bytes! bs)))
+                                   (when-not @closed
+                                     (some-> ^Flow$Subscription @subscription (.request 1))))
+                                 (onError [_ _] (close!))
+                                 (onComplete [_] (close!)))
+                  handler      (reify HttpResponse$BodyHandler
+                                 (apply [_ info]
+                                   (if (= 200 (.statusCode info))
+                                     (HttpResponse$BodySubscribers/fromSubscriber subscriber)
+                                     (HttpResponse$BodySubscribers/discarding))))
+                  req          (-> (HttpRequest/newBuilder (URI. stream-url))
+                                   (with-headers headers)
+                                   (.header "Accept" "text/event-stream")
+                                   (.GET)
+                                   (.build))]
+              (-> (.sendAsync ^HttpClient @http-client req handler)
+                  ;; the stream ended, failed, or was refused
+                  (.whenComplete (reify BiConsumer (accept [_ _ _] (close!)))))
+              nil)
+            :cljs
+            (let [ctrl   (js/AbortController.)
+                  close! (fn []
+                           (when (compare-and-set! closed false true)
+                             (.abort ctrl)
+                             (on-close)))
+                  opts   (fn [m] (clj->js (merge {:credentials credentials :signal (.-signal ctrl)} m)))
+                  posts  (atom (js/Promise.resolve nil))
+                  channel (reify transport/Channel
+                            (send! [_ msg]
+                              (let [body (format/encode @fmt msg)]
+                                (when-not @closed
+                                  (swap! posts
+                                         (fn [p]
+                                           (-> p
+                                               (.then #(when-not @closed
+                                                         (js/fetch post-url
+                                                                   (opts {:method  "POST"
+                                                                          :headers (merge headers {"Content-Type" (format/media-type @fmt)})
+                                                                          :body    body}))))
+                                               (.then (fn [r] (when (and r (not= 202 (.-status r))) (close!))))
+                                               (.catch (fn [_] (close!)))))))
+                                nil))
+                            (close! [_ _] (close!))
+                            (wire-format [_] @fmt))]
+              (-> (js/fetch stream-url (opts {:headers (merge headers {"Accept" "text/event-stream"})}))
+                  (.then (fn [res]
+                           (if-not (= 200 (.-status res))
+                             (close!)
+                             (let [reader  (.getReader (.-body res))
+                                   decoder (js/TextDecoder.)
+                                   buf      (atom "")
+                                   after-cr (atom false)]   ; the last text ended a line at \r
+                               (letfn [(pump []
+                                         (-> (.read reader)
+                                             (.then (fn [r]
+                                                      (if (or (.-done r) @closed)
+                                                        (close!)
+                                                        (let [text (.decode decoder (.-value r) #js {:stream true})]
+                                                          (when (seq text)
+                                                            ;; a \r\n cut between two reads ends one line
+                                                            (let [text  (cond-> text
+                                                                          (and @after-cr (str/starts-with? text "\n")) (subs 1))
+                                                                  lines (str/split (str @buf text) #"\r\n|\r|\n" -1)]
+                                                              (reset! after-cr (str/ends-with? text "\r"))
+                                                              (reset! buf (peek lines))
+                                                              (doseq [l (pop lines)]
+                                                                (line! l channel close!))))
+                                                          ;; a line that never ends cannot grow without bound
+                                                          (if (> (count @buf) line-limit)
+                                                            (close!)
+                                                            (pump))))))))]
+                                 (pump))))))
+                  (.catch (fn [_] (close!))))
+              nil)))))))
