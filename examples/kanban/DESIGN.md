@@ -247,6 +247,7 @@ The sync registry uses `lww/replica` with layout §5 and actor `"server"`, plus 
 - **A late webhook can overwrite a newer app edit** (§9.6).
 - **Card bodies are LWW.** When two people edit the same body at once, one edit is lost.
 - **`:card/tags` keeps a tag for every add and remove** (lww `:set`), so it grows with its history.
+- **An idle session's board stays open.** The idle timeout is noticed at the session's next request, which closes its sync connections. Until then, an idle tab with its stream open keeps getting pushes.
 - **Revoking a membership needs a resync.** Until the user reconnects or is resynced, a client keeps what it already holds.
 - **Rank keys grow** when cards are inserted at the same spot again and again. A rebalancing pass in the pull API can rewrite them if that ever matters.
 

@@ -99,8 +99,11 @@
      project-writes)))
 
 (defn- members
-  "Members by project; admins add, change and remove them."
-  [conn srv user-id]
+  "Members by project; admins add, change and remove them. Changes take
+   `lock`, so the checks and the write see the same memberships: two admins
+   demoting each other at once cannot leave a project with none. One
+   server process, as the design assumes, so a lock is enough."
+  [conn srv lock user-id]
   (coll-malli/validated
    (coll/wrap-mutable
     (reify
@@ -114,37 +117,38 @@
       coll/Wireable
       (->wire [_] nil))
     (fn [_ q value]
-      (let [now     @conn
-            pid     (or (:project/id q) (:project/id value))
-            target  (if q (:user/id q) (:user/id (db/user-by-email now (:user/email value))))
-            current (when target (get (db/memberships now target) pid))
-            role    (:member/role value)                ; nil: removing
-            admins  (into #{} (comp (filter #(= :admin (:member/role %))) (map :user/id))
-                          (db/members now pid))]
-        (cond
-          (not (admin? conn user-id pid))
-          (error :forbidden "Only a project's admins can change its members")
+      (locking lock
+        (let [now     @conn
+              pid     (or (:project/id q) (:project/id value))
+              target  (if q (:user/id q) (:user/id (db/user-by-email now (:user/email value))))
+              current (when target (get (db/memberships now target) pid))
+              role    (:member/role value)                ; nil: removing
+              admins  (into #{} (comp (filter #(= :admin (:member/role %))) (map :user/id))
+                            (db/members now pid))]
+          (cond
+            (not (admin? conn user-id pid))
+            (error :forbidden "Only a project's admins can change its members")
 
-          (nil? target)
-          (error :not-found "No user with that email has logged in yet")
+            (nil? target)
+            (error :not-found "No user with that email has logged in yet")
 
-          ;; a role change or removal is of someone who is a member
-          (and q (nil? current))
-          (error :not-found "Not a member of this project")
+            ;; a role change or removal is of someone who is a member
+            (and q (nil? current))
+            (error :not-found "Not a member of this project")
 
-          (and (= #{target} admins) (not= :admin role))
-          (error :invalid-mutation "A project needs at least one admin")
+            (and (= #{target} admins) (not= :admin role))
+            (error :invalid-mutation "A project needs at least one admin")
 
-          (nil? value)
-          (do (db/remove-member! conn pid target)
-              (ksync/access-changed! srv target)
-              true)
+            (nil? value)
+            (do (db/remove-member! conn pid target)
+                (ksync/access-changed! srv target)
+                true)
 
-          :else
-          (do (db/set-member! conn pid target role)
-              (ksync/access-changed! srv target)
-              (assoc (select-keys (db/get-user now target) [:user/id :user/name :user/email])
-                     :member/role role))))))
+            :else
+            (do (db/set-member! conn pid target role)
+                (ksync/access-changed! srv target)
+                (assoc (select-keys (db/get-user now target) [:user/id :user/name :user/email])
+                       :member/role role)))))))
    member-writes))
 
 (def ^:private errors
@@ -160,16 +164,17 @@
 (defn make-api
   "The `wrap-api` fn: request → `{:data :schema :errors}`."
   [{:keys [conn sync]}]
-  (fn [request]
-    (let [{:keys [user-id] :as ident} (oie/get-identity request)]
-      {:data   {:member (if user-id
-                          {:me       (coll/lookup {:id          user-id
-                                                   :name        (or (:user-name ident) (:user-email ident))
-                                                   :email       (:user-email ident)
-                                                   :picture     (:user-picture ident)
-                                                   :memberships (delay (db/memberships @conn user-id))})
-                           :projects (projects conn sync user-id)
-                           :members  (members conn sync user-id)}
-                          (error :forbidden "Log in first"))}
-       :schema schema
-       :errors errors})))
+  (let [lock (Object.)]
+    (fn [request]
+      (let [{:keys [user-id] :as ident} (oie/get-identity request)]
+        {:data   {:member (if user-id
+                            {:me       (coll/lookup {:id          user-id
+                                                     :name        (or (:user-name ident) (:user-email ident))
+                                                     :email       (:user-email ident)
+                                                     :picture     (:user-picture ident)
+                                                     :memberships (delay (db/memberships @conn user-id))})
+                             :projects (projects conn sync user-id)
+                             :members  (members conn sync lock user-id)}
+                            (error :forbidden "Log in first"))}
+         :schema schema
+         :errors errors}))))

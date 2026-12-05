@@ -68,7 +68,7 @@ As flybot-site, from environment variables or a config map (`server/system/cfg.c
 | Project editor | Add, edit, move and archive its cards |
 | Project admin | All of the above; rename it, change its lanes, manage its members |
 
-A member can be added once they have logged in, and a project always keeps at least one admin. Adding, removing or changing a member resyncs their open boards; logging out, or a session timing out, closes the user's sync connections.
+A member can be added once they have logged in, and a project always keeps at least one admin. Adding, removing or changing a member resyncs their open boards; logging out, or a session timing out, closes the user's sync connections. A timeout is noticed at the session's next request, so an idle tab keeps its open board until then.
 
 ## Pull API
 
@@ -109,4 +109,4 @@ src/sg/flybot/kanban/
 bb test examples/kanban
 ```
 
-RCT in the source files, `sync_test.clj` (several users against the sync server: reads by membership, refused writes, concurrent tags), and `system_test.clj` (the dev system on Jetty: the pull API over HTTP, the board over SSE with the JVM client).
+RCT in the source files, `api_test.clj` (two admins demoting each other at once), `sync_test.clj` (several users against the sync server: reads by membership, refused writes, concurrent tags), and `system_test.clj` (the dev system on Jetty: the pull API over HTTP, the board over SSE with the JVM client).
