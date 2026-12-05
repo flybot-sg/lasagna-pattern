@@ -17,6 +17,15 @@
    :editing  nil        ; {:id id :title :body :tags}: a card being edited
    :new-project ""
    :members  nil        ; {:project p :list [...] :email "" :role :editor}: the members panel
+   :view     :board     ; :board or :progress
+   :flow     nil        ; the selected project's flow (see `progress/flow` on the server)
+   :flow-days 30
+   :flow-loading? false
+   :flow-request 0      ; the latest flow request; only its reply is kept
+   :flow-error nil      ; why the latest flow request gave nothing
+   :flow-hover nil      ; the hovered day's index
+   :flow-table? false
+   :history  nil        ; the edited card's events
    :toasts   []
    :toast-id 0})
 
@@ -68,6 +77,31 @@
                :card/tags  (not-empty (board/parse-tags tags))}]
     (into {} (remove (fn [[k v]] (= v (get c k)))) attrs)))
 
+(defn flow-requested
+  "A new flow request: returns the state and the request's number."
+  [state]
+  (let [n (inc (:flow-request state))]
+    [(assoc state :flow-request n :flow-loading? true) n]))
+
+(defn flow-reset
+  "Another project selected: forget the flow, and let no reply to an
+   earlier request count, though it is still the latest."
+  [state]
+  (-> state
+      (update :flow-request inc)
+      (assoc :flow nil :flow-error nil :flow-hover nil :flow-loading? false)))
+
+(defn flow-replied
+  "The reply to flow request `n`: the flow, or nil with `error`. A reply to
+   any request but the latest is dropped, so an older one arriving last
+   cannot overwrite a newer one."
+  [state n flow error]
+  (if (not= n (:flow-request state))
+    state
+    (cond-> (assoc state :flow-loading? false)
+      flow       (assoc :flow flow :flow-error nil)
+      (nil? flow) (assoc :flow-error (or error "Progress is not available for this project")))))
+
 (defn add-toast [state type message]
   (let [id (inc (:toast-id state))]
     (-> state
@@ -101,6 +135,31 @@
   ;=> {:card/tags #{"ui" "api"}}
   (edits (-> (start-editing s "c1") (update :editing assoc :tags "")))
   ;=> {:card/tags nil}
+
+  ;; two flow requests in flight: only the latest's reply counts
+  (let [[s a] (flow-requested initial)
+        [s b] (flow-requested s)
+        s     (flow-replied s b {:days [:new]} nil)
+        s     (flow-replied s a {:days [:old]} nil)]
+    [(:flow s) (:flow-loading? s)])
+  ;=> [{:days [:new]} false]
+  ;; still loading until the latest replies
+  (let [[s a] (flow-requested initial)
+        [s _] (flow-requested s)]
+    (:flow-loading? (flow-replied s a {:days [:old]} nil)))
+  ;=> true
+  ;; a reply for the project selected before: dropped
+  (let [[s a] (flow-requested initial)
+        s     (flow-reset s)]
+    (:flow (flow-replied s a {:days [:other-project]} nil)))
+  ;=> nil
+  ;; nothing back, or a failure: an error to show, the last flow kept
+  (let [[s n] (flow-requested (assoc initial :flow {:days [:kept]}))]
+    ((juxt :flow :flow-error) (flow-replied s n nil nil)))
+  ;=> [{:days [:kept]} "Progress is not available for this project"]
+  (let [[s n] (flow-requested initial)]
+    (:flow-error (flow-replied s n nil "Failed to fetch")))
+  ;=> "Failed to fetch"
 
   (-> initial (add-toast :error "x") (add-toast :info "y") (remove-toast 1) :toasts)
   ;=> [{:id 2 :type :info :message "y"}]

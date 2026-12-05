@@ -13,6 +13,13 @@
   --tag-bg: #e9f2ff;
   --tag-text: #0055cc;
   --shadow: 0 1px 1px rgba(9, 30, 66, .25), 0 0 1px rgba(9, 30, 66, .31);
+  /* the flow chart's ordinal ramp: one hue, the first lane lightest
+     (validated: monotone, steps >= 0.06 L apart, light end 2.11:1) */
+  --flow-1: #86b6ef;
+  --flow-2: #5598e7;
+  --flow-3: #2a78d6;
+  --flow-4: #1c5cab;
+  --flow-5: #104281;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -31,6 +38,12 @@
     --tag-bg: #092957;
     --tag-text: #85b8ff;
     --shadow: 0 1px 1px rgba(0, 0, 0, .5);
+    /* dark: the first lane nearest the surface (2.27:1), the last lightest */
+    --flow-1: #1c5cab;
+    --flow-2: #2a78d6;
+    --flow-3: #5598e7;
+    --flow-4: #86b6ef;
+    --flow-5: #b7d3f6;
   }
 }
 
@@ -190,6 +203,55 @@ input, select, textarea {
   cursor: pointer;
 }
 .toast.error { border-left-color: var(--danger); }
+
+/* tabs */
+.tabs { display: flex; gap: 2px; background: var(--lane); border-radius: 8px; padding: 2px; }
+.tab { border: none; background: none; color: var(--muted); padding: 4px 12px; }
+.tab.selected { background: var(--surface); color: var(--text); font-weight: 600; box-shadow: var(--shadow); }
+
+/* card history */
+.history h3 { margin: 4px 0; font-size: 13px; }
+.history ol { list-style: none; margin: 0; padding: 0; max-height: 160px; overflow-y: auto; }
+.history li { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; border-bottom: 1px solid var(--border); }
+.history small { color: var(--muted); white-space: nowrap; }
+
+/* progress */
+.progress { padding: 12px 16px 24px; display: flex; flex-direction: column; gap: 16px; max-width: 1100px; }
+.filters { display: flex; gap: 6px; }
+.range { color: var(--muted); }
+.range.selected { color: var(--text); border-color: var(--text); font-weight: 600; }
+.refreshing { opacity: .55; transition: opacity .2s; }
+.notice { display: flex; align-items: center; gap: 8px; color: var(--danger); }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.stat { background: var(--surface); border-radius: 10px; padding: 12px 16px; box-shadow: var(--shadow); }
+.stat .label { color: var(--muted); font-size: 13px; }
+.stat .value { font-size: 28px; font-weight: 600; margin-top: 4px; }
+.chart-card { background: var(--surface); border-radius: 10px; padding: 16px; box-shadow: var(--shadow); }
+.chart-card h3 { margin: 0 0 8px; font-size: 14px; }
+.flow-legend { display: flex; flex-wrap: wrap; gap: 14px; color: var(--muted); font-size: 12px; margin-bottom: 8px; }
+.flow-legend .item { display: inline-flex; align-items: center; gap: 6px; }
+.flow-legend .swatch { width: 10px; height: 10px; border-radius: 2px; }
+.flow-chart { position: relative; }
+.flow-chart svg { width: 100%; height: auto; display: block; overflow: visible; }
+.flow-chart .grid line { stroke: var(--border); stroke-width: 1; }
+.flow-chart .tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.flow-chart .hit { fill: transparent; outline: none; }
+.flow-chart .day.hover path, .flow-chart .day.hover rect:not(.hit) { filter: brightness(1.12); }
+.flow-chart .hit:focus-visible { stroke: var(--accent); stroke-width: 1; }
+.flow-tip {
+  position: absolute; top: 0;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+  padding: 8px 10px; box-shadow: var(--shadow); pointer-events: none; font-size: 12px; white-space: nowrap;
+}
+.flow-tip.after { transform: translateX(6px); }
+.flow-tip.before { transform: translateX(calc(-100% - 6px)); }
+.flow-tip .tip-date { color: var(--muted); margin-bottom: 4px; }
+.flow-tip .tip-row { display: flex; align-items: center; gap: 6px; }
+.flow-tip .key { width: 10px; height: 2px; border-radius: 1px; }
+.flow-tip span:last-child { color: var(--muted); }
+.flow-table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.flow-table th, .flow-table td { text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+.flow-table th:first-child, .flow-table td:first-child { text-align: left; }
 
 @media (max-width: 640px) {
   .top { flex-wrap: wrap; }

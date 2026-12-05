@@ -2,7 +2,7 @@
 
 A kanban board for the plans and progress of many projects. It is the example app for [`sync`](../../sync) and the sync side of [`remote`](../../remote), as [flybot-site](../flybot-site) is for the pull API. Several people work on the same boards, cards change often, and each person sees only their own projects.
 
-The design and its rationale are in [DESIGN.md](./DESIGN.md). **Status:** phase 1 of the design, the board, is built. Offline storage works too; progress history and connectors (GitHub) are not built yet.
+The design and its rationale are in [DESIGN.md](./DESIGN.md). **Status:** phases 1-3 of the design are built: the board, offline edits, and progress. Connectors (GitHub) are not built yet.
 
 ## How the components are used
 
@@ -21,6 +21,16 @@ The design and its rationale are in [DESIGN.md](./DESIGN.md). **Status:** phase 
 4. Other members' browsers get the change pushed. A refused change rolls back in the browser that made it.
 
 Offline, edits stay pending (the header shows how many) and are sent on reconnect.
+
+## Progress
+
+The plan is the lanes; progress is cards moving through them, read back from Datahike's history. Every card transaction records who made it (`:tx/by`), so nothing else is kept.
+
+- **Card history**: a card's dialog lists its moves, archiving and restoring, with who and when.
+- **Progress view**: per project, how many cards each lane held at the end of each day (a cumulative flow, as stacked columns), over the last 14, 30 or 90 days in the reader's time zone. Above it: cards done in the last 7 days, the median lead time from creation to the last lane, and the cards in progress. A table view lists every value.
+- Lanes are ordered stages, so the chart wears one hue from light (the first lane) to dark (the last), validated to keep each step apart. Five steps is as many as stay distinct: a project with more lanes shows its first, its middle ones together, and its last; the table keeps every lane.
+
+The dev seed moves its demo cards over the last three weeks, so the view has something to show.
 
 ## Quick start
 
@@ -79,6 +89,8 @@ A member can be added once they have logged in, and a project always keeps at le
 '{:member {:members {{:project/id id} ?ms}}}                           ; members
 {:member {:members {nil {:project/id id :user/email e :member/role :editor}}}} ; add (admin)
 {:member {:members {{:project/id id :user/id u} nil}}}                 ; remove (admin)
+'{:member {:cards/history {{:card/id id} ?events}}}                     ; a card's moves
+'{:member {:projects/flow {{:project/id id :days 30 :offset 480} ?f}}}  ; cards per lane per day
 ```
 
 Cards are not in the pull API: they are written only over sync.
@@ -95,11 +107,13 @@ src/sg/flybot/kanban/
 │       ├── db.clj          Datahike schema, reads, card transactions
 │       ├── auth.clj        oie, Google OAuth (as flybot-site)
 │       ├── sync.clj        trees, accept, the sync server
-│       └── api.clj         pull API: me, projects, members
+│       ├── progress.clj    card history and flow, from Datahike's history
+│       └── api.clj         pull API: me, projects, members, progress
 └── ui/
     ├── core.cljs           state atom, actions, pull client, sync connection
     └── core/
         ├── state.cljc      UI state functions
+        ├── chart.cljc      the flow chart
         └── views.cljc      Replicant views
 ```
 
@@ -109,4 +123,4 @@ src/sg/flybot/kanban/
 bb test examples/kanban
 ```
 
-RCT in the source files, `api_test.clj` (two admins demoting each other at once), `sync_test.clj` (several users against the sync server: reads by membership, refused writes, concurrent tags), and `system_test.clj` (the dev system on Jetty: the pull API over HTTP, the board over SSE with the JVM client).
+RCT in the source files (the flow arithmetic and chart geometry among them), `api_test.clj` (two admins demoting each other at once; history and flow through the API), `sync_test.clj` (several users against the sync server: reads by membership, refused writes, concurrent tags), and `system_test.clj` (the dev system on Jetty: the pull API over HTTP, the board over SSE with the JVM client).

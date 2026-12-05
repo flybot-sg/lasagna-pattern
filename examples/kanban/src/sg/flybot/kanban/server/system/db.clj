@@ -52,7 +52,9 @@
    (attr :card/archived? :boolean)
    (attr :card/created-by :string)
    (attr :card/created-at :instant)
-   (attr :card/updated-by :string)])
+   (attr :card/updated-by :string)
+   ;; on the transaction: who made it (see `progress`)
+   (attr :tx/by :string)])
 
 ;;=============================================================================
 ;; Connection
@@ -251,16 +253,20 @@
 (defn card-tx
   "Transaction data changing card `before` (nil: a new card) to `after`, at
    the attributes in `attrs` only. Tags are added and retracted one by one,
-   so that concurrent changes to them both stay. `user-id` is recorded."
+   so that concurrent changes to them both stay. `user-id` is recorded, on
+   the card and on the transaction (`:tx/by`), so history knows who made
+   each change."
   [user-id before after attrs]
   (let [id  (:card/id after)
-        ref [:card/id id]]
+        ref [:card/id id]
+        by  {:db/id :db/current-tx :tx/by user-id}]
     (if (nil? before)
       [(merge (into {} (remove (comp nil? val)) after)
               {:card/created-by user-id
                :card/created-at (java.util.Date.)
-               :card/updated-by user-id})]
-      (into [[:db/add ref :card/updated-by user-id]]
+               :card/updated-by user-id})
+       by]
+      (into [by [:db/add ref :card/updated-by user-id]]
             (mapcat (fn [k]
                       (let [old (get before k)
                             new (get after k)]
@@ -276,12 +282,14 @@
 ^:rct/test
 (comment
   (card-tx "u1" nil {:card/id "c1" :card/title "T" :card/body nil} #{:card/title})
-  ;=>> [{:card/id "c1" :card/title "T" :card/created-by "u1" :card/updated-by "u1"}]
+  ;=>> [{:card/id "c1" :card/title "T" :card/created-by "u1" :card/updated-by "u1"}
+  ;      {:db/id :db/current-tx :tx/by "u1"}]
 
   (card-tx "u1" {:card/id "c1" :card/lane :todo :card/tags #{"a" "b"} :card/body "x"}
            {:card/id "c1" :card/lane :doing :card/tags #{"b" "c"}}
            [:card/lane :card/tags :card/body])
-  ;=> [[:db/add [:card/id "c1"] :card/updated-by "u1"]
+  ;=> [{:db/id :db/current-tx :tx/by "u1"}
+  ;    [:db/add [:card/id "c1"] :card/updated-by "u1"]
   ;    [:db/add [:card/id "c1"] :card/lane :doing]
   ;    [:db/retract [:card/id "c1"] :card/tags "a"]
   ;    [:db/add [:card/id "c1"] :card/tags "c"]

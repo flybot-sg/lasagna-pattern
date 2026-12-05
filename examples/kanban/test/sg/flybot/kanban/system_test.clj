@@ -102,7 +102,7 @@
             (let [r (call conn/subscribe! c :board '{:projects ?projects :cards ?cards}
                           {:mode :replica :scope [:member]} #(reset! seen %))]
               (is (= ["Demo"] (mapv :project/name (get-in r [:result 'projects]))))
-              (is (= 5 (count (get-in r [:result 'cards]))))))
+              (is (= 12 (count (get-in r [:result 'cards]))))))
           (testing "a card moved here is saved, and comes back as the server's"
             (let [data (conn/data c :board)
                   card (first (board/lane-cards (:cards data) (first (:projects data)) :todo))
