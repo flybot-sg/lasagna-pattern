@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Connector framework: a project's cards can be mirrored to an external tracker, imported from it, kept in step both ways, and reconciled after missed events or failures. The app stays the source of truth; no tracker ships yet - [#ISSUE](https://github.com/flybot-sg/lasagna-pattern/issues/ISSUE).
+- Connector framework: a project's cards can be mirrored to an external tracker, imported from it, kept in step both ways, and reconciled after missed events or failures. The app stays the source of truth; no tracker ships yet - [#49](https://github.com/flybot-sg/lasagna-pattern/issues/49).
 
 - Progress: a card's dialog shows its moves with who and when, and each project has a progress view with cards per lane over the last 14, 30 or 90 days, cards done in the last week, median lead time and cards in progress - [#47](https://github.com/flybot-sg/lasagna-pattern/issues/47).
 
