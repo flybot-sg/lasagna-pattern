@@ -54,7 +54,19 @@
    (attr :card/created-at :instant)
    (attr :card/updated-by :string)
    ;; on the transaction: who made it (see `progress`)
-   (attr :tx/by :string)])
+   (attr :tx/by :string)
+   ;; connectors (see `server.connector`): config, synced and pushing are EDN
+   (attr :connector/id :string {:db/unique :db.unique/identity})
+   (attr :connector/project :string)
+   (attr :connector/system :keyword)
+   (attr :connector/config :string)
+   (attr :link/key :string {:db/unique :db.unique/identity})
+   (attr :link/connector :string)
+   (attr :link/ref :string)
+   (attr :link/card :string)
+   (attr :link/synced :string)
+   (attr :link/pushing :string)
+   (attr :link/remote-at :long)])
 
 ;;=============================================================================
 ;; Connection
@@ -303,4 +315,107 @@
   (mapv :card/id (cards @conn #{"p"})) ;=> ["c1"]
   (cards @conn #{"other"}) ;=> []
   (release-conn! conn {:store {:backend :mem :id "card-rct"}})
+  )
+
+;;=============================================================================
+;; Connectors and links
+;;=============================================================================
+
+(defn- read-edn [s] (some->> s (edn/read-string {:readers {}})))
+
+(defn- read-connector [c]
+  (when (:connector/id c)
+    (-> (select-keys c [:connector/id :connector/project :connector/system :connector/config])
+        (update :connector/config read-edn))))
+
+(def ^:private connector-pull [:connector/id :connector/project :connector/system :connector/config])
+
+(defn connector [db connector-id]
+  (read-connector (pull-by db connector-pull :connector/id connector-id)))
+
+(defn connectors
+  "Every connector, or those of `project-id`."
+  ([db] (->> (d/q '[:find [(pull ?c pull-expr) ...] :in $ pull-expr :where [?c :connector/id]]
+                  db connector-pull)
+             (map read-connector) (sort-by :connector/id) vec))
+  ([db project-id] (filterv #(= project-id (:connector/project %)) (connectors db))))
+
+(defn create-connector!
+  "Add a connector of `system` to `project-id`. Returns it."
+  [conn {:keys [connector/project connector/system connector/config]}]
+  (let [id (str (random-uuid))]
+    (d/transact conn [{:connector/id id :connector/project project :connector/system system
+                       :connector/config (pr-str (or config {}))}])
+    (mu/log ::connector-created :connector id :project project :system system)
+    (connector @conn id)))
+
+(defn- link-key [connector-id ref] (str connector-id "|" ref))
+
+(def ^:private link-pull [:link/connector :link/ref :link/card :link/synced :link/pushing :link/remote-at])
+
+(defn- read-link [l]
+  (when (:link/ref l)
+    (cond-> (update (select-keys l link-pull) :link/synced read-edn)
+      (:link/pushing l) (update :link/pushing read-edn))))
+
+(defn link
+  "Link `ref` of connector `connector-id`, or nil."
+  [db connector-id ref]
+  (read-link (pull-by db link-pull :link/key (link-key connector-id ref))))
+
+(defn links
+  "The links of connector `connector-id`."
+  [db connector-id]
+  (->> (d/q '[:find [(pull ?l pull-expr) ...] :in $ pull-expr ?c :where [?l :link/connector ?c]]
+            db link-pull connector-id)
+       (map read-link) (sort-by :link/ref) vec))
+
+(defn save-link!
+  "Write `link` of `connector-id`: its card, what is synced and pushing, and
+   the external time last seen. A nil `:link/pushing` or `:link/remote-at`
+   is retracted."
+  [conn connector-id {:keys [link/ref link/card link/synced link/pushing link/remote-at]}]
+  (let [k   (link-key connector-id ref)
+        old (link @conn connector-id ref)]
+    (d/transact conn (cond-> [(cond-> {:link/key k :link/connector connector-id :link/ref ref
+                                       :link/card card :link/synced (pr-str (or synced {}))}
+                                pushing   (assoc :link/pushing (pr-str pushing))
+                                remote-at (assoc :link/remote-at remote-at))]
+                       (and (nil? pushing) (:link/pushing old))
+                       (conj [:db.fn/retractAttribute [:link/key k] :link/pushing])
+                       (and (nil? remote-at) (:link/remote-at old))
+                       (conj [:db.fn/retractAttribute [:link/key k] :link/remote-at])))))
+
+(defn delete-link! [conn connector-id ref]
+  (d/transact conn [[:db/retractEntity [:link/key (link-key connector-id ref)]]]))
+
+(defn delete-connector!
+  "Remove connector `connector-id` and its links. Its cards stay."
+  [conn connector-id]
+  (d/transact conn (into [[:db/retractEntity [:connector/id connector-id]]]
+                         (map (fn [l] [:db/retractEntity [:link/key (link-key connector-id (:link/ref l))]]))
+                         (links @conn connector-id)))
+  (mu/log ::connector-deleted :connector connector-id))
+
+^:rct/test
+(comment
+  (def conn (create-conn! {:store {:backend :mem :id "db-connector-rct"} :schema-flexibility :write :keep-history? true}))
+  (def c (create-connector! conn {:connector/project "p" :connector/system :fake :connector/config {:repo "o/r"}}))
+  (dissoc c :connector/id) ;=> {:connector/project "p" :connector/system :fake :connector/config {:repo "o/r"}}
+  (mapv :connector/id (connectors @conn "p")) ;=> [(:connector/id c)]
+  (connectors @conn "q") ;=> []
+
+  (def cid (:connector/id c))
+  (save-link! conn cid {:link/ref "o/r#1" :link/card "c1" :link/synced {:card/title "T"}
+                        :link/pushing {:card/title "U"} :link/remote-at 5})
+  (dissoc (link @conn cid "o/r#1") :link/connector)
+  ;=> {:link/ref "o/r#1" :link/card "c1" :link/synced {:card/title "T"} :link/pushing {:card/title "U"} :link/remote-at 5}
+  ;; nil clears
+  (save-link! conn cid {:link/ref "o/r#1" :link/card "c1" :link/synced {:card/title "U"}})
+  (dissoc (link @conn cid "o/r#1") :link/connector) ;=> {:link/ref "o/r#1" :link/card "c1" :link/synced {:card/title "U"}}
+  (link @conn cid "o/r#2") ;=> nil
+
+  (delete-connector! conn cid)
+  [(connector @conn cid) (links @conn cid)] ;=> [nil []]
+  (release-conn! conn {:store {:backend :mem :id "db-connector-rct"}})
   )

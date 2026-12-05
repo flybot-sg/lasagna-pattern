@@ -105,13 +105,11 @@
                       attrs)))
       (card-changes proposal)))))
 
-(defn member-tree
-  "The tree of `user-id`: the projects they are a member of, and their
-   cards. Viewers read; editors and admins also write cards."
-  [conn user-id]
-  (let [db     @conn
-        roles  (db/memberships db user-id)
-        mine?  #(contains? roles %)]
+(defn- tree
+  "A tree of the projects in `roles` (`{project-id role}`) and their cards,
+   whose `:cards` writes with `tx-for-fn`."
+  [db roles tx-for-fn]
+  (let [mine? #(contains? roles %)]
     {:projects (entities :project/id
                          #(when (mine? %) (db/project db %))
                          #(filterv (comp mine? :project/id) (db/projects db)))
@@ -125,7 +123,37 @@
                    clojure.lang.Seqable
                    (seq [_] (seq cards))
                    CardWrites
-                   (tx-for [_ proposal] (card-tx-for db user-id roles proposal))))}))
+                   (tx-for [_ proposal] (tx-for-fn proposal))))}))
+
+(defn member-tree
+  "The tree of `user-id`: the projects they are a member of, and their
+   cards. Viewers read; editors and admins also write cards."
+  [conn user-id]
+  (let [db    @conn
+        roles (db/memberships db user-id)]
+    (tree db roles #(card-tx-for db user-id roles %))))
+
+(defn connector-writer
+  "Who a connector's writes are by, as `:card/updated-by` and `:tx/by`."
+  [connector-id]
+  (str "connector:" connector-id))
+
+(defn connector-tree
+  "The tree of connector `id`: its project and the project's cards. It
+   creates cards there, and changes only the attributes it mirrors,
+   `attrs`, as `connector:<id>`."
+  [conn {:keys [id project attrs]}]
+  (let [db    @conn
+        roles {project :editor}]
+    (tree db roles
+          (fn [proposal]
+            (doseq [[card-id changed] (card-changes proposal)
+                    :when (db/card db card-id)
+                    :let  [others (remove (set attrs) changed)]
+                    :when (seq others)]
+              (refuse :forbidden "A connector changes only the attributes it mirrors"
+                      {:card card-id :attrs (vec others)}))
+            (card-tx-for db (connector-writer id) roles proposal)))))
 
 ;;=============================================================================
 ;; Server
@@ -137,10 +165,14 @@
   (:user-id (oie/get-identity request)))
 
 (defn role-tree
-  "The `:data` of the sync server: a logged-in user's tree, else nothing."
+  "The `:data` of the sync server: a logged-in user's tree, a connector's
+   (`::connector` is set only by connectors, in process; see
+   `server.connector.local`), else nothing."
   [conn request]
-  (when-let [uid (request-user request)]
-    {:member (member-tree conn uid)}))
+  (if-let [c (::connector request)]
+    {:connector (connector-tree conn c)}
+    (when-let [uid (request-user request)]
+      {:member (member-tree conn uid)})))
 
 (defn client-id
   "A connection's client id: its user's, so no one else can take it over,

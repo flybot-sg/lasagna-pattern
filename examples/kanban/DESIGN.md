@@ -2,7 +2,7 @@
 
 A kanban board for tracking the plan and progress of many projects. It is the example app for [`sync`](../../sync) and the sync side of [`remote`](../../remote), in the same way that [flybot-site](../flybot-site) is the example for the pull API. Several people work on the same boards at once, cards change often, and each person may see a different set of projects. Live updates, offline edits and structural authorization are all needed here.
 
-**Status:** phases 1-3 are built: the board, offline edits and progress. See the [README](./README.md).
+**Status:** phases 1-4 are built: the board, offline edits, progress and the connector framework. See the [README](./README.md).
 
 ## 1. Goals and non-goals
 
@@ -148,14 +148,13 @@ A proposal can touch several cards (in the first cut, one drag touches one card)
 
 ```clojure
 (defprotocol Connector
-  (system     [c])                               ; :github
-  (mapping    [c])                               ; field mapping, as data (below)
-  (inbound    [c event])                         ; external event → [{:ref r :remote-at t :fields {...}}]; pure
-  (outbound!  [c ref fields cb])                 ; write `fields` to the external item; cb {:result} or {:error}
-  (reconcile! [c since cb]))                     ; external items changed since `since`, as `inbound` gives them
+  (mirrored   [c])                               ; the card attributes it mirrors, e.g. #{:card/title :card/lane}
+  (inbound    [c event])                         ; external event → [{:ref r :remote-at t :fields {card-attr v}}]; pure
+  (outbound!  [c ref fields cb])                 ; write every mirrored field of a card; cb {:result} or {:error}
+  (reconcile! [c since cb]))                     ; items changed since `since` (nil: all); cb {:result {:items :at}}
 ```
 
-Field mappings are data, so most of a new connector is configuration:
+The framework speaks card attributes only. How they map to the external item is each connector's own business, and most of it is data. For GitHub (§9.8):
 
 ```clojure
 {:card/title    {:field :title}
@@ -165,7 +164,13 @@ Field mappings are data, so most of a new connector is configuration:
  :card/archived? {:field :state :done-closes? true}}
 ```
 
-`:card/rank` is not mapped, because external trackers have no order. It stays in the app.
+`:card/rank` is not mirrored, because external trackers have no order. It stays in the app.
+
+`:remote-at`, `since` and `:at` are epoch milliseconds. `since` may go back: an item that could not be taken in (refused, or its project not yet loaded) moves it back to just before the item, so the next reconcile asks for it again.
+
+Every step that waits on someone else ends exactly once: `outbound!` by its callback, by throwing, or after a minute without an answer, which frees the card and clears `:link/pushing`. A first subscription that fails is tried again. A connector that cannot start is logged and left out, and the server still starts.
+
+`outbound!` gets every mirrored field, not only those that changed: a tracker that writes some of them together, as GitHub does labels, needs them all, and writing what is already there is harmless. Only linked cards are written out; a card made in the app is not exported (it could be, as a later step). The time of the last reconcile is kept in memory, so a restart reconciles everything once.
 
 ### 9.2 The connector is a sync client
 
@@ -224,8 +229,8 @@ server/system/db.clj       schema, conn, reads, card transactions
 server/system/auth.clj     oie + Google OAuth, as flybot-site
 server/system/api.clj      pull API: projects, members, connectors, history, flow
 server/system/sync.clj     registry, :data (role trees), tx-for, accept, client ids
-server/connector.cljc      Connector protocol, link bookkeeping, inbound/outbound/reconcile
-server/connector/local.cljc  in-process Transport
+server/connector.clj       Connector protocol, link bookkeeping, inbound/outbound/reconcile
+server/connector/local.clj in-process Transport
 server/connector/github.clj  GitHub App auth, webhooks, API
 ui/…                       Replicant board, sync connection, pull client
 ```
