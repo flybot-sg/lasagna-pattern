@@ -103,23 +103,43 @@
 ;; Seed
 ;;=============================================================================
 
+(def ^:private demo-cards
+  "Title, then `[days-ago lane]` moves, the first creating the card."
+  [["Write the design doc"          [20 :todo] [19 :doing] [16 :done]]
+   ["Board over sync"               [20 :backlog] [15 :todo] [12 :doing] [8 :review] [6 :done]]
+   ["Pull API for projects"         [19 :todo] [14 :doing] [11 :done]]
+   ["Offline edits"                 [18 :backlog] [10 :todo] [6 :doing] [3 :review]]
+   ["Drag and drop between lanes"   [17 :backlog] [9 :doing] [4 :done]]
+   ["GitHub connector"              [15 :backlog]]
+   ["Connector framework"           [15 :backlog] [3 :todo]]
+   ["Card history"                  [12 :backlog] [5 :todo] [2 :doing]]
+   ["Cumulative flow chart"         [12 :backlog] [4 :todo] [1 :doing]]
+   ["Lane editing UI"               [8 :backlog]]
+   ["Rename projects"               [7 :backlog] [2 :todo]]
+   ["Fix rank ties"                 [6 :todo] [5 :doing] [4 :review] [3 :done]]])
+
 (defn seed!
-  "A demo project of `user-id`'s, with a few cards, unless they have one."
+  "A demo project of `user-id`'s, unless they have one: cards that moved
+   through its lanes over the last three weeks, so its progress shows."
   [conn user-id]
   (when (empty? (db/memberships @conn user-id))
-    (let [pid (:project/id (db/create-project! conn user-id {:project/name "Demo"}))
-          cards [[:backlog "Write the design doc"]
-                 [:todo "Board over sync"]
-                 [:todo "Offline edits"]
-                 [:doing "Drag and drop between lanes"]
-                 [:done "Pull API for projects"]]]
-      (d/transact conn (vec (mapcat (fn [[i [lane title]]]
-                                      (db/card-tx user-id nil
-                                                  {:card/id (str (random-uuid)) :card/project pid
-                                                   :card/title title :card/lane lane
-                                                   :card/rank (str (nth "GHIJKLMN" i))}
-                                                  nil))
-                                    (map-indexed vector cards))))
+    (let [pid   (:project/id (db/create-project! conn user-id {:project/name "Demo"}))
+          now   (System/currentTimeMillis)
+          day   (* 24 60 60 1000)
+          moves (sort-by first
+                         (for [[i [title & steps]] (map-indexed vector demo-cards)
+                               [j [ago lane]]      (map-indexed vector steps)]
+                           [(- now (* ago day) (* (- 600 (* 7 i)) 60 1000)) i j title lane]))
+          ids   (vec (repeatedly (count demo-cards) #(str (random-uuid))))]
+      (doseq [[t i j title lane] moves]
+        (let [id     (nth ids i)
+              before (when (pos? j) (db/card @conn id))
+              after  (if before
+                       (assoc before :card/lane lane)
+                       {:card/id id :card/project pid :card/title title :card/lane lane
+                        :card/rank (str (nth "ABCDEFGHIJKLMNOPQRSTUVWXYZ" i))})]
+          (d/transact conn (conj (db/card-tx user-id before after [:card/lane])
+                                 {:db/id :db/current-tx :db/txInstant (java.util.Date. (long t))}))))
       (mu/log ::seeded :project pid))))
 
 ;;=============================================================================

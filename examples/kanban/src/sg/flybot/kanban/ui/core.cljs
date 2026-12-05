@@ -24,7 +24,7 @@
 (defonce app (atom state/initial))
 (defonce sync-conn (atom nil))
 
-(declare dispatch! refresh-me!)
+(declare dispatch! refresh-me! flow-changed!)
 
 ;;=============================================================================
 ;; Pull API
@@ -93,6 +93,7 @@
                             (state/board-result result)
                             (assoc :status :ready
                                    :pending (count (:pending (conn/view @sync-conn :board))))))]
+      (flow-changed!)
       ;; a project I was just added to: learn my role in it
       (when (some #(not (contains? (get-in s [:me :memberships]) (:project/id %)))
                   (get-in s [:board :projects]))
@@ -133,6 +134,37 @@
 (defn- refresh-me! []
   (load-me! #(when (map? %) (swap! app assoc :me %))))
 
+(defn- load-flow!
+  "Fetch the selected project's flow; the chart keeps its last render,
+   dimmed, until it arrives."
+  []
+  (let [{:keys [project flow-days]} @app]
+    (when project
+      (swap! app assoc :flow-loading? true)
+      (pull! {:member {:projects/flow {{:project/id project :days flow-days
+                                        :offset (- (.getTimezoneOffset (js/Date.)))} '?f}}}
+             (fn [r]
+               ;; still the project and range it was asked for
+               (when (= [project flow-days] ((juxt :project :flow-days) @app))
+                 (swap! app assoc :flow (get r 'f) :flow-loading? false)))
+             (fn [e] (swap! app assoc :flow-loading? false) (api-error! e))))))
+
+(defonce ^:private flow-timer (atom nil))
+
+(defn- flow-changed!
+  "The board changed: refresh the progress view, if shown, once things
+   settle."
+  []
+  (when (= :progress (:view @app))
+    (some-> @flow-timer js/clearTimeout)
+    (reset! flow-timer (js/setTimeout load-flow! 1000))))
+
+(defn- load-history! [card-id]
+  (pull! {:member {:cards/history {{:card/id card-id} '?h}}}
+         #(when (= card-id (get-in @app [:editing :id]))
+            (swap! app assoc :history (get % 'h)))
+         (fn [_])))
+
 (defn- load-members! []
   (let [pid (:project @app)]
     (pull! {:member {:members {{:project/id pid} '?ms}}}
@@ -148,7 +180,16 @@
       :stop  (.stopPropagation dom-event)
       :focus (.focus node)
 
-      :select-project (swap! app assoc :project (first args) :adding nil)
+      :select-project (do (swap! app assoc :project (first args) :adding nil :flow nil :flow-hover nil)
+                          (when (= :progress (:view s)) (load-flow!)))
+
+      ;; progress
+      :view        (do (swap! app assoc :view (first args))
+                       (when (= :progress (first args)) (load-flow!)))
+      :flow/days   (do (swap! app assoc :flow-days (first args) :flow-hover nil)
+                       (load-flow!))
+      :flow/hover  (swap! app assoc :flow-hover (first args))
+      :flow/table  (swap! app update :flow-table? not)
 
       ;; drag and drop
       :drag-start (do (set! (.. dom-event -dataTransfer -effectAllowed) "move")
@@ -178,8 +219,9 @@
                            (swap! app assoc-in [:adding :title] "")))
 
       ;; editing a card
-      :card/open    (swap! app state/start-editing (first args))
-      :card/close   (swap! app assoc :editing nil)
+      :card/open    (do (swap! app #(-> % (state/start-editing (first args)) (assoc :history nil)))
+                        (load-history! (first args)))
+      :card/close   (swap! app assoc :editing nil :history nil)
       :card/draft   (swap! app assoc-in [:editing (first args)] (second args))
       :card/save    (let [id    (get-in s [:editing :id])
                           attrs (state/edits s)]

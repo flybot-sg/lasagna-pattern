@@ -15,12 +15,18 @@
 
    A project always keeps at least one admin.
 
+   | `'{:member {:cards/history {{:card/id id} ?events}}}` | a card's moves, with who and when |
+   | `'{:member {:projects/flow {{:project/id id :days 30 :offset 480} ?flow}}}` | cards per lane per day; `:offset`: the reader's UTC offset in minutes |
+
+   Both are read from Datahike's history, for members of the project.
+
    Every change of projects or memberships is told to the sync server, so
    boards follow at once."
   (:require
    [flybot.oie.core :as oie]
    [malli.core :as m]
    [sg.flybot.kanban.server.system.db :as db]
+   [sg.flybot.kanban.server.system.progress :as progress]
    [sg.flybot.kanban.server.system.sync :as ksync]
    [sg.flybot.pullable.collection :as coll]
    [sg.flybot.pullable.collection.malli :as coll-malli]))
@@ -151,6 +157,37 @@
                        :member/role role)))))))
    member-writes))
 
+(defn- member-lookup
+  "A read-only lookup: `(f query)` when `user-id` is a member of the
+   project `(project-of query)` names, else nothing."
+  [conn user-id project-of f]
+  (reify
+    clojure.lang.ILookup
+    (valAt [this q] (.valAt this q nil))
+    (valAt [_ q nf]
+      (let [pid (project-of q)]
+        (if (and pid (contains? (db/memberships @conn user-id) pid))
+          (f q)
+          nf)))
+    coll/Wireable
+    (->wire [_] nil)))
+
+(def ^:private max-days 365)
+
+(defn- card-history [conn user-id]
+  (member-lookup conn user-id
+                 #(:card/project (db/card @conn (:card/id %)))
+                 #(progress/card-history @conn (:card/id %))))
+
+(defn- project-flow [conn user-id]
+  (member-lookup conn user-id
+                 :project/id
+                 (fn [{:keys [project/id days offset] :or {days 30 offset 0}}]
+                   (progress/project-flow @conn id
+                                          (max 1 (min max-days days))
+                                          (max -840 (min 840 offset))
+                                          (System/currentTimeMillis)))))
+
 (def ^:private errors
   {:detect :error
    :codes  {:forbidden 403 :not-found 404 :invalid-mutation 422}})
@@ -159,7 +196,13 @@
   {:member (m/schema [:maybe [:map
                               [:me :map]
                               [:projects [:vector :map]]
-                              [:members [:map-of [:map [:project/id :string]] [:vector :map]]]]])})
+                              [:members [:map-of [:map [:project/id :string]] [:vector :map]]]
+                              [:cards/history [:map-of [:map [:card/id :string]] [:vector :map]]]
+                              [:projects/flow [:map-of [:map
+                                                        [:project/id :string]
+                                                        [:days {:optional true} :int]
+                                                        [:offset {:optional true} :int]]
+                                               :map]]]])})
 
 (defn make-api
   "The `wrap-api` fn: request → `{:data :schema :errors}`."
@@ -174,7 +217,9 @@
                                                      :picture     (:user-picture ident)
                                                      :memberships (delay (db/memberships @conn user-id))})
                              :projects (projects conn sync user-id)
-                             :members  (members conn sync lock user-id)}
+                             :members  (members conn sync lock user-id)
+                             :cards/history (card-history conn user-id)
+                             :projects/flow (project-flow conn user-id)}
                             (error :forbidden "Log in first"))}
          :schema schema
          :errors errors}))))

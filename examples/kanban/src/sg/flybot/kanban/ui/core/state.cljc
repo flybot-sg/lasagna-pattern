@@ -17,6 +17,13 @@
    :editing  nil        ; {:id id :title :body :tags}: a card being edited
    :new-project ""
    :members  nil        ; {:project p :list [...] :email "" :role :editor}: the members panel
+   :view     :board     ; :board or :progress
+   :flow     nil        ; the selected project's flow (see `progress/flow` on the server)
+   :flow-days 30
+   :flow-loading? false
+   :flow-hover nil      ; the hovered day's index
+   :flow-table? false
+   :history  nil        ; the edited card's events
    :toasts   []
    :toast-id 0})
 

@@ -2,7 +2,7 @@
 
 A kanban board for tracking the plan and progress of many projects. It is the example app for [`sync`](../../sync) and the sync side of [`remote`](../../remote), in the same way that [flybot-site](../flybot-site) is the example for the pull API. Several people work on the same boards at once, cards change often, and each person may see a different set of projects. Live updates, offline edits and structural authorization are all needed here.
 
-**Status:** phase 1 (the board) is built, along with the offline store of phase 2. See the [README](./README.md).
+**Status:** phases 1-3 are built: the board, offline edits and progress. See the [README](./README.md).
 
 ## 1. Goals and non-goals
 
@@ -118,7 +118,7 @@ There is one flat `:cards` collection, with no per-project collections. lww decl
 
 The view picks the current project's cards and groups them by lane, sorted by `:card/rank`. The read-set is `[:cards]`, so every change to any card runs every subscription's `restrict` step. Only cells the subscriber's tree shows are ever sent. This is coarse but correct, and cheap for a few thousand cards (sync design, §9: about 0.05 ms per `notify` at 100k entities).
 
-**Progress** uses the pull API, not a subscription: `'{:member {:cards/history {{:card/id id} ?moves}}}` gives a card's lane changes with their times and authors. `'{:member {:projects/flow {{:project/id id} ?flow}}}` gives card counts per lane over time. Both come from `(d/history db)` on `:card/lane`, as flybot-site's `:posts/history` does.
+**Progress** uses the pull API, not a subscription: `'{:member {:cards/history {{:card/id id} ?moves}}}` gives a card's lane changes with their times and authors. `'{:member {:projects/flow {{:project/id id} ?flow}}}` gives card counts per lane over time. Both come from `(d/history db)` on `:card/lane` and `:card/archived?`, as flybot-site's `:posts/history` does. Each card transaction records its author as `:tx/by` on the transaction entity, so history knows who made each change without keeping anything else. A card that moved to another project counts in its current one.
 
 ## 7. Write path
 
