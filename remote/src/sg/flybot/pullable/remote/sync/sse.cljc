@@ -434,26 +434,35 @@
                                           (catch RejectedExecutionException _ nil))))
                                  (close! [_ _] (close!))
                                  (wire-format [_] @fmt))
-                  ;; the stream's bytes, cut into lines at \n: a byte that
-                  ;; is never part of another character in UTF-8
+                  ;; the stream's bytes, cut into lines at \r\n, \r or \n:
+                  ;; bytes that are never part of another character in UTF-8
                   pending      (ByteArrayOutputStream.)
+                  after-cr     (atom false)   ; the last bytes ended a line at \r
                   bytes!       (fn [^bytes bs]
-                                 (loop [start 0]
-                                   (when-not @closed
-                                     (let [n  (alength bs)
-                                           nl (loop [i start]
-                                                (cond (= i n) -1
-                                                      (= 10 (aget bs i)) i
-                                                      :else (recur (inc i))))]
-                                       (if (neg? nl)
-                                         (do (.write pending bs start (- n start))
-                                             ;; 3 bytes of UTF-8 at most per character
-                                             (when (> (.size pending) (* 3 line-limit)) (close!)))
-                                         (let [_    (.write pending bs start (- nl start))
-                                               line (.toString pending "UTF-8")]
-                                           (.reset pending)
-                                           (line! (str/replace line #"\r$" "") channel close!)
-                                           (recur (inc nl))))))))
+                                 (let [n (alength bs)]
+                                   (when (pos? n)
+                                     ;; a \r\n cut between two reads ends one line
+                                     (loop [start (if (and @after-cr (= 10 (aget bs 0))) 1 0)]
+                                       (reset! after-cr false)
+                                       (when-not @closed
+                                         (let [eol (loop [i start]
+                                                     (cond (= i n) -1
+                                                           (let [b (aget bs i)] (or (== 10 b) (== 13 b))) i
+                                                           :else (recur (inc i))))]
+                                           (if (neg? eol)
+                                             (do (.write pending bs start (- n start))
+                                                 ;; 3 bytes of UTF-8 at most per character
+                                                 (when (> (.size pending) (* 3 line-limit)) (close!)))
+                                             (let [_    (.write pending bs start (- eol start))
+                                                   line (.toString pending "UTF-8")
+                                                   nxt  (inc eol)]
+                                               (.reset pending)
+                                               (line! line channel close!)
+                                               (cond
+                                                 (== 10 (aget bs eol)) (recur nxt)
+                                                 (= nxt n)             (reset! after-cr true)
+                                                 (== 10 (aget bs nxt)) (recur (inc nxt))
+                                                 :else                 (recur nxt))))))))))
                   subscriber   (reify Flow$Subscriber
                                  (onSubscribe [_ s]
                                    (reset! subscription s)
@@ -514,17 +523,23 @@
                              (close!)
                              (let [reader  (.getReader (.-body res))
                                    decoder (js/TextDecoder.)
-                                   buf     (atom "")]
+                                   buf      (atom "")
+                                   after-cr (atom false)]   ; the last text ended a line at \r
                                (letfn [(pump []
                                          (-> (.read reader)
                                              (.then (fn [r]
                                                       (if (or (.-done r) @closed)
                                                         (close!)
-                                                        (let [text  (str @buf (.decode decoder (.-value r) #js {:stream true}))
-                                                              lines (str/split text #"\n" -1)]
-                                                          (reset! buf (peek lines))
-                                                          (doseq [l (pop lines)]
-                                                            (line! (str/replace l #"\r$" "") channel close!))
+                                                        (let [text (.decode decoder (.-value r) #js {:stream true})]
+                                                          (when (seq text)
+                                                            ;; a \r\n cut between two reads ends one line
+                                                            (let [text  (cond-> text
+                                                                          (and @after-cr (str/starts-with? text "\n")) (subs 1))
+                                                                  lines (str/split (str @buf text) #"\r\n|\r|\n" -1)]
+                                                              (reset! after-cr (str/ends-with? text "\r"))
+                                                              (reset! buf (peek lines))
+                                                              (doseq [l (pop lines)]
+                                                                (line! l channel close!))))
                                                           ;; a line that never ends cannot grow without bound
                                                           (if (> (count @buf) line-limit)
                                                             (close!)

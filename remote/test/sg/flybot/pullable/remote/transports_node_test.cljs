@@ -13,7 +13,8 @@
    [sg.flybot.pullable.remote.sync.ws :as ws]
    [sg.flybot.pullable.sync.connection :as conn]
    [sg.flybot.pullable.sync.lww :as lww]
-   [goog.date :as gdate]))
+   [goog.date :as gdate]
+   ["http" :as http]))
 
 (def ^:private ws-url (.. js/process -env -SYNC_URL))
 (def ^:private sse-url (some-> ws-url (str/replace #"^ws" "http") (str/replace #"/sync$" "/sse")))
@@ -179,6 +180,63 @@
                                    (is (= [:open :closed] (get @statuses "s9")))
                                    (done))
                                  300))))))
+
+;;=============================================================================
+;; Reading an event stream
+;;=============================================================================
+
+(defn- raw-sse
+  "Call `(f url stop)` with a server that writes `parts` of an event
+   stream, one every 50ms, then holds it open."
+  [parts f]
+  (let [res* (atom nil)
+        srv  (http/createServer
+              (fn [_ ^js res]
+                (reset! res* res)
+                (.writeHead res 200 #js {"Content-Type" "text/event-stream"})
+                (letfn [(write [ps]
+                          (when-let [[p & more] (seq ps)]
+                            (.write res p)
+                            (js/setTimeout #(write more) 50)))]
+                  (write parts))))]
+    (.listen srv 0 "127.0.0.1"
+             #(f (str "http://127.0.0.1:" (.-port (.address srv)) "/sse")
+                 (fn [] (some-> ^js @res* .end) (.close srv))))))
+
+(defn- watch-statuses
+  "Connect over SSE to `url`; once `pred` holds of the statuses seen (or
+   after 5s), call `(next statuses)`."
+  [url transport-opts pred next]
+  (let [seen (atom [])
+        c    (remote-sync/connect (sse/transport url transport-opts)
+                                  {:replica   (lww/replica (assoc layout :actor "raw"))
+                                   :formats   [(format/edn)]
+                                   :retry-ms  [60000 60000]
+                                   :on-status #(swap! seen conj %)})]
+    (wait-for "the statuses" #(pred @seen)
+              (fn [] (let [s @seen] (remote-sync/close! c) (next s))))))
+
+(deftest sse-line-endings-test
+  (async done
+    (raw-sse [": hi\r\n" "event: format\r" "\ndata: edn\r" "\r"]
+             (fn [url stop]
+               (watch-statuses url {} #(= [:open] %)
+                               (fn [seen]
+                                 (testing "lines end at \\r\\n, \\r or \\n, and a \\r\\n cut between two reads is one end"
+                                   (is (= [:open] seen)))
+                                 (stop)
+                                 (done)))))))
+
+(deftest sse-line-limit-test
+  (async done
+    (raw-sse ["event: format\ndata: edn\n\ndata: " (apply str (repeat 10000 "x"))]
+             (fn [url stop]
+               (watch-statuses url {:max-size 100} #(= [:open :closed] %)
+                               (fn [seen]
+                                 (testing "a stream whose line never ends is closed by the client"
+                                   (is (= [:open :closed] seen)))
+                                 (stop)
+                                 (done)))))))
 
 ;;=============================================================================
 ;; CBOR and EDN over WebSockets

@@ -38,11 +38,22 @@
             "a tag with no handler throws where it is read")))))
 
 (deftest failed-decode-leaves-nothing-behind-test
-  ;; the failing message caches :aaaa before its unknown tag; the next one
-  ;; refers to its own first key, :bbbb, by cache index
+  ;; the failing message caches :aaaa, then fails partway through the read
+  ;; at an unknown scalar tag; the next one refers to its own first key,
+  ;; :bbbb, by the same cache index
   (let [f    (format/transit-json)
-        bad  (format/encode (format/transit-json {:handlers handlers})
-                            [{:aaaa 1} {:aaaa 2} (gdate/Date. 2026 11 3)])
+        bad  "[[\"^ \",\"~:aaaa\",1],[\"^ \",\"^0\",2],\"~qfoo\"]"
         good (format/encode f [{:bbbb 1} {:bbbb 2}])]
+    (is (= "[[\"^ \",\"~:bbbb\",1],[\"^ \",\"^0\",2]]" good))
     (is (thrown? js/Error (format/decode f bad)))
     (is (= [{:bbbb 1} {:bbbb 2}] (format/decode f good)))))
+
+(deftest unknown-composite-tag-test
+  (let [f (format/transit-json {:handlers handlers})]
+    (testing "refused wherever it sits"
+      (is (thrown? js/Error (format/decode f "[\"~#set\",[[\"~#foo\",1]]]")))
+      (is (thrown? js/Error (format/decode f "[\"^ \",\"~:a\",[\"~#foo\",1]]")))
+      (is (thrown? js/Error (format/decode f "[\"~\\u0023foo\",1]")) "even escaped"))
+    (testing "tags it knows, and strings that look like tags"
+      (is (= #{(list 1)} (format/decode f "[\"~#set\",[[\"~#list\",[1]]]]")))
+      (is (= ["~#foo" "\"~#foo"] (format/decode f (format/encode f ["~#foo" "\"~#foo"])))))))

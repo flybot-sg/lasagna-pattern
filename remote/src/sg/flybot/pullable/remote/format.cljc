@@ -186,6 +186,16 @@
        (map? x)                  (run! (fn [[k v]] (refuse-tagged-values! k) (refuse-tagged-values! v)) x)
        (coll? x)                 (run! refuse-tagged-values! x))))
 
+#?(:cljs
+   (defn- unknown-tag?
+     "Whether transit+json `text` may hold a composite tag outside `known`,
+      so that the decoded value needs `refuse-tagged-values!`. A tag is
+      spelled out where it is first used (later ones refer back to it), so
+      the text shows every tag, unless a `\\u` escape hides one."
+     [known text]
+     (or (str/includes? text "\\u")
+         (boolean (some #(not (known (second %))) (re-seq #"\"~#([^\"]+)\"" text))))))
+
 (defn- transit-format
   [kind type {:keys [handlers strict?] :or {strict? true}}]
   (let [rh      (transit-read-handlers handlers)
@@ -213,15 +223,19 @@
        ;; only after a read or write that succeeds, so one that fails
        ;; would leave entries that the next message's references resolve to
        (let [wopts {:handlers {TaggedLiteral tagged-handler}}
-             ropts {:handlers (assoc rh :default default)}]   ; transit-cljs's place for it
+             ropts {:handlers (assoc rh :default default)}   ; transit-cljs's place for it
+             ;; transit-js's own composite tags, and ours
+             known (into #{"'" "set" "list" "link" "cmap"} (map str) (keys handlers))]
          (reify Format
            (id [_] kind)
            (media-type [_] (str "application/transit+" (name type)))
            (binary? [_] binary)
            (encode [_ v] (transit/write (transit/writer type wopts) (tagged v handlers strict?)))
            (decode [_ data]
-             (doto (transit/read (transit/reader type ropts) data)
-               (refuse-tagged-values!))))))))
+             (let [v (transit/read (transit/reader type ropts) data)]
+               ;; a walk of the value only when its text calls for one
+               (when (unknown-tag? known data) (refuse-tagged-values! v))
+               v)))))))
 
 (defn transit-json
   "Transit, JSON encoding: text. Options: `:handlers`, `:strict?` (default

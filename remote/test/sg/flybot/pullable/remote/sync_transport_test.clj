@@ -91,29 +91,46 @@
             (remote-sync/close! c)
             (is (eventually #(empty? (remote-sync/clients srv))))))))))
 
+(defn- raw-sse
+  "Run `(f url)` against a server that writes `parts` of an event stream,
+   flushing each, then holds it open."
+  [parts f]
+  (let [done  (promise)
+        jetty (jetty/run-jetty
+               (fn [_]
+                 {:status  200
+                  :headers {"Content-Type" "text/event-stream"}
+                  :body    (reify ring-protocols/StreamableResponseBody
+                             (write-body-to-stream [_ _ out]
+                               (doseq [^String part parts]
+                                 (.write out (.getBytes part "UTF-8"))
+                                 (.flush out)
+                                 (Thread/sleep 50))
+                               (deref done 5000 nil)))})
+               {:port 0 :join? false})]
+    (try (f (str "http://localhost:" (.getPort (.getURI jetty)) "/sse"))
+         (finally (deliver done true) (.stop jetty)))))
+
+(defn- statuses-of
+  "Connect over SSE to `url` and return the statuses seen, once `pred`
+   holds of them."
+  [url transport-opts pred]
+  (let [statuses (atom [])
+        c (remote-sync/connect (sse/transport url transport-opts)
+                               {:formats   [(format/edn)]
+                                :retry-ms  [60000 60000]
+                                :on-status #(swap! statuses conj %)})]
+    (try (eventually #(pred @statuses)) @statuses
+         (finally (remote-sync/close! c)))))
+
+(deftest sse-line-endings-test
+  (testing "lines end at \\r\\n, \\r or \\n, and a \\r\\n cut between two reads is one end"
+    (raw-sse [": hi\r\n" "event: format\r" "\ndata: edn\r" "\r"]
+             (fn [url]
+               (is (= [:open] (statuses-of url {} #(= [:open] %))))))))
+
 (deftest sse-line-limit-test
   (testing "a stream whose line never ends is closed by the client"
-    (let [done  (promise)
-          jetty (jetty/run-jetty
-                 (fn [_]
-                   {:status  200
-                    :headers {"Content-Type" "text/event-stream"}
-                    :body    (reify ring-protocols/StreamableResponseBody
-                               (write-body-to-stream [_ _ out]
-                                 (.write out (.getBytes "event: format\ndata: edn\n\ndata: "))
-                                 (.write out (.getBytes (apply str (repeat 10000 "x"))))
-                                 (.flush out)
-                                 (deref done 5000 nil)))})
-                 {:port 0 :join? false})
-          statuses (atom [])
-          c (remote-sync/connect (sse/transport (str "http://localhost:" (.getPort (.getURI jetty)) "/sse")
-                                                {:max-size 100})
-                                 {:formats   [(format/edn)]
-                                  :retry-ms  [60000 60000]
-                                  :on-status #(swap! statuses conj %)})]
-      (try
-        (is (eventually #(= [:open :closed] @statuses)))
-        (finally
-          (remote-sync/close! c)
-          (deliver done true)
-          (.stop jetty))))))
+    (raw-sse ["event: format\ndata: edn\n\ndata: " (apply str (repeat 10000 "x"))]
+             (fn [url]
+               (is (= [:open :closed] (statuses-of url {:max-size 100} #(= [:open :closed] %))))))))
