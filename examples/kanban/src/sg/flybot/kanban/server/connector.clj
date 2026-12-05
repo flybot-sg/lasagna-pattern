@@ -296,7 +296,11 @@
                           #(do (when-let [now (db/link @conn id ref)]
                                  (db/save-link! conn id (undo link after now)))
                                (ask-again! e remote-at))))))
-          (mu/log ::card-gone :connector id :ref ref :card card-id)))
+          ;; not in its replica: moved to another project, for good; or
+          ;; not shown for now, so asked for again by the next reconcile
+          (let [moved? (not= (:project e) (:card/project (db/card @conn card-id)))]
+            (mu/log ::card-not-shown :connector id :ref ref :card card-id :moved? moved?)
+            (when-not moved? (ask-again! e remote-at)))))
       (import-item! e item))))
 
 (defn- reconcile-now! [{:keys [impl state id] :as e}]
