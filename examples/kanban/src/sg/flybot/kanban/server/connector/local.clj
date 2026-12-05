@@ -30,9 +30,9 @@
             server-ch (promise)
             close!    (fn []
                         (when (compare-and-set! closed? false true)
-                          (run-on to-server #(do (transport/closed! hub client-id @server-ch)
-                                                 (.shutdown to-server)))
-                          (run-on to-client #(do (on-close) (.shutdown to-client)))))
+                          (run-on to-server #(try (transport/closed! hub client-id @server-ch)
+                                                  (finally (.shutdown to-server))))
+                          (run-on to-client #(try (on-close) (finally (.shutdown to-client))))))
             channel   (fn [ex deliver!]
                         (reify transport/Channel
                           (send! [_ msg] (when-not @closed? (run-on ex #(deliver! msg))))

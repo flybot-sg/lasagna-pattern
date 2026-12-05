@@ -12,6 +12,7 @@
    [sg.flybot.kanban.server.system.progress :as progress]
    [sg.flybot.kanban.server.system.sync :as ksync]
    [sg.flybot.pullable.remote.sync :as remote-sync]
+   [sg.flybot.pullable.remote.sync.transport :as transport]
    [sg.flybot.pullable.sync.connection :as conn]
    [sg.flybot.pullable.sync.lww :as lww]))
 
@@ -34,21 +35,27 @@
         {:keys [fields at]} (get-in t [:items ref])]
     {:ref ref :remote-at at :fields fields}))
 
-(defrecord Fake [t fail?]
+(defrecord Fake [t mode]
   connector/Connector
   (mirrored [_] #{:card/title :card/lane :card/tags :card/archived?})
   (inbound [_ event] (:items event))
   (outbound! [_ ref fields cb]
-    (if @fail?
-      (cb {:error {:type :unavailable}})
-      (do (swap! t (fn [{:keys [clock] :as t}]
-                     (-> t (assoc :clock (inc clock))
-                         (assoc-in [:items ref] {:fields fields :at (inc clock)}))))
-          (cb {:result :ok}))))
+    (case (:outbound @mode :ok)
+      :fail  (cb {:error {:type :unavailable}})
+      :throw (throw (ex-info "tracker down" {}))
+      :hang  nil
+      :ok    (do (swap! t (fn [{:keys [clock] :as t}]
+                            (-> t (assoc :clock (inc clock))
+                                (assoc-in [:items ref] {:fields fields :at (inc clock)}))))
+                 (cb {:result :ok}))))
   (reconcile! [_ since cb]
+    (swap! mode update :asked (fnil conj []) since)
+    (when (pos? (:reconcile-throws @mode 0))
+      (swap! mode update :reconcile-throws dec)
+      (throw (ex-info "tracker down" {})))
     (let [{:keys [clock items]} @t]
       (cb {:result {:items (vec (for [[ref {:keys [fields at]}] items
-                                      :when (or (nil? since) (> at since))]
+                                      :when (or (nil? since) (>= at since))]
                                   {:ref ref :remote-at at :fields fields}))
                     :at clock}}))))
 
@@ -101,8 +108,8 @@
         srv  (ksync/start conn)
         t    (tracker [["o/r#1" {:card/title "Issue one" :card/lane :doing :card/tags #{"bug"}}]
                        ["o/r#2" {:card/title "Issue two"}]])
-        fail? (atom false)
-        reg  (connector/registry {:conn conn :hub srv :factories {:fake (fn [_] (->Fake t fail?))}})]
+        mode (atom {})
+        reg  (connector/registry {:conn conn :hub srv :factories {:fake (fn [_] (->Fake t mode))}})]
     (try
       (db/upsert-user! conn {:user/id "ann" :user/email "ann@x.test" :user/name "Ann"})
       (let [pid  (:project/id (db/create-project! conn "ann" {:project/name "P"}))
@@ -144,12 +151,12 @@
           (is (= "ann" (updated-by conn (card-id "o/r#1")))))
 
         (testing "a failed write is retried by the next reconcile"
-          (reset! fail? true)
+          (swap! mode assoc :outbound :fail)
           (is (uuid? (:result (change! ann #(board/edit-card % (card-id "o/r#1") {:card/lane :done})))))
           (settle! e)
           (is (= :review (get-in @t [:items "o/r#1" :fields :card/lane])))
           (is (nil? (:link/pushing (db/link @conn cid "o/r#1"))))
-          (reset! fail? false)
+          (swap! mode assoc :outbound :ok)
           (connector/reconcile-soon! e)
           (is (eventually #(= :done (get-in @t [:items "o/r#1" :fields :card/lane])))))
 
@@ -178,3 +185,110 @@
         (connector/stop-all! reg)
         (db/release-conn! conn db-cfg)))))
 
+(deftest failures-test
+  (let [conn (db/create-conn! db-cfg)
+        srv  (ksync/start conn)
+        long-title (apply str (repeat (inc board/max-title) "x"))
+        t    (tracker [["o/r#1" {:card/title "One" :card/lane :todo}]
+                       ["o/r#2" {:card/title long-title}]
+                       ["o/r#3" {:card/title ""}]])
+        mode (atom {:reconcile-throws 1})
+        reg  (connector/registry {:conn conn :hub srv :reconcile-ms 100 :callback-ms 300 :retry-ms 100
+                                  :factories {:fake (fn [_] (->Fake t mode))
+                                              :broken (fn [_] (throw (ex-info "no credentials" {})))}})]
+    (try
+      (db/upsert-user! conn {:user/id "ann" :user/email "ann@x.test" :user/name "Ann"})
+      (let [pid (:project/id (db/create-project! conn "ann" {:project/name "P"}))
+            cid (:connector/id (connector/add! reg {:project pid :system :fake}))
+            e   (connector/running reg cid)
+            card #(some->> (db/link @conn cid %) :link/card (db/card @conn))
+            ann (user-client srv "ann")
+            move! (fn [lane] (change! ann #(board/edit-card % (:card/id (card "o/r#1")) {:card/lane lane})))]
+
+        (testing "a reconcile that throws does not stop the next ones"
+          (is (eventually #(card "o/r#1"))))
+
+        (testing "a blank title is the ref, and is not written back"
+          (is (eventually #(= "o/r#3" (:card/title (card "o/r#3")))))
+          (connector/reconcile-soon! e)
+          (settle! e)
+          (is (= "" (get-in @t [:items "o/r#3" :fields :card/title])))
+          (is (= "o/r#3" (:card/title (card "o/r#3")))))
+
+        (testing "a refused import is asked for again, and taken once it can be"
+          (is (nil? (card "o/r#2")))
+          (is (nil? (db/link @conn cid "o/r#2")))
+          (edit-outside! t "o/r#3" #(assoc % :card/tags #{"later"}))   ; moves the tracker's clock on
+          (is (eventually #(= #{"later"} (:card/tags (card "o/r#3")))))
+          ;; o/r#2 last changed at 2: later reconciles ask from before it
+          (is (eventually #(<= 2 (count (filter (fn [since] (and since (< since 2))) (:asked @mode))))))
+          (edit-outside! t "o/r#2" #(assoc % :card/title "Short now"))
+          (is (eventually #(= "Short now" (:card/title (card "o/r#2"))))))
+
+        (testing "an outbound! that throws frees the card"
+          (swap! mode assoc :outbound :throw)
+          (is (uuid? (:result (move! :doing))))
+          (settle! e)
+          (is (nil? (:link/pushing (db/link @conn cid "o/r#1"))))
+          (swap! mode assoc :outbound :ok)
+          (is (uuid? (:result (move! :review))))
+          (is (eventually #(= :review (get-in @t [:items "o/r#1" :fields :card/lane])))))
+
+        (testing "an outbound! that never answers frees the card after a while"
+          (swap! mode assoc :outbound :hang)
+          (is (uuid? (:result (move! :done))))
+          (is (eventually #(:link/pushing (db/link @conn cid "o/r#1"))))
+          (is (eventually #(nil? (:link/pushing (db/link @conn cid "o/r#1")))))
+          (swap! mode assoc :outbound :ok)
+          (is (eventually #(= :done (get-in @t [:items "o/r#1" :fields :card/lane])))
+              "the next reconcile writes it"))
+
+        (testing "a connector that cannot start does not stop the others"
+          (let [bad (db/create-connector! conn {:connector/project pid :connector/system :broken})
+                reg2 (connector/registry {:conn conn :hub srv :factories {:fake (fn [_] (->Fake t mode))
+                                                                         :broken (fn [_] (throw (ex-info "no credentials" {})))}})]
+            (try
+              (connector/start-all! reg2)
+              (is (nil? (connector/running reg2 (:connector/id bad))))
+              (is (some? (connector/running reg2 cid)))
+              (finally (connector/stop-all! reg2) (db/delete-connector! conn (:connector/id bad))))))
+
+        (testing "removing waits for the running step: no link is left"
+          (connector/receive! e {:items (vec (for [i (range 20)] {:ref (str "o/r#x" i) :remote-at (+ 100 i)
+                                                                  :fields {:card/title (str "X" i)}}))})
+          (connector/remove! reg cid)
+          (Thread/sleep 200)
+          (is (empty? (db/links @conn cid))))
+        (remote-sync/close! ann))
+      (finally
+        (connector/stop-all! reg)
+        (db/release-conn! conn db-cfg)))))
+
+(defn- first-subscribe-fails
+  "`hub`, but the first subscription it receives comes with a bad scope,
+   which the server refuses."
+  [hub]
+  (let [n (atom 0)]
+    (reify transport/Hub
+      (formats [_] (transport/formats hub))
+      (opened! [_ cid req ch] (transport/opened! hub cid req ch))
+      (received! [_ cid msg]
+        (transport/received! hub cid (cond-> msg
+                                       (and (= :subscribe (:type msg)) (= 1 (swap! n inc)))
+                                       (assoc :scope 42))))
+      (closed! [_ cid ch] (transport/closed! hub cid ch)))))
+
+(deftest subscription-retry-test
+  (let [conn (db/create-conn! db-cfg)
+        srv  (ksync/start conn)
+        t    (tracker [["o/r#1" {:card/title "One"}]])
+        reg  (connector/registry {:conn conn :hub (first-subscribe-fails srv) :retry-ms 100
+                                  :factories {:fake (fn [_] (->Fake t (atom {})))}})]
+    (try
+      (db/upsert-user! conn {:user/id "ann" :user/email "ann@x.test" :user/name "Ann"})
+      (let [pid (:project/id (db/create-project! conn "ann" {:project/name "P"}))
+            cid (:connector/id (connector/add! reg {:project pid :system :fake}))]
+        (is (eventually #(db/link @conn cid "o/r#1")) "it subscribes again, then imports"))
+      (finally
+        (connector/stop-all! reg)
+        (db/release-conn! conn db-cfg)))))

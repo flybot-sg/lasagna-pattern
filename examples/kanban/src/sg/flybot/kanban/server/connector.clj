@@ -24,6 +24,7 @@
    Links are the connector's own bookkeeping, written to Datahike directly.
    Each connector's work runs on its own thread, one step at a time."
   (:require
+   [clojure.string :as str]
    [com.brunobonacci.mulog :as mu]
    [sg.flybot.kanban.board :as board]
    [sg.flybot.kanban.server.connector.local :as local]
@@ -33,7 +34,7 @@
    [sg.flybot.pullable.sync.connection :as conn]
    [sg.flybot.pullable.sync.lww :as lww])
   (:import
-   [java.util.concurrent Executors ScheduledExecutorService TimeUnit]))
+   [java.util.concurrent RejectedExecutionException ScheduledExecutorService ScheduledThreadPoolExecutor TimeUnit]))
 
 (defprotocol Connector
   (mirrored [c]
@@ -41,14 +42,17 @@
   (inbound [c event]
     "An external event, e.g. a webhook's body, as items: `[{:ref r
      :remote-at t :fields {card-attr v}}]`, `:fields` holding every
-     mirrored attribute. Pure.")
+     mirrored attribute, `:remote-at` when the item last changed outside,
+     in epoch milliseconds. Pure.")
   (outbound! [c ref fields cb]
     "Write `fields`, every mirrored attribute of a card, to external item
      `ref`. `cb` gets `{:result _}` or `{:error _}`.")
   (reconcile! [c since cb]
-    "The external items changed since `since` (nil: all), as `inbound`
-     gives them. `cb` gets `{:result {:items [...] :at t}}`, `:at` to pass
-     as `since` next time, or `{:error _}`."))
+    "The external items changed at or after `since`, epoch milliseconds
+     (nil: all), as `inbound` gives them. `cb` gets `{:result {:items [...]
+     :at t}}`, `:at` the time to pass as `since` next time, or `{:error _}`.
+     `since` may go back: an item that could not be taken in is asked for
+     again."))
 
 ;;=============================================================================
 ;; Fields: pure
@@ -71,12 +75,15 @@
    item is not newer than the last one seen. Else `:set`, the card
    attributes to change, and `:synced`, what the external item now has. A
    field equal to `:link/synced` did not change; one equal to
-   `:link/pushing` is our own write coming back."
+   `:link/pushing` is our own write coming back. A blank title is not
+   taken in: a card's title cannot be blank."
   [attrs link card {:keys [remote-at fields]}]
   (when-not (and remote-at (:link/remote-at link) (<= remote-at (:link/remote-at link)))
     (let [{:link/keys [synced pushing]} link
           ours?   (fn [[k v]] (or (= v (get synced k))
-                                  (and (contains? pushing k) (= v (get pushing k)))))
+                                  (and (contains? pushing k) (= v (get pushing k)))
+                                  ;; a card always has a title (see `import-item!`)
+                                  (and (= :card/title k) (str/blank? v))))
           changed (into {} (remove ours?) (normalize attrs fields))
           current (normalize attrs card)]
       {:set    (into {} (remove (fn [[k v]] (= v (get current k)))) changed)
@@ -84,10 +91,17 @@
 
 (defn outbound-fields
   "The mirrored fields of `card` to write out, all of them, when they
-   differ from what the external item has; else nil."
+   differ from what the external item has; else nil. A card titled with
+   its ref stands for an item with a blank title (see `import-item!`): the
+   blank title is what goes out."
   [attrs link card]
-  (let [fields (normalize attrs card)]
-    (when (not= fields (normalize attrs (:link/synced link)))
+  (let [synced (normalize attrs (:link/synced link))
+        fields (cond-> (normalize attrs card)
+                 (and (contains? attrs :card/title)
+                      (str/blank? (:card/title synced))
+                      (= (:link/ref link) (:card/title card)))
+                 (assoc :card/title (:card/title synced)))]
+    (when (not= fields synced)
       fields)))
 
 ^:rct/test
@@ -114,8 +128,39 @@
   (inbound-changes attrs link (assoc card :card/lane :doing) {:remote-at 12 :fields {:card/title "T" :card/lane :doing}})
   ;=> {:set {} :synced {:card/title "T" :card/lane :doing :card/archived? false}}
 
+  ;; a blank title outside leaves the card's
+  (:set (inbound-changes attrs link card {:remote-at 12 :fields {:card/title " " :card/lane :todo}})) ;=> {}
+
   (outbound-fields attrs link card) ;=> nil
   (outbound-fields attrs link (assoc card :card/lane :doing)) ;=> {:card/title "T" :card/lane :doing :card/archived? false}
+  ;; blank outside, the ref on the card: the blank title goes out, until renamed in the app
+  (def blank (-> link (assoc :link/ref "o/r#3") (assoc-in [:link/synced :card/title] "")))
+  (outbound-fields attrs blank (assoc card :card/title "o/r#3")) ;=> nil
+  (:card/title (outbound-fields attrs blank (assoc card :card/title "o/r#3" :card/lane :doing))) ;=> ""
+  (:card/title (outbound-fields attrs blank (assoc card :card/title "Named"))) ;=> "Named"
+  )
+
+(defn undo
+  "Link `now` without what one step wrote, `before` → `after`, where it
+   still holds what the step wrote: a later write stays."
+  [before after now]
+  (cond-> (assoc now :link/synced
+                 (reduce-kv (fn [s k v]
+                              (if (= v (get s k)) (assoc s k (get (:link/synced before) k)) s))
+                            (:link/synced now) (:link/synced after)))
+    (= (:link/remote-at now) (:link/remote-at after))
+    (assoc :link/remote-at (:link/remote-at before))))
+
+^:rct/test
+(comment
+  (def before {:link/synced {:card/title "T" :card/lane :todo} :link/remote-at 10})
+  (def after  {:link/synced {:card/title "U" :card/lane :todo} :link/remote-at 11})
+  (undo before after after) ;=> before
+  ;; a push that finished meanwhile synced the lane: it stays
+  (undo before after {:link/synced {:card/title "U" :card/lane :doing} :link/remote-at 11 :link/pushing nil})
+  ;=> {:link/synced {:card/title "T" :card/lane :doing} :link/remote-at 10 :link/pushing nil}
+  ;; a newer item was seen meanwhile: its time stays
+  (:link/remote-at (undo before after (assoc after :link/remote-at 12))) ;=> 12
   )
 
 ;;=============================================================================
@@ -123,11 +168,23 @@
 ;;=============================================================================
 
 (defn- on
-  "Run `f` on connector `e`'s thread."
-  [{:keys [^ScheduledExecutorService executor id]} f]
+  "Run `f` on connector `e`'s thread, unless it has stopped by then."
+  [{:keys [^ScheduledExecutorService executor id state]} f]
   (try
-    (.execute executor (fn [] (try (f) (catch Throwable t (mu/log ::step-failed :connector id :error (ex-message t))))))
-    (catch java.util.concurrent.RejectedExecutionException _ nil)))
+    (.execute executor (fn []
+                         (when-not (:stopped? @state)
+                           (try (f) (catch Throwable t (mu/log ::step-failed :connector id :error (ex-message t)))))))
+    (catch RejectedExecutionException _ nil)))
+
+(defn- once
+  "`f` as a callback called once: later calls do nothing, and it is called
+   with `timeout-value` when nothing called it within `:callback-ms`."
+  [{:keys [^ScheduledExecutorService executor callback-ms]} timeout-value f]
+  (let [done (atom false)
+        g    (fn [r] (when (compare-and-set! done false true) (f r)))]
+    (try (.schedule executor ^Runnable (fn [] (g timeout-value)) (long callback-ms) TimeUnit/MILLISECONDS)
+         (catch RejectedExecutionException _ nil))
+    g))
 
 (defn- board-data [{:keys [client]}] (conn/data client :board))
 
@@ -137,10 +194,18 @@
   (let [{:keys [in out]} @state]
     (or (contains? in card-id) (contains? out card-id))))
 
+(defn- ask-again!
+  "An item changed at `remote-at` could not be taken in: the next
+   reconcile asks for it again."
+  [{:keys [state]} remote-at]
+  (swap! state update :since #(when (and % (int? remote-at)) (min % (dec remote-at)))))
+
 (declare push-card!)
 
 (defn- push-link!
-  "Write the card of `link` out when it differs from the external item."
+  "Write the card of `link` out when it differs from the external item.
+   However `outbound!` ends, by its callback, by throwing, or by never
+   answering, the card is freed and `:link/pushing` cleared."
   [{:keys [conn id attrs impl state] :as e} link]
   (let [card-id (:link/card link)
         card    (card-of e card-id)]
@@ -148,18 +213,20 @@
       (when-let [fields (outbound-fields attrs link card)]
         (db/save-link! conn id (assoc link :link/pushing fields))
         (swap! state update :out conj card-id)
-        (outbound! impl (:link/ref link) fields
-                   (fn [{:keys [error]}]
-                     (on e (fn []
-                             (when-let [now (db/link @conn id (:link/ref link))]
-                               (db/save-link! conn id (cond-> (assoc now :link/pushing nil)
-                                                        (not error) (assoc :link/synced fields))))
-                             (swap! state update :out disj card-id)
-                             (if error
-                               ;; the next reconcile tries again
-                               (mu/log ::outbound-failed :connector id :ref (:link/ref link) :error error)
-                               ;; edits made while it was writing
-                               (push-card! e card-id))))))))))
+        (let [done (once e {:error {:type :timeout}}
+                         (fn [{:keys [error]}]
+                           (on e (fn []
+                                   (when-let [now (db/link @conn id (:link/ref link))]
+                                     (db/save-link! conn id (cond-> (assoc now :link/pushing nil)
+                                                              (not error) (assoc :link/synced fields))))
+                                   (swap! state update :out disj card-id)
+                                   (if error
+                                     ;; the next reconcile tries again
+                                     (mu/log ::outbound-failed :connector id :ref (:link/ref link) :error error)
+                                     ;; edits made while it was writing
+                                     (push-card! e card-id))))))]
+          (try (outbound! impl (:link/ref link) fields done)
+               (catch Throwable t (done {:error {:type :exception :message (ex-message t)}}))))))))
 
 (defn- push-card! [{:keys [conn id] :as e} card-id]
   (when-let [link (some #(when (= card-id (:link/card %)) %) (db/links @conn id))]
@@ -169,66 +236,118 @@
   (run! #(push-link! e %) (db/links @conn id)))
 
 (defn- changed!
-  "Change card `card-id` on the replica with `f`. While the server has not
-   answered, the card is not written out: its fields are on their way in.
-   `on-error` runs when the server refuses it."
+  "Change card `card-id` on the replica with `f`. Until the server answers,
+   or `:callback-ms` passes, the card is not written out: its fields are
+   on their way in. `on-error` runs when the server refuses it, or it
+   throws."
   [{:keys [client state id] :as e} card-id f on-error]
   (swap! state update :in conj card-id)
-  (conn/change! client :board f
-                (fn [{:keys [error]}]
-                  (on e (fn []
-                          (when error
+  (let [release (once e nil (fn [_] (on e (fn []
+                                            (swap! state update :in disj card-id)
+                                            (push-card! e card-id)))))
+        answer  (fn [{:keys [error]}]
+                  (when error
+                    (on e (fn []
                             (mu/log ::inbound-refused :connector id :card card-id :error error)
-                            (on-error))
-                          (swap! state update :in disj card-id)
-                          (push-card! e card-id))))))
+                            (on-error))))
+                  (release nil))]
+    (try (conn/change! client :board f answer)
+         (catch Throwable t (answer {:error {:type :exception :message (ex-message t)}})))))
 
 (defn- import-item!
   "A card and a link for an external item not seen before. A lane the
-   project does not have is its first lane."
+   project does not have is its first lane, and a blank title is the
+   item's ref; the link keeps the item's own, so that the ref is not
+   written back as its title (see `outbound-fields`)."
   [{:keys [conn id attrs project] :as e} {:keys [ref remote-at fields]}]
-  (let [fields  (normalize attrs fields)
-        p       (get (:projects (board-data e)) {:project/id project})
+  (let [p        (get (:projects (board-data e)) {:project/id project})
         lane-ids (set (map :lane/id (:project/lanes p)))
-        lane    (or (lane-ids (:card/lane fields)) (:lane/id (first (:project/lanes p))))
-        card-id (str (random-uuid))]
-    (when p
-      (db/save-link! conn id {:link/ref ref :link/card card-id :link/synced fields :link/remote-at remote-at})
-      (changed! e card-id
-                #(-> %
-                     (board/add-card card-id project lane (or (not-empty (:card/title fields)) ref))
-                     (board/edit-card card-id (dissoc fields :card/title :card/lane)))
-                #(db/delete-link! conn id ref)))))
+        fields   (normalize attrs fields)
+        lane     (or (lane-ids (:card/lane fields)) (:lane/id (first (:project/lanes p))))
+        card-id  (str (random-uuid))]
+    (if-not (and p lane)
+      (do (mu/log ::import-skipped :connector id :ref ref :reason "the project is not loaded or has no lanes")
+          (ask-again! e remote-at))
+      (do (db/save-link! conn id {:link/ref ref :link/card card-id :link/synced fields :link/remote-at remote-at})
+          (changed! e card-id
+                    #(-> %
+                         (board/add-card card-id project lane
+                                         (if (str/blank? (:card/title fields)) ref (:card/title fields)))
+                         (board/edit-card card-id (dissoc fields :card/title :card/lane)))
+                    #(do (db/delete-link! conn id ref)
+                         (ask-again! e remote-at)))))))
 
 (defn- handle-item! [{:keys [conn id attrs] :as e} {:keys [ref remote-at] :as item}]
-  (if-let [link (db/link @conn id ref)]
-    (let [card-id (:link/card link)]
-      (if-let [card (card-of e card-id)]
-        (when-let [{to-set :set synced :synced} (inbound-changes attrs link card item)]
-          (db/save-link! conn id (assoc link :link/synced synced
-                                        :link/remote-at (or remote-at (:link/remote-at link))))
-          (when (seq to-set)
-            ;; refused: the link as it was, so the next reconcile tries again
-            (changed! e card-id #(board/edit-card % card-id to-set) #(db/save-link! conn id link))))
-        (mu/log ::card-gone :connector id :ref ref :card card-id)))
-    (import-item! e item)))
+  (cond
+    (and (some? remote-at) (not (int? remote-at)))
+    (mu/log ::bad-item :connector id :ref ref :reason ":remote-at is not epoch milliseconds")
+
+    :else
+    (if-let [link (db/link @conn id ref)]
+      (let [card-id (:link/card link)]
+        (if-let [card (card-of e card-id)]
+          (when-let [{to-set :set synced :synced} (inbound-changes attrs link card item)]
+            (let [after (assoc link :link/synced synced
+                               :link/remote-at (or remote-at (:link/remote-at link)))]
+              (db/save-link! conn id after)
+              (when (seq to-set)
+                (changed! e card-id #(board/edit-card % card-id to-set)
+                          ;; refused: undo what this step wrote, and ask again
+                          #(do (when-let [now (db/link @conn id ref)]
+                                 (db/save-link! conn id (undo link after now)))
+                               (ask-again! e remote-at))))))
+          (mu/log ::card-gone :connector id :ref ref :card card-id)))
+      (import-item! e item))))
 
 (defn- reconcile-now! [{:keys [impl state id] :as e}]
-  (reconcile! impl (:since @state)
-              (fn [{:keys [result error]}]
-                (on e (fn []
-                        (if error
-                          (mu/log ::reconcile-failed :connector id :error error)
-                          (do (run! #(handle-item! e %) (:items result))
-                              (swap! state assoc :since (:at result))))
-                        (push-all! e))))))
+  (let [done (once e {:error {:type :timeout}}
+                   (fn [{:keys [result error]}]
+                     (on e (fn []
+                             (if error
+                               (mu/log ::reconcile-failed :connector id :error error)
+                               ;; first, so that an item not taken in can move it back
+                               (do (swap! state assoc :since (:at result))
+                                   (doseq [item (:items result) :while (not (:stopped? @state))]
+                                     (handle-item! e item))))
+                             (push-all! e)))))]
+    (try (reconcile! impl (:since @state) done)
+         (catch Throwable t (done {:error {:type :exception :message (ex-message t)}})))))
+
+(defn- subscribe!
+  "Subscribe to the connector's project. Once it has it, it reconciles; a
+   subscription that fails is tried again after `:retry-ms`."
+  [{:keys [client state id retry-ms ^ScheduledExecutorService executor] :as e}]
+  (let [on-board (fn [{:keys [error]}]
+                   (cond
+                     (and error (:ready? @state))
+                     (mu/log ::board-error :connector id :error error)
+
+                     error
+                     (do (mu/log ::subscribe-failed :connector id :error error)
+                         (try (.schedule executor ^Runnable
+                                         (fn [] (conn/unsubscribe! client :board (fn [_] (subscribe! e))))
+                                         (long retry-ms) TimeUnit/MILLISECONDS)
+                              (catch RejectedExecutionException _ nil)))
+
+                     :else
+                     (on e (fn []
+                             (if (:ready? @state)
+                               (push-all! e)
+                               (do (swap! state assoc :ready? true)
+                                   (reconcile-now! e)))))))]
+    (conn/subscribe! client :board '{:projects ?projects :cards ?cards}
+                     {:mode :replica :scope [:connector]} on-board on-board)))
 
 (defn start
   "Run `connector` (as `db/connector` gives it) with `impl`, a `Connector`,
    as a sync client of `hub`. It reconciles once it has its project, then
-   every `reconcile-ms`. Returns the running connector, for `receive!` and
-   `stop!`."
-  [{:keys [conn hub reconcile-ms] :or {reconcile-ms 300000}} {:connector/keys [id project]} impl]
+   every `reconcile-ms`. Options, in milliseconds: `:reconcile-ms` (5
+   minutes), `:callback-ms`, how long to wait for a callback (1 minute),
+   `:retry-ms`, before subscribing again after a failure (30 seconds).
+   Returns the running connector, for `receive!` and `stop!`."
+  [{:keys [conn hub reconcile-ms callback-ms retry-ms]
+    :or   {reconcile-ms 300000 callback-ms 60000 retry-ms 30000}}
+   {:connector/keys [id project]} impl]
   (let [attrs  (set (mirrored impl))
         writer (ksync/connector-writer id)
         state  (atom {:in #{} :out #{} :since nil :ready? false})
@@ -237,19 +356,15 @@
                 {:client-id writer
                  :replica   (lww/replica (assoc board/layout :actor writer))})
         e      {:id id :project project :attrs attrs :conn conn :impl impl :client client :state state
-                :executor (Executors/newSingleThreadScheduledExecutor)}
-        on-board (fn [{:keys [error]}]
-                   (if error
-                     (mu/log ::board-error :connector id :error error)
-                     (on e (fn []
-                             (if (:ready? @state)
-                               (push-all! e)
-                               (do (swap! state assoc :ready? true)
-                                   (reconcile-now! e)))))))]
-    (conn/subscribe! client :board '{:projects ?projects :cards ?cards}
-                     {:mode :replica :scope [:connector]} on-board on-board)
+                :callback-ms callback-ms :retry-ms retry-ms
+                :executor (doto (ScheduledThreadPoolExecutor. 1)
+                            ;; on shutdown, timers and the periodic reconcile are dropped
+                            (.setExecuteExistingDelayedTasksAfterShutdownPolicy false)
+                            (.setContinueExistingPeriodicTasksAfterShutdownPolicy false))}]
+    (subscribe! e)
+    ;; through `on`: a reconcile that throws is logged, and the next one runs
     (.scheduleWithFixedDelay ^ScheduledExecutorService (:executor e)
-                             #(when (:ready? @state) (reconcile-now! e))
+                             #(on e (fn [] (when (:ready? @state) (reconcile-now! e))))
                              reconcile-ms reconcile-ms TimeUnit/MILLISECONDS)
     (mu/log ::started :connector id :project project)
     e))
@@ -260,16 +375,24 @@
    runs catches up."
   [{:keys [impl state] :as e} event]
   (on e #(when (:ready? @state)
-           (run! (partial handle-item! e) (inbound impl event)))))
+           (doseq [item (inbound impl event) :while (not (:stopped? @state))]
+             (handle-item! e item)))))
 
 (defn reconcile-soon!
   "Reconcile running connector `e` now, rather than at its next turn."
   [e]
   (on e #(reconcile-now! e)))
 
-(defn stop! [{:keys [client ^ScheduledExecutorService executor id]}]
+(defn stop!
+  "Stop running connector `e`: steps not begun are dropped, and the one it
+   is in ends, not interrupted (an interrupted transaction may still land
+   later), before this returns."
+  [{:keys [client ^ScheduledThreadPoolExecutor executor id state]}]
+  (swap! state assoc :stopped? true)
   (remote-sync/close! client)
-  (.shutdownNow executor)
+  (.shutdown executor)
+  (when-not (.awaitTermination executor 10 TimeUnit/SECONDS)
+    (mu/log ::stop-timed-out :connector id))
   (mu/log ::stopped :connector id))
 
 ;;=============================================================================
@@ -288,9 +411,14 @@
     (mu/log ::no-factory :connector (:connector/id connector) :system (:connector/system connector))))
 
 (defn start-all!
-  "Run every connector in the database."
+  "Run every connector in the database. One that fails to start, e.g. for
+   missing credentials, is logged and left out: the others, and the
+   server, still start."
   [{:keys [opts] :as reg}]
-  (doseq [c (db/connectors @(:conn opts))] (run-connector! reg c))
+  (doseq [c (db/connectors @(:conn opts))]
+    (try (run-connector! reg c)
+         (catch Exception e
+           (mu/log ::start-failed :connector (:connector/id c) :system (:connector/system c) :error (ex-message e)))))
   reg)
 
 (defn stop-all! [{:keys [running]}]

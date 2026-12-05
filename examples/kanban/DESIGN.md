@@ -166,6 +166,10 @@ The framework speaks card attributes only. How they map to the external item is 
 
 `:card/rank` is not mirrored, because external trackers have no order. It stays in the app.
 
+`:remote-at`, `since` and `:at` are epoch milliseconds. `since` may go back: an item that could not be taken in (refused, or its project not yet loaded) moves it back to just before the item, so the next reconcile asks for it again.
+
+Every step that waits on someone else ends exactly once: `outbound!` by its callback, by throwing, or after a minute without an answer, which frees the card and clears `:link/pushing`. A first subscription that fails is tried again. A connector that cannot start is logged and left out, and the server still starts.
+
 `outbound!` gets every mirrored field, not only those that changed: a tracker that writes some of them together, as GitHub does labels, needs them all, and writing what is already there is harmless. Only linked cards are written out; a card made in the app is not exported (it could be, as a later step). The time of the last reconcile is kept in memory, so a restart reconciles everything once.
 
 ### 9.2 The connector is a sync client
