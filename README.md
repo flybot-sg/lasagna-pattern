@@ -321,7 +321,7 @@ Each component has **Rich Comment Tests (RCT)** embedded in source files. Some c
 
 ### ClojureCLR
 
-`pattern` and `collection` run on [ClojureCLR](https://github.com/clojure/clojure-clr). devenv provides `cljr`; without it, install it with the .NET 8 SDK:
+`pattern` and `collection` run on [ClojureCLR](https://github.com/clojure/clojure-clr). devenv provides `cljr`; without it, install it with the .NET 10 SDK (8 also works):
 
 ```bash
 dotnet tool install --global Clojure.Main --version 1.12.6
