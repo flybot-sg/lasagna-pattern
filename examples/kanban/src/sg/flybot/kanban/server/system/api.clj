@@ -12,7 +12,8 @@
    | `{:member {:members {nil {:project/id id :user/email e :member/role r}}}}` | add (admin) |
    | `{:member {:members {{:project/id id :user/id u} {:member/role r}}}}` | change role (admin) |
    | `{:member {:members {{:project/id id :user/id u} nil}}}` | remove (admin) |
-   | `'{:member {:users ?us}}` | users, to add as members |
+
+   A project always keeps at least one admin.
 
    Every change of projects or memberships is told to the sync server, so
    boards follow at once."
@@ -49,7 +50,9 @@
   (= :admin (get (db/memberships @conn user-id) project-id)))
 
 (defn- lanes-in-use
-  "Lanes of `project-id` that unarchived cards are in."
+  "Lanes of `project-id` that unarchived cards are in. Only a guard for the
+   UI: a card left in a removed lane (archived, or moved there meanwhile)
+   shows in the first lane and stays editable, see `board/card-lane`."
   [db project-id]
   (into #{} (comp (remove :card/archived?) (map :card/lane)) (db/cards db #{project-id})))
 
@@ -111,40 +114,38 @@
       coll/Wireable
       (->wire [_] nil))
     (fn [_ q value]
-      (let [pid (or (:project/id q) (:project/id value))]
-        (if-not (admin? conn user-id pid)
+      (let [now     @conn
+            pid     (or (:project/id q) (:project/id value))
+            target  (if q (:user/id q) (:user/id (db/user-by-email now (:user/email value))))
+            current (when target (get (db/memberships now target) pid))
+            role    (:member/role value)                ; nil: removing
+            admins  (into #{} (comp (filter #(= :admin (:member/role %))) (map :user/id))
+                          (db/members now pid))]
+        (cond
+          (not (admin? conn user-id pid))
           (error :forbidden "Only a project's admins can change its members")
-          (cond
-            (and (nil? q) (some? value))
-            (if-let [u (db/user-by-email @conn (:user/email value))]
-              (do (db/set-member! conn pid (:user/id u) (:member/role value))
-                  (ksync/access-changed! srv (:user/id u))
-                  (assoc (select-keys u [:user/id :user/name :user/email]) :member/role (:member/role value)))
-              (error :not-found "No user with that email has logged in yet"))
 
-            (and (= user-id (:user/id q)) (not= :admin (:member/role value)))
-            (error :invalid-mutation "Admins cannot remove or demote themselves")
+          (nil? target)
+          (error :not-found "No user with that email has logged in yet")
 
-            (some? value)
-            (do (db/set-member! conn pid (:user/id q) (:member/role value))
-                (ksync/access-changed! srv (:user/id q))
-                (assoc q :member/role (:member/role value)))
+          ;; a role change or removal is of someone who is a member
+          (and q (nil? current))
+          (error :not-found "Not a member of this project")
 
-            :else
-            (do (db/remove-member! conn pid (:user/id q))
-                (ksync/access-changed! srv (:user/id q))
-                true))))))
+          (and (= #{target} admins) (not= :admin role))
+          (error :invalid-mutation "A project needs at least one admin")
+
+          (nil? value)
+          (do (db/remove-member! conn pid target)
+              (ksync/access-changed! srv target)
+              true)
+
+          :else
+          (do (db/set-member! conn pid target role)
+              (ksync/access-changed! srv target)
+              (assoc (select-keys (db/get-user now target) [:user/id :user/name :user/email])
+                     :member/role role))))))
    member-writes))
-
-(defn- users
-  "Every user, read only, listed only when a pattern reads it."
-  [conn]
-  (let [all (delay (db/users @conn))]
-    (reify
-      clojure.lang.Seqable
-      (seq [_] (seq @all))
-      coll/Wireable
-      (->wire [_] @all))))
 
 (def ^:private errors
   {:detect :error
@@ -154,8 +155,7 @@
   {:member (m/schema [:maybe [:map
                               [:me :map]
                               [:projects [:vector :map]]
-                              [:members [:map-of [:map [:project/id :string]] [:vector :map]]]
-                              [:users [:vector :map]]]])})
+                              [:members [:map-of [:map [:project/id :string]] [:vector :map]]]]])})
 
 (defn make-api
   "The `wrap-api` fn: request → `{:data :schema :errors}`."
@@ -169,8 +169,7 @@
                                                    :picture     (:user-picture ident)
                                                    :memberships (delay (db/memberships @conn user-id))})
                            :projects (projects conn sync user-id)
-                           :members  (members conn sync user-id)
-                           :users    (users conn)}
+                           :members  (members conn sync user-id)}
                           (error :forbidden "Log in first"))}
        :schema schema
        :errors errors})))

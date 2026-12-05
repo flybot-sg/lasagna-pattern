@@ -28,23 +28,41 @@
 ;; Clients over in-memory channels
 ;;=============================================================================
 
-(defrecord Chan [sent]
+(defrecord Chan [sent closed]
   transport/Channel
   (send! [_ msg] (swap! sent conj msg))
-  (close! [_ _])
+  (close! [_ _] (reset! closed true))
   (wire-format [_] (format/edn)))
 
+(defn- chan [] (->Chan (atom []) (atom false)))
+
 (def ^:private pattern '{:projects ?projects :cards ?cards})
+
+(defn- subscribe! [c version]
+  (transport/received! *srv* (:cid c) (cond-> {:type :subscribe :sub :board :mode :replica
+                                               :scope [:member] :pattern pattern}
+                                        version (assoc :version version))))
 
 (defn- connect!
   "Connect `user-id` and subscribe to the board; returns the client."
   [user-id]
-  (let [c {:cid    (str "user:" user-id "/tab")
-           :ch     (->Chan (atom []))
+  (let [c {:user   user-id
+           :cid    (str "user:" user-id "/tab")
+           :ch     (chan)
            :client (atom (sync/client {:replica (lww/replica (assoc board/layout :actor user-id))}))}]
     (transport/opened! *srv* (:cid c) {::oie/identity {:user-id user-id}} (:ch c))
-    (transport/received! *srv* (:cid c) {:type :subscribe :sub :board :mode :replica
-                                         :scope [:member] :pattern pattern})
+    (subscribe! c nil)
+    c))
+
+(defn- reconnect!
+  "Close `c`'s channel, run `f` while it is gone, then connect it again and
+   resume its subscription from the version it holds."
+  [c f]
+  (transport/closed! *srv* (:cid c) (:ch c))
+  (f)
+  (let [c (assoc c :ch (chan))]
+    (transport/opened! *srv* (:cid c) {::oie/identity {:user-id (:user c)}} (:ch c))
+    (subscribe! c (:version (sync/view @(:client c) :board)))
     c))
 
 (defn- deliver!
@@ -114,6 +132,55 @@
       (deliver! cy)
       (is (= ["c1"] (mapv :card/id (cards cy)))))))
 
+(deftest removed-while-disconnected-test
+  (let [pid (setup!)
+        bob (connect! "bob")]
+    (deliver! bob)
+    (is (= ["c1"] (mapv :card/id (cards bob))))
+    (testing "removed while not connected: resyncing skips the client"
+      (let [bob (reconnect! bob #(do (db/remove-member! *conn* pid "bob")
+                                     (ksync/access-changed! *srv* "bob")))]
+        (testing "but its resume says what it holds is stale"
+          (is (= [:resumed] (mapv :type (deliver! bob))))
+          (is (:stale? (sync/view @(:client bob) :board))))
+        (testing "and the resync it asks for drops it"
+          (transport/received! *srv* (:cid bob) {:type :resync :sub :board})
+          (deliver! bob)
+          (is (empty? (cards bob)))
+          (is (empty? (:projects (data bob)))))))))
+
+(deftest logout-disconnects-test
+  (setup!)
+  (let [ann (connect! "ann")
+        bob (connect! "bob")]
+    (ksync/disconnect-user! *srv* "ann")
+    (is @(:closed (:ch ann)))
+    (is (not @(:closed (:ch bob))))))
+
+(deftest removed-lane-test
+  (let [pid (setup!)
+        ann (connect! "ann")]
+    (deliver! ann)
+    (edit! ann #(board/edit-card % "c1" {:card/archived? true}))
+    (deliver! ann)
+    (testing "a lane removed with an archived card in it"
+      (db/update-project! *conn* pid {:project/lanes (vec (remove (comp #{:todo} :lane/id) board/default-lanes))})
+      (ksync/projects-changed! *srv*)
+      (deliver! ann))
+    (testing "the card can still be edited and unarchived"
+      (let [cid (edit! ann #(board/edit-card % "c1" {:card/archived? false :card/title "Back"}))]
+        (is (= {:type :ack} (answer (deliver! ann) cid)))
+        (is (= "Back" (:card/title (db/card @*conn* "c1"))))))
+    (testing "and shows in the first lane"
+      (let [project (get (:projects (data ann)) {:project/id pid})]
+        (is (= ["c1"] (mapv :card/id (board/lane-cards (cards ann) project :backlog))))))
+    (testing "moving it out works; moving it back into the removed lane is refused"
+      (let [out (edit! ann #(board/edit-card % "c1" {:card/lane :doing}))
+            _   (is (= {:type :ack} (answer (deliver! ann) out)))
+            in  (edit! ann #(board/edit-card % "c1" {:card/lane :todo}))]
+        (is (= :invalid (get-in (answer (deliver! ann) in) [:error :type])))
+        (is (= :doing (:card/lane (db/card @*conn* "c1"))))))))
+
 (deftest editor-writes-test
   (let [pid (setup!)
         ann (connect! "ann")
@@ -126,7 +193,7 @@
         (is (= "Second" (:card/title (db/card @*conn* "c2"))))
         (is (= "ann" (:card/created-by (d/pull @*conn* [:card/created-by] [:card/id "c2"]))))
         (deliver! bob)
-        (is (= ["c1" "c2"] (mapv :card/id (board/lane-cards (cards bob) pid :todo))))))
+        (is (= ["c1" "c2"] (mapv :card/id (board/lane-cards (cards bob) (db/project @*conn* pid) :todo))))))
     (testing "moving a card"
       (let [cid (edit! ann #(board/move-card % "c2" :doing nil))]
         (is (= {:type :ack} (answer (deliver! ann) cid)))
@@ -160,6 +227,9 @@
         (is (= :todo (:card/lane (card ann "c1"))))))
     (testing "a blank title"
       (let [cid (edit! ann #(board/edit-card % "c1" {:card/title " "}))]
+        (is (= :invalid (get-in (answer (deliver! ann) cid) [:error :type])))))
+    (testing "a rank ending in the zero digit"
+      (let [cid (edit! ann #(board/edit-card % "c1" {:card/rank "V0"}))]
         (is (= :invalid (get-in (answer (deliver! ann) cid) [:error :type])))))
     (testing "a field the server keeps"
       (let [cid (edit! ann #(board/edit-card % "c1" {:card/created-by "bob"}))]

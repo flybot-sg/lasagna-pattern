@@ -42,7 +42,7 @@ In the REPL:
 
 Or build the frontend once (`bb release` in `examples/kanban`) and open http://localhost:8080.
 
-To try two users, start a second system on another port with `{:dev {:user {:id "dev-bob" :name "Bob" :email "bob@x.test"}}}` sharing the database, or use `:dev-with-oauth2` with real Google logins.
+Dev mode logs every request in as the configured user. To try two users, use `:dev-with-oauth2` with two Google accounts.
 
 ## Configuration
 
@@ -68,7 +68,7 @@ As flybot-site, from environment variables or a config map (`server/system/cfg.c
 | Project editor | Add, edit, move and archive its cards |
 | Project admin | All of the above; rename it, change its lanes, manage its members |
 
-A member can be added once they have logged in. Adding, removing or changing a member resyncs their open boards.
+A member can be added once they have logged in, and a project always keeps at least one admin. Adding, removing or changing a member resyncs their open boards; logging out, or a session timing out, closes the user's sync connections.
 
 ## Pull API
 

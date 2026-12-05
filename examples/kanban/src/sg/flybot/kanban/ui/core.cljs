@@ -219,11 +219,14 @@
 
       :logout (let [uid (get-in s [:me :id])]
                 (some-> @sync-conn remote-sync/close!)
-                ;; what this user's replica held stays with them: forget it here
+                ;; what this user's replica held stays with them: forget it
+                ;; here, and who they were, so an offline start is no one
                 (try (doseq [i (range (dec (.-length js/localStorage)) -1 -1)
                              :let [k (.key js/localStorage i)]
                              :when (and k (.startsWith k (store-prefix uid)))]
                        (.removeItem js/localStorage k))
+                     (js/localStorage.removeItem "kanban/last-user")
+                     (js/localStorage.removeItem "kanban/last-memberships")
                      (catch :default _ nil))
                 (-> (js/fetch "/logout" #js {:method "POST" :credentials "same-origin"})
                     (.finally #(set! (.-location js/window) "/"))))

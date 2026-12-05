@@ -97,7 +97,7 @@
 
             (and existing (contains? attrs :card/id))
             (refuse :forbidden "A card's id cannot change" {:card id}))
-          (when-let [problem (board/card-problem project card)]
+          (when-let [problem (board/card-problem project card (or (nil? existing) (contains? attrs :card/lane)))]
             (refuse :invalid problem {:card id}))
           (db/card-tx user-id
                       (when existing (assoc existing :card/tags (:card/tags before-c)))
@@ -187,8 +187,20 @@
   [srv]
   (server/notify! srv {:changes [['?_ :projects]]}))
 
+(defn disconnect-user!
+  "Close the connections of `user-id`'s clients, e.g. when they log out or
+   their session times out. Their subscriptions are detached, and a client
+   reconnecting without a session is refused."
+  [srv user-id]
+  (let [mine? (user-clients? user-id)]
+    (doseq [[cid request] (remote-sync/clients srv)
+            :when (mine? cid request)]
+      (remote-sync/disconnect! srv cid))))
+
 (defn access-changed!
-  "Tell `srv` that what `user-id` may see changed: their clients get fresh
-   snapshots."
+  "Tell `srv` that what `user-id` may see changed: their connected clients
+   get fresh snapshots. A client that is not connected gets one when it
+   resumes: the resume carries a digest of what a snapshot would hold under
+   its tree now, and a replica that differs asks for a resync."
   [srv user-id]
   (remote-sync/resync! srv (user-clients? user-id)))

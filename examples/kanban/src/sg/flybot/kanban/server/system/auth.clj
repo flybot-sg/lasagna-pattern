@@ -76,14 +76,23 @@
     (oie-oauth2/wrap-oauth2 handler profiles)
     (do (mu/log ::oauth-disabled) handler)))
 
+(defn session-user
+  "The user id in a request's session, before `wrap-authenticate`."
+  [request]
+  (get-in request [:session oie-session/session-key :user-id]))
+
 (defn wrap-logout-route
-  "POST /logout clears the session; other methods get 405."
-  [handler]
-  (let [logout (oie-session/logout-handler {:redirect-uri "/"})]
-    (fn [request]
-      (if (= "/logout" (:uri request))
-        (logout request)
-        (handler request)))))
+  "POST /logout clears the session and calls `(on-logout user-id)` for the
+   user it held; oie's handler answers other methods with 405."
+  ([handler] (wrap-logout-route handler (fn [_])))
+  ([handler on-logout]
+   (let [logout (oie-session/logout-handler {:redirect-uri "/"})]
+     (fn [request]
+       (if (= "/logout" (:uri request))
+         (do (when-let [uid (and (= :post (:request-method request)) (session-user request))]
+               (on-logout uid))
+             (logout request))
+         (handler request))))))
 
 (defn wrap-dev-user
   "Log `dev-user` in on every request (dev mode)."
@@ -108,6 +117,13 @@
   (:roles (login {:sub "2" :email "a@x.test" :name "A"})) ;=> #{:member}
   (:roles (login {:sub "3" :email "boss@x.test" :name "B"})) ;=> #{:member :admin :owner}
   (:user/name (db/get-user @conn "2")) ;=> "A"
+
+  ;; logout: POST only, and the user is told about
+  (def out (atom []))
+  (def app (wrap-logout-route (fn [_] {:status 200}) #(swap! out conj %)))
+  (:status (app {:uri "/logout" :request-method :get :session {oie-session/session-key {:user-id "2"}}})) ;=> 405
+  (:status (app {:uri "/logout" :request-method :post :session {oie-session/session-key {:user-id "2"}}})) ;=> 302
+  @out ;=> ["2"]
 
   ((wrap-authenticate oie/get-identity) {:session {}}) ;=> {}
   ((wrap-authenticate oie/get-identity) {:session {oie-session/session-key {:user-id "2"}}}) ;=> {:user-id "2"}

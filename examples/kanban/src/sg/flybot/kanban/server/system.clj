@@ -190,11 +190,15 @@
                  (remote/wrap-api api-fn {:path "/api"})
                  (sse/wrap-sync (:server sync) {:path "/sync" :client-id ksync/client-id})
                  auth/wrap-authenticate
-                 auth/wrap-logout-route
+                 ;; a session that ends closes its sync connections
+                 (auth/wrap-logout-route #(ksync/disconnect-user! (:server sync) %))
                  (auth/wrap-oauth2 profiles)
                  (auth/wrap-dev-user dev-user)
                  (wrap-idle-session-timeout {:timeout (:timeout session)
-                                             :timeout-handler (fn [_] {:status 302 :headers {"Location" "/"} :body ""})})
+                                             :timeout-handler (fn [request]
+                                                                (some->> (auth/session-user request)
+                                                                         (ksync/disconnect-user! (:server sync)))
+                                                                {:status 302 :headers {"Location" "/"} :body ""})})
                  (wrap-session (session-config session-key secure-cookies?))
                  wrap-keyword-params
                  wrap-params

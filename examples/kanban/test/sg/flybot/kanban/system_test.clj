@@ -74,7 +74,21 @@
               (is (= 404 (first (pull base {:member {:members {nil {:project/id pid :user/email "nobody@x.test"
                                                                     :member/role :viewer}}}}))))
               (is (= 422 (first (pull base {:member {:members {{:project/id pid :user/id "dev-ann"} nil}}}))))
-              (is (= 422 (first (pull base {:member {:projects {{:project/id pid} {:project/lanes []}}}})))))))))))
+              (is (= 422 (first (pull base {:member {:projects {{:project/id pid} {:project/lanes []}}}}))))
+              (testing "leaving no admin, through either branch"
+                (is (= 422 (first (pull base {:member {:members {nil {:project/id pid :user/email "ann@x.test"
+                                                                      :member/role :viewer}}}}))))
+                (is (= 422 (first (pull base {:member {:members {{:project/id pid :user/id "dev-ann"}
+                                                                 {:member/role :editor}}}})))))
+              (testing "a role for someone who is not a member"
+                (is (= 404 (first (pull base {:member {:members {{:project/id pid :user/id "someone"}
+                                                                 {:member/role :editor}}}}))))
+                (is (empty? (db/memberships @conn "someone")) "nothing written")))
+            (testing "with another admin, an admin may step down"
+              (is (= 200 (first (pull base {:member {:members {{:project/id pid :user/id "bob"} {:member/role :admin}}}}))))
+              (is (= 200 (first (pull base {:member {:members {{:project/id pid :user/id "dev-ann"} {:member/role :editor}}}})))))))
+        (testing "users are not listed"
+          (is (nil? (get (second (pull base '{:member {:users ?us}})) 'us))))))))
 
 (deftest board-over-sse-test
   (with-system
@@ -91,8 +105,7 @@
               (is (= 5 (count (get-in r [:result 'cards]))))))
           (testing "a card moved here is saved, and comes back as the server's"
             (let [data (conn/data c :board)
-                  pid  (:project/id (first (:projects data)))
-                  card (first (board/lane-cards (:cards data) pid :todo))
+                  card (first (board/lane-cards (:cards data) (first (:projects data)) :todo))
                   r    (call conn/change! c :board #(board/move-card % (:card/id card) :doing nil))]
               (is (contains? r :result))
               (is (= :doing (:card/lane (db/card @(:conn (::sys/db s)) (:card/id card)))))

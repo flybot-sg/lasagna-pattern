@@ -110,13 +110,6 @@
     (d/q '[:find (pull ?u [:user/id :user/email :user/name]) . :in $ ?e :where [?u :user/email ?e]]
          db email)))
 
-(defn users
-  "Every user, by name."
-  [db]
-  (->> (d/q '[:find [(pull ?u [:user/id :user/email :user/name]) ...] :where [?u :user/id]] db)
-       (sort-by (juxt :user/name :user/id))
-       vec))
-
 (defn get-user-roles
   [conn user-id]
   (set (d/q '[:find [?n ...] :in $ ?uid

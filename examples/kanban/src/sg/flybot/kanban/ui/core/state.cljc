@@ -43,10 +43,10 @@
 (defn lanes
   "The selected project's lanes, each with its cards in order."
   [state]
-  (let [cards (get-in state [:board :cards])
-        pid   (:project state)]
-    (for [lane (:project/lanes (current-project state))]
-      (assoc lane :cards (board/lane-cards cards pid (:lane/id lane))))))
+  (let [cards   (get-in state [:board :cards])
+        project (current-project state)]
+    (for [lane (:project/lanes project)]
+      (assoc lane :cards (board/lane-cards cards project (:lane/id lane))))))
 
 (defn card [state id]
   (some #(when (= id (:card/id %)) %) (get-in state [:board :cards])))
