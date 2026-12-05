@@ -83,6 +83,14 @@
   (let [n (inc (:flow-request state))]
     [(assoc state :flow-request n :flow-loading? true) n]))
 
+(defn flow-reset
+  "Another project selected: forget the flow, and let no reply to an
+   earlier request count, though it is still the latest."
+  [state]
+  (-> state
+      (update :flow-request inc)
+      (assoc :flow nil :flow-error nil :flow-hover nil :flow-loading? false)))
+
 (defn flow-replied
   "The reply to flow request `n`: the flow, or nil with `error`. A reply to
    any request but the latest is dropped, so an older one arriving last
@@ -140,6 +148,11 @@
         [s _] (flow-requested s)]
     (:flow-loading? (flow-replied s a {:days [:old]} nil)))
   ;=> true
+  ;; a reply for the project selected before: dropped
+  (let [[s a] (flow-requested initial)
+        s     (flow-reset s)]
+    (:flow (flow-replied s a {:days [:other-project]} nil)))
+  ;=> nil
   ;; nothing back, or a failure: an error to show, the last flow kept
   (let [[s n] (flow-requested (assoc initial :flow {:days [:kept]}))]
     ((juxt :flow :flow-error) (flow-replied s n nil nil)))

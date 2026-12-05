@@ -182,7 +182,7 @@
       :stop  (.stopPropagation dom-event)
       :focus (.focus node)
 
-      :select-project (do (swap! app assoc :project (first args) :adding nil :flow nil :flow-hover nil :flow-error nil)
+      :select-project (do (swap! app #(-> % (assoc :project (first args) :adding nil) state/flow-reset))
                           (when (= :progress (:view s)) (load-flow!)))
 
       ;; progress

@@ -23,14 +23,20 @@
 (defn- ms [^java.util.Date inst] (.getTime inst))
 
 (defn- card-writers
-  "`{tx user-id}`: who the cards with `card-ids` say made each transaction,
-   from the `:card/updated-by` or `:card/created-by` it asserted. For
-   transactions made before `:tx/by` was recorded."
+  "`(fn [card-id tx] user-id)`: who card `card-id` says made transaction
+   `tx`, its `:card/updated-by` as of `tx`. For transactions made before
+   `:tx/by` was recorded, when every card write set `:card/updated-by` to
+   its author; Datahike keeps no datom for an unchanged value, so a second
+   edit by the same user is found as of, not in, its transaction."
   [db card-ids]
-  (into {} (d/q '[:find ?tx ?u
-                  :in $ [?id ...] [?a ...]
-                  :where [?c :card/id ?id] [?c ?a ?u ?tx true]]
-                (d/history db) (seq card-ids) [:card/updated-by :card/created-by])))
+  (let [by-card (->> (d/q '[:find ?id ?tx ?u
+                            :in $ [?id ...]
+                            :where [?c :card/id ?id] [?c :card/updated-by ?u ?tx true]]
+                          (d/history db) (seq card-ids))
+                     (group-by first)
+                     (into {} (map (fn [[id rows]] [id (sort-by first (map rest rows))]))))]
+    (fn [card-id tx]
+      (second (last (take-while #(<= (compare (first %) tx) 0) (get by-card card-id)))))))
 
 (defn- datoms
   "`[[card-id attr value added? tx at-ms by] ...]` of `attrs` for the cards
@@ -49,7 +55,7 @@
               (d/history db) (seq card-ids) (seq attrs))
          (map (let [writers (delay (card-writers db card-ids))]
                 (fn [[id a v added tx inst by]]
-                  [id a v added tx (ms inst) (or (not-empty by) (get @writers tx))])))
+                  [id a v added tx (ms inst) (or (not-empty by) (@writers id tx))])))
          (sort-by (juxt #(nth % 4) #(if (nth % 3) 1 0)))   ; retractions first in a tx
          vec)))
 
