@@ -2,7 +2,8 @@
 
 let
   jdk = pkgs.jdk21;
-  dotnet = pkgs.dotnetCorePackages.sdk_10_0;
+  # -bin: Microsoft's build. The plain attribute is built from source, hours on a cache miss.
+  dotnet = pkgs.dotnetCorePackages.sdk_10_0-bin;
   # A .NET global tool, pinned by its NuGet hash. Bump the version and set the hash
   # to pkgs.lib.fakeHash; the build failure prints the real one.
   dotnetTool = pname: version: executable: nugetHash:

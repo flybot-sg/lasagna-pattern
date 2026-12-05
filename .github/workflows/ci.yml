@@ -21,8 +21,9 @@ jobs:
       - uses: cachix/cachix-action@v18
         with:
           name: devenv
+      # Pinned like devenv.lock pins the modules; bump it with the local devenv.
       - name: Install devenv
-        run: nix profile install nixpkgs#devenv
+        run: nix profile add github:cachix/devenv/v2.4.0
 
       - name: Cache deps
         uses: actions/cache@v5
