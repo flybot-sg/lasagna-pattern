@@ -1,0 +1,13 @@
+# Build artifacts
+resources/public/js/
+resources/public/index.html
+
+# Node
+node_modules/
+
+# Editor
+.nrepl-port
+.shadow-cljs/
+
+# Logs
+logs/

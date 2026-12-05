@@ -1,0 +1,283 @@
+(ns sg.flybot.kanban.ui.core
+  "The browser app: the state atom, actions, the pull API client, and the
+   board's sync connection.
+
+   The board is a `:replica` subscription over Server-Sent Events. Edits are
+   `conn/change!` on the replica: they show at once, are kept in
+   `localStorage` while offline, and roll back when the server refuses
+   them."
+  (:require
+   [cljs.reader :as reader]
+   [clojure.string :as str]
+   [clojure.walk :as walk]
+   [cognitect.transit :as t]
+   [replicant.dom :as r]
+   [sg.flybot.kanban.board :as board]
+   [sg.flybot.kanban.ui.core.state :as state]
+   [sg.flybot.kanban.ui.core.views :as views]
+   [sg.flybot.pullable.remote.sync :as remote-sync]
+   [sg.flybot.pullable.remote.sync.sse :as sse]
+   [sg.flybot.pullable.sync.connection :as conn]
+   [sg.flybot.pullable.sync.lww :as lww]
+   [sg.flybot.pullable.sync.store :as store]))
+
+(defonce app (atom state/initial))
+(defonce sync-conn (atom nil))
+
+(declare dispatch! refresh-me!)
+
+;;=============================================================================
+;; Pull API
+;;=============================================================================
+
+(defn- pull!
+  "POST `pattern` to /api. `on-ok` gets the bindings; `on-error` an error
+   map `{:code :reason :status}`."
+  [pattern on-ok on-error]
+  (-> (js/fetch "/api" #js {:method "POST"
+                            :credentials "same-origin"
+                            :headers #js {"Content-Type" "application/transit+json"
+                                          "Accept" "application/transit+json"}
+                            :body (t/write (t/writer :json) {:pattern pattern})})
+      (.then (fn [resp]
+               (.then (.text resp)
+                      (fn [text]
+                        (let [body (when (seq text) (t/read (t/reader :json) text))]
+                          (if (.-ok resp)
+                            (on-ok body)
+                            (on-error (assoc (or (first (:errors body)) {:code :unknown})
+                                             :status (.-status resp)))))))))
+      (.catch (fn [e] (on-error {:code :network :reason (str e) :status 0})))))
+
+(defn- toast! [type message]
+  (swap! app state/add-toast type message)
+  (let [id (:toast-id @app)]
+    (js/setTimeout #(swap! app state/remove-toast id) 5000)))
+
+(defn- api-error! [{:keys [reason code]}]
+  (toast! :error (or reason (str "Failed: " (name code)))))
+
+(defn- load-me!
+  "Fetch who I am; then `then` with it, or nil when logged out."
+  [then]
+  (pull! '{:member {:me ?me}}
+         (fn [r] (then (get r 'me)))
+         (fn [e]
+           (if (= 403 (:status e))
+             (then nil)
+             (then ::unreachable)))))
+
+;;=============================================================================
+;; Sync
+;;=============================================================================
+
+(def ^:private board-pattern '{:projects ?projects :cards ?cards})
+
+(defn- local [k] (try (js/localStorage.getItem k) (catch :default _ nil)))
+(defn- set-local! [k v] (try (js/localStorage.setItem k v) (catch :default _ nil)))
+
+(defn- client-id
+  "This browser's client id, kept so that a reload resumes its replica."
+  []
+  (or (local "kanban/client-id")
+      (let [id (str (random-uuid))]
+        (set-local! "kanban/client-id" id)
+        id)))
+
+(defn- store-prefix [user-id] (str "kanban/" user-id "/"))
+
+(defn- on-board [{:keys [result error]}]
+  (if error
+    (toast! :error (str "Board: " (:message error (name (:type error :error)))))
+    (let [s (swap! app #(-> %
+                            (state/board-result result)
+                            (assoc :status :ready
+                                   :pending (count (:pending (conn/view @sync-conn :board))))))]
+      ;; a project I was just added to: learn my role in it
+      (when (some #(not (contains? (get-in s [:me :memberships]) (:project/id %)))
+                  (get-in s [:board :projects]))
+        (refresh-me!)))))
+
+(defn- connect-sync!
+  "Connect the board for `user-id`, from what was saved, then from the server."
+  [user-id]
+  (let [cid (client-id)
+        c   (remote-sync/connect (sse/transport "/sync")
+                                 {:client-id cid
+                                  :replica   (lww/replica (assoc board/layout :actor cid))
+                                  :store     (store/local-storage-store (store-prefix user-id))
+                                  :on-status (fn [status]
+                                               (swap! app assoc :sync status)
+                                               (when (= :open status) (refresh-me!)))})]
+    (reset! sync-conn c)
+    ;; the store loads synchronously: a saved board is here already
+    (if (conn/view c :board)
+      (conn/listen! c :board on-board)
+      (conn/subscribe! c :board board-pattern {:mode :replica :scope [:member]} on-board on-board))))
+
+(defn- change!
+  "Edit the board with `f` (on its replica data). Refused edits roll back."
+  [f]
+  (when-let [c @sync-conn]
+    (conn/change! c :board f
+                  (fn [{:keys [error]}]
+                    (swap! app assoc :pending (count (:pending (conn/view c :board))))
+                    (when error
+                      (toast! :error (str "Not saved: " (:message error (name (:type error))))))))
+    (swap! app assoc :pending (count (:pending (conn/view c :board))))))
+
+;;=============================================================================
+;; Actions
+;;=============================================================================
+
+(defn- refresh-me! []
+  (load-me! #(when (map? %) (swap! app assoc :me %))))
+
+(defn- load-members! []
+  (let [pid (:project @app)]
+    (pull! {:member {:members {{:project/id pid} '?ms}}}
+           #(swap! app assoc-in [:members :list] (get % 'ms))
+           api-error!)))
+
+(defn- member-change! [pattern]
+  (pull! pattern (fn [_] (load-members!)) api-error!))
+
+(defn- handle! [[action & args] dom-event node]
+  (let [s @app]
+    (case action
+      :stop  (.stopPropagation dom-event)
+      :focus (.focus node)
+
+      :select-project (swap! app assoc :project (first args) :adding nil)
+
+      ;; drag and drop
+      :drag-start (do (set! (.. dom-event -dataTransfer -effectAllowed) "move")
+                      (.setData (.-dataTransfer dom-event) "text/plain" (first args))
+                      (swap! app assoc :drag (first args)))
+      :drag-end   (swap! app assoc :drag nil)
+      :drag-over  (.preventDefault dom-event)
+      :drop       (let [[lane before-id] args
+                        id   (:drag s)
+                        lane (or lane (:card/lane (state/card s before-id)))]
+                    (.preventDefault dom-event)
+                    (.stopPropagation dom-event)
+                    (swap! app assoc :drag nil)
+                    (when (and id (not= id before-id))
+                      (change! #(board/move-card % id lane before-id))))
+
+      ;; adding a card
+      :add-card/start  (swap! app assoc :adding {:lane (first args) :title ""})
+      :add-card/title  (swap! app assoc-in [:adding :title] (first args))
+      :add-card/cancel (swap! app assoc :adding nil)
+      :add-card/key    (when (= "Escape" (first args)) (swap! app assoc :adding nil))
+      :add-card/submit (let [{:keys [lane title]} (:adding s)
+                             title (str/trim (or title ""))]
+                         (.preventDefault dom-event)
+                         (when (seq title)
+                           (change! #(board/add-card % (str (random-uuid)) (:project s) lane title))
+                           (swap! app assoc-in [:adding :title] "")))
+
+      ;; editing a card
+      :card/open    (swap! app state/start-editing (first args))
+      :card/close   (swap! app assoc :editing nil)
+      :card/draft   (swap! app assoc-in [:editing (first args)] (second args))
+      :card/save    (let [id    (get-in s [:editing :id])
+                          attrs (state/edits s)]
+                      (.preventDefault dom-event)
+                      (when (seq attrs) (change! #(board/edit-card % id attrs)))
+                      (swap! app assoc :editing nil))
+      :card/archive (do (change! #(board/edit-card % (first args) {:card/archived? true}))
+                        (swap! app assoc :editing nil))
+
+      ;; projects
+      :project/name   (swap! app assoc :new-project (first args))
+      :project/create (do (.preventDefault dom-event)
+                          (pull! {:member {:projects {nil {:project/name (str/trim (:new-project s))}}}}
+                                 (fn [r]
+                                   (swap! app assoc :new-project "" :project (:project/id (get r 'projects)))
+                                   (refresh-me!))
+                                 api-error!))
+
+      ;; members
+      :members/open     (do (swap! app assoc :members {:list [] :email "" :role :editor})
+                            (load-members!))
+      :members/close    (swap! app assoc :members nil)
+      :members/email    (swap! app assoc-in [:members :email] (first args))
+      :members/role     (swap! app assoc-in [:members :role] (keyword (first args)))
+      :members/add      (let [{:keys [email role]} (:members s)]
+                          (.preventDefault dom-event)
+                          (swap! app assoc-in [:members :email] "")
+                          (member-change! {:member {:members {nil {:project/id (:project s)
+                                                                   :user/email (str/trim email)
+                                                                   :member/role role}}}}))
+      :members/set-role (let [[uid r] args]
+                          (member-change! {:member {:members {{:project/id (:project s) :user/id uid}
+                                                              {:member/role (keyword r)}}}}))
+      :members/remove   (member-change! {:member {:members {{:project/id (:project s) :user/id (first args)} nil}}})
+
+      :toast/dismiss (swap! app state/remove-toast (first args))
+
+      :logout (let [uid (get-in s [:me :id])]
+                (some-> @sync-conn remote-sync/close!)
+                ;; what this user's replica held stays with them: forget it
+                ;; here, and who they were, so an offline start is no one
+                (try (doseq [i (range (dec (.-length js/localStorage)) -1 -1)
+                             :let [k (.key js/localStorage i)]
+                             :when (and k (.startsWith k (store-prefix uid)))]
+                       (.removeItem js/localStorage k))
+                     (js/localStorage.removeItem "kanban/last-user")
+                     (js/localStorage.removeItem "kanban/last-memberships")
+                     (catch :default _ nil))
+                (-> (js/fetch "/logout" #js {:method "POST" :credentials "same-origin"})
+                    (.finally #(set! (.-location js/window) "/"))))
+
+      (js/console.warn "Unknown action" (pr-str action)))))
+
+(defn- interpolate
+  "`:event/value` and `:event/key` in an action, from the DOM event."
+  [action e]
+  (walk/postwalk (fn [x]
+                   (case x
+                     :event/value (some-> e .-target .-value)
+                     :event/key   (some-> e .-key)
+                     x))
+                 action))
+
+(defn dispatch! [{:replicant/keys [dom-event node]} action]
+  (handle! (interpolate action dom-event) dom-event node))
+
+;;=============================================================================
+;; Start
+;;=============================================================================
+
+(defn ^:export render! []
+  (when-let [el (js/document.getElementById "app")]
+    (r/render el (views/app @app))))
+
+(defn- start! []
+  (load-me!
+   (fn [me]
+     (cond
+       (nil? me)
+       (swap! app assoc :status :logged-out)
+
+       (= ::unreachable me)
+       ;; offline at start: the board saved for the last user, if any
+       (if-let [uid (local "kanban/last-user")]
+         (do (swap! app assoc :me {:id uid :name "" :memberships (some-> (local "kanban/last-memberships") reader/read-string)})
+             (connect-sync! uid))
+         (toast! :error "Cannot reach the server"))
+
+       :else
+       (do (set-local! "kanban/last-user" (:id me))
+           (set-local! "kanban/last-memberships" (pr-str (:memberships me)))
+           (swap! app assoc :me me)
+           (connect-sync! (:id me)))))))
+
+(defn ^:export init! []
+  (r/set-dispatch! dispatch!)
+  (add-watch app ::render (fn [_ _ _ _] (render!)))
+  (render!)
+  (start!))
+
+(defonce _init (init!))

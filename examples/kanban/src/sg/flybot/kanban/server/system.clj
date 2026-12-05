@@ -1,0 +1,279 @@
+(ns sg.flybot.kanban.server.system
+  "The system, a fun-map `life-cycle-map` as in flybot-site.
+
+   ```clojure
+   (def sys (make-system {:mode :dev}))
+   (::http-server sys)   ; starts everything it needs
+   (halt! sys)
+   ```
+
+   Jetty serves:
+   - `/sync`: the board, over Server-Sent Events (`remote.sync.sse`)
+   - `/api`: the pull API (`remote`)
+   - `/oauth2/google`, `/logout`: login, as flybot-site
+   - everything else: the single-page app
+
+   Modes, as flybot-site: `:prod`, `:dev` (a configured user is logged in on
+   every request), `:dev-with-oauth2`."
+  (:gen-class)
+  (:require
+   [clojure.java.io :as io]
+   [clojure.string :as str]
+   [com.brunobonacci.mulog :as mu]
+   [datahike.api :as d]
+   [ring.adapter.jetty :as jetty]
+   [ring.middleware.content-type :refer [wrap-content-type]]
+   [ring.middleware.keyword-params :refer [wrap-keyword-params]]
+   [ring.middleware.not-modified :refer [wrap-not-modified]]
+   [ring.middleware.params :refer [wrap-params]]
+   [ring.middleware.resource :refer [wrap-resource]]
+   [ring.middleware.session :refer [wrap-session]]
+   [ring.middleware.session.cookie :refer [cookie-store]]
+   [ring.middleware.session-timeout :refer [wrap-idle-session-timeout]]
+   [robertluo.fun-map :refer [fnk life-cycle-map closeable halt!]]
+   [sg.flybot.kanban.server.system.api :as api]
+   [sg.flybot.kanban.server.system.auth :as auth]
+   [sg.flybot.kanban.server.system.cfg :as cfg]
+   [sg.flybot.kanban.server.system.db :as db]
+   [sg.flybot.kanban.server.system.sync :as ksync]
+   [sg.flybot.pullable.remote :as remote]
+   [sg.flybot.pullable.remote.sync.sse :as sse]
+   [sg.flybot.pullable.sync.server :as server])
+  (:import
+   [java.util.concurrent Executors TimeUnit]))
+
+;;=============================================================================
+;; Middleware
+;;=============================================================================
+
+(def ^:private csp-sources
+  {"default-src" ["'self'"]
+   "script-src" ["'self'"]
+   "style-src" ["'self'" "'unsafe-inline'" "https://fonts.googleapis.com"]
+   "font-src" ["'self'" "https://fonts.gstatic.com"]
+   "img-src" ["'self'" "data:" "https:"]
+   "connect-src" ["'self'"]
+   "frame-ancestors" ["'none'"]
+   "form-action" ["'self'"]
+   "base-uri" ["'self'"]
+   "object-src" ["'none'"]})
+
+(defn- csp [sources]
+  (str/join "; " (for [[k vs] (sort sources)] (str/join " " (cons k vs)))))
+
+(def ^:private prod-security-headers
+  {"Content-Security-Policy" (csp csp-sources)
+   "X-Frame-Options" "DENY"
+   "X-Content-Type-Options" "nosniff"
+   "Referrer-Policy" "strict-origin-when-cross-origin"
+   "Strict-Transport-Security" "max-age=31536000; includeSubDomains"})
+
+(def ^:private dev-security-headers
+  "A CSP that admits shadow-cljs's eval and websocket."
+  (assoc prod-security-headers
+         "Content-Security-Policy" (csp (-> csp-sources
+                                            (update "script-src" conj "'unsafe-eval'")
+                                            (update "connect-src" conj "ws://localhost:*")))))
+
+(defn- wrap-security-headers [handler headers]
+  (fn [request] (some-> (handler request) (update :headers merge headers))))
+
+(defn- wrap-error-handler [handler]
+  (fn [request]
+    (try (handler request)
+         (catch Exception e
+           (mu/log ::unhandled-exception :error (ex-message e) :uri (:uri request))
+           {:status 500 :headers {"Content-Type" "text/plain"} :body "Internal server error"}))))
+
+(defn- index-html []
+  (let [js (or (some-> (io/resource "public/js/manifest.edn") slurp read-string
+                       (->> (filter #(= :main (:module-id %))) first :output-name))
+               "main.js")]
+    (-> (io/resource "index-template.html") slurp
+        (str/replace "{{main-js}}" (str "/js/" js)))))
+
+(defn- generate-session-key []
+  (let [bs (byte-array 16)] (.nextBytes (java.security.SecureRandom.) bs) bs))
+
+(defn- session-config [session-key secure?]
+  {:store (cookie-store {:key (or session-key (generate-session-key))})
+   :cookie-attrs {:same-site :lax :http-only true :secure secure?}})
+
+;;=============================================================================
+;; Seed
+;;=============================================================================
+
+(defn seed!
+  "A demo project of `user-id`'s, with a few cards, unless they have one."
+  [conn user-id]
+  (when (empty? (db/memberships @conn user-id))
+    (let [pid (:project/id (db/create-project! conn user-id {:project/name "Demo"}))
+          cards [[:backlog "Write the design doc"]
+                 [:todo "Board over sync"]
+                 [:todo "Offline edits"]
+                 [:doing "Drag and drop between lanes"]
+                 [:done "Pull API for projects"]]]
+      (d/transact conn (vec (mapcat (fn [[i [lane title]]]
+                                      (db/card-tx user-id nil
+                                                  {:card/id (str (random-uuid)) :card/project pid
+                                                   :card/title title :card/lane lane
+                                                   :card/rank (str (nth "GHIJKLMN" i))}
+                                                  nil))
+                                    (map-indexed vector cards))))
+      (mu/log ::seeded :project pid))))
+
+;;=============================================================================
+;; System
+;;=============================================================================
+
+(defn make-base-system
+  "The production system. `make-dev-system` replaces components of it."
+  [config]
+  (let [{:keys [server db auth session log init]} (cfg/prepare-cfg config)
+        {:keys [port base-url]} server
+        db-cfg {:store (cond-> {:backend (:backend db)}
+                         (:id db) (assoc :id (:id db))
+                         (:path db) (assoc :path (:path db)))
+                :schema-flexibility :write
+                :keep-history? true}]
+    (life-cycle-map
+     {::port port
+      ::seed? (:seed? init)
+      ::security-headers prod-security-headers
+      ::session-key (cfg/parse-session-secret (:secret session))
+      ::secure-cookies? true
+      ::dev-user nil
+
+      ::logger
+      (fnk []
+           (let [stop (mu/start-publisher! {:type :multi :publishers (:publishers log)})]
+             (when-let [ctx (:context log)] (mu/set-global-context! ctx))
+             (closeable {} #(do (Thread/sleep 100) (stop)))))
+
+      ::db
+      (fnk [::logger]
+           (let [conn (db/create-conn! db-cfg)]
+             (mu/log ::db-connected :backend (get-in db-cfg [:store :backend]))
+             (closeable {:conn conn} #(db/release-conn! conn db-cfg))))
+
+      ::sync
+      (fnk [::db]
+           (let [srv   (ksync/start (:conn db))
+                 timer (Executors/newSingleThreadScheduledExecutor)]
+             ;; forget subscriptions detached for over 10 minutes
+             (.scheduleAtFixedRate timer #(try (server/expire! srv 600000)
+                                               (catch Exception e (mu/log ::expire-failed :error (ex-message e))))
+                                   1 1 TimeUnit/MINUTES)
+             (closeable {:server srv} #(.shutdownNow timer))))
+
+      ::api-fn
+      (fnk [::db ::sync]
+           (api/make-api {:conn (:conn db) :sync (:server sync)}))
+
+      ::ring-app
+      (fnk [::db ::sync ::api-fn ::dev-user ::session-key ::secure-cookies? ::security-headers]
+           (let [conn     (:conn db)
+                 html     (index-html)
+                 profiles (auth/make-oauth2-profiles
+                           {:client-id (:google-client-id auth)
+                            :client-secret (:google-client-secret auth)
+                            :base-url base-url}
+                           (auth/make-login-fn {:allowed-email-pattern (cfg/parse-email-pattern (:allowed-email-pattern auth))
+                                                :owner-emails (:owner-emails auth)
+                                                :conn conn}))]
+             (-> (fn [_] {:status 200
+                          :headers {"Content-Type" "text/html" "Cache-Control" "no-store"}
+                          :body html})
+                 (wrap-resource "public")
+                 wrap-content-type
+                 wrap-not-modified
+                 (remote/wrap-api api-fn {:path "/api"})
+                 (sse/wrap-sync (:server sync) {:path "/sync" :client-id ksync/client-id})
+                 auth/wrap-authenticate
+                 ;; a session that ends closes its sync connections
+                 (auth/wrap-logout-route #(ksync/disconnect-user! (:server sync) %))
+                 (auth/wrap-oauth2 profiles)
+                 (auth/wrap-dev-user dev-user)
+                 (wrap-idle-session-timeout {:timeout (:timeout session)
+                                             :timeout-handler (fn [request]
+                                                                (some->> (auth/session-user request)
+                                                                         (ksync/disconnect-user! (:server sync)))
+                                                                {:status 302 :headers {"Location" "/"} :body ""})})
+                 (wrap-session (session-config session-key secure-cookies?))
+                 wrap-keyword-params
+                 wrap-params
+                 wrap-error-handler
+                 (wrap-security-headers security-headers))))
+
+      ::http-server
+      (fnk [::ring-app ::port]
+           (let [jetty (jetty/run-jetty ring-app {:port port :join? false})
+                 port  (.getPort (.getURI jetty))]
+             (mu/log ::server-started :port port)
+             (closeable {:port port} #(.stop jetty))))})))
+
+(defn- dev-user-component
+  "Logs in the configured user; grants their roles, seeds their demo project."
+  [{:keys [id name email roles]}]
+  (fnk [::db ::seed?]
+       (let [conn  (:conn db)
+             roles (or roles #{:member :admin :owner})]
+         (db/upsert-user! conn #:user{:id id :email email :name name :picture ""})
+         (doseq [r roles] (db/grant-role! conn id r))
+         (when seed? (seed! conn id))
+         {:id id :name name :email email :roles roles})))
+
+(defn make-dev-system
+  "Dev: a configured user is logged in on every request, insecure cookies,
+   a CSP that admits shadow-cljs."
+  [config]
+  (let [{:keys [dev]} (cfg/prepare-cfg config)]
+    (cond-> (assoc (make-base-system config)
+                   ::secure-cookies? false
+                   ::security-headers dev-security-headers)
+      (:user dev) (assoc ::dev-user (dev-user-component (:user dev))))))
+
+(defn make-dev-oauth-system
+  "Dev with the real OAuth flow."
+  [config]
+  (assoc (make-base-system config)
+         ::secure-cookies? false
+         ::security-headers dev-security-headers))
+
+(defn make-system
+  ([] (make-system {}))
+  ([config]
+   (case (:mode (cfg/prepare-cfg config))
+     :dev (make-dev-system config)
+     :dev-with-oauth2 (make-dev-oauth-system config)
+     (make-base-system config))))
+
+;;=============================================================================
+;; REPL
+;;=============================================================================
+
+(defonce ^:private system (atom nil))
+
+(defn start!
+  ([] (start! {}))
+  ([config]
+   (when @system (halt! @system))
+   (let [sys (make-system (merge (cfg/config-from-env) config))]
+     (::http-server sys)
+     (reset! system sys))))
+
+(defn stop! []
+  (when @system
+    (halt! @system)
+    (reset! system nil)))
+
+(defn -main [& _]
+  (start!)
+  @(promise))
+
+(comment
+  (def sys (make-system {:mode :dev :server {:port 0} :init {:seed? true}
+                         :dev {:user {:id "dev-ann" :name "Ann" :email "ann@x.test"}}}))
+  (::http-server sys)
+  (count (db/projects @(:conn (::db sys))))
+  (halt! sys))
