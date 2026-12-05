@@ -58,17 +58,13 @@ Components version and release independently, so each keeps its own `CHANGELOG.m
 
 ### Before opening one
 
-Run the local gate first; CI runs the same checks:
+Run the local gate first. CI runs the same checks in the same [devenv](https://devenv.sh) environment:
 
 ```bash
-bb test
+devenv test
 ```
 
-With [`cljr`](https://github.com/clojure/clr.core.cli) installed, also run the ClojureCLR suites (CI does):
-
-```bash
-bb cljr-test
-```
+That runs `bb test` (JVM), `bb cljr-test` (ClojureCLR) and `bb cljs-test` (node). Without devenv, run those three with the toolchain listed in the README's prerequisites.
 
 ## Commits
 

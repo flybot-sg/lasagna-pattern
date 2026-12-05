@@ -15,17 +15,15 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Setup Java
-        uses: actions/setup-java@v5
+      # The toolchain (JDK, Clojure CLI, bb, node, cljr) comes from devenv.nix,
+      # the same one a contributor gets locally.
+      - uses: cachix/install-nix-action@v32
+      - uses: cachix/cachix-action@v18
         with:
-          distribution: 'temurin'
-          java-version: '21'
-
-      - name: Setup Clojure
-        uses: DeLaGuardo/setup-clojure@13.5
-        with:
-          cli: latest
-          bb: latest
+          name: devenv
+      # Pinned like devenv.lock pins the modules; bump it with the local devenv.
+      - name: Install devenv
+        run: nix profile add github:cachix/devenv/v2.4.0
 
       - name: Cache deps
         uses: actions/cache@v5
@@ -35,22 +33,14 @@ jobs:
             ~/.gitlibs
           key: ${{ runner.os }}-deps-${{ hashFiles('**/deps.edn', '**/deps-clr.edn') }}
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
-
-      - name: Install ClojureCLR
-        run: |
-          dotnet tool install --global Clojure.Main --version 1.12.6
-          dotnet tool install --global Clojure.Cljr --version 0.1.0-beta1
-          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+      - name: Build the environment
+        run: devenv shell -- true
 
       - name: Run all component tests
-        run: bb test
+        run: devenv shell -- bb test
 
       - name: Run all suites on ClojureCLR
-        run: bb cljr-test
+        run: devenv shell -- bb cljr-test
 
       - name: Run ClojureScript suites
-        run: bb cljs-test
+        run: devenv shell -- bb cljs-test
