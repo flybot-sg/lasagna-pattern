@@ -1,0 +1,30 @@
+{:tasks
+ {:init (defn current-env [] (into {} (System/getenv)))
+
+  install
+  {:doc "Install npm packages"
+   :task (shell "npm ci")}
+
+  dev
+  {:doc "Start nREPL with shadow-cljs. Then (user/start!) for the backend, and
+         (shadow.cljs.devtools.api/watch :app) for the frontend"
+   :depends [install]
+   :task (clojure {:env (current-env)} "-M:dev:cljs -m nrepl.cmdline --middleware \"[shadow.cljs.devtools.server.nrepl/middleware,cider.nrepl/cider-middleware]\"")}
+
+  watch
+  {:doc "shadow-cljs watch, without a REPL"
+   :depends [install]
+   :task (shell "npx shadow-cljs -A:dev:cljs watch app")}
+
+  release
+  {:doc "Build the release frontend into resources/public/js"
+   :depends [install]
+   :task (clojure "-M:cljs -m shadow.cljs.devtools.cli release app")}
+
+  test
+  {:doc "Run tests (kaocha includes RCT via rct-test.clj)"
+   :task (apply clojure "-M:dev:kaocha" *command-line-args*)}
+
+  clean
+  {:doc "Clean build artifacts"
+   :task (shell "rm -rf target .shadow-cljs .cpcache resources/public/js")}}}

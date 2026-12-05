@@ -1,0 +1,12 @@
+{:deps true
+ :deps-aliases [:cljs]
+ :dev-http {3000 {:root "resources/public"
+                  :proxy-url "http://localhost:8080"}}
+ :nrepl {:port 0}
+ :builds
+ {:app {:target :browser
+        :output-dir "resources/public/js"
+        :asset-path "/js"
+        :modules {:main {:entries [sg.flybot.kanban.ui.core]}}
+        :release {:module-hash-names 8}
+        :devtools {:after-load sg.flybot.kanban.ui.core/render!}}}}

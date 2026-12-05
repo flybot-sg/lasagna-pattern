@@ -1,0 +1,31 @@
+{:paths ["src" "resources"]
+ :deps {org.clojure/clojure {:mvn/version "1.12.4"}
+        sg.flybot/lasagna-pattern {:local/root "../../pattern"}
+        sg.flybot/lasagna-collection {:local/root "../../collection"}
+        sg.flybot/lasagna-remote {:local/root "../../remote"}
+        sg.flybot/lasagna-sync {:local/root "../../sync"}
+        io.github.robertluo/fun-map {:mvn/version "0.5.124"}
+        ring/ring-core {:mvn/version "1.15.3"}
+        ring/ring-jetty-adapter {:mvn/version "1.15.3"}
+        ring/ring-session-timeout {:mvn/version "0.3.0"}
+        io.replikativ/datahike {:mvn/version "0.6.1555"}
+        sg.flybot/oie {:mvn/version "0.1.1"}
+        io.github.studer-l/ring-oauth2 {:git/sha "db75c05284aa2a3458025ebb124efe9d3c14439b"} ;; fork: adds refresh token support (unmerged upstream)
+        metosin/malli {:mvn/version "0.20.0"}
+        com.brunobonacci/mulog {:mvn/version "0.10.1"}
+        no.cjohansen/replicant {:mvn/version "2025.12.1"}}
+ :aliases
+ {:dev {:extra-paths ["dev" "test"]
+        :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}
+                     io.github.robertluo/rich-comment-tests {:mvn/version "1.1.78"}
+                     ring/ring-mock {:mvn/version "0.6.2"}
+                     nrepl/nrepl {:mvn/version "1.5.2"}
+                     cider/cider-nrepl {:mvn/version "0.58.0"}}}
+  :rct {:exec-fn com.mjdowney.rich-comment-tests.test-runner/run-tests-in-file-tree!
+        :exec-args {:dirs #{"src" "test"}}}
+  :kaocha {:extra-paths ["test"]
+           :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}}
+           :main-opts ["-m" "kaocha.runner"]}
+  :run {:main-opts ["-m" "sg.flybot.kanban.server.system"]}
+  :cljs {:extra-deps {thheller/shadow-cljs {:mvn/version "3.3.5"}
+                      com.cognitect/transit-cljs {:mvn/version "0.8.280"}}}}}

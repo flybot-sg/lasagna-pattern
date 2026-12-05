@@ -253,6 +253,7 @@ Each component versions and releases independently, so each keeps its own change
 | [sync](./sync) | Pattern subscriptions, deltas and offline-capable replicas (unreleased) | [CHANGELOG](./sync/CHANGELOG.md) |
 | [flybot-site](./examples/flybot-site) | Production blog demonstrating pull pattern in web development | [CHANGELOG](./examples/flybot-site/CHANGELOG.md) |
 | [pull-playground](./examples/pull-playground) | Interactive browser playground | [CHANGELOG](./examples/pull-playground/CHANGELOG.md) |
+| [kanban](./examples/kanban) | Project boards over sync: live, offline, per-project access | [CHANGELOG](./examples/kanban/CHANGELOG.md) |
 
 ### Prerequisites
 
@@ -288,6 +289,7 @@ lasagna-pattern/
 ├── sync/                 # Pattern subscriptions and replicas
 ├── examples/
 │   ├── flybot-site/      # Production blog example
+│   ├── kanban/           # Project boards over sync
 │   └── pull-playground/  # Interactive playground
 └── bb.edn                # Monorepo task runner
 ```

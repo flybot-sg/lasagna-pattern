@@ -1,0 +1,194 @@
+(ns sg.flybot.kanban.server.system.sync
+  "The board over `sync`: every client holds a replica of the projects and
+   cards it may see, edits it, and the accept function here writes the
+   edits to Datahike.
+
+   - `source`: the canonical tree, every project and card.
+   - `member-tree`: a user's tree, the projects they are a member of and
+     their cards. Its `:cards` also decides what the user may write
+     (`tx-for`), so the accept function needs no permission code of its
+     own: it writes through the tree, as a pull mutation does.
+   - `accept`: one Datahike transaction per proposal, of the changed
+     attributes only."
+  (:require
+   [clojure.string :as str]
+   [datahike.api :as d]
+   [flybot.oie.core :as oie]
+   [sg.flybot.kanban.board :as board]
+   [sg.flybot.kanban.server.system.db :as db]
+   [sg.flybot.pullable.remote.sync :as remote-sync]
+   [sg.flybot.pullable.sync :as sync]
+   [sg.flybot.pullable.sync.lww :as lww]
+   [sg.flybot.pullable.sync.server :as server]
+   [com.brunobonacci.mulog :as mu]))
+
+;;=============================================================================
+;; Trees
+;;=============================================================================
+
+(defn- entities
+  "A read-only collection of entities keyed by `id-key`: `(get c {id-key
+   v})` with `fetch`, `(seq c)` with `list-all`."
+  [id-key fetch list-all]
+  (let [all (delay (list-all))]
+    (reify
+      clojure.lang.ILookup
+      (valAt [this q] (.valAt this q nil))
+      (valAt [_ q nf]
+        (if-some [id (and (map? q) (= 1 (count q)) (get q id-key))]
+          (if-some [e (fetch id)] e nf)
+          ;; any other query: the first match
+          (or (some #(when (= q (select-keys % (keys q))) %) @all) nf)))
+      clojure.lang.Seqable
+      (seq [_] (seq @all)))))
+
+(defn source
+  "The canonical tree: every project and card, as of now."
+  [conn]
+  (let [db @conn]
+    {:projects (entities :project/id #(db/project db %) #(db/projects db))
+     :cards    (entities :card/id #(db/card db %) #(db/cards db))}))
+
+(defprotocol CardWrites
+  (tx-for [cards proposal]
+    "Transaction data for the card changes of `proposal`, as this tree's
+     user may make them. Throws `{:type :forbidden}` or `{:type :invalid}`."))
+
+(defn- refuse [type message data]
+  (throw (ex-info message (assoc data :type type))))
+
+(def ^:private writers #{:editor :admin})
+
+(defn- card-changes
+  "`{card-id attrs}` of what `proposal` changes. Only card attributes."
+  [{:keys [paths removed]}]
+  (doseq [path removed :when (= 2 (count path))]
+    (refuse :forbidden "Cards are archived, not deleted" {:path path}))
+  (reduce (fn [acc path]
+            (let [[coll q attr] path]
+              (if (and (= :cards coll) (= 3 (count path)) (string? (:card/id q))
+                       (= 1 (count q)) (contains? board/writable-keys attr))
+                (update acc (:card/id q) (fnil conj #{}) attr)
+                (refuse :forbidden "Only card attributes can be changed here" {:path path}))))
+          {} paths))
+
+(defn- card-tx-for
+  [db user-id roles {:keys [before after] :as proposal}]
+  (let [can-write? #(contains? writers (get roles %))]
+    (vec
+     (mapcat
+      (fn [[id attrs]]
+        (let [q        {:card/id id}
+              existing (db/card db id)
+              before-c (sync/get-path before [:cards q] nil)
+              after-c  (sync/get-path after [:cards q] nil)
+              card     (if existing
+                         (reduce (fn [c k]
+                                   (if-some [v (get after-c k)] (assoc c k v) (dissoc c k)))
+                                 existing attrs)
+                         (select-keys after-c board/card-keys))
+              project  (db/project db (:card/project card))]
+          (cond
+            (and existing (not (can-write? (:card/project existing))))
+            (refuse :forbidden "You cannot edit this project's cards" {:card id})
+
+            (not (can-write? (:card/project card)))
+            (refuse :forbidden "You cannot add cards to this project" {:card id})
+
+            (and existing (contains? attrs :card/id))
+            (refuse :forbidden "A card's id cannot change" {:card id}))
+          (when-let [problem (board/card-problem project card)]
+            (refuse :invalid problem {:card id}))
+          (db/card-tx user-id
+                      (when existing (assoc existing :card/tags (:card/tags before-c)))
+                      card
+                      attrs)))
+      (card-changes proposal)))))
+
+(defn member-tree
+  "The tree of `user-id`: the projects they are a member of, and their
+   cards. Viewers read; editors and admins also write cards."
+  [conn user-id]
+  (let [db     @conn
+        roles  (db/memberships db user-id)
+        mine?  #(contains? roles %)]
+    {:projects (entities :project/id
+                         #(when (mine? %) (db/project db %))
+                         #(filterv (comp mine? :project/id) (db/projects db)))
+     :cards    (let [cards (entities :card/id
+                                     #(let [c (db/card db %)] (when (mine? (:card/project c)) c))
+                                     #(db/cards db (set (keys roles))))]
+                 (reify
+                   clojure.lang.ILookup
+                   (valAt [_ q] (get cards q))
+                   (valAt [_ q nf] (get cards q nf))
+                   clojure.lang.Seqable
+                   (seq [_] (seq cards))
+                   CardWrites
+                   (tx-for [_ proposal] (card-tx-for db user-id roles proposal))))}))
+
+;;=============================================================================
+;; Server
+;;=============================================================================
+
+(defn request-user
+  "The logged-in user id of a Ring request, or nil."
+  [request]
+  (:user-id (oie/get-identity request)))
+
+(defn role-tree
+  "The `:data` of the sync server: a logged-in user's tree, else nothing."
+  [conn request]
+  (when-let [uid (request-user request)]
+    {:member (member-tree conn uid)}))
+
+(defn client-id
+  "A connection's client id: its user's, so no one else can take it over,
+   then the client's own."
+  [request]
+  (when-let [uid (request-user request)]
+    (when-let [client (remote-sync/default-client-id (dissoc request :session/key))]
+      (str "user:" uid "/" client))))
+
+(defn user-clients?
+  "A `resync!` predicate: the clients of `user-id`."
+  [user-id]
+  (let [prefix (str "user:" user-id "/")]
+    (fn [cid _] (str/starts-with? cid prefix))))
+
+(defn make-accept
+  "The accept function: writes a proposal through the proposer's tree."
+  [conn]
+  (fn [{:keys [tree] :as proposal} cb]
+    (let [result (try
+                   (let [tx (tx-for (:cards tree) proposal)]
+                     (when (seq tx) (d/transact conn tx))
+                     {:result :ok})
+                   (catch clojure.lang.ExceptionInfo e
+                     (mu/log ::change-refused :reason (ex-message e) :data (ex-data e))
+                     {:error {:type (:type (ex-data e) :rejected) :message (ex-message e)}})
+                   (catch Exception e
+                     (mu/log ::change-failed :error (ex-message e))
+                     {:error {:type :rejected :message "The change could not be saved"}}))]
+      (cb result))))
+
+(defn start
+  "A `remote.sync` server for the board."
+  [conn]
+  (remote-sync/start
+   {:registry (sync/registry {:replica (lww/replica (assoc board/layout :actor "server"))
+                              :source  #(source conn)
+                              :history (sync/memory-history {:limit 500})})
+    :data     #(role-tree conn %)
+    :accept   (make-accept conn)}))
+
+(defn projects-changed!
+  "Tell `srv` that projects changed outside sync."
+  [srv]
+  (server/notify! srv {:changes [['?_ :projects]]}))
+
+(defn access-changed!
+  "Tell `srv` that what `user-id` may see changed: their clients get fresh
+   snapshots."
+  [srv user-id]
+  (remote-sync/resync! srv (user-clients? user-id)))
