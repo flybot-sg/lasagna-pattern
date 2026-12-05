@@ -54,7 +54,9 @@
     "Data of `:replica` subscription `id`, pending changes included.")
   (subscribe! [conn id pattern listener cb] [conn id pattern opts listener cb]
     "Subscribe `id` to `pattern`. `cb` gets the first result or an error,
-     once; `listener` gets every later change.
+     once; `listener` gets every later change. An `:unavailable` error is
+     not passed on: the subscription is sent again, with backoff, and what
+     the client holds stays.
 
      `opts`: `{:mode :replica :scope [...]}` for a replica subscription
      (default `:view` mode).")
@@ -73,7 +75,10 @@
     "Edit `:replica` subscription `id`: `f` turns its data (see `data`) into
      the new data, and must be pure. The change shows in the listener at
      once. `cb` gets `{:result change-id}` when the server acks it, or
-     `{:error ...}` when it rejects it, which rolls it back. An edit that
+     `{:error ...}` when it rejects it, which rolls it back. An
+     `:unavailable` answer (the server could not read this subscriber's
+     data just then) is not a rejection: the change stays pending and is
+     sent again, with backoff (see `:retry-ms`). An edit that
      changes nothing calls `cb` with `{:result nil}` right away. A change
      that `:send` throws on, e.g. holding a value the transport cannot
      encode, is rolled back too, and `cb` gets `{:error {:type :send}}`.
@@ -261,6 +266,34 @@
                (cb {:error {:type :send :message (ex-message e)}})))
          (cb {:result nil}))))))
 
+(defn- retry-later!
+  "Run `f` after a delay that doubles each time for `k`, from the first of
+   `:retry-ms` up to the second."
+  [conn k f]
+  (let [[first-ms max-ms] (::retry-ms conn)
+        state (swap! (::state conn) update-in [:retry k] #(if % (min max-ms (* 2 %)) first-ms))]
+    (after-ms (get-in state [:retry k]) f)))
+
+(defn- retried!
+  "`k` went through: its next retry starts from the first delay again."
+  [conn k]
+  (swap! (::state conn) update :retry dissoc k))
+
+(defn- send-quietly!
+  "Send `msg`; a failure to send, e.g. while disconnected, is left to the
+   next retry or reconnect."
+  [conn msg]
+  (try (send! conn msg) (catch #?(:clj Exception :cljs :default) _ nil)))
+
+(defn- resend-subscribe! [conn id]
+  (let [state @(::state conn)]
+    (when-let [sub (get-in state [:subs id])]
+      (send-quietly! conn (subscribe-msg id sub (held-version state id))))))
+
+(defn- resend-change! [conn id change-id]
+  (when-let [delta (get-in (sync/view (:client @(::state conn)) id) [:pending change-id])]
+    (send-quietly! conn {:type :change :sub id :change-id change-id :delta delta})))
+
 (defn- resubscribe*!
   [conn cb]
   (let [state @(::state conn)]
@@ -270,8 +303,28 @@
         (send! conn {:type :change :sub id :change-id change-id :delta delta})))
     (cb {:result (set (keys (:subs state)))})))
 
+(declare receive-answer!)
+
 (defn- receive*!
   [conn {:keys [type sub change-id] :as msg}]
+  (if (and (#{:reject :error} type)
+           (= :unavailable (get-in msg [:error :type]))
+           (contains? (:subs @(::state conn)) sub))
+    ;; the server could not read this subscriber's data just now: nothing
+    ;; is refused or lost. The replica, its pending changes and the
+    ;; callbacks stay as they are, and the subscription or change is sent
+    ;; again later.
+    (if (= :reject type)
+      (retry-later! conn [:change change-id] #(resend-change! conn sub change-id))
+      (retry-later! conn [:sub sub] #(resend-subscribe! conn sub)))
+    (receive-answer! conn msg)))
+
+(defn- receive-answer!
+  [conn {:keys [type sub change-id] :as msg}]
+  (case type
+    (:snapshot :resumed) (retried! conn [:sub sub])
+    (:ack :reject)       (retried! conn [:change change-id])
+    nil)
   (let [[old new] (swap-vals! (::state conn)
                               (fn [state]
                                 (if (contains? (:subs state) sub)
@@ -339,21 +392,28 @@
                   wait before a push is saved (default 1000), so that a
                   burst of pushes is written once; pending changes are
                   saved at once. 0 saves every push.
-   - `:on-store-error` — fn of a store error (default: ignore)"
-  [{:keys [send delta replica store on-store-error handlers resolve persist-ms]
-    :or   {delta sync/replace-delta on-store-error (fn [_]) persist-ms 1000}}]
+   - `:on-store-error` — fn of a store error (default: ignore)
+   - `:retry-ms` — `[first max]` delays, doubling, before sending again a
+                  subscription or change the server answered `:unavailable`
+                  (it could not read this subscriber's data just then)
+                  (default `[500 30000]`). Nothing is rolled back or lost
+                  meanwhile."
+  [{:keys [send delta replica store on-store-error handlers resolve persist-ms retry-ms]
+    :or   {delta sync/replace-delta on-store-error (fn [_]) persist-ms 1000 retry-ms [500 30000]}}]
   (assert (fn? send) "connect needs a :send function")
   ;; `c` is the connection's own state; it never leaves this namespace
   (let [c {::send           send
            ::store          store
            ::on-store-error on-store-error
            ::persist-ms     persist-ms
+           ::retry-ms       retry-ms
            ::scheduled      (atom #{})
            ::state          (atom {:client    (sync/client {:delta delta :replica replica :handlers handlers})
                                    :subs      {}     ; id -> {:pattern :mode :scope :listener}
                                    :waiting   {}     ; id -> subscribe! callback
                                    :changes   {}     ; change-id -> change! callback
                                    :delivered {}     ; id -> last result given to the listener
+                                   :retry     {}     ; [:sub id] or [:change id] -> its last retry delay
                                    :run-opts  (cond-> {} resolve (assoc :resolve resolve))})}]
     (reify Connection
       (view [_ id] (view* c id))

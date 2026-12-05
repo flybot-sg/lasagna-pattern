@@ -164,12 +164,16 @@
                    (let [tx (tx-for (:cards tree) proposal)]
                      (when (seq tx) (d/transact conn tx))
                      {:result :ok})
-                   (catch clojure.lang.ExceptionInfo e
-                     (mu/log ::change-refused :reason (ex-message e) :data (ex-data e))
-                     {:error {:type (:type (ex-data e) :rejected) :message (ex-message e)}})
                    (catch Exception e
-                     (mu/log ::change-failed :error (ex-message e))
-                     {:error {:type :rejected :message "The change could not be saved"}}))]
+                     (if-let [type (:type (ex-data e))]
+                       ;; refused by the tree (`refuse`): rolled back on the client
+                       (do (mu/log ::change-refused :reason (ex-message e) :data (ex-data e))
+                           {:error {:type type :message (ex-message e)}})
+                       ;; not refused, but not saved, e.g. the database failed:
+                       ;; :unavailable keeps the change on the client, which sends
+                       ;; it again; a refusal would roll it back, losing it
+                       (do (mu/log ::change-failed :error (ex-message e))
+                           {:error {:type :unavailable :message "The change could not be saved yet"}}))))]
       (cb result))))
 
 (defn start
@@ -180,6 +184,9 @@
                               :source  #(source conn)
                               :history (sync/memory-history {:limit 500})})
     :data     #(role-tree conn %)
+    ;; a tree that cannot be built is unavailable to its client, not empty
+    :on-error (fn [e request]
+                (mu/log ::tree-failed :user (request-user request) :error (ex-message e)))
     :accept   (make-accept conn)}))
 
 (defn projects-changed!

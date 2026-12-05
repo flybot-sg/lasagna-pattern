@@ -16,3 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reconnecting resumes from the client's version with `:history`, and drops what the subscriber's current tree no longer shows. `resync-where` sends fresh snapshots after a role change - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
 - `sync.server` and `sync.connection`: the `Server` and `Connection` protocols, made by `start` and `connect`, each holding its own state. The connection is an async client with single callbacks, listeners, and offline support through a `Store` (memory, file, `localStorage`). Malformed client messages are refused with `:bad-message` (`message-problem`) - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
 - `sync.edn`: handlers for types EDN has no syntax for, e.g. `java.time` values, written as tagged elements - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
+
+### Fixed
+
+- A subscriber's tree that cannot be built, e.g. because its database failed, is unavailable, never empty. Subscribing or resuming then gets an `:unavailable` error rather than a snapshot that would wipe the client. A change is answered `:unavailable` rather than `:forbidden`, and a push the subscriber missed is caught up by a snapshot once the tree builds. On `:unavailable`, a connection keeps its replica and pending changes and sends them again with backoff (`:retry-ms`) - [#51](https://github.com/flybot-sg/lasagna-pattern/issues/51).
+

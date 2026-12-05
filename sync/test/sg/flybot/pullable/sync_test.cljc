@@ -194,6 +194,51 @@
         (is (= "TWO" (get-in @db [2 :title])))
         (is (= {} (:pending (conn/view c2 :mine))))))))
 
+#?(:clj
+   (deftest unavailable-connection-test
+     ;; issue #51, as reproduced: a client that edited offline reconnects
+     ;; while its tree cannot be built. It keeps its data and its edit, and
+     ;; both reach the server once the tree is back.
+     (let [db      (atom {1 {:post/id 1 :title "one"} 2 {:post/id 2 :title "two"}})
+           posts   (lookup-coll #(sort-by :post/id (vals @db)))
+           down?   (atom false)
+           tree    (fn [] (if @down? (throw (ex-info "db down" {})) {:member {:posts posts}}))
+           to-conn (atom [])
+           srv     (server/start
+                    {:registry (sync/registry {:replica (replica "server") :source {:posts posts}})
+                     :send     #(swap! to-conn conj %)
+                     :accept   (fn [{:keys [paths after]} cb]
+                                 (doseq [[_ q attr :as p] paths]
+                                   (swap! db assoc-in [(:post/id q) attr] (sync/get-path after p nil)))
+                                 (cb {:result :ok}))})
+           online? (atom true)
+           c       (conn/connect {:send     (fn [m] (when @online? (server/receive! srv m {:data tree})))
+                                  :replica  (replica "member")
+                                  :retry-ms [20 50]})
+           pump!   (fn [] (let [ms @to-conn] (reset! to-conn []) (doseq [m ms] (conn/receive! c m))))
+           titles  #(map :title (get-in (sync/run '{:posts ?all} (conn/data c :mine)) [:result 'all]))
+           until   (fn [f] (loop [i 0] (pump!) (or (f) (when (< i 200) (Thread/sleep 10) (recur (inc i))))))
+           done    (atom nil)]
+       (conn/subscribe! c :mine '{:posts ?all} {:mode :replica :scope [:member]} (fn [_]) (fn [_]))
+       (pump!)
+       (is (= ["one" "two"] (titles)))
+       (reset! online? false)
+       (conn/change! c :mine #(assoc-in % [:posts {:post/id 2} :title] "TWO") #(reset! done %))
+       (reset! down? true)
+       (reset! online? true)
+       (conn/resubscribe! c (fn [_]))
+       (pump!)
+       (testing "while the tree is down: data and the offline edit kept, nothing refused"
+         (is (= ["one" "TWO"] (titles)))
+         (is (= 1 (count (:pending (conn/view c :mine)))))
+         (is (nil? @done)))
+       (reset! down? false)
+       (testing "once it is back: the edit reaches the server, and is acked"
+         (is (until #(= "TWO" (get-in @db [2 :title]))))
+         (is (until #(uuid? (:result @done))))
+         (is (= {} (:pending (conn/view c :mine))))
+         (is (= ["one" "TWO"] (titles)))))))
+
 (deftest digest-test
   (let [sample {:posts [{:post/id 1 :title "héllo 😀" :tags #{:b :a} :n 2.0 :x 0.5
                          :u #uuid "00000000-0000-0000-0000-000000000001"}]
@@ -371,6 +416,65 @@
                                   :m {:pattern '{:posts ?all} :mode :replica :scope [:member]
                                       :data {:member {:posts [{:id 1}]}}})]
       (is (#{:forbidden :invalid-delta} (proposal-error reg :m {[:posts] (cell [])}))))))
+
+(deftest unavailable-tree-test
+  ;; issue #51: a subscriber's tree that cannot be built, e.g. its database
+  ;; failed, is unavailable: never an empty tree, never a refusal
+  (let [db      (atom {1 {:post/id 1 :title "one"} 2 {:post/id 2 :title "two"}})
+        down?   (atom false)
+        all     (lookup-coll #(sort-by :post/id (vals @db)))
+        tree    (fn [] (if @down? (throw (ex-info "db down" {})) {:member {:posts all}}))
+        sub     {:pattern '{:posts ?all} :mode :replica :scope [:member] :data tree}
+        reg0    (sync/registry {:replica (replica "server") :source {:posts all}
+                                :history (sync/memory-history)})
+        titles  (fn [c] (map :title (get-in (sync/run '{:posts ?all} (sync/replica-data c :s)) [:result 'all])))
+        types   (fn [ms] (mapv (juxt :type (comp :type :error)) ms))]
+    (testing "subscribing while it is down: :unavailable, and no subscription"
+      (reset! down? true)
+      (let [[reg ms] (sync/subscribe reg0 :s sub)]
+        (is (= [[:error :unavailable]] (types ms)))
+        (is (= #{} (sync/subscriptions reg)))))
+    (reset! down? false)
+    (let [[reg ms] (sync/subscribe reg0 :s sub)
+          c        (reduce sync/receive (sync/client {:replica (replica "c")}) ms)]
+      (is (= ["one" "two"] (titles c)))
+      (testing "a change while it is down: nothing pushed, a snapshot once it is back"
+        (reset! down? true)
+        (swap! db assoc-in [1 :title] "ONE")
+        (let [[reg ms] (sync/notify reg {:changes [['?_ :posts]]})
+              _        (is (= [] ms))
+              _        (reset! down? false)
+              [reg ms] (sync/notify reg)
+              c        (reduce sync/receive c ms)]
+          (is (= [:snapshot] (map :type ms)))
+          (is (= ["ONE" "two"] (titles c)))
+          (testing "a change proposed while it is down: :unavailable, not :forbidden"
+            (reset! down? true)
+            (is (= :unavailable (proposal-error reg :s {[:posts {:post/id 2} :title] (cell "TWO")})))
+            (reset! down? false)
+            (is (nil? (proposal-error reg :s {[:posts {:post/id 2} :title] (cell "TWO")}))))
+          (testing "resuming while it is down: :unavailable, and the client keeps its data"
+            (let [reg      (sync/detach reg :s 0)
+                  _        (reset! down? true)
+                  [reg ms] (sync/subscribe reg :s (assoc sub :version (:version (sync/view c :s))))
+                  c        (reduce sync/receive c ms)]
+              (is (= [[:error :unavailable]] (types ms)))
+              (is (= ["ONE" "two"] (titles c)))
+              (reset! down? false)
+              (let [[_ ms] (sync/subscribe reg :s (assoc sub :version (:version (sync/view c :s))))
+                    c      (reduce sync/receive c ms)]
+                (is (= ["ONE" "two"] (titles c))))))
+          (testing "a resync while it is down: nothing sent, a snapshot once it is back"
+            (reset! down? true)
+            (let [[reg ms] (sync/resync reg :s)
+                  _        (is (= [] ms))
+                  _        (reset! down? false)
+                  [_ ms]   (sync/notify reg)]
+              (is (= [:snapshot] (map :type ms))))))))
+    (testing "a :view subscription while it is down: :unavailable"
+      (reset! down? true)
+      (is (= [[:error :unavailable]]
+             (types (second (sync/subscribe reg0 :v {:pattern '{:member {:posts ?all}} :data tree}))))))))
 
 ;; later than the server's cells, as a client's clock is after seeing them
 (defn- tomb [] {:deleted true :hlc [(+ 1000 (hlc/now-ms)) 0] :actor "m"})

@@ -12,3 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Progress: a card's dialog shows its moves with who and when, and each project has a progress view with cards per lane over the last 14, 30 or 90 days, cards done in the last week, median lead time and cards in progress - [#47](https://github.com/flybot-sg/lasagna-pattern/issues/47).
 
 - Project boards: lanes and cards that every member sees change live, edits that show at once and are kept while offline, and per-project viewer, editor and admin roles. Log in with Google, as on flybot-site - [#45](https://github.com/flybot-sg/lasagna-pattern/issues/45).
+
+### Fixed
+
+- A change that could not be saved, e.g. because the database failed, is kept and sent again instead of being undone, and a board that cannot be read for a moment is kept instead of emptied - [#51](https://github.com/flybot-sg/lasagna-pattern/issues/51).
+
