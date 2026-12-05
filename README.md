@@ -256,13 +256,20 @@ Each component versions and releases independently, so each keeps its own change
 
 ### Prerequisites
 
+[devenv](https://devenv.sh) provides the whole toolchain, pinned, on macOS and Linux:
+
+```bash
+devenv shell    # JDK 21, Clojure CLI, Babashka, Node.js, cljr
+devenv test     # every suite CI runs: bb test, bb cljr-test, bb cljs-test
+```
+
+CI runs the same environment. Without devenv, install them yourself:
+
 - [Babashka](https://github.com/babashka/babashka) (for task running)
 - [Clojure CLI](https://clojure.org/guides/install_clojure) 1.11+
 - Java 11+
-- [`cljr`](https://github.com/clojure/clr.core.cli) (optional, ClojureCLR tests)
+- [`cljr`](https://github.com/clojure/clr.core.cli) (optional, ClojureCLR tests, see [ClojureCLR](#clojureclr))
 - [Node.js](https://nodejs.org) (optional, ClojureScript tests)
-
-`devenv.nix` provides all of these except `cljr`.
 
 ### Quick Start
 
@@ -314,7 +321,7 @@ Each component has **Rich Comment Tests (RCT)** embedded in source files. Some c
 
 ### ClojureCLR
 
-`pattern` and `collection` run on [ClojureCLR](https://github.com/clojure/clojure-clr). Install `cljr` (.NET 8 SDK):
+`pattern` and `collection` run on [ClojureCLR](https://github.com/clojure/clojure-clr). devenv provides `cljr`; without it, install it with the .NET 8 SDK:
 
 ```bash
 dotnet tool install --global Clojure.Main --version 1.12.6
