@@ -22,9 +22,20 @@
 
 (defn- ms [^java.util.Date inst] (.getTime inst))
 
+(defn- card-writers
+  "`{tx user-id}`: who the cards with `card-ids` say made each transaction,
+   from the `:card/updated-by` or `:card/created-by` it asserted. For
+   transactions made before `:tx/by` was recorded."
+  [db card-ids]
+  (into {} (d/q '[:find ?tx ?u
+                  :in $ [?id ...] [?a ...]
+                  :where [?c :card/id ?id] [?c ?a ?u ?tx true]]
+                (d/history db) (seq card-ids) [:card/updated-by :card/created-by])))
+
 (defn- datoms
   "`[[card-id attr value added? tx at-ms by] ...]` of `attrs` for the cards
-   with `card-ids`, in transaction order."
+   with `card-ids`, in transaction order. `by` is the transaction's
+   `:tx/by`, else the writer the card recorded in it."
   [db card-ids attrs]
   (if (empty? card-ids)
     []
@@ -36,7 +47,9 @@
                 [?tx :db/txInstant ?inst]
                 [(get-else $ ?tx :tx/by "") ?by]]
               (d/history db) (seq card-ids) (seq attrs))
-         (map (fn [[id a v added tx inst by]] [id a v added tx (ms inst) (not-empty by)]))
+         (map (let [writers (delay (card-writers db card-ids))]
+                (fn [[id a v added tx inst by]]
+                  [id a v added tx (ms inst) (or (not-empty by) (get @writers tx))])))
          (sort-by (juxt #(nth % 4) #(if (nth % 3) 1 0)))   ; retractions first in a tx
          vec)))
 

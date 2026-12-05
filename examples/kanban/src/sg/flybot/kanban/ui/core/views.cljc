@@ -7,14 +7,18 @@
    [sg.flybot.kanban.ui.core.chart :as chart]
    [sg.flybot.kanban.ui.core.state :as state]))
 
+(defn- one-decimal [x]
+  #?(:cljs (.toFixed x 1)
+     :clj  (format "%.1f" (double x))))
+
 (defn duration
-  "`ms` for reading: minutes, hours or days."
+  "`ms` for reading: minutes, hours or days, the same on every platform."
   [ms]
   (let [m (/ ms 60000.0)]
     (cond
-      (< m 60)      (str (max 1 (Math/round m)) " min")
+      (< m 60)        (str (max 1 (Math/round m)) " min")
       (< m (* 60 48)) (str (Math/round (/ m 60)) " h")
-      :else         (str (/ (Math/round (/ m 144)) 10.0) " days"))))
+      :else           (str (one-decimal (/ (Math/round (/ m 144)) 10.0)) " days"))))
 
 (defn- moment
   "A time in ms, as the reader's local date and time."
@@ -97,8 +101,9 @@
     [:div.history
      [:h3 "History"]
      [:ol
-      (for [{:keys [event lane at by]} (reverse events)]
-        [:li {:replicant/key (str at event)}
+      ;; keyed by position: two changes can share a millisecond
+      (for [[i {:keys [event lane at by]}] (reverse (map-indexed vector events))]
+        [:li {:replicant/key i}
          [:span (case event
                   :created  (str "Created in " (lane-name s lane))
                   :moved    (str "Moved to " (lane-name s lane))
@@ -165,15 +170,20 @@
   [:div.stat [:div.label label] [:div.value value]])
 
 (defn- progress-view [s]
-  (let [{:keys [flow flow-days flow-loading? flow-hover flow-table?]} s]
+  (let [{:keys [flow flow-days flow-loading? flow-hover flow-table? flow-error]} s]
     [:section.progress
      [:div.filters
       (for [d [14 30 90]]
         [:button.range {:replicant/key d :class (when (= d flow-days) "selected")
                         :on {:click [:flow/days d]}}
          (str "Last " d " days")])]
-     (if-not flow
-       [:p.loading "Loading…"]
+     (when flow-error
+       [:div.notice
+        [:span flow-error]
+        [:button.link {:on {:click [:flow/retry]}} "Try again"]])
+     (when-not (or flow flow-error)
+       [:p.loading "Loading…"])
+     (when flow
        [:div {:class (when flow-loading? "refreshing")}
         [:div.stats
          (stat "Done in the last 7 days" (str (:done-recently flow)))
@@ -236,4 +246,21 @@
   ;; a viewer cannot add cards
   (some #{"+ Add a card"} (texts (app (assoc-in s [:me :memberships "a"] :viewer)))) ;=> nil
   (some #{"Log in with Google"} (texts (app (assoc s :status :logged-out)))) ;=> "Log in with Google"
+
+  ;; history entries in the same millisecond keep apart
+  (defn keys-of [h tag] (keep #(when (and (vector? %) (= tag (first %))) (:replicant/key (second %)))
+                              (tree-seq coll? seq h)))
+  (let [h (app (assoc s :editing {:id "c1" :title "" :body "" :tags ""}
+                      :history [{:event :created :lane :todo :at 1 :by "Ann"}
+                                {:event :moved :lane :doing :at 2 :by "Ann"}
+                                {:event :moved :lane :done :at 2 :by "Bob"}]))]
+    (count (distinct (keys-of h :li))))
+  ;=> 3
+
+  ;; progress: loading, then a failure to retry, the last flow kept under it
+  (def p (assoc s :view :progress))
+  (some #{"Loading…"} (texts (app p))) ;=> "Loading…"
+  (let [h (app (assoc p :flow-error "Failed to fetch"))]
+    [(some #{"Loading…"} (texts h)) (some #{"Try again"} (texts h))])
+  ;=> [nil "Try again"]
   )

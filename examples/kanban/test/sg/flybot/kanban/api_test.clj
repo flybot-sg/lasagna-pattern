@@ -48,17 +48,21 @@
         (edit "ann" {:card/title "Renamed"})
         (edit "bob" {:card/lane :done})
         (edit "ann" {:card/archived? true})
+        ;; a change from before `:tx/by` was recorded: only the card says who
+        (d/transact conn [[:db/add [:card/id "c1"] :card/archived? false]
+                          [:db/add [:card/id "c1"] :card/updated-by "bob"]])
         (testing "a card's history: lane moves and archiving, with who made them"
           (is (= [[:created :todo "Name of ann"]
                   [:moved :doing "Name of bob"]
                   [:moved :done "Name of bob"]
-                  [:archived nil "Name of ann"]]
+                  [:archived nil "Name of ann"]
+                  [:restored nil "Name of bob"]]
                  (mapv (juxt :event :lane :by)
                        (get (as "bob" '{:member {:cards/history {{:card/id "c1"} ?h}}}) 'h)))))
         (testing "a project's flow: today's counts and the stats"
           (let [f (get (as "ann" {:member {:projects/flow {{:project/id pid :days 7 :offset 480} '?f}}}) 'f)]
             (is (= 7 (count (:days f))))
-            (is (= {:backlog 0 :todo 0 :doing 0 :review 0 :done 0} (:counts (peek (:days f)))) "archived: not counted")
+            (is (= {:backlog 0 :todo 0 :doing 0 :review 0 :done 1} (:counts (peek (:days f)))))
             (is (= 1 (:done-recently f)))
             (is (nat-int? (:lead-time-ms f)))))
         (testing "not for someone outside the project"

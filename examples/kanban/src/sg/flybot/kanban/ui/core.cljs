@@ -24,7 +24,7 @@
 (defonce app (atom state/initial))
 (defonce sync-conn (atom nil))
 
-(declare dispatch! refresh-me! flow-changed!)
+(declare dispatch! refresh-me! board-changed!)
 
 ;;=============================================================================
 ;; Pull API
@@ -93,7 +93,7 @@
                             (state/board-result result)
                             (assoc :status :ready
                                    :pending (count (:pending (conn/view @sync-conn :board))))))]
-      (flow-changed!)
+      (board-changed!)
       ;; a project I was just added to: learn my role in it
       (when (some #(not (contains? (get-in s [:me :memberships]) (:project/id %)))
                   (get-in s [:board :projects]))
@@ -135,35 +135,37 @@
   (load-me! #(when (map? %) (swap! app assoc :me %))))
 
 (defn- load-flow!
-  "Fetch the selected project's flow; the chart keeps its last render,
-   dimmed, until it arrives."
+  "Fetch the selected project's flow. The chart keeps its last render,
+   dimmed, until the reply; only the latest request's reply is kept."
   []
   (let [{:keys [project flow-days]} @app]
     (when project
-      (swap! app assoc :flow-loading? true)
-      (pull! {:member {:projects/flow {{:project/id project :days flow-days
-                                        :offset (- (.getTimezoneOffset (js/Date.)))} '?f}}}
-             (fn [r]
-               ;; still the project and range it was asked for
-               (when (= [project flow-days] ((juxt :project :flow-days) @app))
-                 (swap! app assoc :flow (get r 'f) :flow-loading? false)))
-             (fn [e] (swap! app assoc :flow-loading? false) (api-error! e))))))
-
-(defonce ^:private flow-timer (atom nil))
-
-(defn- flow-changed!
-  "The board changed: refresh the progress view, if shown, once things
-   settle."
-  []
-  (when (= :progress (:view @app))
-    (some-> @flow-timer js/clearTimeout)
-    (reset! flow-timer (js/setTimeout load-flow! 1000))))
+      (let [n (volatile! nil)]
+        (swap! app (fn [s] (let [[s m] (state/flow-requested s)] (vreset! n m) s)))
+        (pull! {:member {:projects/flow {{:project/id project :days flow-days
+                                          :offset (- (.getTimezoneOffset (js/Date.)))} '?f}}}
+               #(swap! app state/flow-replied @n (get % 'f) nil)
+               #(swap! app state/flow-replied @n nil (or (:reason %) "Could not load progress")))))))
 
 (defn- load-history! [card-id]
   (pull! {:member {:cards/history {{:card/id card-id} '?h}}}
          #(when (= card-id (get-in @app [:editing :id]))
             (swap! app assoc :history (get % 'h)))
          (fn [_])))
+
+(defonce ^:private refresh-timer (atom nil))
+
+(defn- board-changed!
+  "The board changed: once things settle, refresh what is read from
+   history and shown now, the progress view and an open card's history."
+  []
+  (some-> @refresh-timer js/clearTimeout)
+  (reset! refresh-timer
+          (js/setTimeout (fn []
+                           (let [s @app]
+                             (when (= :progress (:view s)) (load-flow!))
+                             (when-let [id (get-in s [:editing :id])] (load-history! id))))
+                         1000)))
 
 (defn- load-members! []
   (let [pid (:project @app)]
@@ -180,15 +182,29 @@
       :stop  (.stopPropagation dom-event)
       :focus (.focus node)
 
-      :select-project (do (swap! app assoc :project (first args) :adding nil :flow nil :flow-hover nil)
+      :select-project (do (swap! app assoc :project (first args) :adding nil :flow nil :flow-hover nil :flow-error nil)
                           (when (= :progress (:view s)) (load-flow!)))
 
       ;; progress
       :view        (do (swap! app assoc :view (first args))
                        (when (= :progress (first args)) (load-flow!)))
-      :flow/days   (do (swap! app assoc :flow-days (first args) :flow-hover nil)
+      :flow/days   (do (swap! app assoc :flow-days (first args) :flow-hover nil :flow-error nil)
                        (load-flow!))
       :flow/hover  (swap! app assoc :flow-hover (first args))
+      :flow/retry  (load-flow!)
+      ;; one day of the chart is a tab stop; the arrow keys move between days
+      :flow/key    (let [[k i] args
+                         days (count (get-in s [:flow :days]))
+                         j    (case k
+                                "ArrowLeft"  (max 0 (dec i))
+                                "ArrowRight" (min (dec days) (inc i))
+                                "Home"       0
+                                "End"        (dec days)
+                                nil)]
+                     (when j
+                       (.preventDefault dom-event)
+                       (swap! app assoc :flow-hover j)
+                       (some-> dom-event .-target (.closest "svg") (.querySelectorAll ".hit") (aget j) .focus)))
       :flow/table  (swap! app update :flow-table? not)
 
       ;; drag and drop

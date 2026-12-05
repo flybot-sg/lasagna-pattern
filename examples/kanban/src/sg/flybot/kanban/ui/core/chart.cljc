@@ -99,6 +99,18 @@
     [(:h c) (== (:y c) (+ (:y b) (:h b) gap))]) ;=> [104.0 true]
   ;; widths: at most 24px, centred in the day
   (:w (first (:columns l))) ;=> 24
+
+  ;; one day is a tab stop: the last, or the hovered one
+  (defn stops [h] (keep #(when (and (vector? %) (= :rect.hit (first %))) (:tabindex (second %)))
+                        (tree-seq coll? seq h)))
+  (def f {:lanes lanes :days [{:date "d1" :counts {}} {:date "d2" :counts {}} {:date "d3" :counts {}}]})
+  (stops (chart f nil)) ;=> [-1 -1 0]
+  (stops (chart f 0)) ;=> [0 -1 -1]
+
+  ;; legend keys stay apart when two lanes share a name
+  (let [h (legend [{:lane/id :a :lane/name "Same"} {:lane/id :b :lane/name "Same"}])]
+    (map (comp :replicant/key second) (nth h 1)))
+  ;=> (1 5)
   )
 
 (defn- rounded-top
@@ -132,26 +144,29 @@
              [:rect {:replicant/key slot :x x :y y :width w :height h :fill (str "var(--flow-" slot ")")}]))
          (when label
            [:text.tick {:x (+ x (/ w 2)) :y (- height 6) :text-anchor "middle"} label])
-         ;; the hit target: the whole day, not just its column
+         ;; the hit target: the whole day, not just its column. One day is
+         ;; a tab stop (the hovered one, else the last); the arrow keys move
          [:rect.hit {:x slot-x :y (:y plot) :width slot-w :height (:h plot)
-                     :tabindex 0
+                     :tabindex (if (= i (or hover (dec (count columns)))) 0 -1)
                      :aria-label (str date ": " (apply str (interpose ", " (map #(str (:name %) " " (:n %)) values))))
                      :on {:mouseenter [:flow/hover i] :focus [:flow/hover i]
-                          :mouseleave [:flow/hover nil] :blur [:flow/hover nil]}}]])]
+                          :mouseleave [:flow/hover nil] :blur [:flow/hover nil]
+                          :keydown [:flow/key :event/key i]}}]])]
      ;; beside the day, on the side with room, so it never covers its column
      (when-let [{:keys [date values slot-x slot-w]} (and hover (get columns hover))]
        [:div.flow-tip {:class (if (> (+ slot-x slot-w) (* 0.6 width)) "before" "after")
                        :style {:left (str (* 100 (/ (if (> (+ slot-x slot-w) (* 0.6 width)) slot-x (+ slot-x slot-w)) width)) "%")}}
         [:div.tip-date date]
         (for [{:keys [name slot n]} (reverse values)]
-          [:div.tip-row {:replicant/key name}
+          [:div.tip-row {:replicant/key slot}
            [:span.key {:style {:background (str "var(--flow-" slot ")")}}]
            [:strong (str n)] [:span name]])])]))
 
 (defn legend [lanes]
   [:div.flow-legend
+   ;; keyed by slot: two lanes may share a name
    (for [{:keys [name slot]} (bands lanes)]
-     [:span.item {:replicant/key name}
+     [:span.item {:replicant/key slot}
       [:span.swatch {:style {:background (str "var(--flow-" slot ")")}}] name])])
 
 (defn table

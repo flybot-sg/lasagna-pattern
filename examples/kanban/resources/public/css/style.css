@@ -221,6 +221,7 @@ input, select, textarea {
 .range { color: var(--muted); }
 .range.selected { color: var(--text); border-color: var(--text); font-weight: 600; }
 .refreshing { opacity: .55; transition: opacity .2s; }
+.notice { display: flex; align-items: center; gap: 8px; color: var(--danger); }
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 16px; }
 .stat { background: var(--surface); border-radius: 10px; padding: 12px 16px; box-shadow: var(--shadow); }
 .stat .label { color: var(--muted); font-size: 13px; }
