@@ -31,6 +31,7 @@
    [ring.middleware.session.cookie :refer [cookie-store]]
    [ring.middleware.session-timeout :refer [wrap-idle-session-timeout]]
    [robertluo.fun-map :refer [fnk life-cycle-map closeable halt!]]
+   [sg.flybot.kanban.server.connector :as connector]
    [sg.flybot.kanban.server.system.api :as api]
    [sg.flybot.kanban.server.system.auth :as auth]
    [sg.flybot.kanban.server.system.cfg :as cfg]
@@ -186,6 +187,17 @@
                                    1 1 TimeUnit/MINUTES)
              (closeable {:server srv} #(.shutdownNow timer))))
 
+      ;; the kinds of connector the server can run: `{system (fn [connector]
+      ;; impl)}` (see `server.connector`); none yet
+      ::connector-factories {}
+
+      ::connectors
+      (fnk [::db ::sync ::connector-factories]
+           (let [reg (connector/start-all! (connector/registry {:conn      (:conn db)
+                                                                :hub       (:server sync)
+                                                                :factories connector-factories}))]
+             (closeable reg #(connector/stop-all! reg))))
+
       ::api-fn
       (fnk [::db ::sync]
            (api/make-api {:conn (:conn db) :sync (:server sync)}))
@@ -226,7 +238,7 @@
                  (wrap-security-headers security-headers))))
 
       ::http-server
-      (fnk [::ring-app ::port]
+      (fnk [::ring-app ::port ::connectors]
            (let [jetty (jetty/run-jetty ring-app {:port port :join? false})
                  port  (.getPort (.getURI jetty))]
              (mu/log ::server-started :port port)
