@@ -9,6 +9,8 @@ let
     pkgs.buildDotnetGlobalTool {
       inherit pname version nugetHash;
       executables = [ executable ];
+      # .NET loads libssl at runtime; on Linux nothing puts it on the library path.
+      runtimeDeps = [ pkgs.openssl ];
       dotnet-sdk = dotnet;
       dotnet-runtime = dotnet;
     };
