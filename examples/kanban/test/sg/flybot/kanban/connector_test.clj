@@ -218,7 +218,9 @@
 
         (testing "a refused import is asked for again, and taken once it can be"
           (is (nil? (card "o/r#2")))
-          (is (nil? (db/link @conn cid "o/r#2")))
+          ;; reconciles keep asking for it, and each import links it until
+          ;; the server refuses it: the link does not stay
+          (is (eventually #(nil? (db/link @conn cid "o/r#2"))))
           (edit-outside! t "o/r#3" #(assoc % :card/tags #{"later"}))   ; moves the tracker's clock on
           (is (eventually #(= #{"later"} (:card/tags (card "o/r#3")))))
           ;; o/r#2 last changed at 2: later reconciles ask from before it
