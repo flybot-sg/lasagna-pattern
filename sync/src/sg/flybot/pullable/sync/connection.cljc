@@ -269,11 +269,28 @@
 
 (defn- retry-later!
   "Run `f` after a delay that doubles each time for `k`, from the first of
-   `:retry-ms` up to the second."
+   `:retry-ms` up to the second. At most one retry of `k` is pending: an
+   answer to a resend that is already superseded, e.g. by a reconnect,
+   adds none."
   [conn k f]
   (let [[first-ms max-ms] (::retry-ms conn)
-        state (swap! (::state conn) update-in [:retry k] #(if % (min max-ms (* 2 %)) first-ms))]
-    (after-ms (get-in state [:retry k]) f)))
+        token (gensym "retry")
+        [old new] (swap-vals! (::state conn) update-in [:retry k]
+                              (fn [{:keys [ms pending] :as r}]
+                                (if pending
+                                  r
+                                  {:ms (if ms (min max-ms (* 2 ms)) first-ms) :pending token})))]
+    (when (and (not (get-in old [:retry k :pending]))
+               (= token (get-in new [:retry k :pending])))
+      (after-ms (get-in new [:retry k :ms])
+                (fn []
+                  ;; run only if still pending: a reconnect resends it all
+                  (let [[old _] (swap-vals! (::state conn) update :retry
+                                            #(if (= token (get-in % [k :pending]))
+                                               (update % k dissoc :pending)
+                                               %))]
+                    (when (= token (get-in old [:retry k :pending]))
+                      (f))))))))
 
 (defn- retried!
   "`k` went through: its next retry starts from the first delay again."
@@ -297,6 +314,9 @@
 
 (defn- resubscribe*!
   [conn cb]
+  ;; everything is sent again now: pending retries are dropped (their
+  ;; backoff is kept, for the answers to come)
+  (swap! (::state conn) update :retry update-vals #(dissoc % :pending))
   (let [state @(::state conn)]
     (doseq [[id sub] (:subs state)]
       (send! conn (subscribe-msg id sub (held-version state id)))
@@ -414,7 +434,7 @@
                                    :waiting   {}     ; id -> subscribe! callback
                                    :changes   {}     ; change-id -> change! callback
                                    :delivered {}     ; id -> last result given to the listener
-                                   :retry     {}     ; [:sub id] or [:change id] -> its last retry delay
+                                   :retry     {}     ; [:sub id] or [:change id] -> {:ms last delay, :pending token}
                                    :run-opts  (cond-> {} resolve (assoc :resolve resolve))})}]
     (reify Connection
       (view [_ id] (view* c id))

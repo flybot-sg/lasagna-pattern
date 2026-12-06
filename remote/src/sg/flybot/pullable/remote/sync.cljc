@@ -303,8 +303,7 @@
   (disconnect! srv "a")
   @(:sent a2) ;=> ::closed
 
-  ;; :formats must have one
-;; a tree that fails to build: reported, and unavailable to the client,
+  ;; a tree that fails to build: reported, and unavailable to the client,
   ;; never an empty tree
   (def errors (atom []))
   (def flaky (start {:registry (sync/registry)
@@ -316,6 +315,7 @@
   (-> @(:sent f) peek :error :type) ;=> :unavailable
   @errors ;=> [["db down" "f"]]
 
+  ;; :formats must have one
   (start {:registry (sync/registry) :data (constantly {}) :formats []}) ;throws=>> #:error{:message #"at least one format"}
   )
 
