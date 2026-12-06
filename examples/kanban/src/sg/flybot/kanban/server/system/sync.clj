@@ -243,6 +243,13 @@
     :data     #(role-tree conn %)
     :accept   (make-accept conn)}))
 
+(defn read-unread!
+  "Read the board's source again where it could not be read, e.g. while
+   the database failed, and push what changed; nothing otherwise. Run it
+   periodically: until then, connected clients wait for the next change."
+  [srv]
+  (server/notify! srv {:changes []}))
+
 (defn projects-changed!
   "Tell `srv` that projects changed outside sync."
   [srv]

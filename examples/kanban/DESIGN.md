@@ -235,7 +235,7 @@ server/connector/github.clj  GitHub App auth, webhooks, API
 ui/…                       Replicant board, sync connection, pull client
 ```
 
-The sync registry uses `lww/replica` with layout §5 and actor `"server"`, plus `sync/memory-history`. A scheduled task calls `server/expire!`. SSE is the default transport (async Jetty), and WebSocket is offered at a second path.
+The sync registry uses `lww/replica` with layout §5 and actor `"server"`, plus `sync/memory-history`. A scheduled task calls `server/expire!`; another, every 30 seconds, calls `ksync/read-unread!`, which reads the source again where a database failure left it unread (#52). SSE is the default transport (async Jetty), and WebSocket is offered at a second path.
 
 ## 11. Client
 

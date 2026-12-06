@@ -185,6 +185,12 @@
              (.scheduleAtFixedRate timer #(try (server/expire! srv 600000)
                                                (catch Exception e (mu/log ::expire-failed :error (ex-message e))))
                                    1 1 TimeUnit/MINUTES)
+             ;; read the source again where it could not be read, e.g. the
+             ;; database failed, so that clients catch up without waiting
+             ;; for the next change (nothing to do otherwise)
+             (.scheduleWithFixedDelay timer #(try (ksync/read-unread! srv)
+                                                  (catch Exception e (mu/log ::read-unread-failed :error (ex-message e))))
+                                      30 30 TimeUnit/SECONDS)
              (closeable {:server srv} #(.shutdownNow timer))))
 
       ;; the kinds of connector the server can run: `{system (fn [connector]
