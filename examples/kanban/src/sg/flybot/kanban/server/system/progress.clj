@@ -10,6 +10,7 @@
    tested with made-up times; `card-history` and `project-flow` read the
    timelines from the database."
   (:require
+   [clojure.string :as str]
    [datahike.api :as d]
    [sg.flybot.kanban.board :as board]
    [sg.flybot.kanban.server.system.db :as db])
@@ -129,11 +130,22 @@
   (state-at tl 400) ;=> {:archived? false :lane :done}
   )
 
+(def ^:private system-names {:github "GitHub"})
+
+(defn- writer-name
+  "Who `by` is, for reading: a user's name, or a connector's kind."
+  [db by]
+  (if-let [cid (some->> by (re-matches #"connector:(.+)") second)]
+    (if-let [system (:connector/system (db/connector db cid))]
+      (str (get system-names system (str/capitalize (name system))) " connector")
+      "A connector")
+    (some-> by (->> (db/get-user db)) :user/name)))
+
 (defn card-history
   "Events of card `card-id`, with who made them by name."
   [db card-id]
   (let [tl    (get (timelines (datoms db [card-id] [:card/lane :card/archived?])) card-id)
-        names (memoize #(some-> % (->> (db/get-user db)) :user/name))]
+        names (memoize #(writer-name db %))]
     (mapv (fn [e] (assoc e :by (or (names (:by e)) (:by e)))) (events tl))))
 
 ;;=============================================================================
