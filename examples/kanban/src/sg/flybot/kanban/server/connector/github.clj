@@ -284,7 +284,9 @@
   "GitHub `issue` of `config`'s repo as a connector item. `reopened?`: the
    issue was just reopened (a webhook's `reopened` action), so it leaves
    the done lane its label still names; an open issue given the done
-   lane's label otherwise moves its card to done."
+   lane's label otherwise moves its card to done. A reopen seen only by a
+   reconcile, its webhook missed, leaves the card in done until the
+   issue's labels change."
   ([config issue] (issue->item config issue false))
   ([{:keys [repo import-label done-lane done-closes?] :as config} {:keys [number title body state labels updated_at]} reopened?]
   (let [names    (map :name labels)
