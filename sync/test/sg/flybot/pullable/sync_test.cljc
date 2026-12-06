@@ -534,11 +534,36 @@
         (reset! down? true)
         (is (= :forbidden (proposal-error reg :one edit)))
         (is (= :unavailable (proposal-error reg :one {[:posts {:post/id 1} :title] (cell "x")})))))
-    (testing "only building the tree is guarded: a failure reading it is not :unavailable"
+    (testing "a detached subscription is not caught up: its digest is checked when it resumes"
       (reset! down? false)
-      (let [bad (fn [] {:member {:posts (lookup-coll #(throw (ex-info "bug" {})))}})]
-        (is (thrown? #?(:clj Exception :cljs :default)
-                     (sync/subscribe reg0 :b (assoc sub :data bad))))))
+      (let [[reg _] (sync/subscribe reg0 :s (dissoc sub :retry))
+            _       (reset! down? true)
+            _       (swap! db assoc-in [2 :title] "deux")
+            [reg _] (sync/notify reg {:changes [['?_ :posts]]})
+            reg     (sync/detach reg :s 0)]
+        (reset! down? false)
+        (is (= [] (second (sync/notify reg))))))
+    (testing "a lazy tree that fails when read: :unavailable, and only for
+              its subscriber, whose failure stops no one else's push"
+      (reset! down? false)
+      (let [read-down? (atom false)
+            lazy       (fn [] {:member {:posts (lookup-coll #(if @read-down?
+                                                              (throw (ex-info "db down" {}))
+                                                              (sort-by :post/id (vals @db))))}})
+            [reg _]    (sync/subscribe reg0 :ok sub)
+            [reg _]    (sync/subscribe reg :lazy (assoc sub :data lazy))
+            _          (reset! read-down? true)
+            _          (swap! db assoc-in [1 :title] "uno")
+            [reg ms]   (sync/notify reg {:changes [['?_ :posts]]})]
+        (is (= #{[:push :ok] [:error :lazy]} (set (map (juxt :type :sub) ms))))
+        (is (= :unavailable (proposal-error reg :lazy edit)))
+        (is (= [[:error :unavailable]] (types (second (sync/subscribe reg :lazy2 (assoc sub :data lazy))))))))
+    (testing "a failure outside the subscriber's tree is not :unavailable"
+      (reset! down? false)
+      (is (thrown-with-msg? #?(:clj Exception :cljs :default) #"source down"
+                            (sync/subscribe (sync/registry {:replica (replica "server")
+                                                            :source  (fn [] (throw (ex-info "source down" {})))})
+                                            :s sub))))
     (testing "a :view subscription while it is down: :unavailable"
       (reset! down? true)
       (is (= [[:error :unavailable]]

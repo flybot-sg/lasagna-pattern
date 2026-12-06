@@ -190,7 +190,9 @@
 
 (defn- transient?
   "Whether `e` is a failure to reach the database, which may pass, rather
-   than one the change itself causes, e.g. a value the schema refuses."
+   than one the change itself causes, e.g. a value the schema refuses.
+   Covers the `:mem` and `:file` stores kanban allows; a JDBC backend
+   would need its own, e.g. `java.sql.SQLTransientException`."
   [e]
   (some #(or (instance? java.io.IOException %)
              (instance? java.util.concurrent.TimeoutException %))
