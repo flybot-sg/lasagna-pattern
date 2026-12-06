@@ -188,6 +188,16 @@
   (let [prefix (str "user:" user-id "/")]
     (fn [cid _] (str/starts-with? cid prefix))))
 
+(defn- transient?
+  "Whether `e` is a failure to reach the database, which may pass, rather
+   than one the change itself causes, e.g. a value the schema refuses.
+   Covers the `:mem` and `:file` stores kanban allows; a JDBC backend
+   would need its own, e.g. `java.sql.SQLTransientException`."
+  [e]
+  (some #(or (instance? java.io.IOException %)
+             (instance? java.util.concurrent.TimeoutException %))
+        (take-while some? (iterate ex-cause e))))
+
 (defn make-accept
   "The accept function: writes a proposal through the proposer's tree."
   [conn]
@@ -196,12 +206,25 @@
                    (let [tx (tx-for (:cards tree) proposal)]
                      (when (seq tx) (d/transact conn tx))
                      {:result :ok})
-                   (catch clojure.lang.ExceptionInfo e
-                     (mu/log ::change-refused :reason (ex-message e) :data (ex-data e))
-                     {:error {:type (:type (ex-data e) :rejected) :message (ex-message e)}})
                    (catch Exception e
-                     (mu/log ::change-failed :error (ex-message e))
-                     {:error {:type :rejected :message "The change could not be saved"}}))]
+                     (cond
+                       ;; not saved, but it may be later: :unavailable keeps
+                       ;; the change on the client, which sends it again; a
+                       ;; refusal would roll it back, losing it
+                       (transient? e)
+                       (do (mu/log ::change-failed :error (ex-message e))
+                           {:error {:type :unavailable :message "The change could not be saved yet"}})
+
+                       ;; refused by the tree (`refuse`): rolled back on the client
+                       (:type (ex-data e))
+                       (do (mu/log ::change-refused :reason (ex-message e) :data (ex-data e))
+                           {:error {:type (:type (ex-data e)) :message (ex-message e)}})
+
+                       ;; anything else would fail again, e.g. a value
+                       ;; Datahike's schema refuses: rolled back too
+                       :else
+                       (do (mu/log ::change-failed :error (ex-message e))
+                           {:error {:type :rejected :message "The change could not be saved"}}))))]
       (cb result))))
 
 (defn start
@@ -212,6 +235,9 @@
                               :source  #(source conn)
                               :history (sync/memory-history {:limit 500})})
     :data     #(role-tree conn %)
+    ;; a tree that cannot be built is unavailable to its client, not empty
+    :on-error (fn [e request]
+                (mu/log ::tree-failed :user (request-user request) :error (ex-message e)))
     :accept   (make-accept conn)}))
 
 (defn projects-changed!

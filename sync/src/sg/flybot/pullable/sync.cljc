@@ -65,6 +65,33 @@
   #?(:clj (or (ex-message e) (str (class e)))
      :cljs (or (ex-message e) (str e))))
 
+(defn- from-tree
+  "`(f)`, which builds or reads a subscriber's data tree. What it throws is
+   rethrown tagged as the tree's failure, for `attempt`: a lazy tree, e.g.
+   one querying a database as it is read, can fail at any read."
+  [f]
+  (try (f)
+       (catch #?(:clj Exception :cljs :default) e
+         (throw (if (::tree-failed (ex-data e))
+                  e
+                  (ex-info (str "Data unavailable: " (ex-message* e)) {::tree-failed true} e))))))
+
+(defn- attempt
+  "`(f)`, or `[::unavailable error]` when a subscriber's data tree failed
+   in it (see `from-tree`), e.g. its database failed. That is never taken
+   for a tree that shows nothing: an empty snapshot would wipe the client,
+   and its pending changes would be refused as forbidden. Anything else
+   `f` throws, e.g. a bug in sync's own code, is rethrown."
+  [f]
+  (try (f)
+       (catch #?(:clj Exception :cljs :default) e
+         (if (::tree-failed (ex-data e))
+           [::unavailable (:error (error :unavailable (ex-message e)))]
+           (throw e)))))
+
+(defn- unavailable? [x]
+  (and (vector? x) (= ::unavailable (first x))))
+
 ;;=============================================================================
 ;; Running patterns
 ;;=============================================================================
@@ -109,14 +136,23 @@
   [data]
   (if (fn? data) (data) data))
 
+(declare evaluate*)
+
 (defn- evaluate
   "Run a compiled matcher. Returns `{:result vars}` or an error map."
   [matcher data {:keys [realize] :or {realize identity}}]
   ;; running a pattern runs your data source and the pattern's predicates;
   ;; a failure there is this subscription's :exception, so that it cannot
-  ;; stop the other subscriptions re-run by the same notify
+  ;; stop the other subscriptions re-run by the same notify. A tree that
+  ;; cannot be built at all is :unavailable.
+  (let [d (attempt #(from-tree (fn [] (data-of data))))]
+    (if (unavailable? d)
+      {:error (second d)}
+      (evaluate* matcher d realize))))
+
+(defn- evaluate* [matcher d realize]
   (try
-    (let [r (matcher (impl/vmr (data-of data)))]
+    (let [r (matcher (impl/vmr d))]
       (cond
         ;; only compile errors produce :schema failures
         (and (impl/failure? r) (= :schema (:matcher-type r)))
@@ -180,7 +216,8 @@
   ;; failures are data
   (-> (run '{:a {:b ?b}} {:a 1}) :error :type) ;=> :match-failure
   (-> (run '{:a (? :nope)} {}) :error :type) ;=> :invalid-pattern
-  (-> (run '{:a ?a} (fn [] (throw (ex-info "boom" {})))) :error) ;=> {:type :exception :message "boom"}
+  ;; data that cannot be built is unavailable, never empty
+  (-> (run '{:a ?a} (fn [] (throw (ex-info "boom" {})))) :error) ;=> {:type :unavailable :message "Data unavailable: boom"}
   )
 
 ;;=============================================================================
@@ -609,6 +646,21 @@
 (defn- error-msg [id err]
   {:type :error :sub id :error err})
 
+(defn- unavailable-msgs
+  "What subscription `id` is told when its tree cannot be read: an
+   `:unavailable` error, if its client said it sends again what is
+   answered so (`:retry true` on subscribe). A client that did not, e.g.
+   one built before #51, is told nothing: it would take the error for a
+   refusal and drop what it holds. It keeps that, pending changes
+   included, and is sent a snapshot at the first `notify` or `commit`
+   after the tree builds again (see `catch-up`).
+
+   `:view` subscriptions are sent `:unavailable` either way: an older
+   client takes it as the `:exception` it was sent before, and a view
+   holds no changes to lose."
+  [sub id err]
+  (if (:retry? sub) [(error-msg id err)] []))
+
 (defn- refresh
   "Re-run a subscription. Returns `[sub message-or-nil]`.
 
@@ -646,7 +698,7 @@
 (defn- scoped
   "A subscriber's tree under its scope."
   [{:keys [data scope]}]
-  (get-path (data-of data) scope nil))
+  (from-tree #(get-path (data-of data) scope nil)))
 
 (defn- assoc-path
   "Put `v` at `path`, through maps and other associative non-vectors (e.g.
@@ -692,10 +744,17 @@
       [state nil]
       [(merge-delta replica state delta) delta])))
 
+(defn- tree-shown
+  "The `shown` fn of a subscriber's scoped `tree`. Its reads are the
+   tree's: a failure in them is the tree's (see `from-tree`)."
+  [opts tree]
+  (let [shown (shown-by tree (or (:realize opts) identity))]
+    (fn [path not-found] (from-tree #(shown path not-found)))))
+
 (defn- shown-for
   "The `shown` fn of a subscription's scoped tree."
   [opts sub]
-  (shown-by (scoped sub) (or (:realize opts) identity)))
+  (tree-shown opts (scoped sub)))
 
 (defn- push-replica
   "Push `delta` to every `:replica` subscription it can affect, cut down to
@@ -704,17 +763,24 @@
   (let [replica (:replica (::opts reg))
         paths   (delta-paths replica delta)]
     (reduce-kv (fn [[reg msgs] id sub]
-                 (if-not (and (replica? sub) (affected? (:reads sub) paths))
+                 (if-not (and (replica? sub) (affected? (:reads sub) paths) (not (:missed? sub)))
                    [reg msgs]
-                   (let [[d seen] (restrict replica delta (shown-for (::opts reg) sub) (:seen sub))
-                         reg      (assoc-in reg [::subs id :seen] seen)]
-                     (if (empty? (delta-paths replica d))
-                       [reg msgs]
-                       (let [base (:version sub)
-                             v    (inc base)]
-                         [(assoc-in reg [::subs id :version] v)
-                          (conj msgs (cond-> {:type :push :sub id :base base :version v :delta d}
-                                       (some? origin) (assoc :origin origin)))])))))
+                   (let [r (attempt #(restrict replica delta (shown-for (::opts reg) sub) (:seen sub)))]
+                     (if (unavailable? r)
+                       ;; nothing pushed; the client is told, and subscribes
+                       ;; again: `resume` refuses a subscription that missed a
+                       ;; push, so it gets a snapshot once the tree is back
+                       [(assoc-in reg [::subs id :missed?] true)
+                        (into msgs (unavailable-msgs sub id (second r)))]
+                       (let [[d seen] r
+                             reg      (assoc-in reg [::subs id :seen] seen)]
+                         (if (empty? (delta-paths replica d))
+                           [reg msgs]
+                           (let [base (:version sub)
+                                 v    (inc base)]
+                             [(assoc-in reg [::subs id :version] v)
+                              (conj msgs (cond-> {:type :push :sub id :base base :version v :delta d}
+                                           (some? origin) (assoc :origin origin)))])))))))
                [reg []]
                (::subs reg))))
 
@@ -729,7 +795,25 @@
     [(assoc-in reg [::subs id :seen] seen)
      {:type :snapshot :sub id :mode :replica :version (:version sub) :delta delta}]))
 
-(defn- subscribe-replica [reg id {:keys [pattern data scope]}]
+(defn- catch-up
+  "A snapshot for each `:replica` subscription that missed a push or its
+   first snapshot and whose client does not retry (see
+   `unavailable-msgs`), once its tree builds again. A client that retries
+   subscribes again by itself. Takes and returns `[registry messages]`."
+  [[reg msgs]]
+  (reduce-kv (fn [[reg msgs] id sub]
+               ;; a detached one is checked by its digest when it resumes
+               (if (or (not (:missed? sub)) (:retry? sub) (:detached-at sub))
+                 [reg msgs]
+                 (let [r (attempt #(replica-snapshot (update-in reg [::subs id :version] inc) id))]
+                   (if (unavailable? r)
+                     [reg msgs]
+                     (let [[reg snap] r]
+                       [(update-in reg [::subs id] dissoc :missed?) (conj msgs snap)])))))
+             [reg msgs]
+             (::subs reg)))
+
+(defn- subscribe-replica [reg id {:keys [pattern data scope retry]}]
   (let [opts (::opts reg)]
     (if-not (and (:replica opts) (contains? opts :source))
       [reg [(error-msg id (:error (error :no-replica "The registry needs :replica and :source for :replica subscriptions")))]]
@@ -740,9 +824,17 @@
                           [reg []])
             reg         (assoc-in reg [::subs id] (cond-> {:mode :replica :pattern pattern :data data
                                                                :scope (vec scope) :reads rs :version 1}
+                                                        retry           (assoc :retry? true)
                                                         (:history opts) (assoc :history (:history opts))))
-            [reg snap]  (replica-snapshot reg id)]
-        [reg (conj msgs snap)]))))
+            r           (attempt #(replica-snapshot reg id))]
+        (if (unavailable? r)
+          ;; subscribed, with no snapshot sent: as if it missed a push. The
+          ;; changes its client resends are answered :unavailable, not
+          ;; refused as unknown, and its next subscribe gets a snapshot
+          [(assoc-in reg [::subs id :missed?] true)
+           (into msgs (unavailable-msgs (get-in reg [::subs id]) id (second r)))]
+          (let [[reg snap] r]
+            [reg (conj msgs snap)]))))))
 
 ;;-----------------------------------------------------------------------------
 ;; Digests
@@ -837,6 +929,7 @@
   (let [sub (get-in reg [::subs id])]
     (when (and sub
                (some? version)
+               (not (:missed? sub))
                (= pattern (:pattern sub))
                (= (or mode :view) (or (:mode sub) :view))
                (= (vec scope) (vec (:scope sub))))
@@ -845,8 +938,12 @@
                      (:history sub)             (since (:history sub) version))]
         (when (and missed
                    (or (empty? missed) (= (:version sub) (:version (peek missed)))))
-          (conj missed (cond-> {:type :resumed :sub id :version (:version sub)}
-                         (replica? sub) (assoc :digest (snapshot-digest reg (assoc sub :data data))))))))))
+          ;; a digest of a tree that cannot be read now: no resume, and the
+          ;; subscribe that follows tells the client it is unavailable
+          (let [d (when (replica? sub) (attempt #(snapshot-digest reg (assoc sub :data data))))]
+            (when-not (unavailable? d)
+              (conj missed (cond-> {:type :resumed :sub id :version (:version sub)}
+                             (replica? sub) (assoc :digest d))))))))))
 
 (defn subscribe
   "Add subscription `id` and evaluate it once. Returns `[registry messages]`,
@@ -869,6 +966,11 @@
                   same pattern, mode and scope, and its history reaches
                   back, the client gets the pushes it missed and a
                   `:resumed` message instead of a snapshot.
+   - `:retry`   — true when the client sends again a subscription or
+                  change answered `:unavailable`, as `sync.connection`
+                  does. A `:replica` subscription whose tree cannot be
+                  built is otherwise told nothing, and caught up with a
+                  snapshot once it can be (see #51).
 
    A `:view` subscription is sent results and `ViewDelta`s. A `:replica`
    subscription is sent the canonical replica state under its read-set,
@@ -876,7 +978,7 @@
    the client runs the pattern locally.
 
    An existing subscription with the same id is otherwise replaced."
-  [reg id {:keys [pattern data mode] :as sub-opts}]
+  [reg id {:keys [pattern data mode retry] :as sub-opts}]
   (let [opts    (::opts reg)
         resumed (resume reg id sub-opts)
         {:keys [matcher] :as compiled} (when-not resumed (compile* pattern opts))
@@ -886,7 +988,7 @@
         reg     (if resumed reg (update reg ::subs dissoc id))]
     (cond
       resumed
-      (let [reg (update-in reg [::subs id] #(-> % (assoc :data data) (dissoc :detached-at)))
+      (let [reg (update-in reg [::subs id] #(-> % (assoc :data data :retry? (boolean retry)) (dissoc :detached-at)))
             sub (get-in reg [::subs id])]
         (if (replica? sub)
           [reg resumed]
@@ -964,7 +1066,7 @@
   ([reg]
    (notify reg {}))
   ([reg {:keys [changes origin]}]
-   (recorded (notify* reg changes origin))))
+   (recorded (catch-up (notify* reg changes origin)))))
 
 (defn- notify* [reg changes origin]
   (let [opts           (::opts reg)
@@ -1008,8 +1110,11 @@
        [reg [(error-msg id (:error (error :unknown-subscription (str "No subscription " (pr-str id)))))]]
 
        (replica? sub)
-       (let [[reg snap] (replica-snapshot (update-in reg [::subs id :version] inc) id)]
-         [reg [snap]])
+       (let [r (attempt #(replica-snapshot (update-in reg [::subs id :version] inc) id))]
+         (if (unavailable? r)
+           [(assoc-in reg [::subs id :missed?] true) (unavailable-msgs sub id (second r))]
+           (let [[reg snap] r]
+             [(update-in reg [::subs id] dissoc :missed?) [snap]])))
 
        :else
        (let [[sub msg] (refresh (::opts reg) sub id {:snapshot? true})]
@@ -1084,15 +1189,24 @@
                 before (as-data replica state)
                 after  (as-data replica (merge-delta replica state delta))
                 paths  (delta-paths replica delta)
-                tree   (scoped sub)
+                tree   (attempt #(scoped sub))
                 realize (or (:realize (::opts reg)) identity)
-                shown  (shown-by tree realize)
-                source (shown-by (data-of (:source (::opts reg))) realize)]
+                source (shown-by (data-of (:source (::opts reg))) realize)
+                ;; the checks read the tree: one that cannot be read now
+                ;; makes the change :unavailable, not :forbidden
+                allowed (delay (attempt #(every? (partial write-allowed? (tree-shown (::opts reg) tree) source after)
+                                                 paths)))]
             (cond
               (not-every? (fn [p] (some #(covers? % p before after) (:reads sub))) paths)
               (error :forbidden "Change outside the subscription's read-set")
 
-              (not-every? #(write-allowed? shown source after %) paths)
+              (unavailable? tree)
+              {:error (second tree)}
+
+              (unavailable? @allowed)
+              {:error (second @allowed)}
+
+              (not @allowed)
               (error :forbidden "Change to what the subscriber's tree does not show as it is")
 
               :else
@@ -1123,19 +1237,22 @@
         reg        (assoc reg ::canonical state)
         [reg m1]   (push-replica reg delta change-id)
         [reg m2]   (if d2 (push-replica reg d2 change-id) [reg []])]
-    (recorded [reg (-> m1 (into m2) (conj {:type :ack :sub sub :change-id change-id}))])))
+    (recorded (catch-up [reg (-> m1 (into m2) (conj {:type :ack :sub sub :change-id change-id}))]))))
 
 (defn reject
   "Refuse a proposal. Returns `[registry messages]` with a `:reject` for the
    client that made it."
   [reg {:keys [sub change-id]} err]
-  [reg [{:type :reject :sub sub :change-id change-id :error err}]])
+  (if (and (= :unavailable (:type err)) (not (get-in reg [::subs sub :retry?])))
+    ;; see `unavailable-msgs`: such a client keeps the change pending
+    [reg []]
+    [reg [{:type :reject :sub sub :change-id change-id :error err}]]))
 
 (defn message-problem
   "Why client message `msg` is malformed, or nil. `handle` refuses such a
    message with a `:bad-message` error instead of failing on it; use it
    for messages handled elsewhere, e.g. `:change`."
-  [{:keys [type mode scope version] :as msg}]
+  [{:keys [type mode scope version retry] :as msg}]
   (cond
     (not (map? msg))                              "a message is a map"
     (not (keyword? type))                         ":type is a keyword"
@@ -1143,13 +1260,14 @@
     (not (contains? #{nil :view :replica} mode))  ":mode is :view or :replica"
     (not (or (nil? scope) (sequential? scope)))   ":scope is a vector of keys"
     (not (or (nil? version) (int? version)))      ":version is an integer"
+    (not (contains? #{nil true false} retry))     ":retry is a boolean"
     :else                                         nil))
 
 (defn handle
   "Apply a message from a client. Returns `[registry messages]`.
 
    Client messages:
-   - `{:type :subscribe :sub id :pattern p :mode m? :scope s? :version v?}` — needs
+   - `{:type :subscribe :sub id :pattern p :mode m? :scope s? :version v? :retry r?}` — needs
      `:data`, the subscriber's own data tree (or a no-arg fn returning it)
    - `{:type :unsubscribe :sub id}`
    - `{:type :resync :sub id}`
@@ -1158,11 +1276,11 @@
    `sg.flybot.pullable.sync.server`, which does that for you."
   ([reg msg]
    (handle reg msg {}))
-  ([reg {:keys [type sub pattern mode scope version] :as msg} {:keys [data]}]
+  ([reg {:keys [type sub pattern mode scope version retry] :as msg} {:keys [data]}]
    (if-let [problem (message-problem msg)]
      [reg [(error-msg sub (:error (error :bad-message problem)))]]
      (case type
-     :subscribe   (subscribe reg sub {:pattern pattern :data data :mode mode :scope scope :version version})
+     :subscribe   (subscribe reg sub {:pattern pattern :data data :mode mode :scope scope :version version :retry retry})
      :unsubscribe [(unsubscribe reg sub) []]
      :resync      (resync reg sub)
      [reg [(error-msg sub (:error (error :unknown-message (str "Unknown message type " (pr-str type)))))]]))))

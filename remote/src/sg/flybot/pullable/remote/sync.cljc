@@ -119,8 +119,15 @@
       - `:registry` — a `sync/registry` (required)
       - `:data`     — fn of the client's request returning its data tree,
                       e.g. its role tree (required). Called on every run of
-                      the client's subscriptions; if it throws, the client
-                      sees nothing.
+                      the client's subscriptions. Nil shows nothing. If it
+                      throws, the tree is unavailable: the client is sent
+                      none of its data and keeps what it holds, and its
+                      subscription and changes are answered `:unavailable`
+                      and sent again until the tree builds (see `sync`).
+      - `:on-error` — fn of `[exception request]`, called when `:data`
+                      throws, e.g. to log it (default: nothing). It may be
+                      called more than once for one failure: the tree is
+                      built inside a `swap!`, which can retry.
       - `:accept`   — as for `server/start`
       - `:formats`  — the `remote.format/Format`s it speaks, preferred
                       first; each client's transport settles on one of them
@@ -130,7 +137,7 @@
                       registry's
 
       Subscription ids in the registry are `[client-id sub]`."
-     [{:keys [registry data accept formats handlers]}]
+     [{:keys [registry data accept formats handlers on-error] :or {on-error (fn [_ _])}}]
      (assert (fn? data) "start needs a :data function of the request")
      (let [formats (formats-of "start" formats handlers)
            clients (atom {}) ; client-id -> {:channel :request}, held here only
@@ -147,14 +154,17 @@
                                                        :error {:type :encode :message (ex-message e)}})))))))
            inner   (server/start (cond-> {:registry registry :send send}
                                    accept (assoc :accept accept)))
-           ;; the subscriber's data: rebuilt from the request on every run
+           ;; the subscriber's data: rebuilt from the request on every run.
+           ;; A tree that fails to build is reported, then left to sync,
+           ;; which takes it as unavailable: never as one showing nothing,
+           ;; which would wipe the client and refuse its changes (#51)
            data-thunk
            (fn [request]
              (fn []
-               ;; recovered here, failing closed: a tree that fails to build
-               ;; shows nothing, and cannot stop the pushes to others
                (try (data request)
-                    (catch Exception _ nil))))]
+                    (catch Exception e
+                      (try (on-error e request) (catch Exception _ nil))
+                      (throw e)))))]
        (reify
          server/Server
          (registry [_] (server/registry inner))
@@ -292,6 +302,18 @@
   ;; disconnect! closes the client's channel
   (disconnect! srv "a")
   @(:sent a2) ;=> ::closed
+
+  ;; a tree that fails to build: reported, and unavailable to the client,
+  ;; never an empty tree
+  (def errors (atom []))
+  (def flaky (start {:registry (sync/registry)
+                     :data     (fn [req] (throw (ex-info "db down" {:who (:who req)})))
+                     :on-error (fn [e req] (swap! errors conj [(ex-message e) (:who req)]))}))
+  (def f (channel))
+  (transport/opened! flaky "f" {:who "f"} f)
+  (transport/received! flaky "f" {:type :subscribe :sub :mine :pattern '{:who ?w}})
+  (-> @(:sent f) peek :error :type) ;=> :unavailable
+  @errors ;=> [["db down" "f"]]
 
   ;; :formats must have one
   (start {:registry (sync/registry) :data (constantly {}) :formats []}) ;throws=>> #:error{:message #"at least one format"}

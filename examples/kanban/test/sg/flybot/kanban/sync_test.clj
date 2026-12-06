@@ -266,3 +266,19 @@
         (deliver! dan)
         (is (every? some? [a b]))
         (is (= #{"infra" "api"} (:card/tags (db/card @*conn* "c1"))))))))
+
+(deftest accept-failures-test
+  ;; #51 review: only a failure that may pass keeps a change on the client
+  (let [answer (fn [tx-fn]
+                 (let [p (promise)]
+                   ((ksync/make-accept *conn*)
+                    {:tree {:cards (reify ksync/CardWrites (tx-for [_ _] (tx-fn)))}}
+                    #(deliver p %))
+                   (-> @p :error :type)))]
+    (testing "the database cannot be reached: :unavailable, sent again later"
+      (is (= :unavailable (answer #(throw (java.io.IOException. "disk gone")))))
+      (is (= :unavailable (answer #(throw (ex-info "transact failed" {} (java.util.concurrent.TimeoutException.)))))))
+    (testing "a refusal of the tree keeps its type"
+      (is (= :forbidden (answer #(throw (ex-info "no" {:type :forbidden}))))))
+    (testing "a change the database refuses would fail again: rolled back, not retried"
+      (is (= :rejected (answer (constantly [{:card/id "x" :card/title 42}])))))))

@@ -83,7 +83,7 @@
                                            (sync/propose @reg sub msg))]
             (cond
               error
-              (send {:type :reject :sub sub :change-id change-id :error error})
+              (apply! #(sync/reject % {:sub sub :change-id change-id} error))
 
               (empty? (:paths proposal))
               (apply! #(sync/commit % proposal))
