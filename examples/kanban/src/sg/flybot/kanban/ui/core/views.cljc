@@ -228,7 +228,7 @@
   (list
    [:label "Repository"
     [:input {:type "text" :placeholder "owner/repo" :value repo :on {:input [prefix :repo :event/value]}}]]
-   [:label "Import label " [:small "issues with it, or a lane label, become cards (default kanban)"]
+   [:label "Import label " [:small "closed issues with it, or a lane label, become cards; open ones always do (default kanban)"]
     [:input {:type "text" :placeholder "kanban" :value import-label :on {:input [prefix :import-label :event/value]}}]]
    [:label.check
     [:input {:type "checkbox" :checked done-closes? :on {:change [prefix :done-closes? :event/checked]}}]

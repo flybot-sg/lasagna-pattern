@@ -16,8 +16,9 @@
      is a tag. With `:done-closes?`, a closed issue is in the done lane,
      and a card moved there closes its issue. Labels are written in one
      request, so the lane and the tags change together.
-   - Import: only issues with the import label or a lane label become
-     cards; a linked one stays linked whatever its labels.
+   - Import: open issues become cards, in the lane their lane label names
+     or the first lane; closed ones only with the import label or a lane
+     label. A linked issue stays linked whatever its labels.
    - Webhooks: `wrap-webhook` checks each delivery's signature and hands
      `issues` events to the connectors of that repo; a `label` event
      (a rename or a delete) makes them reconcile.
@@ -320,7 +321,7 @@
                   :card/tags  (into #{} (remove #(label-lane config %)) names)}]
     (cond-> {:ref       (issue-ref repo number)
              :remote-at (epoch-ms updated_at)
-             :import?   (boolean (or (some #{import-label} names) labelled))
+             :import?   (boolean (or (= "open" state) (some #{import-label} names) labelled))
              :fields    fields}
       ;; out of done; a reconcile, not knowing it was reopened, lists it in done
       (and done-closes? reopened? (= listed done-lane))
@@ -365,8 +366,11 @@
   (-> (issue->item cfg (assoc issue :labels [{:name "lane:done"}])) :fields :card/lane) ;=> :done
   ;; a project without the done lane: closing is not mirrored
   (:done-closes? (resolve-config {:repo "o/r"} [:todo :finished])) ;=> false
-  ;; no import label, no lane label: not imported
-  (:import? (issue->item cfg (assoc issue :labels [{:name "bug"}]))) ;=> false
+  ;; open: imported, labelled or not; closed: only with the import label or a lane label
+  (:import? (issue->item cfg (assoc issue :labels [{:name "bug"}]))) ;=> true
+  (-> (issue->item cfg (assoc issue :labels [{:name "bug"}])) :fields :card/lane) ;=> nil
+  (:import? (issue->item cfg (assoc issue :labels [{:name "bug"}] :state "closed"))) ;=> false
+  (:import? (issue->item cfg (assoc issue :labels [{:name "kanban"}] :state "closed"))) ;=> true
 
   (issue-patch cfg {:card/title "Fix it" :card/body nil :card/lane :done :card/tags #{"bug"}})
   ;=> {:title "Fix it" :body "" :labels ["bug" "lane:done"] :state "closed"}

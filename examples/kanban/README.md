@@ -46,7 +46,7 @@ A project's admins manage its connectors in its **Settings** panel: add one, cha
 
 ### GitHub
 
-`server/connector/github.clj` mirrors a project to a repo's issues through a GitHub App (DESIGN.md §9.8). An issue's title, body and labels are the card's title, body, lane and tags: a `lane:<lane>` label gives the lane, and a closed issue is in the done lane. Issues with the `kanban` label or a lane label become cards. Moving a card writes its labels in one request, and moving it to done closes the issue.
+`server/connector/github.clj` mirrors a project to a repo's issues through a GitHub App (DESIGN.md §9.8). An issue's title, body and labels are the card's title, body, lane and tags: a `lane:<lane>` label gives the lane, and a closed issue is in the done lane. Every open issue becomes a card, in the first lane unless a lane label names another, and that lane's label is written to it; a closed issue only with the `kanban` label or a lane label. Pull requests never do. Moving a card writes its labels in one request, and moving it to done closes the issue.
 
 To set it up:
 

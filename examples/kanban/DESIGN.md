@@ -168,7 +168,7 @@ The framework speaks card attributes only. How they map to the external item is 
 
 `:card/rank` is not mirrored, because external trackers have no order. It stays in the app.
 
-An item marked `:import? false` becomes a card only if it is linked already: GitHub marks issues without the import label or a lane label. A lane the project does not have, or none, is the project's first lane, for an import or a linked card alike. Whether a lane changed is decided on the item's own value, so the card's lane is written back to the item, as for an import.
+An item marked `:import? false` becomes a card only if it is linked already: GitHub marks closed issues without the import label or a lane label. A lane the project does not have, or none, is the project's first lane, for an import or a linked card alike. Whether a lane changed is decided on the item's own value, so the card's lane is written back to the item, as for an import.
 
 `:remote-at`, `since` and `:at` are epoch milliseconds. `since` may go back: an item that could not be taken in (refused, or its project not yet loaded) moves it back to just before the item, so the next reconcile asks for it again.
 
@@ -224,7 +224,7 @@ Deleting a connector deletes its connector entity and its links, and the cards s
 - **Webhooks** arrive at `POST /hooks/github`, before any session middleware. A delivery whose `X-Hub-Signature-256` doesn't match the body is refused, and without a secret none is taken. An `issues` event goes to the connectors of its repo; a `label` event, a label renamed or deleted, makes them reconcile. A deleted or transferred issue leaves its card as it is.
 - **Reconcile** lists `GET /repos/{repo}/issues?state=all&sort=updated&since=…`, skipping pull requests. GitHub's `since` is whole seconds and inclusive, so nothing is missed; an issue seen again is dropped by step 3. A first page unchanged since the last call is answered 304 through its ETag, which costs no rate limit.
 - **Labels are written together:** setting an issue's labels replaces all of them in one request, so the lane label and the tags change atomically.
-- **Import rule:** issues carrying the import label or any lane label become cards. An issue without a lane label goes to the first lane.
+- **Import rule:** every open issue becomes a card; a closed one only when it carries the import label or any lane label, so a repo's old, finished issues stay out. An issue without a lane label goes to the first lane, and that lane's label is written to it, so the repo shows what the board tracks. Connecting a repo with many open issues imports them all, and labels each once.
 - **Moving to `:done`** closes the issue when `:done-closes?` is set, and a closed issue is in the done lane whatever its labels. An open issue given the done lane's label also moves its card to done. Reopening the issue (the webhook's `reopened` action) moves the card to the lane its labels name, or to the first lane when that is still the done lane; a reopen seen only by a reconcile, its webhook missed, leaves the card in done until the labels change. `:done-closes?` is off when the project has no done lane, so a closed issue is never reopened by being imported into another lane.
 - **Development:** GitHub can't reach `localhost`, so the App's webhook URL is a smee.io channel, forwarded with `npx smee-client --url <channel> --target http://localhost:8080/hooks/github`. smee forwards GitHub's bytes and signature unchanged, so deliveries verify as in production.
 

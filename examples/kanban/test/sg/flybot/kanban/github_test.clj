@@ -201,9 +201,10 @@
   (let [gh   (atom {:clock 10
                     :labels #{"bug"}
                     :issues {1 (issue 1 "Tracked" ["kanban" "bug" "lane:doing"])
-                             2 (issue 2 "Not on the board" ["bug"])
+                             2 (issue 2 "Not on the board" ["bug"] :state "closed")
                              3 (issue 3 "A pull request" ["kanban"] :pull_request {:url "..."})
-                             4 (issue 4 "Done already" ["kanban"] :state "closed")}})
+                             4 (issue 4 "Done already" ["kanban"] :state "closed")
+                             5 (issue 5 "Open, unlabelled" ["bug"])}})
         app  (github/app {:app-id 1 :key (.getPrivate ^java.security.KeyPair @key-pair) :http (fake-github gh) :repos #{"o/*"}})
         dbc  (db/create-conn! db-cfg)
         srv  (ksync/start dbc)
@@ -220,11 +221,14 @@
         (testing "the lane labels and the import label are created"
           (is (eventually #(every? (:labels @gh) ["kanban" "lane:backlog" "lane:todo" "lane:doing" "lane:review" "lane:done"]))))
 
-        (testing "issues with the import label become cards; others, and pull requests, do not"
+        (testing "open issues become cards, closed ones only with the import label; pull requests never"
           (is (eventually #(card "o/r#1")))
           (is (= {:card/title "Tracked" :card/lane :doing :card/tags #{"kanban" "bug"}}
                  (select-keys (card "o/r#1") [:card/title :card/lane :card/tags])))
           (is (eventually #(= :done (:card/lane (card "o/r#4")))) "closed: done")
+          (is (eventually #(= :backlog (:card/lane (card "o/r#5")))) "unlabelled: the first lane")
+          (is (eventually #(= ["bug" "lane:backlog"] (map :name (get-in @gh [:issues 5 :labels]))))
+              "and its lane label written out")
           (is (nil? (db/link @dbc cid "o/r#2")))
           (is (nil? (db/link @dbc cid "o/r#3"))))
 
@@ -277,7 +281,7 @@
           (github/deliver! reg {:event "label" :payload {:action "edited" :repository {:full_name "o/r"}}})
           (is (eventually #(= :review (:card/lane (card "o/r#1"))))))
 
-        (testing "an issue given the import label later is imported"
+        (testing "a closed issue given the import label later is imported"
           (github/deliver! reg (edit-on-github! gh 2 #(update % :labels conj {:name "kanban"})))
           (is (eventually #(card "o/r#2"))))
 
