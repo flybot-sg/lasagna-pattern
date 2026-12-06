@@ -66,27 +66,32 @@
      :cljs (or (ex-message e) (str e))))
 
 (defn- from-tree
-  "`(f)`, which builds or reads a subscriber's data tree. What it throws is
-   rethrown tagged as the tree's failure, for `attempt`: a lazy tree, e.g.
-   one querying a database as it is read, can fail at any read."
+  "`(f)`, which builds or reads a data tree: a subscriber's, or the
+   registry's `:source`. What it throws is rethrown tagged as the tree's
+   failure, for `attempt`: a lazy tree, e.g. one querying a database as it
+   is read, can fail at any read."
   [f]
   (try (f)
        (catch #?(:clj Exception :cljs :default) e
-         (throw (if (::tree-failed (ex-data e))
+         (throw (if (::unreadable (ex-data e))
                   e
-                  (ex-info (str "Data unavailable: " (ex-message* e)) {::tree-failed true} e))))))
+                  (ex-info (str "Data unavailable: " (ex-message* e)) {::unreadable true} e))))))
 
 (defn- attempt
-  "`(f)`, or `[::unavailable error]` when a subscriber's data tree failed
-   in it (see `from-tree`), e.g. its database failed. That is never taken
-   for a tree that shows nothing: an empty snapshot would wipe the client,
-   and its pending changes would be refused as forbidden. Anything else
-   `f` throws, e.g. a bug in sync's own code, is rethrown."
-  [f]
+  "`(f)`, or `[::unavailable error]` when a data tree failed in it (see
+   `from-tree`), e.g. its database failed. That is never taken for a tree
+   that shows nothing: an empty snapshot would wipe the client, and its
+   pending changes would be refused as forbidden. The failure goes to the
+   `:on-unavailable` fn of `opts`, with `context`. Anything else `f`
+   throws, e.g. a bug in sync's own code, is rethrown."
+  [opts context f]
   (try (f)
        (catch #?(:clj Exception :cljs :default) e
-         (if (::tree-failed (ex-data e))
-           [::unavailable (:error (error :unavailable (ex-message e)))]
+         (if (::unreadable (ex-data e))
+           (do (when-let [report (:on-unavailable opts)]
+                 (when-let [cause (ex-cause e)]
+                   (try (report cause context) (catch #?(:clj Exception :cljs :default) _ nil))))
+               [::unavailable (:error (error :unavailable (ex-message e)))])
            (throw e)))))
 
 (defn- unavailable? [x]
@@ -140,12 +145,12 @@
 
 (defn- evaluate
   "Run a compiled matcher. Returns `{:result vars}` or an error map."
-  [matcher data {:keys [realize] :or {realize identity}}]
+  [matcher data {:keys [realize] :or {realize identity} :as opts}]
   ;; running a pattern runs your data source and the pattern's predicates;
   ;; a failure there is this subscription's :exception, so that it cannot
   ;; stop the other subscriptions re-run by the same notify. A tree that
   ;; cannot be built at all is :unavailable.
-  (let [d (attempt #(from-tree (fn [] (data-of data))))]
+  (let [d (attempt opts (::context opts) #(from-tree (fn [] (data-of data))))]
     (if (unavailable? d)
       {:error (second d)}
       (evaluate* matcher d realize))))
@@ -622,11 +627,23 @@
                   without role restrictions (or a no-arg fn returning it),
                   e.g. `{:posts posts}` for role trees `{:member {:posts
                   member-posts}}`. Sync reads it to learn about changes;
-                  it never writes to it.
+                  it never writes to it. Where it cannot be read, e.g.
+                  its database failed, the canonical state stays as it
+                  is and the paths are read again at the next `notify`,
+                  `commit`, subscribe or resync; until then snapshots are
+                  `:unavailable` (see #52).
    - `:check`   — optional fn of an incoming delta, returning nil or an
                   error `{:type :message}`, e.g. a clock-drift check
    - `:handlers` — `sync.edn` handlers for values EDN has no syntax for,
-                  the same as the transport's; resume digests use them"
+                  the same as the transport's; resume digests use them
+
+   - `:on-unavailable` — fn of `[exception context]`, called when a data
+                  tree throws while sync reads it, e.g. to log it (default:
+                  none). `context` is `{:sub id}`, the subscription being
+                  served (its tree, or the source read for it), or
+                  `{:source paths}`. May be called more than once for one
+                  failure, e.g. when the registry is updated in a `swap!`
+                  that retries."
   ([]
    (registry {}))
   ([opts]
@@ -671,7 +688,7 @@
    - result changed                     -> :push with a delta from the last
                                            sent result"
   [opts sub id {:keys [snapshot? origin]}]
-  (let [{:keys [result error]} (evaluate (:matcher sub) (:data sub) opts)]
+  (let [{:keys [result error]} (evaluate (:matcher sub) (:data sub) (assoc opts ::context {:sub id}))]
     (cond
       error
       (if (= error (:error sub))
@@ -731,12 +748,13 @@
   "Bring the canonical state up to date with the source at `paths`.
    Returns `[state delta]`, delta nil when nothing changed."
   [{:keys [replica source realize] :or {realize identity}} state paths]
-  (let [src   (data-of source)
+  (let [src   (from-tree #(data-of source))
         after (reduce (fn [data path]
-                        (let [v (get-path src path ::absent)]
+                        (let [v (from-tree #(let [v (get-path src path ::absent)]
+                                              (if (= ::absent v) v (plain realize v))))]
                           (if (= ::absent v)
                             (remove-path data path)
-                            (assoc-path data path (plain realize v)))))
+                            (assoc-path data path v))))
                       (as-data replica state)
                       paths)
         delta (local-delta replica state after paths)]
@@ -745,8 +763,9 @@
       [(merge-delta replica state delta) delta])))
 
 (defn- tree-shown
-  "The `shown` fn of a subscriber's scoped `tree`. Its reads are the
-   tree's: a failure in them is the tree's (see `from-tree`)."
+  "The `shown` fn of `tree`, a subscriber's scoped tree or the source. Its
+   reads are the tree's: a failure in them is the tree's (see
+   `from-tree`)."
   [opts tree]
   (let [shown (shown-by tree (or (:realize opts) identity))]
     (fn [path not-found] (from-tree #(shown path not-found)))))
@@ -765,7 +784,7 @@
     (reduce-kv (fn [[reg msgs] id sub]
                  (if-not (and (replica? sub) (affected? (:reads sub) paths) (not (:missed? sub)))
                    [reg msgs]
-                   (let [r (attempt #(restrict replica delta (shown-for (::opts reg) sub) (:seen sub)))]
+                   (let [r (attempt (::opts reg) {:sub id} #(restrict replica delta (shown-for (::opts reg) sub) (:seen sub)))]
                      (if (unavailable? r)
                        ;; nothing pushed; the client is told, and subscribes
                        ;; again: `resume` refuses a subscription that missed a
@@ -784,16 +803,45 @@
                [reg []]
                (::subs reg))))
 
+(defn- source-read!
+  "Throws, as a tree that cannot be read (see `from-tree`), when part of
+   the source could not be read (see `read-source`): the canonical state
+   is behind there, so a snapshot or digest of it would be wrong."
+  [reg]
+  (when (seq (::unread reg))
+    (throw (ex-info "Data unavailable: the source could not be read" {::unreadable true}))))
+
 (defn- replica-snapshot
   "A snapshot of subscription `id`, which starts what it has been sent
    afresh. Returns `[registry message]`."
   [reg id]
+  (source-read! reg)
   (let [replica      (:replica (::opts reg))
         sub          (get-in reg [::subs id])
         [delta seen] (restrict replica (slice replica (::canonical reg) (:reads sub))
                                (shown-for (::opts reg) sub) nil)]
     [(assoc-in reg [::subs id :seen] seen)
      {:type :snapshot :sub id :mode :replica :version (:version sub) :delta delta}]))
+
+(defn- read-source
+  "Bring the canonical state up to date with the source at `paths`, and at
+   those it could not be read at before (`::unread`), and push what
+   changed. Returns `[registry messages]`. A source that cannot be read
+   (see `from-tree`), e.g. its database failed, leaves the canonical state
+   as it is and its paths unread, for the next time: until then snapshots
+   are :unavailable, and nothing is pushed, rather than a stale or partial
+   state as if the source showed it."
+  [reg paths origin]
+  (let [opts  (::opts reg)
+        paths (into (set paths) (::unread reg))]
+    (if (empty? paths)
+      [reg []]
+      (let [r (attempt opts {:source paths} #(incorporate opts (::canonical reg) paths))]
+        (if (unavailable? r)
+          [(assoc reg ::unread paths) []]
+          (let [[state d] r
+                reg       (-> reg (assoc ::canonical state) (dissoc ::unread))]
+            (if d (push-replica reg d origin) [reg []])))))))
 
 (defn- catch-up
   "A snapshot for each `:replica` subscription that missed a push or its
@@ -805,7 +853,7 @@
                ;; a detached one is checked by its digest when it resumes
                (if (or (not (:missed? sub)) (:retry? sub) (:detached-at sub))
                  [reg msgs]
-                 (let [r (attempt #(replica-snapshot (update-in reg [::subs id :version] inc) id))]
+                 (let [r (attempt (::opts reg) {:sub id} #(replica-snapshot (update-in reg [::subs id :version] inc) id))]
                    (if (unavailable? r)
                      [reg msgs]
                      (let [[reg snap] r]
@@ -818,15 +866,12 @@
     (if-not (and (:replica opts) (contains? opts :source))
       [reg [(error-msg id (:error (error :no-replica "The registry needs :replica and :source for :replica subscriptions")))]]
       (let [rs          (reads pattern opts)
-            [state d]   (incorporate opts (::canonical reg) rs)
-            [reg msgs]  (if d
-                          (push-replica (assoc reg ::canonical state) d nil)
-                          [reg []])
+            [reg msgs]  (read-source reg rs nil)
             reg         (assoc-in reg [::subs id] (cond-> {:mode :replica :pattern pattern :data data
                                                                :scope (vec scope) :reads rs :version 1}
                                                         retry           (assoc :retry? true)
                                                         (:history opts) (assoc :history (:history opts))))
-            r           (attempt #(replica-snapshot reg id))]
+            r           (attempt (::opts reg) {:sub id} #(replica-snapshot reg id))]
         (if (unavailable? r)
           ;; subscribed, with no snapshot sent: as if it missed a push. The
           ;; changes its client resends are answered :unavailable, not
@@ -900,6 +945,7 @@
 (defn- snapshot-digest
   "Digest of the data a `:replica` subscription would get in a snapshot now."
   [reg sub]
+  (source-read! reg)
   (let [r     (:replica (::opts reg))
         [shown _] (restrict r (slice r (::canonical reg) (:reads sub)) (shown-for (::opts reg) sub) nil)]
     (digest (as-data r (merge-delta r (empty-state r) shown)) (:handlers (::opts reg)))))
@@ -940,7 +986,7 @@
                    (or (empty? missed) (= (:version sub) (:version (peek missed)))))
           ;; a digest of a tree that cannot be read now: no resume, and the
           ;; subscribe that follows tells the client it is unavailable
-          (let [d (when (replica? sub) (attempt #(snapshot-digest reg (assoc sub :data data))))]
+          (let [d (when (replica? sub) (attempt (::opts reg) {:sub id} #(snapshot-digest reg (assoc sub :data data))))]
             (when-not (unavailable? d)
               (conj missed (cond-> {:type :resumed :sub id :version (:version sub)}
                              (replica? sub) (assoc :digest d))))))))))
@@ -1060,7 +1106,9 @@
                   subscriptions whose read-set they can affect are re-run;
                   for `:replica` subscriptions, the source is re-read under
                   their read-sets. Omitted or nil means unknown: everything
-                  is re-run.
+                  is re-run. `[]` re-runs nothing, but reads the source
+                  again where it could not be read before (see
+                  `registry`'s `:source`), e.g. from a periodic task.
    - `:origin`  — id of the change that caused this, copied into every push
                   so the client that made it can recognise its own change."
   ([reg]
@@ -1083,13 +1131,8 @@
                                    (filter #(affected? (map (partial into (:scope %)) (:reads %)) changes))
                                    (mapcat :reads))
                              (vals (::subs reg)))]
-    (if (empty? replica-paths)
-      [reg msgs]
-      (let [[state d] (incorporate opts (::canonical reg) replica-paths)]
-        (if-not d
-          [reg msgs]
-          (let [[reg more] (push-replica (assoc reg ::canonical state) d origin)]
-            [reg (into msgs more)]))))))
+    (let [[reg more] (read-source reg replica-paths origin)]
+      [reg (into msgs more)])))
 
 (defn resync
   "Send subscription `id` a fresh snapshot, e.g. after the client reports a
@@ -1110,11 +1153,13 @@
        [reg [(error-msg id (:error (error :unknown-subscription (str "No subscription " (pr-str id)))))]]
 
        (replica? sub)
-       (let [r (attempt #(replica-snapshot (update-in reg [::subs id :version] inc) id))]
-         (if (unavailable? r)
-           [(assoc-in reg [::subs id :missed?] true) (unavailable-msgs sub id (second r))]
-           (let [[reg snap] r]
-             [(update-in reg [::subs id] dissoc :missed?) [snap]])))
+       (let [[reg more] (read-source reg nil nil)
+             r          (attempt (::opts reg) {:sub id} #(replica-snapshot (update-in reg [::subs id :version] inc) id))]
+         (recorded
+          (if (unavailable? r)
+            [(assoc-in reg [::subs id :missed?] true) (into more (unavailable-msgs sub id (second r)))]
+            (let [[reg snap] r]
+              [(update-in reg [::subs id] dissoc :missed?) (conj more snap)]))))
 
        :else
        (let [[sub msg] (refresh (::opts reg) sub id {:snapshot? true})]
@@ -1189,12 +1234,13 @@
                 before (as-data replica state)
                 after  (as-data replica (merge-delta replica state delta))
                 paths  (delta-paths replica delta)
-                tree   (attempt #(scoped sub))
-                realize (or (:realize (::opts reg)) identity)
-                source (shown-by (data-of (:source (::opts reg))) realize)
-                ;; the checks read the tree: one that cannot be read now
-                ;; makes the change :unavailable, not :forbidden
-                allowed (delay (attempt #(every? (partial write-allowed? (tree-shown (::opts reg) tree) source after)
+                opts   (::opts reg)
+                tree   (attempt opts {:sub id} #(scoped sub))
+                source (attempt opts {:sub id} #(from-tree (fn [] (data-of (:source opts)))))
+                ;; the checks read the tree and the source: one that cannot
+                ;; be read now makes the change :unavailable, not :forbidden
+                allowed (delay (attempt opts {:sub id}
+                                        #(every? (partial write-allowed? (tree-shown opts tree) (tree-shown opts source) after)
                                                  paths)))]
             (cond
               (not-every? (fn [p] (some #(covers? % p before after) (:reads sub))) paths)
@@ -1202,6 +1248,9 @@
 
               (unavailable? tree)
               {:error (second tree)}
+
+              (unavailable? source)
+              {:error (second source)}
 
               (unavailable? @allowed)
               {:error (second @allowed)}
@@ -1231,12 +1280,10 @@
    result to affected `:replica` subscribers, and acks the change. Returns
    `[registry messages]`."
   [reg {:keys [sub change-id delta paths]}]
-  (let [{:keys [replica] :as opts} (::opts reg)
-        state      (merge-delta replica (::canonical reg) delta)
-        [state d2] (incorporate opts state paths)
-        reg        (assoc reg ::canonical state)
-        [reg m1]   (push-replica reg delta change-id)
-        [reg m2]   (if d2 (push-replica reg d2 change-id) [reg []])]
+  (let [{:keys [replica]} (::opts reg)
+        reg      (update reg ::canonical #(merge-delta replica % delta))
+        [reg m1] (push-replica reg delta change-id)
+        [reg m2] (read-source reg paths change-id)]
     (recorded (catch-up [reg (-> m1 (into m2) (conj {:type :ack :sub sub :change-id change-id}))]))))
 
 (defn reject

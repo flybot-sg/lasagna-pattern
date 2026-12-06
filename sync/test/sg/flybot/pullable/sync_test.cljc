@@ -558,16 +558,59 @@
         (is (= #{[:push :ok] [:error :lazy]} (set (map (juxt :type :sub) ms))))
         (is (= :unavailable (proposal-error reg :lazy edit)))
         (is (= [[:error :unavailable]] (types (second (sync/subscribe reg :lazy2 (assoc sub :data lazy))))))))
-    (testing "a failure outside the subscriber's tree is not :unavailable"
-      (reset! down? false)
-      (is (thrown-with-msg? #?(:clj Exception :cljs :default) #"source down"
-                            (sync/subscribe (sync/registry {:replica (replica "server")
-                                                            :source  (fn [] (throw (ex-info "source down" {})))})
-                                            :s sub))))
     (testing "a :view subscription while it is down: :unavailable"
       (reset! down? true)
       (is (= [[:error :unavailable]]
              (types (second (sync/subscribe reg0 :v {:pattern '{:member {:posts ?all}} :data tree}))))))))
+
+(deftest unavailable-source-test
+  ;; issue #52: a registry :source that cannot be read stops no notify; the
+  ;; canonical state waits, and so do snapshots, until it can be read
+  (let [db       (atom {1 {:post/id 1 :title "one"} 2 {:post/id 2 :title "two"}})
+        down?    (atom false)
+        ;; lazy, as a database-backed source is: it fails when read
+        posts    (lookup-coll #(if @down? (throw (ex-info "source down" {})) (sort-by :post/id (vals @db))))
+        tree     {:member {:posts (lookup-coll #(sort-by :post/id (vals @db)))}}
+        reports  (atom [])
+        sub      {:pattern '{:posts ?all} :mode :replica :scope [:member] :data tree :retry true}
+        [reg ms] (sync/subscribe (sync/registry {:replica        (replica "server")
+                                                 :source         {:posts posts}
+                                                 :history        (sync/memory-history)
+                                                 :on-unavailable (fn [e ctx] (swap! reports conj [(ex-message e) ctx]))})
+                                 :s sub)
+        ;; another subscriber watches: :s gets no push of its own change
+        [reg ms] (sync/subscribe reg :o sub)
+        c        (reduce sync/receive (sync/client {:replica (replica "c")}) ms)
+        titles   (fn [c] (map :title (get-in (sync/run '{:posts ?all} (sync/replica-data c :o)) [:result 'all])))
+        types    (fn [ms] (mapv (juxt :type (comp :type :error)) ms))
+        _        (reset! down? true)
+        _        (swap! db assoc-in [1 :title] "ONE")
+        [reg ms] (sync/notify reg {:changes [['?_ :posts]]})]
+    (testing "a notify while it is down: nothing pushed, nothing thrown, reported"
+      (is (= [] ms))
+      (is (= [["source down" {:source #{[:posts]}}]] (take 1 @reports))))
+    (testing "while it is down: snapshots and changes are :unavailable"
+      (is (= [[:error :unavailable]] (types (second (sync/subscribe reg :t sub)))))
+      (is (= [[:error :unavailable]] (types (second (sync/resync reg :s)))))
+      (is (= :unavailable (proposal-error reg :s {[:posts {:post/id 2} :title] (cell "TWO")})))
+      (is (= [] (second (sync/notify reg {:changes []})))))
+    (testing "a commit while it is down is acked; what it read is read again later"
+      (reset! down? false)
+      (let [p        (:proposal (sync/propose reg :s {:change-id :c :delta {[:posts {:post/id 2} :title] (cell "TWO")}}))
+            ;; the accept fn saved it, then the source failed
+            _        (swap! db assoc-in [2 :title] "TWO")
+            _        (reset! down? true)
+            [reg ms] (sync/commit reg p)
+            c        (reduce sync/receive c ms)]
+        (is (= [:ack] (map :type (filter #(= :c (:change-id %)) ms))))
+        (testing "once it is back, `(notify reg {:changes []})` catches up"
+          (reset! down? false)
+          (let [[reg ms] (sync/notify reg {:changes []})
+                c        (reduce sync/receive c ms)]
+            (is (= #{:s :o} (set (map :sub ms))))
+            (is (= ["ONE" "TWO"] (titles c)))
+            (is (= [:snapshot] (map :type (second (sync/subscribe reg :t sub)))))
+            (is (= [] (second (sync/notify reg {:changes []}))) "nothing left to read")))))))
 
 ;; later than the server's cells, as a client's clock is after seeing them
 (defn- tomb [] {:deleted true :hlc [(+ 1000 (hlc/now-ms)) 0] :actor "m"})

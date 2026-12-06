@@ -231,13 +231,16 @@
   "A `remote.sync` server for the board."
   [conn]
   (remote-sync/start
-   {:registry (sync/registry {:replica (lww/replica (assoc board/layout :actor "server"))
-                              :source  #(source conn)
-                              :history (sync/memory-history {:limit 500})})
+   {:registry (sync/registry {:replica        (lww/replica (assoc board/layout :actor "server"))
+                              :source         #(source conn)
+                              :history        (sync/memory-history {:limit 500})
+                              ;; a tree or the source that cannot be read, e.g.
+                              ;; the database failed: unavailable, never empty.
+                              ;; `context` names the client's subscription,
+                              ;; `[client-id sub]`, or the source paths
+                              :on-unavailable (fn [e context]
+                                                (mu/log ::data-unavailable :context context :error (ex-message e)))})
     :data     #(role-tree conn %)
-    ;; a tree that cannot be built is unavailable to its client, not empty
-    :on-error (fn [e request]
-                (mu/log ::tree-failed :user (request-user request) :error (ex-message e)))
     :accept   (make-accept conn)}))
 
 (defn projects-changed!

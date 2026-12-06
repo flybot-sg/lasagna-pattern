@@ -18,4 +18,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A change that could not be saved, e.g. because the database failed, is kept and sent again instead of being undone, and a board that cannot be read for a moment is kept instead of emptied - [#51](https://github.com/flybot-sg/lasagna-pattern/issues/51).
+- A database failure while the board's source is read no longer stops updates and acks for everyone; boards and changes wait for it, and the failure is logged as `::data-unavailable` - [#52](https://github.com/flybot-sg/lasagna-pattern/issues/52).
 
