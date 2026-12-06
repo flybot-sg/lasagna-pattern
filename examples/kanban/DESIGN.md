@@ -2,7 +2,7 @@
 
 A kanban board for tracking the plan and progress of many projects. It is the example app for [`sync`](../../sync) and the sync side of [`remote`](../../remote), in the same way that [flybot-site](../flybot-site) is the example for the pull API. Several people work on the same boards at once, cards change often, and each person may see a different set of projects. Live updates, offline edits and structural authorization are all needed here.
 
-**Status:** phases 1-5 are built: the board, offline edits, progress, the connector framework and the GitHub connector. See the [README](./README.md).
+**Status:** phases 1-5 are built: the board, offline edits, progress, the connector framework and the GitHub connector, with project settings for admins. See the [README](./README.md).
 
 ## 1. Goals and non-goals
 
@@ -172,6 +172,8 @@ An item marked `:import? false` becomes a card only if it is linked already: Git
 
 `:remote-at`, `since` and `:at` are epoch milliseconds. `since` may go back: an item that could not be taken in (refused, or its project not yet loaded) moves it back to just before the item, so the next reconcile asks for it again.
 
+A project's admins add, change and remove connectors through the pull API's `:connectors` collection: `connector/add!`, `update!` and `remove!` start, run again or stop them to match. A config the connector's factory refuses changes nothing. Each connector keeps its status in memory: whether it has its project, when it last reconciled, and the last step that failed (`:start`, `:subscribe`, `:reconcile`, `:inbound` or `:outbound`), with when and why; only the most recent error is kept, as the log has the rest. A connector reads its project's lanes as it starts, so a change of the project's lane ids runs its connectors again (`connector/restart!`); a rename of a lane, keeping its id, does not.
+
 Every step that waits on someone else ends exactly once: `outbound!` by its callback, by throwing, or after a minute without an answer, which frees the card and clears `:link/pushing`. A first subscription that fails is tried again. A connector that cannot start is logged and left out, and the server still starts.
 
 `outbound!` gets every mirrored field, not only those that changed: a tracker that writes some of them together, as GitHub does labels, needs them all, and writing what is already there is harmless. Only linked cards are written out; a card made in the app is not exported (it could be, as a later step). The time of the last reconcile is kept in memory, so a restart reconciles everything once.
@@ -218,7 +220,7 @@ Deleting a connector deletes its connector entity and its links, and the cards s
 
 - **A GitHub App**, installed on the organisations or repos to mirror. It needs read and write access to issues and read access to metadata. It calls the API with installation tokens and verifies each webhook with HMAC-SHA256 (`X-Hub-Signature-256`). It subscribes to the `issues` and `label` events. Private repos work the same way as public ones.
 - **The App's credentials** are server config, never in the database: `KANBAN_GITHUB_APP` names an EDN file with `:app-id`, `:private-key` (the path to the App's `.pem`) and `:webhook-secret`. The server signs a JWT with the key and trades it for installation tokens, kept until five minutes before they expire and fetched one at a time.
-- `:connector/config`: `{:repo "org/repo" :installation-id n :lane-labels {:backlog "lane:backlog" …} :import-label "kanban" :done-closes? true :done-lane :done}`. Only `:repo` is needed: the installation is looked up from the repo, and lane labels default to `lane:<lane>` for each of the project's lanes. Any `lane:<x>` label names lane `x`. Lane labels and the import label that don't exist are created when the connector starts.
+- `:connector/config`: `{:repo "org/repo" :installation-id n :lane-labels {:backlog "lane:backlog" …} :import-label "kanban" :done-closes? true :done-lane :done}`. Only `:repo` is needed: the installation is looked up from the repo, and lane labels default to `lane:<lane>` for each of the project's lanes. Any `lane:<x>` label names lane `x`. Lane labels and the import label that don't exist are created when the connector starts, which it does again when the project's lane ids change. Lane ids never change once made: the settings panel derives a new lane's id from its name and a rename changes only `:lane/name`, so a lane's label stays. A config outside this shape is refused.
 - **Webhooks** arrive at `POST /hooks/github`, before any session middleware. A delivery whose `X-Hub-Signature-256` doesn't match the body is refused, and without a secret none is taken. An `issues` event goes to the connectors of its repo; a `label` event, a label renamed or deleted, makes them reconcile. A deleted or transferred issue leaves its card as it is.
 - **Reconcile** lists `GET /repos/{repo}/issues?state=all&sort=updated&since=…`, skipping pull requests. GitHub's `since` is whole seconds and inclusive, so nothing is missed; an issue seen again is dropped by step 3. A first page unchanged since the last call is answered 304 through its ETag, which costs no rate limit.
 - **Labels are written together:** setting an issue's labels replaces all of them in one request, so the lane label and the tags change atomically.
@@ -249,6 +251,7 @@ The sync registry uses `lww/replica` with layout §5 and actor `"server"`, plus 
 
 - Replicant, as in flybot-site. A `sync.connection` from `remote-sync/connect` over `sse/transport`, with `lww/replica` (actor = the client id) and `store/local-storage-store`.
 - The client id is kept in `localStorage` next to the store, so a reload resumes instead of taking a fresh snapshot.
+- A project's admins have a Members panel and a Settings panel. Settings edits a draft of the name and lanes, saved as one pull API write; a lane shows how many unarchived cards are in it, and one with cards can't be removed. Below, the project's connectors, with their status, and a form to add one of the kinds the server runs (`:connectors/systems`).
 - On start: `:on-restore` attaches the `:board` listener and renders the saved replica, online or not. `:on-status` drives an offline indicator. Pending changes show a marker on their cards. A reject rolls the change back and shows a toast.
 - Dragging a card is `(conn/change! c :board #(-> % (assoc-in [:cards {:card/id id} :card/lane] lane) (assoc-in [:cards {:card/id id} :card/rank] rank)) cb)`.
 - On logout, the client clears the store and calls `close!`. After a login or role change it calls `reconnect!`.

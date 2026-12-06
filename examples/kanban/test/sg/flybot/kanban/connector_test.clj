@@ -340,3 +340,45 @@
       (finally
         (connector/stop-all! reg)
         (db/release-conn! conn db-cfg)))))
+
+(deftest restart-and-status-test
+  (let [conn (db/create-conn! db-cfg)
+        srv  (ksync/start conn)
+        t    (tracker [["o/r#1" {:card/title "One"}]])
+        mode (atom {})
+        reg  (connector/registry {:conn conn :hub srv :callback-ms 300
+                                  :factories {:fake (fn [_] (->Fake t mode))}})]
+    (try
+      (db/upsert-user! conn {:user/id "ann" :user/email "ann@x.test" :user/name "Ann"})
+      (let [pid  (:project/id (db/create-project! conn "ann" {:project/name "P"}))
+            cid  (:connector/id (connector/add! reg {:project pid :system :fake}))
+            card #(some->> (db/link @conn cid %) :link/card (db/card @conn))
+            ann  (user-client srv "ann")]
+        (is (eventually #(card "o/r#1")))
+        (testing "its status: ready, and when it last reconciled"
+          (is (eventually #(:reconciled-at (connector/status reg cid))))
+          (is (= {:running? true :ready? true} (dissoc (connector/status reg cid) :reconciled-at))))
+
+        (testing "a failed write is its last error"
+          (swap! mode assoc :outbound :fail)
+          (is (uuid? (:result (change! ann #(board/edit-card % (:card/id (card "o/r#1")) {:card/lane :doing})))))
+          (is (eventually #(= {:step :outbound :message "unavailable"}
+                              (select-keys (:error (connector/status reg cid)) [:step :message]))))
+          (swap! mode assoc :outbound :ok))
+
+        (testing "run again, as its client id was, it still mirrors both ways"
+          (let [before (connector/running reg cid)]
+            (connector/restart! reg pid)
+            (is (not (identical? before (connector/running reg cid))))
+            (is (nil? (:error (connector/status reg cid))) "a fresh start")
+            (is (eventually #(= :doing (get-in @t [:items "o/r#1" :fields :card/lane])))
+                "the move the failed write left behind goes out")
+            (connector/receive! (connector/running reg cid)
+                                {:items [(edit-outside! t "o/r#1" #(assoc % :card/title "Renamed"))]})
+            (is (eventually #(= "Renamed" (:card/title (card "o/r#1")))))
+            (is (uuid? (:result (change! ann #(board/edit-card % (:card/id (card "o/r#1")) {:card/lane :review})))))
+            (is (eventually #(= :review (get-in @t [:items "o/r#1" :fields :card/lane]))))))
+        (remote-sync/close! ann))
+      (finally
+        (connector/stop-all! reg)
+        (db/release-conn! conn db-cfg)))))

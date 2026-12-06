@@ -155,6 +155,145 @@
        [:button.primary {:type "submit"} "Add"]]
       [:div.row [:div.spacer] [:button.link {:on {:click [:members/close]}} "Close"]]]]))
 
+(defn- cards-text [n] (str n (if (= 1 n) " card" " cards")))
+
+(def ^:private system-names {:github "GitHub"})
+
+(defn- system-name [system] (get system-names system (some-> system name)))
+
+(def ^:private step-names
+  {:start     "starting"
+   :subscribe "reading the board"
+   :reconcile "reconciling"
+   :inbound   "taking in a change"
+   :outbound  "writing out a change"})
+
+(defn connector-state
+  "A connector's status for reading: `[class label details]`."
+  [{:keys [running? ready? reconciled-at error]}]
+  (let [failing? (and error (or (nil? reconciled-at) (> (:at error 0) reconciled-at)))
+        [cls label] (cond (not running?) ["stopped" "Stopped"]
+                          failing?       ["failing" "Failing"]   ; its latest step failed
+                          (not ready?)   ["starting" "Starting"]
+                          :else          ["running" "Running"])]
+    [cls label
+     (remove nil?
+             [(when reconciled-at (str "Last reconciled " (moment reconciled-at)))
+              (when error
+                (str "Last error" (when-let [st (step-names (:step error))] (str ", " st))
+                     (when (:at error) (str ", " (moment (:at error))))
+                     ": " (:message error)))])]))
+
+^:rct/test
+(comment
+  (connector-state {:running? true :ready? true}) ;=> ["running" "Running" []]
+  ;; an error since its last reconcile: failing; one before it: running
+  (first (connector-state {:running? true :ready? true :reconciled-at 5 :error {:at 9 :message "x"}})) ;=> "failing"
+  (first (connector-state {:running? true :ready? true :reconciled-at 9 :error {:at 5 :message "x"}})) ;=> "running"
+  (connector-state {:running? false :error {:step :start :message "No App"}})
+  ;=> ["stopped" "Stopped" ["Last error, starting: No App"]]
+  )
+
+(defn- lanes-editor [s]
+  (let [{:keys [lanes new-lane]} (:settings s)
+        counts (state/lane-counts s)
+        last-i (dec (count lanes))]
+    [:fieldset.lanes-edit
+     [:legend "Lanes"]
+     [:ol
+      (for [[i {:lane/keys [id] lane :lane/name}] (map-indexed vector lanes)
+            :let [n (get counts id 0)]]
+        [:li {:replicant/key id}
+         [:input {:type "text" :value lane :aria-label "Lane name" :maxlength 40
+                  :on {:input [:settings/lane-name i :event/value]}}]
+         [:small.count (cards-text n)]
+         [:button.link {:type "button" :title "Move left" :aria-label "Move left" :disabled (zero? i)
+                        :on {:click [:settings/move-lane i -1]}} "↑"]
+         [:button.link {:type "button" :title "Move right" :aria-label "Move right" :disabled (= i last-i)
+                        :on {:click [:settings/move-lane i 1]}} "↓"]
+         [:button.link {:type "button" :disabled (pos? n)
+                        :title (if (pos? n) (str "It has " (cards-text n) ": move or archive them first") "Remove this lane")
+                        :on {:click [:settings/remove-lane i]}}
+          "Remove"]])]
+     [:div.row
+      [:input {:type "text" :placeholder "New lane" :value new-lane :maxlength 40
+               :on {:input [:settings/new-lane :event/value] :keydown [:settings/new-lane-key :event/key]}}]
+      [:button {:type "button" :disabled (str/blank? new-lane) :on {:click [:settings/add-lane]}} "Add lane"]]
+     [:small "A lane with cards can't be removed. Renaming a lane keeps its id, and so its GitHub label."]]))
+
+(defn- connector-fields
+  "The fields of a GitHub connector's config form, `form` as
+   `state/connector-form` gives it; `prefix` the action to put each in."
+  [{:keys [repo import-label done-closes?]} prefix]
+  (list
+   [:label "Repository"
+    [:input {:type "text" :placeholder "owner/repo" :value repo :on {:input [prefix :repo :event/value]}}]]
+   [:label "Import label " [:small "issues with it, or a lane label, become cards (default kanban)"]
+    [:input {:type "text" :placeholder "kanban" :value import-label :on {:input [prefix :import-label :event/value]}}]]
+   [:label.check
+    [:input {:type "checkbox" :checked done-closes? :on {:change [prefix :done-closes? :event/checked]}}]
+    "Moving a card to Done closes its issue"]))
+
+(defn- connector-view [s {:connector/keys [id system config status]}]
+  (let [[cls label details] (connector-state status)
+        editing (get-in s [:settings :editing])]
+    [:li.connector {:replicant/key id}
+     [:div.row
+      [:strong (system-name system)]
+      [:span (:repo config)]
+      [:span.state {:class cls} label]
+      [:div.spacer]
+      (when (and (= :github system) (not= id (:id editing)))
+        [:button.link {:on {:click [:connector/edit id]}} "Edit"])
+      [:button.link.danger {:on {:click [:connector/remove id]}} "Remove"]]
+     (for [d details] [:small {:replicant/key d} d])
+     (when (= id (:id editing))
+       [:form.connector-form {:on {:submit [:connector/save]}}
+        (connector-fields editing :connector/draft)
+        [:div.row
+         [:button.primary {:type "submit" :disabled (str/blank? (:repo editing))} "Save"]
+         [:button.link {:type "button" :on {:click [:connector/cancel]}} "Cancel"]]])]))
+
+(defn- connectors-editor [s]
+  (let [{:keys [connectors systems adding]} (:settings s)
+        system (or (:system adding) (first systems))]
+    [:fieldset.connectors
+     [:legend "Connectors"]
+     [:small "A connector mirrors this project's cards to another tracker. Removing one keeps its cards."]
+     (cond
+       (nil? connectors)   [:p.hint "Loading…"]
+       (empty? connectors) [:p.hint "No connectors."]
+       :else [:ul (for [c connectors] (connector-view s c))])
+     (if (seq systems)
+       [:form.row {:on {:submit [:connector/add]}}
+        (when (< 1 (count systems))
+          [:select {:value (name system) :on {:change [:connector/system :event/value]}}
+           (for [sys systems] [:option {:value (name sys)} (system-name sys)])])
+        [:input {:type "text" :placeholder "owner/repo" :value (:repo adding)
+                 :on {:input [:connector/repo :event/value]}}]
+        [:button.primary {:type "submit" :disabled (str/blank? (:repo adding))}
+         (str "Add " (system-name system) " connector")]]
+       [:p.hint "This server runs no kinds of connector. GitHub needs KANBAN_GITHUB_APP."])
+     [:div.row [:button.link {:on {:click [:connectors/refresh]}} "Refresh status"]]]))
+
+(defn- settings-panel [s]
+  (when-let [{project-name :name} (:settings s)]
+    (let [problem (state/settings-problem s)
+          edits   (state/settings-edits s)]
+      [:div.overlay {:on {:click [:settings/close]}}
+       [:div.dialog.settings {:on {:click [:stop]}}
+        [:h2 "Settings of " (:project/name (state/current-project s))]
+        [:form.settings-form {:on {:submit [:settings/save]}}
+         [:label "Name"
+          [:input {:type "text" :value project-name :maxlength 100 :on {:input [:settings/name :event/value]}}]]
+         (lanes-editor s)
+         (when problem [:p.problem problem])
+         [:div.row
+          [:div.spacer]
+          [:button.primary {:type "submit" :disabled (boolean (or problem (empty? edits)))} "Save name and lanes"]]]
+        (connectors-editor s)
+        [:div.row [:div.spacer] [:button.link {:on {:click [:settings/close]}} "Close"]]]])))
+
 (defn- new-project [s]
   [:form.new-project {:on {:submit [:project/create]}}
    [:input {:type "text" :placeholder "New project name" :value (:new-project s)
@@ -207,7 +346,8 @@
       (when project
         [:span.role (some-> (state/role s) name)])
       (when (state/admin? s)
-        [:button.link {:on {:click [:members/open]}} "Members"])
+        (list [:button.link {:replicant/key "members" :on {:click [:members/open]}} "Members"]
+              [:button.link {:replicant/key "settings" :on {:click [:settings/open]}} "Settings"]))
       [:div.spacer]
       (new-project s)]
      (cond
@@ -230,7 +370,7 @@
                   [:h1 "Kanban"]
                   [:p "Plans and progress of your projects, live and offline."]
                   [:a.primary.button {:href "/oauth2/google"} "Log in with Google"]]
-     (list (header s) (board-view s) (editor s) (members-panel s)))
+     (list (header s) (board-view s) (editor s) (members-panel s) (settings-panel s)))
    (toasts s)])
 
 ^:rct/test
@@ -256,6 +396,23 @@
                                 {:event :moved :lane :done :at 2 :by "Bob"}]))]
     (count (distinct (keys-of h :li))))
   ;=> 3
+
+  ;; settings: for admins; a lane with cards says so and stays
+  (some #{"Settings"} (texts (app s))) ;=> nil
+  (def a (-> s (assoc-in [:me :memberships "a"] :admin)))
+  (some #{"Settings"} (texts (app a))) ;=> "Settings"
+  (let [h (app (state/open-settings a))]
+    [(some #{"1 card"} (texts h)) (some #{"Loading…"} (texts h))])
+  ;=> ["1 card" "Loading…"]
+  (some #{"This server runs no kinds of connector. GitHub needs KANBAN_GITHUB_APP."}
+        (texts (app (-> (state/open-settings a) (assoc-in [:settings :connectors] [])))))
+  ;=> "This server runs no kinds of connector. GitHub needs KANBAN_GITHUB_APP."
+  (let [h (app (-> (state/open-settings a)
+                   (update :settings assoc :systems [:github]
+                           :connectors [{:connector/id "k1" :connector/system :github :connector/config {:repo "o/r"}
+                                         :connector/status {:running? true :ready? true}}])))]
+    [(some #{"o/r"} (texts h)) (some #{"Running"} (texts h)) (some #{"Add GitHub connector"} (texts h))])
+  ;=> ["o/r" "Running" "Add GitHub connector"]
 
   ;; progress: loading, then a failure to retry, the last flow kept under it
   (def p (assoc s :view :progress))

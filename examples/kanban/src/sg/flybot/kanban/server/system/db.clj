@@ -342,13 +342,20 @@
   ([db project-id] (filterv #(= project-id (:connector/project %)) (connectors db))))
 
 (defn create-connector!
-  "Add a connector of `system` to `project-id`. Returns it."
-  [conn {:keys [connector/project connector/system connector/config]}]
-  (let [id (str (random-uuid))]
+  "Add a connector of `system` to `project-id`, with id `:connector/id` (by
+   default a new one). Returns it."
+  [conn {:keys [connector/id connector/project connector/system connector/config]}]
+  (let [id (or id (str (random-uuid)))]
     (d/transact conn [{:connector/id id :connector/project project :connector/system system
                        :connector/config (pr-str (or config {}))}])
     (mu/log ::connector-created :connector id :project project :system system)
     (connector @conn id)))
+
+(defn set-connector-config!
+  "Replace the config of connector `connector-id`. Returns it."
+  [conn connector-id config]
+  (d/transact conn [{:connector/id connector-id :connector/config (pr-str (or config {}))}])
+  (connector @conn connector-id))
 
 (defn- link-key [connector-id ref] (str connector-id "|" ref))
 
@@ -408,6 +415,7 @@
   (def c (create-connector! conn {:connector/project "p" :connector/system :fake :connector/config {:repo "o/r"}}))
   (dissoc c :connector/id) ;=> {:connector/project "p" :connector/system :fake :connector/config {:repo "o/r"}}
   (mapv :connector/id (connectors @conn "p")) ;=> [(:connector/id c)]
+  (:connector/config (set-connector-config! conn (:connector/id c) {:repo "o/s"})) ;=> {:repo "o/s"}
   (connectors @conn "q") ;=> []
 
   (def cid (:connector/id c))

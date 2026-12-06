@@ -42,6 +42,8 @@ The app's database is the source of truth; an external tracker, such as GitHub i
 
 A kind of connector implements the `Connector` protocol (`mirrored`, `inbound`, `outbound!`, `reconcile!`) and is registered in the system's `::connector-factories`. `connector_test.clj` runs the framework against a fake tracker.
 
+A project's admins manage its connectors in its **Settings** panel: add one, change its config, remove it (its cards stay). Each shows whether it is running, when it last reconciled, and the last thing that failed. The panel offers only the kinds the server can run. A connector reads its project's lanes as it starts, so changing the lane ids starts it again.
+
 ### GitHub
 
 `server/connector/github.clj` mirrors a project to a repo's issues through a GitHub App (DESIGN.md §9.8). An issue's title, body and labels are the card's title, body, lane and tags: a `lane:<lane>` label gives the lane, and a closed issue is in the done lane. Issues with the `kanban` label or a lane label become cards. Moving a card writes its labels in one request, and moving it to done closes the issue.
@@ -55,7 +57,7 @@ To set it up:
    {:app-id 123456 :private-key "/path/to/app.pem" :webhook-secret "..."}
    ```
    Without it, `user/start!` uses `~/.config/flybot-kanban/github-app.edn` when that exists.
-4. Connect a project: `(user/add-github! project-id "owner/repo")` at the REPL (`(user/projects)` lists them). The lane labels are created on the repo.
+4. Connect a project in its Settings panel, by repo (or `(user/add-github! project-id "owner/repo")` at the REPL). The lane labels and the import label are created on the repo, and again for lanes added later.
 5. In development, forward the channel: `npx smee-client --url <channel> --target http://localhost:8080/hooks/github`.
 
 ## Quick start
@@ -103,19 +105,25 @@ As flybot-site, from environment variables or a config map (`server/system/cfg.c
 | Any logged-in user | Create a project (becoming its admin) |
 | Project viewer | See its board |
 | Project editor | Add, edit, move and archive its cards |
-| Project admin | All of the above; rename it, change its lanes, manage its members |
+| Project admin | All of the above; rename it, change its lanes, manage its members and connectors (the Members and Settings panels) |
 
-A member can be added once they have logged in, and a project always keeps at least one admin. Adding, removing or changing a member resyncs their open boards; logging out, or a session timing out, closes the user's sync connections. A timeout is noticed at the session's next request, so an idle tab keeps its open board until then.
+A member can be added once they have logged in, and a project always keeps at least one admin. A lane that unarchived cards are in can't be removed; renaming a lane keeps its id. Adding, removing or changing a member resyncs their open boards; logging out, or a session timing out, closes the user's sync connections. A timeout is noticed at the session's next request, so an idle tab keeps its open board until then.
 
 ## Pull API
 
 ```clojure
 '{:member {:me ?me}}                                                   ; identity, memberships
 {:member {:projects {nil {:project/name "X"}}}}                        ; create a project
-{:member {:projects {{:project/id id} {:project/lanes [...]}}}}        ; change lanes (admin)
+{:member {:projects {{:project/id id} {:project/name n :project/lanes [...]}}}} ; rename, change lanes (admin)
 '{:member {:members {{:project/id id} ?ms}}}                           ; members
 {:member {:members {nil {:project/id id :user/email e :member/role :editor}}}} ; add (admin)
 {:member {:members {{:project/id id :user/id u} nil}}}                 ; remove (admin)
+'{:member {:connectors {{:project/id id} ?cs}}}                         ; connectors, with status (admin)
+{:member {:connectors {nil {:project/id id :connector/system :github
+                            :connector/config {:repo "o/r"}}}}}         ; add (admin)
+{:member {:connectors {{:connector/id c} {:connector/config {...}}}}}  ; change config (admin)
+{:member {:connectors {{:connector/id c} nil}}}                         ; remove, cards stay (admin)
+'{:member {:connectors/systems ?ss}}                                     ; kinds the server runs
 '{:member {:cards/history {{:card/id id} ?events}}}                     ; a card's moves
 '{:member {:projects/flow {{:project/id id :days 30 :offset 480} ?f}}}  ; cards per lane per day
 ```
@@ -139,7 +147,7 @@ src/sg/flybot/kanban/
 │       ├── auth.clj        oie, Google OAuth (as flybot-site)
 │       ├── sync.clj        trees, accept, the sync server
 │       ├── progress.clj    card history and flow, from Datahike's history
-│       └── api.clj         pull API: me, projects, members, progress
+│       └── api.clj         pull API: me, projects, members, connectors, progress
 └── ui/
     ├── core.cljs           state atom, actions, pull client, sync connection
     └── core/
@@ -154,4 +162,4 @@ src/sg/flybot/kanban/
 bb test examples/kanban
 ```
 
-RCT in the source files (the flow arithmetic and chart geometry among them), `api_test.clj` (two admins demoting each other at once; history and flow through the API), `sync_test.clj` (several users against the sync server: reads by membership, refused writes, concurrent tags), `connector_test.clj` (the connector framework against a fake tracker: import, webhooks, late and echoed events, writes out, retries, removal, unknown lanes), `github_test.clj` (the App's key and JWT, webhook signatures, and a project mirrored to a fake GitHub API: import rule, labels written at once, done and reopen, tokens kept, 304s), and `system_test.clj` (the dev system on Jetty: the pull API over HTTP, the board over SSE with the JVM client).
+RCT in the source files (the flow arithmetic and chart geometry among them), `api_test.clj` (two admins demoting each other at once; history and flow through the API; lanes renamed, reordered and refused while holding cards; connectors added, changed, refused, run again on new lanes and removed), `sync_test.clj` (several users against the sync server: reads by membership, refused writes, concurrent tags), `connector_test.clj` (the connector framework against a fake tracker: import, webhooks, late and echoed events, writes out, retries, removal, unknown lanes, status, a restart), `github_test.clj` (the App's key and JWT, webhook signatures, and a project mirrored to a fake GitHub API: import rule, labels written at once, done and reopen, tokens kept, 304s), and `system_test.clj` (the dev system on Jetty: the pull API over HTTP, the board over SSE with the JVM client).

@@ -186,6 +186,32 @@ input, select, textarea {
 .members td { padding: 6px 4px; border-bottom: 1px solid var(--border); }
 .members td small { display: block; }
 .dialog form.row input { flex: 1; }
+.overlay { overflow-y: auto; }
+
+/* settings */
+.settings { width: min(640px, 100%); }
+.settings fieldset { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin: 0;
+                     display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.settings legend { font-weight: 600; padding: 0 4px; }
+.settings-form { display: flex; flex-direction: column; gap: 12px; }
+.lanes-edit ol, .connectors ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.lanes-edit li { display: flex; gap: 4px; align-items: center; }
+.lanes-edit li input { flex: 1; min-width: 0; }
+.lanes-edit .count { min-width: 56px; text-align: right; }
+.lanes-edit .row input { flex: 1; min-width: 0; }
+.connector { border-bottom: 1px solid var(--border); padding: 6px 0; display: flex; flex-direction: column; gap: 2px; }
+.connector small { display: block; }
+.connector .row { flex-wrap: wrap; }
+.connector .state { font-size: 12px; border-radius: 4px; padding: 0 6px; background: var(--lane); }
+.connector .state.running { color: var(--live); }
+.connector .state.starting { color: var(--muted); }
+.connector .state.stopped, .connector .state.failing { color: var(--danger); }
+.connector-form { display: flex; flex-direction: column; gap: 8px; padding: 8px 0; }
+.dialog label.check { flex-direction: row; align-items: center; gap: 6px; font-weight: 400; }
+.connectors form.row input { flex: 1; min-width: 0; }
+.hint { color: var(--muted); margin: 0; }
+.problem { color: var(--danger); margin: 0; }
+button.link.danger { color: var(--danger); }
 
 /* login */
 .login { max-width: 420px; margin: 15vh auto; text-align: center; }

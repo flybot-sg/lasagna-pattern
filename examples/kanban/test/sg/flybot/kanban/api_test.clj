@@ -4,6 +4,7 @@
    [clojure.test :refer [deftest is testing]]
    [datahike.api :as d]
    [flybot.oie.core :as oie]
+   [sg.flybot.kanban.server.connector :as connector]
    [sg.flybot.kanban.server.system.api :as api]
    [sg.flybot.kanban.server.system.db :as db]
    [sg.flybot.kanban.server.system.sync :as ksync]
@@ -74,3 +75,135 @@
           (is (nil? (get (as "cy" '{:member {:cards/history {{:card/id "c1"} ?h}}}) 'h)))
           (is (nil? (get (as "cy" {:member {:projects/flow {{:project/id pid} '?f}}}) 'f)))))
       (finally (db/release-conn! conn db-cfg)))))
+
+(defrecord Quiet [lanes]
+  connector/Connector
+  (mirrored [_] #{:card/title})
+  (inbound [_ _] [])
+  (outbound! [_ _ _ cb] (cb {:result :ok}))
+  (reconcile! [_ _ cb] (cb {:result {:items [] :at 0}})))
+
+(defn- eventually [f]
+  (loop [i 0]
+    (or (f) (when (< i 300) (Thread/sleep 10) (recur (inc i))))))
+
+(deftest lanes-test
+  (let [conn   (db/create-conn! db-cfg)
+        api-fn (api/make-api {:conn conn :sync (ksync/start conn)})
+        as     (fn [uid pattern] (remote/execute api-fn pattern {:context {::oie/identity {:user-id uid}}}))]
+    (try
+      (db/upsert-user! conn {:user/id "ann" :user/email "ann@x.test" :user/name "Ann"})
+      (let [pid   (:project/id (db/create-project! conn "ann" {:project/name "P"}))
+            lanes (fn [] (mapv (juxt :lane/id :lane/name) (:project/lanes (db/project @conn pid))))
+            card  (fn [id lane & [archived?]]
+                    (d/transact conn (db/card-tx "ann" nil (cond-> {:card/id id :card/project pid :card/title id
+                                                                    :card/lane lane :card/rank "V"}
+                                                             archived? (assoc :card/archived? true))
+                                                 nil)))
+            set-lanes! (fn [ls] (as "ann" {:member {:projects {{:project/id pid}
+                                                          {:project/lanes (mapv (fn [[id n]] {:lane/id id :lane/name n}) ls)}}}}))]
+        (card "c1" :doing)
+        (card "c2" :doing)
+        (card "c3" :review true)
+        (testing "renamed, reordered and added: ids stay"
+          (set-lanes! [[:todo "Next"] [:backlog "Backlog"] [:doing "Doing"] [:review "Review"] [:done "Done"] [:qa "QA"]])
+          (is (= [[:todo "Next"] [:backlog "Backlog"] [:doing "Doing"] [:review "Review"] [:done "Done"] [:qa "QA"]]
+                 (lanes))))
+        (testing "a lane with cards stays, and the refusal says how many"
+          (let [r (set-lanes! [[:todo "Next"] [:done "Done"]])]
+            (is (re-find #"Doing has 2 cards" (:reason (first (:errors r)))))
+            (is (= 6 (count (lanes))))))
+        (testing "a lane only archived cards are in can go"
+          (set-lanes! [[:todo "Next"] [:doing "Doing"] [:done "Done"]])
+          (is (= [:todo :doing :done] (mapv first (lanes)))))
+        (testing "a card left in a lane removed before does not hold the others"
+          (d/transact conn [[:db/add [:card/id "c3"] :card/archived? false]])
+          (set-lanes! [[:todo "Next"] [:doing "Doing"] [:done "Done"] [:later "Later"]])
+          (is (= [:todo :doing :done :later] (mapv first (lanes))))))
+      (finally (db/release-conn! conn db-cfg)))))
+
+(deftest connectors-test
+  (let [conn    (db/create-conn! db-cfg)
+        srv     (ksync/start conn)
+        made    (atom [])
+        reg     (connector/registry {:conn conn :hub srv
+                                     :factories {:quiet (fn [{:connector/keys [project config]}]
+                                                          (when-not (:repo config)
+                                                            (throw (ex-info "needs :repo" {:type :invalid})))
+                                                          (let [ls (mapv :lane/id (:project/lanes (db/project @conn project)))]
+                                                            (swap! made conj ls)
+                                                            (->Quiet ls)))}})
+        api-fn  (api/make-api {:conn conn :sync srv :connectors reg})
+        as      (fn [uid pattern] (remote/execute api-fn pattern {:context {::oie/identity {:user-id uid}}}))
+        code    (fn [r] (:code (first (:errors r))))]
+    (try
+      (run! #(db/upsert-user! conn {:user/id % :user/email (str % "@x.test") :user/name %}) ["ann" "bob"])
+      (let [pid  (:project/id (db/create-project! conn "ann" {:project/name "P"}))
+            list (fn [uid] (get (as uid {:member {:connectors {{:project/id pid} '?cs}}}) 'cs))]
+        (db/set-member! conn pid "bob" :editor)
+        (is (= [:quiet] (get (as "bob" '{:member {:connectors/systems ?ss}}) 'ss)))
+        (testing "only admins"
+          (is (= :forbidden (code (as "bob" {:member {:connectors {nil {:project/id pid :connector/system :quiet
+                                                                         :connector/config {:repo "o/r"}}}}}))))
+          (is (nil? (list "bob"))))
+        (testing "a system the server cannot run, or a config it refuses: nothing added"
+          (is (= :invalid-mutation (code (as "ann" {:member {:connectors {nil {:project/id pid :connector/system :jira
+                                                                                :connector/config {}}}}}))))
+          (is (= :invalid-mutation (code (as "ann" {:member {:connectors {nil {:project/id pid :connector/system :quiet
+                                                                                :connector/config {}}}}}))))
+          (is (= [] (list "ann"))))
+        (let [added (get (as "ann" {:member {:connectors {nil {:project/id pid :connector/system :quiet
+                                                                :connector/config {:repo "o/r"}}}}}) 'connectors)
+              cid   (:connector/id added)]
+          (testing "added, running, and listed with its status"
+            (is (string? cid))
+            (is (connector/running reg cid))
+            (is (eventually #(:reconciled-at (:connector/status (first (list "ann"))))))
+            (is (= [{:repo "o/r"}] (mapv :connector/config (list "ann")))))
+          (testing "a config change runs it again with it; an invalid one changes nothing"
+            (let [before (connector/running reg cid)]
+              (is (= :invalid-mutation (code (as "ann" {:member {:connectors {{:connector/id cid} {:connector/config {}}}}}))))
+              (is (identical? before (connector/running reg cid)))
+              (as "ann" {:member {:connectors {{:connector/id cid} {:connector/config {:repo "o/s"}}}}})
+              (is (= {:repo "o/s"} (:config (connector/running reg cid))))
+              (is (not (identical? before (connector/running reg cid))))))
+          (testing "new lane ids run it again, with them; a rename does not"
+            (let [n (count @made)]
+              (as "ann" {:member {:projects {{:project/id pid} {:project/name "Q"}}}})
+              (as "ann" {:member {:projects {{:project/id pid}
+                                             {:project/lanes [{:lane/id :todo :lane/name "Next"} {:lane/id :done :lane/name "Done"}]}}}})
+              (is (= (inc n) (count @made)))
+              (is (= [:todo :done] (peek @made)))))
+          (testing "an editor cannot change or remove it"
+            (is (= :forbidden (code (as "bob" {:member {:connectors {{:connector/id cid} nil}}}))))
+            (is (connector/running reg cid)))
+          (testing "removed: stopped, and its card stays"
+            (d/transact conn (db/card-tx "ann" nil {:card/id "c1" :card/project pid :card/title "T"
+                                                    :card/lane :todo :card/rank "V"} nil))
+            (db/save-link! conn cid {:link/ref "o/s#1" :link/card "c1" :link/synced {:card/title "T"}})
+            (is (true? (get (as "ann" {:member {:connectors {{:connector/id cid} nil}}}) 'connectors)))
+            (is (nil? (connector/running reg cid)))
+            (is (= [] (list "ann")))
+            (is (= [] (db/links @conn cid)))
+            (is (= "T" (:card/title (db/card @conn "c1")))))
+          (testing "an unknown one"
+            (is (= :not-found (code (as "ann" {:member {:connectors {{:connector/id cid} nil}}})))))))
+      (finally
+        (connector/stop-all! reg)
+        (db/release-conn! conn db-cfg)))))
+
+(deftest connector-status-test
+  (let [conn (db/create-conn! db-cfg)
+        srv  (ksync/start conn)
+        reg  (connector/registry {:conn conn :hub srv :factories {}})]
+    (try
+      (let [c (db/create-connector! conn {:connector/project "p" :connector/system :quiet :connector/config {}})]
+        (connector/start-all! reg)
+        (testing "one the server cannot run says why"
+          (is (= {:running? false :ready? false :step :start :message "This server cannot run quiet connectors"}
+                 (-> (connector/status reg (:connector/id c))
+                     (merge (select-keys (:error (connector/status reg (:connector/id c))) [:step :message]))
+                     (dissoc :error))))))
+      (finally
+        (connector/stop-all! reg)
+        (db/release-conn! conn db-cfg)))))

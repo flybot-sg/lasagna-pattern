@@ -29,6 +29,8 @@
    [clojure.string :as str]
    [com.brunobonacci.mulog :as mu]
    [jsonista.core :as json]
+   [malli.core :as m]
+   [malli.error :as me]
    [sg.flybot.kanban.server.connector :as connector]
    [sg.flybot.kanban.server.system.db :as db])
   (:import
@@ -400,6 +402,17 @@
   (outbound! [_ ref fields cb] (in-background (:writer app) cb #(write-issue! app config ref fields)))
   (reconcile! [_ since cb] (in-background (:pool app) cb #(list-items app config since))))
 
+(def config-schema
+  "A connector's `:connector/config`."
+  (m/schema
+   [:map {:closed true}
+    [:repo [:re {:error/message "should be owner/repo"} #"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"]]
+    [:installation-id {:optional true} :int]
+    [:lane-labels {:optional true} [:map-of :keyword [:string {:min 1 :max 50}]]]
+    [:import-label {:optional true} [:string {:min 1 :max 50}]]
+    [:done-closes? {:optional true} :boolean]
+    [:done-lane {:optional true} :keyword]]))
+
 (defn factory
   "The `:github` connector factory for `connector/registry`: `(fn
    [connector] impl)`, running on `app` (see `app`), with `conn` to read the
@@ -407,8 +420,11 @@
    background."
   [app conn]
   (fn [{:connector/keys [id project config] :as connector}]
-    (when-not (:repo config)
-      (throw (ex-info "A GitHub connector needs :repo in its config" {:type :invalid :connector id})))
+    (when-let [problem (m/explain config-schema config)]
+      (throw (ex-info (str "Invalid GitHub connector config: "
+                           (str/join "; " (for [[k v] (me/humanize problem)]
+                                            (str (name k) " " (if (vector? v) (str/join ", " (map str v)) (pr-str v))))))
+                      {:type :invalid :connector id})))
     (let [lanes  (map :lane/id (:project/lanes (db/project @conn project)))
           config (resolve-config config lanes)]
       (when (and (not (false? (:done-closes? (:connector/config connector))))
@@ -418,6 +434,15 @@
       (in-background (:writer app) #(when-let [e (:error %)] (mu/log ::labels-failed :connector id :error e))
                      #(ensure-labels! app config))
       (->GitHub app config))))
+
+^:rct/test
+(comment
+  ;; a config it cannot run is refused before anything starts
+  ((factory nil nil) {:connector/id "k" :connector/config {:repo "not a repo"}})
+  ;throws=>> {:error/message "Invalid GitHub connector config: repo should be owner/repo"}
+  ((factory nil nil) {:connector/id "k" :connector/config {:repo "o/r" :colour "red"}})
+  ;throws=>> {:error/data {:type :invalid}}
+  )
 
 ;;=============================================================================
 ;; Webhooks

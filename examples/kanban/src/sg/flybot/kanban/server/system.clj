@@ -220,8 +220,8 @@
              (closeable reg #(connector/stop-all! reg))))
 
       ::api-fn
-      (fnk [::db ::sync]
-           (api/make-api {:conn (:conn db) :sync (:server sync)}))
+      (fnk [::db ::sync ::connectors]
+           (api/make-api {:conn (:conn db) :sync (:server sync) :connectors connectors}))
 
       ::ring-app
       (fnk [::db ::sync ::api-fn ::dev-user ::session-key ::secure-cookies? ::security-headers
