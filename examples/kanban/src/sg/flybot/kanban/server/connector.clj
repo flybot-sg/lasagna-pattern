@@ -11,9 +11,10 @@
 
    - Inbound: an external item (from a webhook or a reconcile) creates a
      card and a link the first time; later, the fields it changed are
-     changed on the card. An item no newer than the last one seen is
-     dropped, and a field equal to what the link says we wrote is our own
-     write coming back.
+     changed on the card. An item older than the last one seen is
+     dropped, as is one as old with the same fields (a copy fetched
+     before our write landed), and a field equal to what the link says we
+     wrote is our own write coming back.
    - Outbound: when a linked card's mirrored fields differ from what the
      external item has (`:link/synced`), they are written out with
      `outbound!`.
@@ -43,7 +44,13 @@
     "An external event, e.g. a webhook's body, as items: `[{:ref r
      :remote-at t :fields {card-attr v}}]`, `:fields` holding every
      mirrored attribute, `:remote-at` when the item last changed outside,
-     in epoch milliseconds. Pure.")
+     in epoch milliseconds. `:import? false` marks an item that becomes a
+     card only if it is linked already, e.g. one without the import label.
+     `:listed`, when an event says more than the item's state does (e.g.
+     GitHub's reopen), the fields as `reconcile!` would give them: they
+     are what a copy of the same moment is compared with.
+     A `:card/lane` the project does not have, or none, is its first lane.
+     Pure.")
   (outbound! [c ref fields cb]
     "Write `fields`, every mirrored attribute of a card, to external item
      `ref`. `cb` gets `{:result _}` or `{:error _}`.")
@@ -70,15 +77,31 @@
                          v)])))
         attrs))
 
+(defn seen-fields
+  "What the link keeps of external `item` (`:link/seen`): its fields as a
+   reconcile lists them."
+  [attrs {:keys [fields listed]}]
+  (normalize attrs (or listed fields)))
+
 (defn inbound-changes
   "What external `item` changes on `card`, given its `link`. Nil when the
-   item is not newer than the last one seen. Else `:set`, the card
-   attributes to change, and `:synced`, what the external item now has. A
-   field equal to `:link/synced` did not change; one equal to
-   `:link/pushing` is our own write coming back. A blank title is not
-   taken in: a card's title cannot be blank."
-  [attrs link card {:keys [remote-at fields]}]
-  (when-not (and remote-at (:link/remote-at link) (<= remote-at (:link/remote-at link)))
+   item is older than the last one seen, or as old with the fields then
+   seen (`:link/seen`). Else `:set`, the card attributes to change,
+   `:synced`, what the external item now has, and `:seen`. A field equal
+   to `:link/synced` did not change; one equal to `:link/pushing` is our
+   own write coming back. A blank title is not taken in: a card's title
+   cannot be blank."
+  [attrs link card {:keys [remote-at fields] :as item}]
+  ;; an item as old as the last one seen is compared with it, not dropped:
+  ;; a tracker's clock may count whole seconds (GitHub's does), so a second
+  ;; edit within the second has the same time, as does an item whose
+  ;; labels were renamed. The same fields at the same time are a repeated
+  ;; delivery, or a copy fetched before our write landed: comparing those
+  ;; with `:link/synced`, which our write has moved on, would undo it.
+  (when-not (and remote-at (:link/remote-at link)
+                 (or (< remote-at (:link/remote-at link))
+                     (and (= remote-at (:link/remote-at link))
+                          (= (seen-fields attrs item) (:link/seen link)))))
     (let [{:link/keys [synced pushing]} link
           ours?   (fn [[k v]] (or (= v (get synced k))
                                   (and (contains? pushing k) (= v (get pushing k)))
@@ -87,7 +110,8 @@
           changed (into {} (remove ours?) (normalize attrs fields))
           current (normalize attrs card)]
       {:set    (into {} (remove (fn [[k v]] (= v (get current k)))) changed)
-       :synced (merge synced changed)})))
+       :synced (merge synced changed)
+       :seen   (seen-fields attrs item)})))
 
 (defn outbound-fields
   "The mirrored fields of `card` to write out, all of them, when they
@@ -109,13 +133,28 @@
   (def attrs #{:card/title :card/lane :card/archived?})
   (normalize attrs {:card/title "T" :card/rank "a"}) ;=> {:card/title "T" :card/lane nil :card/archived? false}
 
-  (def link {:link/synced {:card/title "T" :card/lane :todo :card/archived? false} :link/remote-at 10})
+  (def link {:link/synced {:card/title "T" :card/lane :todo :card/archived? false}
+             :link/seen   {:card/title "T" :card/lane :todo :card/archived? false}
+             :link/remote-at 10})
   (def card {:card/id "c" :card/title "T" :card/lane :todo})
   ;; an external rename
   (inbound-changes attrs link card {:remote-at 11 :fields {:card/title "U" :card/lane :todo}})
-  ;=> {:set {:card/title "U"} :synced {:card/title "U" :card/lane :todo :card/archived? false}}
-  ;; late or repeated: dropped
-  (inbound-changes attrs link card {:remote-at 10 :fields {:card/title "U" :card/lane :todo}}) ;=> nil
+  ;=> {:set {:card/title "U"} :synced {:card/title "U" :card/lane :todo :card/archived? false}
+  ;    :seen {:card/title "U" :card/lane :todo :card/archived? false}}
+  ;; late: dropped
+  (inbound-changes attrs link card {:remote-at 9 :fields {:card/title "U" :card/lane :todo}}) ;=> nil
+  ;; as old as the last one seen, other fields: an edit within the same second, taken
+  (:set (inbound-changes attrs link card {:remote-at 10 :fields {:card/title "U" :card/lane :todo}})) ;=> {:card/title "U"}
+  ;; as old, the same fields: a repeated delivery, dropped
+  (inbound-changes attrs link card {:remote-at 10 :fields {:card/title "T" :card/lane :todo}}) ;=> nil
+  ;; ... even once our rename has been written out: the copy predates it
+  (inbound-changes attrs (assoc-in link [:link/synced :card/title] "V") (assoc card :card/title "V")
+                   {:remote-at 10 :fields {:card/title "T" :card/lane :todo}})
+  ;=> nil
+  ;; an event saying more than the state: kept as listed, so a listed copy is the same
+  (:seen (inbound-changes attrs link card {:remote-at 11 :fields {:card/title "T" :card/lane nil}
+                                           :listed {:card/title "T" :card/lane :done}}))
+  ;=> {:card/title "T" :card/lane :done :card/archived? false}
   ;; unchanged outside, while the card moved in the app: the app's move stays
   (:set (inbound-changes attrs link (assoc card :card/lane :doing) {:remote-at 12 :fields {:card/title "T" :card/lane :todo}}))
   ;=> {}
@@ -125,7 +164,7 @@
                          {:remote-at 12 :fields {:card/title "T" :card/lane :doing}}))
   ;=> {}
   ;; changed outside to what the card already has: nothing to set, synced follows
-  (inbound-changes attrs link (assoc card :card/lane :doing) {:remote-at 12 :fields {:card/title "T" :card/lane :doing}})
+  (dissoc (inbound-changes attrs link (assoc card :card/lane :doing) {:remote-at 12 :fields {:card/title "T" :card/lane :doing}}) :seen)
   ;=> {:set {} :synced {:card/title "T" :card/lane :doing :card/archived? false}}
 
   ;; a blank title outside leaves the card's
@@ -148,8 +187,10 @@
                  (reduce-kv (fn [s k v]
                               (if (= v (get s k)) (assoc s k (get (:link/synced before) k)) s))
                             (:link/synced now) (:link/synced after)))
-    (= (:link/remote-at now) (:link/remote-at after))
-    (assoc :link/remote-at (:link/remote-at before))))
+    (and (= (:link/remote-at now) (:link/remote-at after))
+         (= (:link/seen now) (:link/seen after)))
+    (-> (dissoc :link/remote-at :link/seen)
+        (merge (select-keys before [:link/remote-at :link/seen])))))
 
 ^:rct/test
 (comment
@@ -161,6 +202,10 @@
   ;=> {:link/synced {:card/title "T" :card/lane :doing} :link/remote-at 10 :link/pushing nil}
   ;; a newer item was seen meanwhile: its time stays
   (:link/remote-at (undo before after (assoc after :link/remote-at 12))) ;=> 12
+  ;; the item last seen goes back with its time
+  (def seen-before (assoc before :link/seen {:card/title "T"}))
+  (def seen-after  (assoc after :link/seen {:card/title "U"}))
+  ((juxt :link/remote-at :link/seen) (undo seen-before seen-after seen-after)) ;=> [10 {:card/title "T"}]
   )
 
 ;;=============================================================================
@@ -259,7 +304,7 @@
    project does not have is its first lane, and a blank title is the
    item's ref; the link keeps the item's own, so that the ref is not
    written back as its title (see `outbound-fields`)."
-  [{:keys [conn id attrs project] :as e} {:keys [ref remote-at fields]}]
+  [{:keys [conn id attrs project] :as e} {:keys [ref remote-at fields] :as item}]
   (let [p        (get (:projects (board-data e)) {:project/id project})
         lane-ids (set (map :lane/id (:project/lanes p)))
         fields   (normalize attrs fields)
@@ -268,7 +313,8 @@
     (if-not (and p lane)
       (do (mu/log ::import-skipped :connector id :ref ref :reason "the project is not loaded or has no lanes")
           (ask-again! e remote-at))
-      (do (db/save-link! conn id {:link/ref ref :link/card card-id :link/synced fields :link/remote-at remote-at})
+      (do (db/save-link! conn id {:link/ref ref :link/card card-id :link/synced fields
+                                  :link/seen (seen-fields attrs item) :link/remote-at remote-at})
           (changed! e card-id
                     #(-> %
                          (board/add-card card-id project lane
@@ -276,6 +322,22 @@
                          (board/edit-card card-id (dissoc fields :card/title :card/lane)))
                     #(do (db/delete-link! conn id ref)
                          (ask-again! e remote-at)))))))
+
+(defn- known-lane
+  "What linked `item` changes on `card` (see `inbound-changes`), with a
+   lane the project has: a lane to set that it does not have, or none, is
+   the first lane, as for a card whose lane was removed
+   (`board/card-lane`). What changed is decided on the item's own values,
+   and `:synced` keeps them, so that the card's lane goes out to it."
+  [{:keys [attrs project] :as e} link card item]
+  (let [p  (get (:projects (board-data e)) {:project/id project})
+        ch (inbound-changes attrs link card item)]
+    (if (and ch p (contains? (:set ch) :card/lane))
+      (let [lane (board/card-lane p {:card/lane (get-in ch [:set :card/lane])})]
+        (if (= lane (:card/lane card))
+          (update ch :set dissoc :card/lane)
+          (assoc-in ch [:set :card/lane] lane)))
+      ch)))
 
 (defn- handle-item! [{:keys [conn id attrs] :as e} {:keys [ref remote-at] :as item}]
   (cond
@@ -286,8 +348,8 @@
     (if-let [link (db/link @conn id ref)]
       (let [card-id (:link/card link)]
         (if-let [card (card-of e card-id)]
-          (when-let [{to-set :set synced :synced} (inbound-changes attrs link card item)]
-            (let [after (assoc link :link/synced synced
+          (when-let [{to-set :set synced :synced seen :seen} (known-lane e link card item)]
+            (let [after (assoc link :link/synced synced :link/seen seen
                                :link/remote-at (or remote-at (:link/remote-at link)))]
               (db/save-link! conn id after)
               (when (seq to-set)
@@ -301,9 +363,10 @@
           (let [moved? (not= (:project e) (:card/project (db/card @conn card-id)))]
             (mu/log ::card-not-shown :connector id :ref ref :card card-id :moved? moved?)
             (when-not moved? (ask-again! e remote-at)))))
-      (import-item! e item))))
+      (when-not (false? (:import? item))
+        (import-item! e item)))))
 
-(defn- reconcile-now! [{:keys [impl state id] :as e}]
+(defn- reconcile-now! [{:keys [impl state id] :as e} & [{:keys [all?]}]]
   (let [done (once e {:error {:type :timeout}}
                    (fn [{:keys [result error]}]
                      (on e (fn []
@@ -314,7 +377,7 @@
                                    (doseq [item (:items result) :while (not (:stopped? @state))]
                                      (handle-item! e item))))
                              (push-all! e)))))]
-    (try (reconcile! impl (:since @state) done)
+    (try (reconcile! impl (when-not all? (:since @state)) done)
          (catch Throwable t (done {:error {:type :exception :message (ex-message t)}})))))
 
 (defn- subscribe!
@@ -351,7 +414,7 @@
    Returns the running connector, for `receive!` and `stop!`."
   [{:keys [conn hub reconcile-ms callback-ms retry-ms]
     :or   {reconcile-ms 300000 callback-ms 60000 retry-ms 30000}}
-   {:connector/keys [id project]} impl]
+   {:connector/keys [id project system config]} impl]
   (let [attrs  (set (mirrored impl))
         writer (ksync/connector-writer id)
         state  (atom {:in #{} :out #{} :since nil :ready? false})
@@ -359,7 +422,8 @@
                 (local/transport hub {::ksync/connector {:id id :project project :attrs attrs}})
                 {:client-id writer
                  :replica   (lww/replica (assoc board/layout :actor writer))})
-        e      {:id id :project project :attrs attrs :conn conn :impl impl :client client :state state
+        e      {:id id :project project :system system :config config
+                :attrs attrs :conn conn :impl impl :client client :state state
                 :callback-ms callback-ms :retry-ms retry-ms
                 :executor (doto (ScheduledThreadPoolExecutor. 1)
                             ;; on shutdown, timers and the periodic reconcile are dropped
@@ -383,9 +447,12 @@
              (handle-item! e item)))))
 
 (defn reconcile-soon!
-  "Reconcile running connector `e` now, rather than at its next turn."
-  [e]
-  (on e #(reconcile-now! e)))
+  "Reconcile running connector `e` now, rather than at its next turn. With
+   `{:all? true}`, every external item, not only those changed since the
+   last reconcile: for a change the tracker does not date, e.g. GitHub's
+   label renames."
+  ([e] (reconcile-soon! e {}))
+  ([e opts] (on e #(reconcile-now! e opts))))
 
 (defn stop!
   "Stop running connector `e`: steps not begun are dropped, and the one it
@@ -449,6 +516,9 @@
   (db/delete-connector! (:conn opts) connector-id))
 
 (defn running
-  "Running connector `connector-id`, or nil."
-  [reg connector-id]
-  (get @(:running reg) connector-id))
+  "Running connector `connector-id`, or nil. Without an id, every running
+   connector: each has its `:id`, `:project`, `:system` and `:config`."
+  ([reg]
+   (vals @(:running reg)))
+  ([reg connector-id]
+   (get @(:running reg) connector-id)))

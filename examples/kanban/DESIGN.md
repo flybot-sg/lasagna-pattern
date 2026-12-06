@@ -2,7 +2,7 @@
 
 A kanban board for tracking the plan and progress of many projects. It is the example app for [`sync`](../../sync) and the sync side of [`remote`](../../remote), in the same way that [flybot-site](../flybot-site) is the example for the pull API. Several people work on the same boards at once, cards change often, and each person may see a different set of projects. Live updates, offline edits and structural authorization are all needed here.
 
-**Status:** phases 1-4 are built: the board, offline edits, progress and the connector framework. See the [README](./README.md).
+**Status:** phases 1-5 are built: the board, offline edits, progress, the connector framework and the GitHub connector. See the [README](./README.md).
 
 ## 1. Goals and non-goals
 
@@ -66,7 +66,7 @@ Non-goals, for now:
 | member | `:member/project`, `:member/user`, `:member/role` (`:viewer`, `:editor` or `:admin`) | Unique on project and user. |
 | card | `:card/id` (string UUID, unique), `:card/project`, `:card/title`, `:card/body`, `:card/lane`, `:card/rank`, `:card/tags`, `:card/archived?`, `:card/created-by`, `:card/created-at`, `:card/updated-by` | `:card/tags` has cardinality many. `:card/project` is the project's id string. |
 | connector | `:connector/id`, `:connector/project`, `:connector/system` (`:github`), `:connector/config` | `:config` holds the repo, installation id, lane labels and import rule (§9.8). |
-| link | `:link/card`, `:link/connector`, `:link/ref` (e.g. `"org/repo#42"`), `:link/synced`, `:link/pushing`, `:link/remote-at` | Private to the connector. It is never synced to clients (§9.4). |
+| link | `:link/card`, `:link/connector`, `:link/ref` (e.g. `"org/repo#42"`), `:link/synced`, `:link/pushing`, `:link/seen`, `:link/remote-at` | Private to the connector. It is never synced to clients (§9.4). |
 
 Design points:
 
@@ -159,12 +159,16 @@ The framework speaks card attributes only. How they map to the external item is 
 ```clojure
 {:card/title    {:field :title}
  :card/body     {:field :body}
- :card/lane     {:labels :lane}           ; via :connector/config :lane-labels, e.g. {:doing "lane:doing"}
- :card/tags     {:labels :other}          ; every label that is not a lane label
- :card/archived? {:field :state :done-closes? true}}
+ :card/lane     {:labels :lane :state :closed}  ; a lane label, e.g. "lane:doing"; closed is the done lane
+ :card/tags     {:labels :other}                ; every label that is not a lane label
+}
 ```
 
+`:card/archived?` is not mirrored to GitHub: archiving a card is the app's own business, and closing an issue already means done.
+
 `:card/rank` is not mirrored, because external trackers have no order. It stays in the app.
+
+An item marked `:import? false` becomes a card only if it is linked already: GitHub marks issues without the import label or a lane label. A lane the project does not have, or none, is the project's first lane, for an import or a linked card alike. Whether a lane changed is decided on the item's own value, so the card's lane is written back to the item, as for an import.
 
 `:remote-at`, `since` and `:at` are epoch milliseconds. `since` may go back: an item that could not be taken in (refused, or its project not yet loaded) moves it back to just before the item, so the next reconcile asks for it again.
 
@@ -188,7 +192,7 @@ The transport lives in the example first. It could move into `remote` later, as 
 
 1. The webhook arrives and its signature is verified. `inbound` turns it into items.
 2. For each item, the connector finds the link by `:ref`. When there is none and the item matches the import rule, it creates a card and a link.
-3. If `:remote-at` is not newer than `:link/remote-at`, the item is dropped. This covers late and repeated deliveries.
+3. If `:remote-at` is older than `:link/remote-at`, the item is dropped. This covers late deliveries. An item as old as the last one seen is dropped only when its fields equal those then seen, `:link/seen`: GitHub's times are whole seconds, so a second edit within the second has the same time and is taken. Comparing such an item with `:link/synced` instead would not do: a copy fetched before our write landed has the old fields at the old time, and once the write has moved `:link/synced` on, it would read as a change outside and undo the write. An event that says more than the item's state, such as GitHub's reopen, gives `:listed` too, the fields as a reconcile would list them, and those are what `:link/seen` keeps.
 4. A field is ignored when it equals `:link/synced` or `:link/pushing`, because it is our own write coming back. Every other changed field becomes `conn/change!` on the connector's replica.
 5. On ack, `:link/synced` and `:link/remote-at` are updated. On reject, the connector logs it, and the next reconcile tries again.
 
@@ -213,10 +217,14 @@ Deleting a connector deletes its connector entity and its links, and the cards s
 ### 9.8 GitHub
 
 - **A GitHub App**, installed on the organisations or repos to mirror. It needs read and write access to issues and read access to metadata. It calls the API with installation tokens and verifies each webhook with HMAC-SHA256 (`X-Hub-Signature-256`). It subscribes to the `issues` and `label` events. Private repos work the same way as public ones.
-- `:connector/config`: `{:repo "org/repo" :installation-id n :lane-labels {:backlog "lane:backlog" …} :import {:label "kanban"} :done-closes? true}`. Lane labels that don't exist are created when the connector is added.
+- **The App's credentials** are server config, never in the database: `KANBAN_GITHUB_APP` names an EDN file with `:app-id`, `:private-key` (the path to the App's `.pem`) and `:webhook-secret`. The server signs a JWT with the key and trades it for installation tokens, kept until five minutes before they expire and fetched one at a time.
+- `:connector/config`: `{:repo "org/repo" :installation-id n :lane-labels {:backlog "lane:backlog" …} :import-label "kanban" :done-closes? true :done-lane :done}`. Only `:repo` is needed: the installation is looked up from the repo, and lane labels default to `lane:<lane>` for each of the project's lanes. Any `lane:<x>` label names lane `x`. Lane labels and the import label that don't exist are created when the connector starts.
+- **Webhooks** arrive at `POST /hooks/github`, before any session middleware. A delivery whose `X-Hub-Signature-256` doesn't match the body is refused, and without a secret none is taken. An `issues` event goes to the connectors of its repo; a `label` event, a label renamed or deleted, makes them reconcile. A deleted or transferred issue leaves its card as it is.
+- **Reconcile** lists `GET /repos/{repo}/issues?state=all&sort=updated&since=…`, skipping pull requests. GitHub's `since` is whole seconds and inclusive, so nothing is missed; an issue seen again is dropped by step 3. A first page unchanged since the last call is answered 304 through its ETag, which costs no rate limit.
 - **Labels are written together:** setting an issue's labels replaces all of them in one request, so the lane label and the tags change atomically.
 - **Import rule:** issues carrying the import label or any lane label become cards. An issue without a lane label goes to the first lane.
-- **Moving to `:done`** closes the issue when `:done-closes?` is set. Reopening the issue moves the card to the lane its labels name, or to the first lane.
+- **Moving to `:done`** closes the issue when `:done-closes?` is set, and a closed issue is in the done lane whatever its labels. An open issue given the done lane's label also moves its card to done. Reopening the issue (the webhook's `reopened` action) moves the card to the lane its labels name, or to the first lane when that is still the done lane; a reopen seen only by a reconcile, its webhook missed, leaves the card in done until the labels change. `:done-closes?` is off when the project has no done lane, so a closed issue is never reopened by being imported into another lane.
+- **Development:** GitHub can't reach `localhost`, so the App's webhook URL is a smee.io channel, forwarded with `npx smee-client --url <channel> --target http://localhost:8080/hooks/github`. smee forwards GitHub's bytes and signature unchanged, so deliveries verify as in production.
 
 ## 10. Server
 

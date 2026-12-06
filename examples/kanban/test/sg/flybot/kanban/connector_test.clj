@@ -297,3 +297,46 @@
       (finally
         (connector/stop-all! reg)
         (db/release-conn! conn db-cfg)))))
+
+(deftest lanes-and-import-test
+  ;; for the GitHub connector (#55): an item may be left out of import, and
+  ;; a linked item's lane may be one the project lacks, or none
+  (let [conn (db/create-conn! db-cfg)
+        srv  (ksync/start conn)
+        t    (tracker [["o/r#1" {:card/title "One" :card/lane :doing}]])
+        mode (atom {})
+        reg  (connector/registry {:conn conn :hub srv :factories {:fake (fn [_] (->Fake t mode))}})]
+    (try
+      (db/upsert-user! conn {:user/id "ann" :user/email "ann@x.test" :user/name "Ann"})
+      (let [pid  (:project/id (db/create-project! conn "ann" {:project/name "P"}))
+            cid  (:connector/id (connector/add! reg {:project pid :system :fake}))
+            e    (connector/running reg cid)
+            card #(some->> (db/link @conn cid %) :link/card (db/card @conn))
+            ann  (user-client srv "ann")]
+        (is (eventually #(= :doing (:card/lane (card "o/r#1")))))
+
+        (testing "an item marked :import? false becomes no card"
+          (connector/receive! e {:items [{:ref "o/r#9" :remote-at 100 :import? false
+                                          :fields {:card/title "Not for the board"}}]})
+          (settle! e)
+          (is (nil? (db/link @conn cid "o/r#9"))))
+
+        (testing "a linked item with no lane moves its card to the first lane"
+          (swap! mode assoc :outbound :fail)      ; nothing goes out for now
+          (connector/receive! e {:items [(edit-outside! t "o/r#1" #(dissoc % :card/lane))]})
+          (is (eventually #(= :backlog (:card/lane (card "o/r#1"))))))
+
+        (testing "a later edit outside, still with no lane, keeps a move made in the app"
+          (is (uuid? (:result (change! ann #(board/edit-card % (:card/id (card "o/r#1")) {:card/lane :review})))))
+          (connector/receive! e {:items [(edit-outside! t "o/r#1" #(assoc % :card/title "Renamed"))]})
+          (is (eventually #(= "Renamed" (:card/title (card "o/r#1")))))
+          (settle! e)
+          (is (= :review (:card/lane (card "o/r#1")))))
+
+        (testing "and the card's lane goes out once the tracker takes writes"
+          (swap! mode assoc :outbound :ok)
+          (connector/reconcile-soon! e)
+          (is (eventually #(= :review (get-in @t [:items "o/r#1" :fields :card/lane]))))))
+      (finally
+        (connector/stop-all! reg)
+        (db/release-conn! conn db-cfg)))))

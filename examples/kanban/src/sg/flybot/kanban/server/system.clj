@@ -32,6 +32,7 @@
    [ring.middleware.session-timeout :refer [wrap-idle-session-timeout]]
    [robertluo.fun-map :refer [fnk life-cycle-map closeable halt!]]
    [sg.flybot.kanban.server.connector :as connector]
+   [sg.flybot.kanban.server.connector.github :as github]
    [sg.flybot.kanban.server.system.api :as api]
    [sg.flybot.kanban.server.system.auth :as auth]
    [sg.flybot.kanban.server.system.cfg :as cfg]
@@ -150,7 +151,7 @@
 (defn make-base-system
   "The production system. `make-dev-system` replaces components of it."
   [config]
-  (let [{:keys [server db auth session log init]} (cfg/prepare-cfg config)
+  (let [{:keys [server db auth session log init] gh :github} (cfg/prepare-cfg config)
         {:keys [port base-url]} server
         db-cfg {:store (cond-> {:backend (:backend db)}
                          (:id db) (assoc :id (:id db))
@@ -196,9 +197,20 @@
                                       30 30 TimeUnit/SECONDS)
              (closeable {:server srv} #(do (.shutdownNow timer) (.shutdownNow reader)))))
 
+      ;; the GitHub App connectors run on, when configured (KANBAN_GITHUB_APP)
+      ::github-app
+      (fnk []
+           (when-let [path (:app gh)]
+             (let [app (github/app (github/read-app-config path))]
+               (mu/log ::github-app :app-id (:app-id app) :webhooks? (some? (:webhook-secret app)))
+               (closeable app #(github/shutdown! app)))))
+
       ;; the kinds of connector the server can run: `{system (fn [connector]
-      ;; impl)}` (see `server.connector`); none yet
-      ::connector-factories {}
+      ;; impl)}` (see `server.connector`)
+      ::connector-factories
+      (fnk [::db ::github-app]
+           (cond-> {}
+             github-app (assoc :github (github/factory github-app (:conn db)))))
 
       ::connectors
       (fnk [::db ::sync ::connector-factories]
@@ -212,7 +224,8 @@
            (api/make-api {:conn (:conn db) :sync (:server sync)}))
 
       ::ring-app
-      (fnk [::db ::sync ::api-fn ::dev-user ::session-key ::secure-cookies? ::security-headers]
+      (fnk [::db ::sync ::api-fn ::dev-user ::session-key ::secure-cookies? ::security-headers
+            ::github-app ::connectors]
            (let [conn     (:conn db)
                  html     (index-html)
                  profiles (auth/make-oauth2-profiles
@@ -243,6 +256,11 @@
                  (wrap-session (session-config session-key secure-cookies?))
                  wrap-keyword-params
                  wrap-params
+                 ;; GitHub's deliveries: no session, signed instead
+                 (cond-> github-app
+                   (github/wrap-webhook {:path    "/hooks/github"
+                                         :secret  (:webhook-secret github-app)
+                                         :deliver #(github/deliver! connectors %)}))
                  wrap-error-handler
                  (wrap-security-headers security-headers))))
 
