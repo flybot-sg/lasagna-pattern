@@ -2,7 +2,7 @@
 
 A kanban board for the plans and progress of many projects. It is the example app for [`sync`](../../sync) and the sync side of [`remote`](../../remote), as [flybot-site](../flybot-site) is for the pull API. Several people work on the same boards, cards change often, and each person sees only their own projects.
 
-The design and its rationale are in [DESIGN.md](./DESIGN.md). **Status:** phases 1-3 of the design are built: the board, offline edits, and progress. Connectors (GitHub) are not built yet.
+The design and its rationale are in [DESIGN.md](./DESIGN.md). **Status:** phases 1-4 of the design are built: the board, offline edits, progress, and the connector framework. No connector ships yet: GitHub is phase 5.
 
 ## How the components are used
 
@@ -31,6 +31,16 @@ The plan is the lanes; progress is cards moving through them, read back from Dat
 - Lanes are ordered stages, so the chart wears one hue from light (the first lane) to dark (the last), validated to keep each step apart. Five steps is as many as stay distinct: a project with more lanes shows its first, its middle ones together, and its last; the table keeps every lane.
 
 The dev seed moves its demo cards over the last three weeks, so the view has something to show.
+
+## Connectors
+
+The app's database is the source of truth; an external tracker, such as GitHub issues, is a mirror that can be connected, removed or replaced with nothing lost. A connector (`server/connector.clj`) runs inside the server as a sync client of its project, over an in-process transport (`server/connector/local.clj`), so its writes pass the same accept function as a browser's. It may create cards in its project and change only the attributes it mirrors, and history names it as their author.
+
+- **Inbound**: an external item becomes a card the first time it is seen, in the lane it names or the first lane. After that, what changed outside is changed on the card. A late or repeated event is dropped, and our own write coming back changes nothing.
+- **Outbound**: when a linked card's mirrored fields differ from what the external item has, all of them are written out. Cards made in the app are not exported.
+- **Reconcile**: on start and every five minutes, items changed outside since the last reconcile go through inbound, then every linked card through outbound. This catches missed webhooks, downtime and failed writes.
+
+A kind of connector implements the `Connector` protocol (`mirrored`, `inbound`, `outbound!`, `reconcile!`) and is registered in the system's `::connector-factories`. `connector_test.clj` runs the framework against a fake tracker.
 
 ## Quick start
 
@@ -102,9 +112,12 @@ src/sg/flybot/kanban/
 ├── board.cljc              shared: replica layout, card schema, ranks, board edits
 ├── server/
 │   ├── system.clj          fun-map system, Jetty
+│   ├── connector.clj       Connector protocol, inbound, outbound, reconcile
+│   ├── connector/
+│   │   └── local.clj       in-process sync transport
 │   └── system/
 │       ├── cfg.clj         config
-│       ├── db.clj          Datahike schema, reads, card transactions
+│       ├── db.clj          Datahike schema, reads, card transactions, links
 │       ├── auth.clj        oie, Google OAuth (as flybot-site)
 │       ├── sync.clj        trees, accept, the sync server
 │       ├── progress.clj    card history and flow, from Datahike's history
@@ -123,4 +136,4 @@ src/sg/flybot/kanban/
 bb test examples/kanban
 ```
 
-RCT in the source files (the flow arithmetic and chart geometry among them), `api_test.clj` (two admins demoting each other at once; history and flow through the API), `sync_test.clj` (several users against the sync server: reads by membership, refused writes, concurrent tags), and `system_test.clj` (the dev system on Jetty: the pull API over HTTP, the board over SSE with the JVM client).
+RCT in the source files (the flow arithmetic and chart geometry among them), `api_test.clj` (two admins demoting each other at once; history and flow through the API), `sync_test.clj` (several users against the sync server: reads by membership, refused writes, concurrent tags), `connector_test.clj` (the connector framework against a fake tracker: import, webhooks, late and echoed events, writes out, retries, removal), and `system_test.clj` (the dev system on Jetty: the pull API over HTTP, the board over SSE with the JVM client).
