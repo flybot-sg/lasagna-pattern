@@ -565,7 +565,7 @@
 
 (deftest unavailable-source-test
   ;; issue #52: a registry :source that cannot be read stops no notify; the
-  ;; canonical state waits, and so do snapshots, until it can be read
+  ;; canonical state waits there, and so do its readers, until it can be read
   (let [db       (atom {1 {:post/id 1 :title "one"} 2 {:post/id 2 :title "two"}})
         down?    (atom false)
         ;; lazy, as a database-backed source is: it fails when read
@@ -573,7 +573,7 @@
         tree     {:member {:posts (lookup-coll #(sort-by :post/id (vals @db)))}}
         reports  (atom [])
         sub      {:pattern '{:posts ?all} :mode :replica :scope [:member] :data tree :retry true}
-        [reg ms] (sync/subscribe (sync/registry {:replica        (replica "server")
+        [reg _]  (sync/subscribe (sync/registry {:replica        (replica "server")
                                                  :source         {:posts posts}
                                                  :history        (sync/memory-history)
                                                  :on-unavailable (fn [e ctx] (swap! reports conj [(ex-message e) ctx]))})
@@ -588,29 +588,58 @@
         [reg ms] (sync/notify reg {:changes [['?_ :posts]]})]
     (testing "a notify while it is down: nothing pushed, nothing thrown, reported"
       (is (= [] ms))
+      (is (sync/unread? reg))
       (is (= [["source down" {:source #{[:posts]}}]] (take 1 @reports))))
     (testing "while it is down: snapshots and changes are :unavailable"
       (is (= [[:error :unavailable]] (types (second (sync/subscribe reg :t sub)))))
       (is (= [[:error :unavailable]] (types (second (sync/resync reg :s)))))
       (is (= :unavailable (proposal-error reg :s {[:posts {:post/id 2} :title] (cell "TWO")})))
       (is (= [] (second (sync/notify reg {:changes []})))))
-    (testing "a commit while it is down is acked; what it read is read again later"
+    (testing "back, but not read again yet: a change is still :unavailable, as
+              the canonical state it is checked against is behind"
       (reset! down? false)
-      (let [p        (:proposal (sync/propose reg :s {:change-id :c :delta {[:posts {:post/id 2} :title] (cell "TWO")}}))
-            ;; the accept fn saved it, then the source failed
-            _        (swap! db assoc-in [2 :title] "TWO")
-            _        (reset! down? true)
-            [reg ms] (sync/commit reg p)
-            c        (reduce sync/receive c ms)]
-        (is (= [:ack] (map :type (filter #(= :c (:change-id %)) ms))))
-        (testing "once it is back, `(notify reg {:changes []})` catches up"
+      (is (= :unavailable (proposal-error reg :s {[:posts {:post/id 2} :title] (cell "TWO")}))))
+    (let [[reg ms] (sync/notify reg {:changes []})
+          c        (reduce sync/receive c ms)]
+      (testing "read again: pushed, with no origin, as no change of this caused it"
+        (is (= #{:s :o} (set (map :sub ms))))
+        (is (every? (comp nil? :origin) ms))
+        (is (= ["ONE" "two"] (titles c)))
+        (is (not (sync/unread? reg))))
+      (testing "a commit while it is down is acked, and what it read is read again"
+        (let [p        (:proposal (sync/propose reg :s {:change-id :c :delta {[:posts {:post/id 2} :title] (cell "TWO")}}))
+              ;; the accept fn saved it, then the source failed
+              _        (swap! db assoc-in [2 :title] "TWO")
+              _        (reset! down? true)
+              [reg ms] (sync/commit reg p)
+              c        (reduce sync/receive c ms)]
+          (is (= [:ack] (map :type (filter #(= :c (:change-id %)) ms))))
+          (is (= ["ONE" "TWO"] (titles c)))
+          (is (sync/unread? reg))
           (reset! down? false)
-          (let [[reg ms] (sync/notify reg {:changes []})
-                c        (reduce sync/receive c ms)]
-            (is (= #{:s :o} (set (map :sub ms))))
-            (is (= ["ONE" "TWO"] (titles c)))
-            (is (= [:snapshot] (map :type (second (sync/subscribe reg :t sub)))))
-            (is (= [] (second (sync/notify reg {:changes []}))) "nothing left to read")))))))
+          (let [[reg _] (sync/notify reg {:changes []})]
+            (is (not (sync/unread? reg)))
+            (is (= [:snapshot] (map :type (second (sync/subscribe reg :t sub)))))))))))
+
+(deftest unreadable-source-path-test
+  ;; #54 review: each path is read on its own, so one that always fails
+  ;; holds back only its readers, and is dropped once no one reads it
+  (let [posts    (lookup-coll #(list {:post/id 1 :title "one"}))
+        broken   (lookup-coll #(throw (ex-info "no index" {})))
+        sub      (fn [k] {:pattern {k '?all} :mode :replica :scope [:member] :retry true
+                          :data {:member {:posts posts :broken posts}}})
+        reg      (sync/registry {:replica (replica "server") :source {:posts posts :broken broken}
+                                 :on-unavailable (fn [_ _])})
+        [reg ms] (sync/subscribe reg :bad (sub :broken))
+        _        (is (= [[:error :unavailable]] (mapv (juxt :type (comp :type :error)) ms)))
+        [reg ms] (sync/subscribe reg :good (sub :posts))]
+    (testing "a subscription reading elsewhere is not held back"
+      (is (= [:snapshot] (map :type ms)))
+      (is (nil? (proposal-error reg :good {[:posts {:post/id 1} :title] (cell "uno")}))))
+    (testing "the failing path stays unread while someone reads it"
+      (is (sync/unread? (first (sync/notify reg {:changes []})))))
+    (testing "and is dropped once no one does"
+      (is (not (sync/unread? (first (sync/notify (sync/unsubscribe reg :bad) {:changes []}))))))))
 
 ;; later than the server's cells, as a client's clock is after seeing them
 (defn- tomb [] {:deleted true :hlc [(+ 1000 (hlc/now-ms)) 0] :actor "m"})

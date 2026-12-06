@@ -179,19 +179,22 @@
 
       ::sync
       (fnk [::db]
-           (let [srv   (ksync/start (:conn db))
-                 timer (Executors/newSingleThreadScheduledExecutor)]
+           (let [srv    (ksync/start (:conn db))
+                 timer  (Executors/newSingleThreadScheduledExecutor)
+                 reader (Executors/newSingleThreadScheduledExecutor)]
              ;; forget subscriptions detached for over 10 minutes
              (.scheduleAtFixedRate timer #(try (server/expire! srv 600000)
                                                (catch Exception e (mu/log ::expire-failed :error (ex-message e))))
                                    1 1 TimeUnit/MINUTES)
              ;; read the source again where it could not be read, e.g. the
              ;; database failed, so that clients catch up without waiting
-             ;; for the next change (nothing to do otherwise)
-             (.scheduleWithFixedDelay timer #(try (ksync/read-unread! srv)
-                                                  (catch Exception e (mu/log ::read-unread-failed :error (ex-message e))))
+             ;; for the next change (nothing to do otherwise). Its own
+             ;; thread, so that a hung database read does not hold up
+             ;; expiry; Throwable, as anything escaping would cancel it
+             (.scheduleWithFixedDelay reader #(try (ksync/read-unread! srv)
+                                                   (catch Throwable e (mu/log ::read-unread-failed :error (ex-message e))))
                                       30 30 TimeUnit/SECONDS)
-             (closeable {:server srv} #(.shutdownNow timer))))
+             (closeable {:server srv} #(do (.shutdownNow timer) (.shutdownNow reader)))))
 
       ;; the kinds of connector the server can run: `{system (fn [connector]
       ;; impl)}` (see `server.connector`); none yet

@@ -227,6 +227,14 @@
                            {:error {:type :rejected :message "The change could not be saved"}}))))]
       (cb result))))
 
+(defn- context-user
+  "The user of an `:on-unavailable` context: `{:sub [client-id sub]}`, the
+   client id being `user:<uid>/<client>` (see `client-id`), or nil, e.g.
+   for `{:source paths}`."
+  [{[cid] :sub}]
+  (when (string? cid)
+    (second (re-find #"^user:([^/]+)/" cid))))
+
 (defn start
   "A `remote.sync` server for the board."
   [conn]
@@ -235,11 +243,12 @@
                               :source         #(source conn)
                               :history        (sync/memory-history {:limit 500})
                               ;; a tree or the source that cannot be read, e.g.
-                              ;; the database failed: unavailable, never empty.
-                              ;; `context` names the client's subscription,
-                              ;; `[client-id sub]`, or the source paths
+                              ;; the database failed: unavailable, never empty
                               :on-unavailable (fn [e context]
-                                                (mu/log ::data-unavailable :context context :error (ex-message e)))})
+                                                (mu/log ::data-unavailable
+                                                        :user (context-user context)
+                                                        :context context
+                                                        :error (ex-message e)))})
     :data     #(role-tree conn %)
     :accept   (make-accept conn)}))
 

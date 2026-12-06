@@ -78,7 +78,10 @@
       (receive! [_ {:keys [type sub change-id] :as msg} opts]
         (if (not= :change type)
           (apply! #(sync/handle % msg opts))
-          (let [{:keys [proposal error]} (if-let [problem (sync/message-problem msg)]
+          ;; a change is checked against the canonical state: read first
+          ;; what the source could not be read at before
+          (let [_ (when (sync/unread? @reg) (apply! #(sync/notify % {:changes []})))
+                {:keys [proposal error]} (if-let [problem (sync/message-problem msg)]
                                            {:error {:type :bad-message :message problem}}
                                            (sync/propose @reg sub msg))]
             (cond

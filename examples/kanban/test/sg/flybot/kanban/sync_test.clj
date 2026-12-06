@@ -310,4 +310,13 @@
         (is (= #{"c1" "c2"} (set (map :card/id (cards dan)))))
         (testing "then nothing is left to read"
           (ksync/read-unread! *srv*)
-          (is (= [] (deliver! dan))))))))
+          (is (= [] (deliver! dan)))))
+      (testing "a change made once it is back, before it is read again: read
+                first, so the change is saved and acked, not taken for a no-op"
+        (reset! down? true)
+        (server/notify! *srv* {})
+        (reset! down? false)
+        (let [cid  (edit! dan #(assoc-in % [:cards {:card/id "c1"} :card/title] "Renamed"))
+              msgs (deliver! dan)]
+          (is (= {:type :ack} (answer msgs cid)))
+          (is (= "Renamed" (:card/title (db/card @*conn* "c1")))))))))
