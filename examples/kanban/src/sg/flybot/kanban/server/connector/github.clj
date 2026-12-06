@@ -169,13 +169,22 @@
    (see `read-app-config`), plus `:http` (default `java-http`) and `:now`,
    a fn of epoch milliseconds (default the clock)."
   [{:keys [http now] :or {http java-http now #(System/currentTimeMillis)} :as cfg}]
-  (assoc cfg :http http :now now
-         :tokens (atom {})          ; installation id -> {:token :expires-ms}
-         :installations (atom {})   ; repo -> installation id
-         :etags (atom {})           ; url -> {:etag :pages}
-         :pool (Executors/newCachedThreadPool
-                (reify ThreadFactory
-                  (newThread [_ r] (doto (Thread. ^Runnable r "github-connector") (.setDaemon true)))))))
+  (let [threads (reify ThreadFactory
+                  (newThread [_ r] (doto (Thread. ^Runnable r "github-connector") (.setDaemon true))))]
+    (assoc cfg :http http :now now
+           :tokens (atom {})          ; installation id -> {:token :expires-ms}
+           :installations (atom {})   ; repo -> installation id
+           :etags (atom {})           ; list, without `since` -> {:url :etag :page}
+           ;; reads run side by side; writes one at a time, as GitHub asks
+           ;; of mutating requests (its secondary rate limit)
+           :pool (Executors/newCachedThreadPool threads)
+           :writer (Executors/newSingleThreadExecutor threads))))
+
+(defn shutdown!
+  "Stop `app`'s threads, e.g. when the server stops."
+  [{:keys [pool writer]}]
+  (.shutdownNow ^java.util.concurrent.ExecutorService pool)
+  (.shutdownNow ^java.util.concurrent.ExecutorService writer))
 
 (defn- jwt [{:keys [app-id key now]}]
   (app-jwt app-id key (quot (now) 1000)))
@@ -204,31 +213,36 @@
           token)))))
 
 (defn- in-background
-  "Run `f` off the connector's thread, calling `cb` with `{:result r}` or
-   `{:error e}`: GitHub's answers can take seconds."
-  [{:keys [pool]} cb f]
-  (.execute ^java.util.concurrent.ExecutorService pool
+  "Run `f` off the connector's thread, on `executor` (`:pool` for reads,
+   `:writer` for writes), calling `cb` with `{:result r}` or `{:error e}`:
+   GitHub's answers can take seconds."
+  [executor cb f]
+  (.execute ^java.util.concurrent.ExecutorService executor
             #(cb (try {:result (f)}
                       (catch Throwable t
                         {:error (merge {:type :exception :message (ex-message t)}
                                        (select-keys (ex-data t) [:type :status]))})))))
 
 (defn- get-all
-  "Every page of a list at `url`. A first page that has not changed since
-   the last call (`If-None-Match`, free of GitHub's rate limit) gives the
-   pages kept from then."
-  [{:keys [etags] :as app} token url]
-  (let [{:keys [etag pages]} (get @etags url)
-        first-page (call app token :get url {:etag (when pages etag)})]
+  "Every page of a list at `url`. A list that fits one page, unchanged
+   since the same request last time, is answered 304 (`If-None-Match`, free
+   of GitHub's rate limit) and taken from then. One request is kept per
+   list, `key` (its URL without `since`), so nothing piles up as `since`
+   moves; a list of several pages is not kept, as a change past page one
+   leaves page one's ETag as it was."
+  [{:keys [etags] :as app} token key url]
+  (let [kept       (get @etags key)
+        first-page (call app token :get url {:etag (when (= url (:url kept)) (:etag kept))})]
     (if (= ::not-modified first-page)
-      pages
+      [(:page kept)]
       (let [pages (loop [pages [(:body first-page)] next (:next first-page)]
                     (if next
                       (let [p (call app token :get next)]
                         (recur (conj pages (:body p)) (:next p)))
                       pages))]
-        (when (:etag first-page)
-          (swap! etags assoc url {:etag (:etag first-page) :pages pages}))
+        (if (and (:etag first-page) (= 1 (count pages)))
+          (swap! etags assoc key {:url url :etag (:etag first-page) :page (first pages)})
+          (swap! etags dissoc key))
         pages))))
 
 ;;=============================================================================
@@ -250,12 +264,15 @@
 (defn resolve-config
   "`config` with its defaults: `:import-label` \"kanban\", `:done-lane`
    `:done`, `:done-closes?` true, `:lane-labels` `lane:<lane>` for each of
-   `lanes`."
+   `lanes`. `:done-closes?` is off when `lanes` lacks the done lane: a
+   closed issue would land in the first lane, and be reopened."
   [config lanes]
-  (merge {:import-label "kanban" :done-lane :done :done-closes? true}
-         config
-         {:lane-labels (merge (into {} (map (fn [l] [l (str "lane:" (name l))])) lanes)
-                              (:lane-labels config))}))
+  (let [c (merge {:import-label "kanban" :done-lane :done :done-closes? true}
+                 config
+                 {:lane-labels (merge (into {} (map (fn [l] [l (str "lane:" (name l))])) lanes)
+                                      (:lane-labels config))})]
+    (cond-> c
+      (not (some #{(:done-lane c)} lanes)) (assoc :done-closes? false))))
 
 (defn- epoch-ms [s] (some-> s Instant/parse .toEpochMilli))
 
@@ -264,23 +281,26 @@
 (defn- ref-number [ref] (parse-long (subs ref (inc (str/last-index-of ref "#")))))
 
 (defn issue->item
-  "GitHub `issue` of `config`'s repo as a connector item."
-  [{:keys [repo import-label done-lane done-closes?] :as config} {:keys [number title body state labels updated_at]}]
+  "GitHub `issue` of `config`'s repo as a connector item. `reopened?`: the
+   issue was just reopened (a webhook's `reopened` action), so it leaves
+   the done lane its label still names; an open issue given the done
+   lane's label otherwise moves its card to done."
+  ([config issue] (issue->item config issue false))
+  ([{:keys [repo import-label done-lane done-closes?] :as config} {:keys [number title body state labels updated_at]} reopened?]
   (let [names    (map :name labels)
         lane     (some #(label-lane config %) names)
         closed?  (= "closed" state)
         lane     (cond
-                   (and done-closes? closed?)            done-lane
-                   ;; reopened: out of the done lane its label still names
-                   (and done-closes? (= lane done-lane)) nil
-                   :else                                 lane)]
+                   (and done-closes? closed?)                      done-lane
+                   (and done-closes? reopened? (= lane done-lane)) nil
+                   :else                                           lane)]
     {:ref       (issue-ref repo number)
      :remote-at (epoch-ms updated_at)
      :import?   (boolean (or (some #{import-label} names) (some #(label-lane config %) names)))
      :fields    {:card/title title
                  :card/body  (not-empty body)
                  :card/lane  lane
-                 :card/tags  (into #{} (remove #(label-lane config %)) names)}}))
+                 :card/tags  (into #{} (remove #(label-lane config %)) names)}})))
 
 (defn event-items
   "The items of webhook delivery `{:event name :payload body}` for
@@ -291,7 +311,7 @@
     (if (and (= "issues" event) issue
              (= (str/lower-case repo) (str/lower-case (str (:full_name repository))))
              (not (#{"deleted" "transferred"} action)))
-      [(issue->item config issue)]
+      [(issue->item config issue (= "reopened" action))]
       [])))
 
 (defn issue-patch
@@ -314,9 +334,12 @@
   ;=> {:ref "o/r#7" :remote-at 1796533200000 :import? true
   ;    :fields {:card/title "Fix it" :card/body nil :card/lane :doing :card/tags #{"bug" "kanban"}}}
 
-  ;; closed is done; reopened leaves the done lane
+  ;; closed is done; reopened leaves the done lane; the done label on an open issue is done
   (-> (issue->item cfg (assoc issue :state "closed")) :fields :card/lane) ;=> :done
-  (-> (issue->item cfg (assoc issue :labels [{:name "lane:done"}])) :fields :card/lane) ;=> nil
+  (-> (issue->item cfg (assoc issue :labels [{:name "lane:done"}]) true) :fields :card/lane) ;=> nil
+  (-> (issue->item cfg (assoc issue :labels [{:name "lane:done"}])) :fields :card/lane) ;=> :done
+  ;; a project without the done lane: closing is not mirrored
+  (:done-closes? (resolve-config {:repo "o/r"} [:todo :finished])) ;=> false
   ;; no import label, no lane label: not imported
   (:import? (issue->item cfg (assoc issue :labels [{:name "bug"}]))) ;=> false
 
@@ -341,9 +364,9 @@
   (str (.truncatedTo (Instant/ofEpochMilli since) java.time.temporal.ChronoUnit/SECONDS)))
 
 (defn- list-items [app {:keys [repo] :as config} since]
-  (let [url   (str "/repos/" repo "/issues?state=all&sort=updated&direction=asc&per_page=100"
-                   (when since (str "&since=" (URLEncoder/encode (iso-seconds since) "UTF-8"))))
-        items (->> (get-all app (token app config) url)
+  (let [base  (str "/repos/" repo "/issues?state=all&sort=updated&direction=asc&per_page=100")
+        url   (str base (when since (str "&since=" (URLEncoder/encode (iso-seconds since) "UTF-8"))))
+        items (->> (get-all app (token app config) base url)
                    (apply concat)
                    (remove :pull_request)
                    (mapv #(issue->item config %)))]
@@ -358,7 +381,8 @@
   "Create the lane labels and the import label `config`'s repo lacks."
   [app {:keys [repo lane-labels import-label] :as config}]
   (let [t      (token app config)
-        have   (into #{} (comp cat (map :name)) (get-all app t (str "/repos/" repo "/labels?per_page=100")))
+        url    (str "/repos/" repo "/labels?per_page=100")
+        have   (into #{} (comp cat (map :name)) (get-all app t url url))
         wanted (cond-> (set (vals lane-labels)) import-label (conj import-label))]
     (doseq [l (remove have wanted)]
       (call app t :post (str "/repos/" repo "/labels")
@@ -370,8 +394,8 @@
   connector/Connector
   (mirrored [_] attrs)
   (inbound [_ event] (event-items config event))
-  (outbound! [_ ref fields cb] (in-background app cb #(write-issue! app config ref fields)))
-  (reconcile! [_ since cb] (in-background app cb #(list-items app config since))))
+  (outbound! [_ ref fields cb] (in-background (:writer app) cb #(write-issue! app config ref fields)))
+  (reconcile! [_ since cb] (in-background (:pool app) cb #(list-items app config since))))
 
 (defn factory
   "The `:github` connector factory for `connector/registry`: `(fn
@@ -379,12 +403,16 @@
    project's lanes. The repo's missing labels are created in the
    background."
   [app conn]
-  (fn [{:connector/keys [id project config]}]
+  (fn [{:connector/keys [id project config] :as connector}]
     (when-not (:repo config)
       (throw (ex-info "A GitHub connector needs :repo in its config" {:type :invalid :connector id})))
     (let [lanes  (map :lane/id (:project/lanes (db/project @conn project)))
           config (resolve-config config lanes)]
-      (in-background app #(when-let [e (:error %)] (mu/log ::labels-failed :connector id :error e))
+      (when (and (not (false? (:done-closes? (:connector/config connector))))
+                 (not (:done-closes? config)))
+        (mu/log ::done-closes-off :connector id :done-lane (:done-lane config)
+                :reason "the project has no such lane: closing issues is not mirrored"))
+      (in-background (:writer app) #(when-let [e (:error %)] (mu/log ::labels-failed :connector id :error e))
                      #(ensure-labels! app config))
       (->GitHub app config))))
 
@@ -416,7 +444,8 @@
                         (connector/running reg))]
     (doseq [e targets]
       (if (= "label" event)
-        (connector/reconcile-soon! e)
+        ;; a label renamed or deleted does not change its issues' times
+        (connector/reconcile-soon! e {:all? true})
         (connector/receive! e delivery)))
     (count targets)))
 
@@ -443,7 +472,14 @@
         (text 200 "pong")
 
         :else
-        (let [payload (json/read-value bytes json/keyword-keys-object-mapper)]
+        (let [form?   (some-> (get headers "content-type") (str/starts-with? "application/x-www-form-urlencoded"))
+              json    (if form?
+                        ;; the App's other content type: the JSON in a `payload` field
+                        (some->> (str/split (String. ^bytes bytes StandardCharsets/UTF_8) #"&")
+                                 (some #(when (str/starts-with? % "payload=") (subs % 8)))
+                                 (#(java.net.URLDecoder/decode ^String % "UTF-8")))
+                        bytes)
+              payload (json/read-value json json/keyword-keys-object-mapper)]
           (deliver {:event event :payload payload})
           (text 202 "Accepted"))))))
 

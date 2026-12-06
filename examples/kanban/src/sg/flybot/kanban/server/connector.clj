@@ -11,7 +11,7 @@
 
    - Inbound: an external item (from a webhook or a reconcile) creates a
      card and a link the first time; later, the fields it changed are
-     changed on the card. An item no newer than the last one seen is
+     changed on the card. An item older than the last one seen is
      dropped, and a field equal to what the link says we wrote is our own
      write coming back.
    - Outbound: when a linked card's mirrored fields differ from what the
@@ -75,13 +75,17 @@
 
 (defn inbound-changes
   "What external `item` changes on `card`, given its `link`. Nil when the
-   item is not newer than the last one seen. Else `:set`, the card
+   item is older than the last one seen. Else `:set`, the card
    attributes to change, and `:synced`, what the external item now has. A
    field equal to `:link/synced` did not change; one equal to
    `:link/pushing` is our own write coming back. A blank title is not
    taken in: a card's title cannot be blank."
   [attrs link card {:keys [remote-at fields]}]
-  (when-not (and remote-at (:link/remote-at link) (<= remote-at (:link/remote-at link)))
+  ;; an item as old as the last one seen is compared, not dropped: a
+  ;; tracker's clock may count whole seconds (GitHub's does), so a second
+  ;; edit within the second has the same time, as does an item whose
+  ;; labels were renamed. A repeated delivery then changes nothing.
+  (when-not (and remote-at (:link/remote-at link) (< remote-at (:link/remote-at link)))
     (let [{:link/keys [synced pushing]} link
           ours?   (fn [[k v]] (or (= v (get synced k))
                                   (and (contains? pushing k) (= v (get pushing k)))
@@ -117,8 +121,12 @@
   ;; an external rename
   (inbound-changes attrs link card {:remote-at 11 :fields {:card/title "U" :card/lane :todo}})
   ;=> {:set {:card/title "U"} :synced {:card/title "U" :card/lane :todo :card/archived? false}}
-  ;; late or repeated: dropped
-  (inbound-changes attrs link card {:remote-at 10 :fields {:card/title "U" :card/lane :todo}}) ;=> nil
+  ;; late: dropped
+  (inbound-changes attrs link card {:remote-at 9 :fields {:card/title "U" :card/lane :todo}}) ;=> nil
+  ;; as old as the last one seen: compared, so an edit within the same second is taken
+  (:set (inbound-changes attrs link card {:remote-at 10 :fields {:card/title "U" :card/lane :todo}})) ;=> {:card/title "U"}
+  ;; and a repeated delivery changes nothing
+  (:set (inbound-changes attrs link card {:remote-at 10 :fields {:card/title "T" :card/lane :todo}})) ;=> {}
   ;; unchanged outside, while the card moved in the app: the app's move stays
   (:set (inbound-changes attrs link (assoc card :card/lane :doing) {:remote-at 12 :fields {:card/title "T" :card/lane :todo}}))
   ;=> {}
@@ -323,7 +331,7 @@
       (when-not (false? (:import? item))
         (import-item! e item)))))
 
-(defn- reconcile-now! [{:keys [impl state id] :as e}]
+(defn- reconcile-now! [{:keys [impl state id] :as e} & [{:keys [all?]}]]
   (let [done (once e {:error {:type :timeout}}
                    (fn [{:keys [result error]}]
                      (on e (fn []
@@ -334,7 +342,7 @@
                                    (doseq [item (:items result) :while (not (:stopped? @state))]
                                      (handle-item! e item))))
                              (push-all! e)))))]
-    (try (reconcile! impl (:since @state) done)
+    (try (reconcile! impl (when-not all? (:since @state)) done)
          (catch Throwable t (done {:error {:type :exception :message (ex-message t)}})))))
 
 (defn- subscribe!
@@ -404,9 +412,12 @@
              (handle-item! e item)))))
 
 (defn reconcile-soon!
-  "Reconcile running connector `e` now, rather than at its next turn."
-  [e]
-  (on e #(reconcile-now! e)))
+  "Reconcile running connector `e` now, rather than at its next turn. With
+   `{:all? true}`, every external item, not only those changed since the
+   last reconcile: for a change the tracker does not date, e.g. GitHub's
+   label renames."
+  ([e] (reconcile-soon! e {}))
+  ([e opts] (on e #(reconcile-now! e opts))))
 
 (defn stop!
   "Stop running connector `e`: steps not begun are dropped, and the one it

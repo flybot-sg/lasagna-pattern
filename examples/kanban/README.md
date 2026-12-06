@@ -36,7 +36,7 @@ The dev seed moves its demo cards over the last three weeks, so the view has som
 
 The app's database is the source of truth; an external tracker, such as GitHub issues, is a mirror that can be connected, removed or replaced with nothing lost. A connector (`server/connector.clj`) runs inside the server as a sync client of its project, over an in-process transport (`server/connector/local.clj`), so its writes pass the same accept function as a browser's. It may create cards in its project and change only the attributes it mirrors, and history names it as their author.
 
-- **Inbound**: an external item becomes a card the first time it is seen, in the lane it names or the first lane. After that, what changed outside is changed on the card. A late or repeated event is dropped, and our own write coming back changes nothing.
+- **Inbound**: an external item becomes a card the first time it is seen, in the lane it names or the first lane. After that, what changed outside is changed on the card. A late event is dropped; a repeated one, or our own write coming back, changes nothing.
 - **Outbound**: when a linked card's mirrored fields differ from what the external item has, all of them are written out. Cards made in the app are not exported.
 - **Reconcile**: on start and every five minutes, items changed outside since the last reconcile go through inbound, then every linked card through outbound. This catches missed webhooks, downtime and failed writes.
 
@@ -48,13 +48,13 @@ A kind of connector implements the `Connector` protocol (`mirrored`, `inbound`, 
 
 To set it up:
 
-1. Create a GitHub App with Issues read and write and Metadata read permissions, subscribed to the Issues and Label events, with a webhook secret. Its webhook URL is `https://<your server>/hooks/github`; in development, a [smee.io](https://smee.io) channel.
+1. Create a GitHub App with Issues read and write and Metadata read permissions, subscribed to the Issues and Label events, with a webhook secret. Either webhook content type works; JSON is GitHub's default. Its webhook URL is `https://<your server>/hooks/github`; in development, a [smee.io](https://smee.io) channel.
 2. Generate its private key, and install it on the repos to mirror.
 3. Point `KANBAN_GITHUB_APP` at an EDN file, kept out of the repo:
    ```clojure
    {:app-id 123456 :private-key "/path/to/app.pem" :webhook-secret "..."}
    ```
-   `user/start!` uses `~/.config/flybot-kanban/github-app.edn` when it exists.
+   Without it, `user/start!` uses `~/.config/flybot-kanban/github-app.edn` when that exists.
 4. Connect a project: `(user/add-github! project-id "owner/repo")` at the REPL (`(user/projects)` lists them). The lane labels are created on the repo.
 5. In development, forward the channel: `npx smee-client --url <channel> --target http://localhost:8080/hooks/github`.
 

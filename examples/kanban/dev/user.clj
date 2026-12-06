@@ -5,8 +5,8 @@
    (start! {:dev {:user {:id \"dev-bob\" :name \"Bob\" :email \"bob@x.test\"}}})
    (sys/stop!)
 
-   GitHub: with the App's config in ~/.config/flybot-kanban/github-app.edn
-   (or KANBAN_GITHUB_APP), the server runs GitHub connectors.
+   GitHub: with the App's config at KANBAN_GITHUB_APP, or else in
+   ~/.config/flybot-kanban/github-app.edn, the server runs GitHub connectors.
    (projects)                                  ; [[id name] ...]
    (add-github! project-id \"owner/repo\")      ; mirror a project to a repo
    (connectors)                                ; the connectors in the db
@@ -37,7 +37,9 @@
   ([config]
    (sys/start! (merge-with merge
                            (cond-> dev-cfg
-                             (.exists github-app-file) (assoc :github {:app (str github-app-file)}))
+                             ;; KANBAN_GITHUB_APP, read by `sys/start!`, wins
+                             (and (not (System/getenv "KANBAN_GITHUB_APP")) (.exists github-app-file))
+                             (assoc :github {:app (str github-app-file)}))
                            config))))
 
 (defn- running [k] (get @@#'sys/system k))

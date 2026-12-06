@@ -192,7 +192,7 @@ The transport lives in the example first. It could move into `remote` later, as 
 
 1. The webhook arrives and its signature is verified. `inbound` turns it into items.
 2. For each item, the connector finds the link by `:ref`. When there is none and the item matches the import rule, it creates a card and a link.
-3. If `:remote-at` is not newer than `:link/remote-at`, the item is dropped. This covers late and repeated deliveries.
+3. If `:remote-at` is older than `:link/remote-at`, the item is dropped. This covers late deliveries. An item as old as the last one seen is compared, not dropped: GitHub's times are whole seconds, so a second edit within the second has the same time. A repeated delivery then changes nothing, because its fields equal `:link/synced`.
 4. A field is ignored when it equals `:link/synced` or `:link/pushing`, because it is our own write coming back. Every other changed field becomes `conn/change!` on the connector's replica.
 5. On ack, `:link/synced` and `:link/remote-at` are updated. On reject, the connector logs it, and the next reconcile tries again.
 

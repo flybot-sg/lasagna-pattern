@@ -203,7 +203,7 @@
            (when-let [path (:app gh)]
              (let [app (github/app (github/read-app-config path))]
                (mu/log ::github-app :app-id (:app-id app) :webhooks? (some? (:webhook-secret app)))
-               app)))
+               (closeable app #(github/shutdown! app)))))
 
       ;; the kinds of connector the server can run: `{system (fn [connector]
       ;; impl)}` (see `server.connector`)

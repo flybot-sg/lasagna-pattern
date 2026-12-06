@@ -85,6 +85,10 @@
       (is (= 401 (:status (handler (delivery "issues" body (sign "other" body))))))
       (is (= 401 (:status (handler (delivery "issues" (str body " ") (sign "s3cret" body))))))
       (is (= 1 (count @got))))
+    (testing "a form-encoded delivery, the App's other content type, is read too"
+      (let [form (str "payload=" (java.net.URLEncoder/encode body "UTF-8"))]
+        (is (= 202 (:status (handler (-> (delivery "issues" form) (mock/content-type "application/x-www-form-urlencoded"))))))
+        (is (= (first @got) (second @got)))))
     (testing "ping is answered"
       (is (= 200 (:status (handler (delivery "ping" "{}"))))))
     (testing "other paths go on"
@@ -159,11 +163,12 @@
 
 (defn- edit-on-github!
   "Change issue `n` with `f`, as someone on GitHub would; the webhook
-   delivery GitHub would send."
-  [gh n f]
-  (let [s (:clock (swap! gh update :clock inc))
+   delivery GitHub would send. `same-second?`: GitHub's clock has not
+   ticked since the last change."
+  [gh n f & {:keys [action same-second?] :or {action "edited"}}]
+  (let [s (:clock (if same-second? @gh (swap! gh update :clock inc)))
         i (get-in (swap! gh update-in [:issues n] #(assoc (f %) :updated_at (gh-time s))) [:issues n])]
-    {:event "issues" :payload {:action "edited" :issue i :repository {:full_name "o/r"}}}))
+    {:event "issues" :payload {:action action :issue i :repository {:full_name "o/r"}}}))
 
 ;;=============================================================================
 ;; A project mirrored to it
@@ -233,10 +238,25 @@
           (is (eventually #(= "Renamed on GitHub" (:card/title (card "o/r#1"))))))
 
         (testing "reopening moves the card out of done, to the first lane"
-          (github/deliver! reg (edit-on-github! gh 1 #(assoc % :state "open")))
+          (github/deliver! reg (edit-on-github! gh 1 #(assoc % :state "open") :action "reopened"))
           (is (eventually #(= :backlog (:card/lane (card "o/r#1")))))
           (is (eventually #(some #{{:name "lane:backlog"}} (get-in @gh [:issues 1 :labels])))
               "its lane goes out"))
+
+        (testing "a second edit within the same second is taken too"
+          (github/deliver! reg (edit-on-github! gh 1 #(assoc % :title "First")))
+          (is (eventually #(= "First" (:card/title (card "o/r#1")))))
+          (github/deliver! reg (edit-on-github! gh 1 #(assoc % :title "Second") :same-second? true))
+          (is (eventually #(= "Second" (:card/title (card "o/r#1"))))))
+
+        (testing "the done lane's label on an open issue moves its card to done"
+          (github/deliver! reg (edit-on-github! gh 1 #(assoc % :labels [{:name "kanban"} {:name "lane:done"}])))
+          (is (eventually #(= :done (:card/lane (card "o/r#1"))))))
+
+        (testing "a renamed label, which leaves its issues' times as they were, is caught by a full reconcile"
+          (swap! gh update-in [:issues 1 :labels] (fn [ls] (mapv #(if (= "lane:done" (:name %)) {:name "lane:review"} %) ls)))
+          (github/deliver! reg {:event "label" :payload {:action "edited" :repository {:full_name "o/r"}}})
+          (is (eventually #(= :review (:card/lane (card "o/r#1"))))))
 
         (testing "an issue given the import label later is imported"
           (github/deliver! reg (edit-on-github! gh 2 #(update % :labels conj {:name "kanban"})))
@@ -248,6 +268,9 @@
         (testing "one installation token is used until it expires"
           (is (= 1 (calls gh :post "/app/installations/77/access_tokens"))))
 
+        (testing "one request is kept per list, however `since` moves"
+          (is (<= (count @(:etags app)) 2)))
+
         (testing "once nothing changes, a reconcile is answered 304, and writes nothing"
           (let [patches (calls gh :patch "/repos/o/r/issues/1")]
             ;; each reconcile asks from the last change it saw: once that
@@ -258,4 +281,29 @@
             (is (= patches (calls gh :patch "/repos/o/r/issues/1"))))))
       (finally
         (connector/stop-all! reg)
+        (db/release-conn! dbc db-cfg)))))
+
+(deftest no-done-lane-test
+  ;; #56 review: a project without the done lane must not reopen closed issues
+  (let [gh   (atom {:clock 10 :labels #{"kanban"}
+                    :issues {1 (issue 1 "Closed one" ["kanban"] :state "closed")}})
+        app  (github/app {:app-id 1 :key (.getPrivate ^java.security.KeyPair @key-pair) :http (fake-github gh)})
+        dbc  (db/create-conn! db-cfg)
+        srv  (ksync/start dbc)
+        reg  (connector/registry {:conn dbc :hub srv :reconcile-ms 600000 :factories {:github (github/factory app dbc)}})]
+    (try
+      (db/upsert-user! dbc {:user/id "ann" :user/email "ann@x.test" :user/name "Ann"})
+      (let [pid (:project/id (db/create-project! dbc "ann" {:project/name "P" :project/lanes [{:lane/id :todo :lane/name "To do"}
+                                                                                                  {:lane/id :finished :lane/name "Finished"}]}))
+            cid (:connector/id (connector/add! reg {:project pid :system :github :config {:repo "o/r"}}))
+            e   (connector/running reg cid)]
+        (is (eventually #(db/link @dbc cid "o/r#1")))
+        ;; imported into the first lane, which is written back: labels only
+        (is (eventually #(some #{{:name "lane:todo"}} (get-in @gh [:issues 1 :labels]))))
+        (connector/reconcile-soon! e)
+        (Thread/sleep 300)
+        (is (= "closed" (get-in @gh [:issues 1 :state])) "never reopened"))
+      (finally
+        (connector/stop-all! reg)
+        (github/shutdown! app)
         (db/release-conn! dbc db-cfg)))))
