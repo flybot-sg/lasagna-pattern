@@ -35,7 +35,8 @@
    [sg.flybot.pullable.sync.connection :as conn]
    [sg.flybot.pullable.sync.lww :as lww])
   (:import
-   [java.util.concurrent RejectedExecutionException ScheduledExecutorService ScheduledThreadPoolExecutor TimeUnit]))
+   [java.util.concurrent Executors ExecutorService RejectedExecutionException ScheduledExecutorService
+    ScheduledThreadPoolExecutor ThreadFactory TimeUnit]))
 
 (defprotocol Connector
   (mirrored [c]
@@ -443,6 +444,10 @@
                             ;; on shutdown, timers and the periodic reconcile are dropped
                             (.setExecuteExistingDelayedTasksAfterShutdownPolicy false)
                             (.setContinueExistingPeriodicTasksAfterShutdownPolicy false))}]
+    ;; a write a stopped run left unanswered is not on its way: its value
+    ;; coming back must not be taken for our own (see `inbound-changes`)
+    (doseq [l (db/links @conn id) :when (:link/pushing l)]
+      (db/save-link! conn id (assoc l :link/pushing nil)))
     (subscribe! e)
     ;; through `on`: a reconcile that throws is logged, and the next one runs
     (.scheduleWithFixedDelay ^ScheduledExecutorService (:executor e)
@@ -493,7 +498,11 @@
    :running (atom {})   ; id -> running connector
    :failed  (atom {})   ; id -> why it could not start, as a status's `:error`
    ;; adding, changing and removing, one at a time
-   :lock    (Object.)})
+   :lock    (Object.)
+   ;; restarts, off the thread that asked: stopping waits on each connector
+   :worker  (Executors/newSingleThreadExecutor
+             (reify ThreadFactory
+               (newThread [_ r] (doto (Thread. ^Runnable r "connector-restarts") (.setDaemon true)))))})
 
 (defn systems
   "The kinds of connector `reg` can run."
@@ -509,20 +518,36 @@
                                  {:type :invalid :system system})))]
     (make connector)))
 
-(defn- run-connector!
-  "Start `connector`, or keep why it cannot start for its status."
-  [{:keys [opts running failed] :as reg} {:connector/keys [id system] :as connector}]
-  (try
-    (swap! running assoc id (start opts connector (impl-of reg connector)))
-    (swap! failed dissoc id)
-    (catch Exception e
-      (swap! failed assoc id {:at (System/currentTimeMillis) :step :start :message (ex-message e)})
-      (mu/log ::start-failed :connector id :system system :error (ex-message e)))))
+(defn- start-one!
+  "Start `connector`, with `impl` or its factory's, or keep why it cannot
+   start for its status."
+  ([reg connector] (start-one! reg connector nil))
+  ([{:keys [opts running failed] :as reg} {:connector/keys [id system] :as connector} impl]
+   (try
+     (swap! running assoc id (start opts connector (or impl (impl-of reg connector))))
+     (swap! failed dissoc id)
+     (catch Exception e
+       (swap! failed assoc id {:at (System/currentTimeMillis) :step :start :message (ex-message e)})
+       (mu/log ::start-failed :connector id :system system :error (ex-message e))))))
 
 (defn- stop-one! [{:keys [running failed]} connector-id]
   (some-> (get @running connector-id) stop!)
   (swap! running dissoc connector-id)
   (swap! failed dissoc connector-id))
+
+(defn- target
+  "What a connector mirrors to: its system and repo (or whole config)."
+  [{:connector/keys [system config]}]
+  [system (if-let [repo (:repo config)] (str/lower-case repo) config)])
+
+(defn- refuse-twin!
+  "Throw when another connector of `c`'s project mirrors to the same
+   target: each would import every item, as a card of its own."
+  [{:keys [opts]} c]
+  (when (some #(and (not= (:connector/id c) (:connector/id %)) (= (target c) (target %)))
+              (db/connectors @(:conn opts) (:connector/project c)))
+    (throw (ex-info (str "This project has a connector to " (or (:repo (:connector/config c)) "that") " already")
+                    {:type :invalid}))))
 
 (defn start-all!
   "Run every connector in the database. One that fails to start, e.g. for
@@ -530,10 +555,12 @@
    and the server, still start."
   [{:keys [opts lock] :as reg}]
   (locking lock
-    (run! #(run-connector! reg %) (db/connectors @(:conn opts))))
+    (run! #(start-one! reg %) (db/connectors @(:conn opts))))
   reg)
 
-(defn stop-all! [{:keys [running failed lock]}]
+(defn stop-all! [{:keys [running failed lock ^ExecutorService worker]}]
+  ;; restarts not begun are dropped; one under way ends first
+  (.shutdownNow worker)
   (locking lock
     (run! stop! (vals @running))
     (reset! running {})
@@ -541,41 +568,49 @@
 
 (defn add!
   "Add a connector of `system` to project `project` with `config`, and run
-   it. Returns it. Throws, adding nothing, when `reg` cannot run it: no
-   such system, or an invalid config (`{:type :invalid}`)."
-  [{:keys [opts running lock] :as reg} {:keys [project system config]}]
+   it. Returns it. Throws, adding nothing, when `reg` cannot run it (no
+   such system, or an invalid config) or the project has a connector to
+   the same repo, with `{:type :invalid}`. One that fails to start is
+   kept, and its status says why."
+  [{:keys [opts lock] :as reg} {:keys [project system config]}]
   (locking lock
     (let [c    {:connector/id (str (random-uuid)) :connector/project project
                 :connector/system system :connector/config (or config {})}
           impl (impl-of reg c)
+          _    (refuse-twin! reg c)
           c    (db/create-connector! (:conn opts) c)]
-      (swap! running assoc (:connector/id c) (start opts c impl))
+      (start-one! reg c impl)
       c)))
 
 (defn update!
   "Replace the config of connector `connector-id` with `config`, and run it
-   again with it. Returns it. Throws, changing nothing, when the config is
-   invalid; a connector that does not exist is nil."
-  [{:keys [opts running failed lock] :as reg} connector-id config]
+   again with it. Returns it, or nil when there is no such connector.
+   Throws, changing nothing, as `add!` does."
+  [{:keys [opts lock] :as reg} connector-id config]
   (locking lock
     (when-let [c (db/connector @(:conn opts) connector-id)]
       (let [c    (assoc c :connector/config (or config {}))
             impl (impl-of reg c)]
+        (refuse-twin! reg c)
         (stop-one! reg connector-id)
         (let [c (db/set-connector-config! (:conn opts) connector-id (:connector/config c))]
-          (swap! running assoc connector-id (start opts c impl))
-          (swap! failed dissoc connector-id)
+          (start-one! reg c impl)
           c)))))
 
 (defn restart!
   "Run the connectors of project `project-id` again, e.g. when its lanes
    changed: a connector reads them as it starts. One that could not start
-   is tried again."
-  [{:keys [opts lock] :as reg} project-id]
-  (locking lock
-    (doseq [c (db/connectors @(:conn opts) project-id)]
-      (stop-one! reg (:connector/id c))
-      (run-connector! reg c))))
+   is tried again. In the background: returns at once."
+  [{:keys [opts lock ^ExecutorService worker] :as reg} project-id]
+  (try
+    (.execute worker
+              #(try
+                 (locking lock
+                   (doseq [c (db/connectors @(:conn opts) project-id)]
+                     (stop-one! reg (:connector/id c))
+                     (start-one! reg c)))
+                 (catch Throwable t (mu/log ::restart-failed :project project-id :error (ex-message t)))))
+    (catch RejectedExecutionException _ nil)))
 
 (defn remove!
   "Stop connector `connector-id` and delete it with its links. Its cards

@@ -366,10 +366,18 @@
                               (select-keys (:error (connector/status reg cid)) [:step :message]))))
           (swap! mode assoc :outbound :ok))
 
+        (testing "a write left unanswered by a stopped run is not taken for ours"
+          (swap! mode assoc :outbound :hang)
+          (is (uuid? (:result (change! ann #(board/edit-card % (:card/id (card "o/r#1")) {:card/title "Pushed"})))))
+          (is (eventually #(:link/pushing (db/link @conn cid "o/r#1")))))
+
         (testing "run again, as its client id was, it still mirrors both ways"
           (let [before (connector/running reg cid)]
+            (swap! mode assoc :outbound :ok)
             (connector/restart! reg pid)
-            (is (not (identical? before (connector/running reg cid))))
+            (is (eventually #(not (identical? before (connector/running reg cid)))) "in the background")
+            (is (eventually #(= "Pushed" (get-in @t [:items "o/r#1" :fields :card/title])))
+                "the write goes out again, its pushing cleared")
             (is (nil? (:error (connector/status reg cid))) "a fresh start")
             (is (eventually #(= :doing (get-in @t [:items "o/r#1" :fields :card/lane])))
                 "the move the failed write left behind goes out")

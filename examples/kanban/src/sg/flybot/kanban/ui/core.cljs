@@ -320,12 +320,20 @@
       :connector/system     (swap! app assoc-in [:settings :adding :system] (keyword (first args)))
       :connector/repo       (swap! app assoc-in [:settings :adding :repo] (first args))
       :connector/add        (let [{:keys [adding systems]} (:settings s)
-                                  system (or (:system adding) (first systems))]
+                                  system (or (:system adding) (first systems))
+                                  done   #(swap! app update :settings (fn [st] (some-> st (assoc-in [:adding :pending?] false))))]
                               (.preventDefault dom-event)
-                              (connector-change! {:member {:connectors {nil {:project/id       (:project s)
-                                                                             :connector/system system
-                                                                             :connector/config {:repo (str/trim (:repo adding))}}}}}
-                                                 #(swap! app assoc-in [:settings :adding :repo] "")))
+                              ;; one at a time: a second click would add the repo twice
+                              (when-not (or (:pending? adding) (str/blank? (:repo adding)))
+                                (swap! app assoc-in [:settings :adding :pending?] true)
+                                (pull! {:member {:connectors {nil {:project/id       (:project s)
+                                                                   :connector/system system
+                                                                   :connector/config {:repo (str/trim (:repo adding))}}}}}
+                                       (fn [_]
+                                         (done)
+                                         (swap! app update :settings (fn [st] (some-> st (assoc-in [:adding :repo] ""))))
+                                         (load-connectors!))
+                                       (fn [e] (done) (api-error! e)))))
       :connector/edit       (let [c (some #(when (= (first args) (:connector/id %)) %) (get-in s [:settings :connectors]))]
                               (swap! app assoc-in [:settings :editing]
                                      (assoc (state/connector-form (:connector/config c)) :id (first args))))

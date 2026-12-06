@@ -2,15 +2,15 @@
   "The GitHub connector (DESIGN.md §9.8): a project's cards mirrored to a
    repo's issues, through a GitHub App.
 
-   - The App: its id, private key and webhook secret are server config
-     (`read-app-config`), never in the database. The server signs a JWT
-     with the key and trades it for installation tokens, kept until they
-     are about to expire.
+   - The App: its id, private key, webhook secret and the repos it may
+     mirror are server config (`read-app-config`), never in the database.
+     The server signs a JWT with the key and trades it for installation
+     tokens, kept until they are about to expire.
    - A connector's `:connector/config`: `{:repo \"owner/repo\"
-     :installation-id n :lane-labels {lane-id label} :import-label
-     \"kanban\" :done-closes? true :done-lane :done}`. Everything but
-     `:repo` is optional: the installation is looked up, lane labels are
-     `lane:<lane>`.
+     :lane-labels {lane-id label} :import-label \"kanban\" :done-closes?
+     true :done-lane :done}`. Everything but `:repo` is optional: lane
+     labels are `lane:<lane>`. The repo must be one of the App's `:repos`;
+     its installation is always looked up, never configured.
    - Mapping: an issue's title, body and labels are the card's title,
      body, lane and tags. A lane label gives the lane; every other label
      is a tag. With `:done-closes?`, a closed issue is in the done lane,
@@ -101,15 +101,37 @@
 
 (defn read-app-config
   "The App's config from the EDN file at `path`: `{:app-id n :private-key
-   \"path/to/key.pem\" :webhook-secret \"...\"}`. Returns `{:app-id :key
-   :webhook-secret}`, `:key` the private key read."
+   \"path/to/key.pem\" :webhook-secret \"...\" :repos #{\"owner/repo\"
+   \"owner/*\"}}`. Returns `{:app-id :key :webhook-secret :repos}`, `:key`
+   the private key read. `:repos` are the repos connectors may mirror, `*`
+   any repo of that owner: a project's admin may connect only those, as
+   the App may be installed on repos they should not read. Without it,
+   none."
   [path]
-  (let [{:keys [app-id private-key webhook-secret]} (edn/read-string (slurp path))]
+  (let [{:keys [app-id private-key webhook-secret repos]} (edn/read-string (slurp path))]
     (when-not (and app-id private-key)
       (throw (ex-info "The GitHub App config needs :app-id and :private-key" {:path path})))
     {:app-id         app-id
      :key            (private-key* private-key)
-     :webhook-secret (not-empty webhook-secret)}))
+     :webhook-secret (not-empty webhook-secret)
+     :repos          (set repos)}))
+
+(defn repo-allowed?
+  "Is `repo` one of `repos`, `owner/repo` or `owner/*`? Case-insensitive,
+   as GitHub's names are."
+  [repos repo]
+  (let [repo  (str/lower-case repo)
+        owner (first (str/split repo #"/"))]
+    (boolean (some #(let [r (str/lower-case %)] (or (= r repo) (= r (str owner "/*")))) repos))))
+
+^:rct/test
+(comment
+  (repo-allowed? #{"Acme/Web"} "acme/web") ;=> true
+  (repo-allowed? #{"acme/*"} "Acme/api") ;=> true
+  (repo-allowed? #{"acme/web"} "acme/api") ;=> false
+  (repo-allowed? #{"acme/*"} "other/web") ;=> false
+  (repo-allowed? nil "acme/web") ;=> false
+  )
 
 ;;=============================================================================
 ;; HTTP
@@ -192,11 +214,9 @@
   (app-jwt app-id key (quot (now) 1000)))
 
 (defn- installation-id
-  "The installation of the App on `repo`: `:installation-id` of `config`,
-   else looked up once."
-  [{:keys [installations] :as app} {:keys [repo installation-id]}]
-  (or installation-id
-      (get @installations repo)
+  "The installation of the App on `repo`, looked up once."
+  [{:keys [installations] :as app} {:keys [repo]}]
+  (or (get @installations repo)
       (let [id (-> (call app (jwt app) :get (str "/repos/" repo "/installation")) :body :id)]
         (swap! installations assoc repo id)
         id)))
@@ -403,11 +423,11 @@
   (reconcile! [_ since cb] (in-background (:pool app) cb #(list-items app config since))))
 
 (def config-schema
-  "A connector's `:connector/config`."
+  "A connector's `:connector/config`. No segment of the repo starts with a
+   dot, so none is `.` or `..`: it goes into API paths."
   (m/schema
    [:map {:closed true}
-    [:repo [:re {:error/message "should be owner/repo"} #"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"]]
-    [:installation-id {:optional true} :int]
+    [:repo [:re {:error/message "should be owner/repo"} #"^[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$"]]
     [:lane-labels {:optional true} [:map-of :keyword [:string {:min 1 :max 50}]]]
     [:import-label {:optional true} [:string {:min 1 :max 50}]]
     [:done-closes? {:optional true} :boolean]
@@ -416,8 +436,9 @@
 (defn factory
   "The `:github` connector factory for `connector/registry`: `(fn
    [connector] impl)`, running on `app` (see `app`), with `conn` to read the
-   project's lanes. The repo's missing labels are created in the
-   background."
+   project's lanes. A config outside `config-schema`, or a repo not among
+   the App's `:repos`, is refused. The repo's missing labels are created in
+   the background."
   [app conn]
   (fn [{:connector/keys [id project config] :as connector}]
     (when-let [problem (m/explain config-schema config)]
@@ -425,6 +446,9 @@
                            (str/join "; " (for [[k v] (me/humanize problem)]
                                             (str (name k) " " (if (vector? v) (str/join ", " (map str v)) (pr-str v))))))
                       {:type :invalid :connector id})))
+    (when-not (repo-allowed? (:repos app) (:repo config))
+      (throw (ex-info (str (:repo config) " is not among the repos this server's GitHub App may mirror")
+                      {:type :invalid :connector id :repo (:repo config)})))
     (let [lanes  (map :lane/id (:project/lanes (db/project @conn project)))
           config (resolve-config config lanes)]
       (when (and (not (false? (:done-closes? (:connector/config connector))))
@@ -442,6 +466,17 @@
   ;throws=>> {:error/message "Invalid GitHub connector config: repo should be owner/repo"}
   ((factory nil nil) {:connector/id "k" :connector/config {:repo "o/r" :colour "red"}})
   ;throws=>> {:error/data {:type :invalid}}
+  ;; no `.` or `..`, which would leave the repo's API paths
+  ((factory nil nil) {:connector/id "k" :connector/config {:repo "../.."}})
+  ;throws=>> {:error/message "Invalid GitHub connector config: repo should be owner/repo"}
+  ((factory nil nil) {:connector/id "k" :connector/config {:repo "o/.."}})
+  ;throws=>> {:error/data {:type :invalid}}
+  ;; the installation is never taken from the config
+  ((factory nil nil) {:connector/id "k" :connector/config {:repo "o/r" :installation-id 1}})
+  ;throws=>> {:error/data {:type :invalid}}
+  ;; a repo the App's config does not list
+  ((factory {:repos #{"o/r"}} nil) {:connector/id "k" :connector/config {:repo "victim/private"}})
+  ;throws=>> {:error/message "victim/private is not among the repos this server's GitHub App may mirror"}
   )
 
 ;;=============================================================================

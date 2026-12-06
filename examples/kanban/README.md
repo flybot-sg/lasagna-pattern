@@ -54,8 +54,10 @@ To set it up:
 2. Generate its private key, and install it on the repos to mirror.
 3. Point `KANBAN_GITHUB_APP` at an EDN file, kept out of the repo:
    ```clojure
-   {:app-id 123456 :private-key "/path/to/app.pem" :webhook-secret "..."}
+   {:app-id 123456 :private-key "/path/to/app.pem" :webhook-secret "..."
+    :repos #{"acme/web" "acme-labs/*"}}
    ```
+   `:repos` lists the repos a project's admin may connect, `owner/*` any repo of that owner; without it, none. Anyone who creates a project is its admin, and the App may be installed on repos they shouldn't read.
    Without it, `user/start!` uses `~/.config/flybot-kanban/github-app.edn` when that exists.
 4. Connect a project in its Settings panel, by repo (or `(user/add-github! project-id "owner/repo")` at the REPL). The lane labels and the import label are created on the repo, and again for lanes added later.
 5. In development, forward the channel: `npx smee-client --url <channel> --target http://localhost:8080/hooks/github`.

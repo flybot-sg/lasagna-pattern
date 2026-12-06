@@ -92,22 +92,41 @@
                             :new-lane   ""
                             :connectors nil       ; loaded: [connector ...]
                             :systems    []        ; the kinds the server runs
-                            :adding     {:system nil :repo ""}
+                            :adding     {:system nil :repo "" :pending? false}
                             :editing    nil})))   ; {:id :repo :import-label :done-closes?}
 
+(def ^:private max-lane-id
+  "GitHub's labels are 50 characters at most, and a lane's is `lane:<id>`."
+  45)
+
 (defn lane-id-for
-  "The id of a new lane named `lane-name`, from its name, unlike any of
-   `lanes`. Ids never change after: GitHub's lane labels name lanes by id."
-  [lanes lane-name]
-  (let [slug  (-> (str/lower-case (str/trim lane-name))
-                  (str/replace #"[^a-z0-9]+" "-")
-                  (str/replace #"^-+|-+$" ""))
-        base  (cond
-                (str/blank? slug)                 "lane"
-                (re-find #"^[0-9]" slug)          (str "lane-" slug)
-                :else                             slug)
-        taken (set (map :lane/id lanes))]
-    (first (remove taken (map #(keyword (if (= 1 %) base (str base "-" %))) (iterate inc 1))))))
+  "The id of a new lane named `lane-name`, from its name, none of `taken`,
+   and short enough for its GitHub label. Ids never change after: GitHub's
+   lane labels name lanes by id."
+  [taken lane-name]
+  (let [slug (-> (str/lower-case (str/trim lane-name))
+                 (str/replace #"[^a-z0-9]+" "-")
+                 (str/replace #"^-+|-+$" ""))
+        base (cond
+               (str/blank? slug)        "lane"
+               (re-find #"^[0-9]" slug) (str "lane-" slug)
+               :else                    slug)
+        fit  (fn [suffix]
+               (str (str/replace (subs base 0 (min (count base) (- max-lane-id (count suffix)))) #"-+$" "")
+                    suffix))]
+    (first (remove (set taken) (map #(keyword (fit (if (= 1 %) "" (str "-" %)))) (iterate inc 1))))))
+
+(defn- used-lane-ids
+  "Lane ids a new lane must not take: the draft's, the project's, and any a
+   card of the project is in, archived ones too. A lane removed earlier
+   keeps its cards and its GitHub label; a new lane with its id would take
+   them back."
+  [state]
+  (let [pid (:project state)]
+    (-> #{}
+        (into (map :lane/id) (get-in state [:settings :lanes]))
+        (into (map :lane/id) (:project/lanes (current-project state)))
+        (into (keep #(when (= pid (:card/project %)) (:card/lane %))) (get-in state [:board :cards])))))
 
 (defn add-lane
   "Add the lane named in the draft's `:new-lane` at the end."
@@ -116,7 +135,7 @@
     (if (str/blank? n)
       state
       (-> state
-          (update-in [:settings :lanes] #(conj % {:lane/id (lane-id-for % n) :lane/name n}))
+          (update-in [:settings :lanes] conj {:lane/id (lane-id-for (used-lane-ids state) n) :lane/name n})
           (assoc-in [:settings :new-lane] "")))))
 
 (defn rename-lane [state i lane-name]
@@ -266,15 +285,26 @@
 
   ;; settings: a draft of the name and lanes
   (def t (-> s
-             (assoc-in [:board :cards 2] {:card/id "c3" :card/project "a" :card/title "Old" :card/lane :doing
+             (assoc-in [:board :cards 2] {:card/id "c3" :card/project "a" :card/title "Old" :card/lane :old
                                           :card/rank "V" :card/archived? true})
              open-settings))
   (lane-counts t) ;=> {:todo 1}
   (settings-edits t) ;=> {}
-  (lane-id-for board/default-lanes "In QA!") ;=> :in-qa
-  (lane-id-for board/default-lanes " Doing ") ;=> :doing-2
-  (lane-id-for board/default-lanes "完成") ;=> :lane
-  (lane-id-for board/default-lanes "2nd pass") ;=> :lane-2nd-pass
+  (def ids (map :lane/id board/default-lanes))
+  (lane-id-for ids "In QA!") ;=> :in-qa
+  (lane-id-for ids " Doing ") ;=> :doing-2
+  (lane-id-for ids "完成") ;=> :lane
+  (lane-id-for ids "2nd pass") ;=> :lane-2nd-pass
+  ;; short enough for its label, `lane:<id>`, suffix and all
+  (count (name (lane-id-for [] (apply str (repeat 40 "ab"))))) ;=> 45
+  (let [long (apply str (repeat 45 "a"))]
+    (name (lane-id-for [(keyword long)] long)))
+  ;=> "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-2"
+  ;; a lane removed earlier, whose archived card is still there, keeps its id
+  (-> t (assoc-in [:settings :lanes] [{:lane/id :todo :lane/name "To do"}])
+      (assoc-in [:settings :new-lane] "Old") add-lane
+      (get-in [:settings :lanes 1 :lane/id]))
+  ;=> :old-2
   (let [t (-> t
               (assoc-in [:settings :name] " Alpha 2 ")
               (assoc-in [:settings :new-lane] "QA")

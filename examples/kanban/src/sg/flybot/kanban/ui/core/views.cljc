@@ -271,7 +271,7 @@
            (for [sys systems] [:option {:value (name sys)} (system-name sys)])])
         [:input {:type "text" :placeholder "owner/repo" :value (:repo adding)
                  :on {:input [:connector/repo :event/value]}}]
-        [:button.primary {:type "submit" :disabled (str/blank? (:repo adding))}
+        [:button.primary {:type "submit" :disabled (or (str/blank? (:repo adding)) (:pending? adding))}
          (str "Add " (system-name system) " connector")]]
        [:p.hint "This server runs no kinds of connector. GitHub needs KANBAN_GITHUB_APP."])
      [:div.row [:button.link {:on {:click [:connectors/refresh]}} "Refresh status"]]]))

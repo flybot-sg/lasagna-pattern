@@ -6,7 +6,8 @@
    (sys/stop!)
 
    GitHub: with the App's config at KANBAN_GITHUB_APP, or else in
-   ~/.config/flybot-kanban/github-app.edn, the server runs GitHub connectors.
+   ~/.config/flybot-kanban/github-app.edn, the server runs GitHub connectors,
+   for the repos its `:repos` lists.
    (projects)                                  ; [[id name] ...]
    (add-github! project-id \"owner/repo\")      ; mirror a project to a repo
    (connectors)                                ; the connectors in the db

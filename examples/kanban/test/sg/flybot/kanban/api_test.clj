@@ -172,8 +172,17 @@
               (as "ann" {:member {:projects {{:project/id pid} {:project/name "Q"}}}})
               (as "ann" {:member {:projects {{:project/id pid}
                                              {:project/lanes [{:lane/id :todo :lane/name "Next"} {:lane/id :done :lane/name "Done"}]}}}})
-              (is (= (inc n) (count @made)))
-              (is (= [:todo :done] (peek @made)))))
+              (is (eventually #(= (inc n) (count @made))) "in the background")
+              (is (= [:todo :done] (peek @made)))
+              (testing "reordered only: not again"
+                (as "ann" {:member {:projects {{:project/id pid}
+                                               {:project/lanes [{:lane/id :done :lane/name "Done"} {:lane/id :todo :lane/name "Next"}]}}}})
+                (Thread/sleep 200)
+                (is (= (inc n) (count @made))))))
+          (testing "a second connector to the same repo is refused"
+            (is (= :invalid-mutation (code (as "ann" {:member {:connectors {nil {:project/id pid :connector/system :quiet
+                                                                                  :connector/config {:repo "O/S"}}}}}))))
+            (is (= 1 (count (list "ann")))))
           (testing "an editor cannot change or remove it"
             (is (= :forbidden (code (as "bob" {:member {:connectors {{:connector/id cid} nil}}}))))
             (is (connector/running reg cid)))
@@ -204,6 +213,32 @@
                  (-> (connector/status reg (:connector/id c))
                      (merge (select-keys (:error (connector/status reg (:connector/id c))) [:step :message]))
                      (dissoc :error))))))
+      (finally
+        (connector/stop-all! reg)
+        (db/release-conn! conn db-cfg)))))
+
+(defrecord Broken []
+  connector/Connector
+  (mirrored [_] (throw (ex-info "cannot start" {})))
+  (inbound [_ _] [])
+  (outbound! [_ _ _ cb] (cb {:result :ok}))
+  (reconcile! [_ _ cb] (cb {:result {:items [] :at 0}})))
+
+(deftest start-fails-test
+  (let [conn (db/create-conn! db-cfg)
+        srv  (ksync/start conn)
+        reg  (connector/registry {:conn conn :hub srv :factories {:broken (fn [_] (->Broken))}})
+        api-fn (api/make-api {:conn conn :sync srv :connectors reg})
+        as   (fn [uid pattern] (remote/execute api-fn pattern {:context {::oie/identity {:user-id uid}}}))]
+    (try
+      (db/upsert-user! conn {:user/id "ann" :user/email "ann@x.test" :user/name "Ann"})
+      (let [pid (:project/id (db/create-project! conn "ann" {:project/name "P"}))
+            r   (get (as "ann" {:member {:connectors {nil {:project/id pid :connector/system :broken
+                                                           :connector/config {}}}}}) 'connectors)]
+        (testing "a connector that fails to start is kept, its status saying why"
+          (is (= {:running? false :ready? false :error {:step :start :message "cannot start"}}
+                 (update (:connector/status r) :error dissoc :at)))
+          (is (= 1 (count (db/connectors @conn pid))))))
       (finally
         (connector/stop-all! reg)
         (db/release-conn! conn db-cfg)))))

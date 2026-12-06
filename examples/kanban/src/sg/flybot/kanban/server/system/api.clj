@@ -119,12 +119,12 @@
               (error :invalid-mutation held)
 
               :else
-              (let [lane-ids #(mapv :lane/id (:project/lanes %))
+              (let [lane-ids #(set (map :lane/id (:project/lanes %)))
                     before   (db/project @conn pid)
                     p        (db/update-project! conn pid value)]
                 (ksync/projects-changed! srv)
                 ;; a connector reads the lanes as it starts, e.g. GitHub's
-                ;; lane labels
+                ;; lane labels; their order it reads live
                 (when (not= (lane-ids before) (lane-ids p))
                   (connector/restart! reg pid))
                 p)))
@@ -231,7 +231,9 @@
                                                     :config  (:connector/config value)}))
 
               (some? value)
-              (with-status reg (connector/update! reg (:connector/id q) (:connector/config value)))
+              (if-let [c (connector/update! reg (:connector/id q) (:connector/config value))]
+                (with-status reg c)
+                (error :not-found "No such connector"))
 
               :else
               (do (connector/remove! reg (:connector/id q))
