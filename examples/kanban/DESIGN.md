@@ -66,7 +66,7 @@ Non-goals, for now:
 | member | `:member/project`, `:member/user`, `:member/role` (`:viewer`, `:editor` or `:admin`) | Unique on project and user. |
 | card | `:card/id` (string UUID, unique), `:card/project`, `:card/title`, `:card/body`, `:card/lane`, `:card/rank`, `:card/tags`, `:card/archived?`, `:card/created-by`, `:card/created-at`, `:card/updated-by` | `:card/tags` has cardinality many. `:card/project` is the project's id string. |
 | connector | `:connector/id`, `:connector/project`, `:connector/system` (`:github`), `:connector/config` | `:config` holds the repo, installation id, lane labels and import rule (§9.8). |
-| link | `:link/card`, `:link/connector`, `:link/ref` (e.g. `"org/repo#42"`), `:link/synced`, `:link/pushing`, `:link/remote-at` | Private to the connector. It is never synced to clients (§9.4). |
+| link | `:link/card`, `:link/connector`, `:link/ref` (e.g. `"org/repo#42"`), `:link/synced`, `:link/pushing`, `:link/seen`, `:link/remote-at` | Private to the connector. It is never synced to clients (§9.4). |
 
 Design points:
 
@@ -192,7 +192,7 @@ The transport lives in the example first. It could move into `remote` later, as 
 
 1. The webhook arrives and its signature is verified. `inbound` turns it into items.
 2. For each item, the connector finds the link by `:ref`. When there is none and the item matches the import rule, it creates a card and a link.
-3. If `:remote-at` is older than `:link/remote-at`, the item is dropped. This covers late deliveries. An item as old as the last one seen is compared, not dropped: GitHub's times are whole seconds, so a second edit within the second has the same time. A repeated delivery then changes nothing, because its fields equal `:link/synced`.
+3. If `:remote-at` is older than `:link/remote-at`, the item is dropped. This covers late deliveries. An item as old as the last one seen is dropped only when its fields equal those then seen, `:link/seen`: GitHub's times are whole seconds, so a second edit within the second has the same time and is taken. Comparing such an item with `:link/synced` instead would not do: a copy fetched before our write landed has the old fields at the old time, and once the write has moved `:link/synced` on, it would read as a change outside and undo the write. An event that says more than the item's state, such as GitHub's reopen, gives `:listed` too, the fields as a reconcile would list them, and those are what `:link/seen` keeps.
 4. A field is ignored when it equals `:link/synced` or `:link/pushing`, because it is our own write coming back. Every other changed field becomes `conn/change!` on the connector's replica.
 5. On ack, `:link/synced` and `:link/remote-at` are updated. On reject, the connector logs it, and the next reconcile tries again.
 

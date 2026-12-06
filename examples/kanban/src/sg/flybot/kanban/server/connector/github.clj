@@ -290,19 +290,19 @@
   ([config issue] (issue->item config issue false))
   ([{:keys [repo import-label done-lane done-closes?] :as config} {:keys [number title body state labels updated_at]} reopened?]
   (let [names    (map :name labels)
-        lane     (some #(label-lane config %) names)
-        closed?  (= "closed" state)
-        lane     (cond
-                   (and done-closes? closed?)                      done-lane
-                   (and done-closes? reopened? (= lane done-lane)) nil
-                   :else                                           lane)]
-    {:ref       (issue-ref repo number)
-     :remote-at (epoch-ms updated_at)
-     :import?   (boolean (or (some #{import-label} names) (some #(label-lane config %) names)))
-     :fields    {:card/title title
-                 :card/body  (not-empty body)
-                 :card/lane  lane
-                 :card/tags  (into #{} (remove #(label-lane config %)) names)}})))
+        labelled (some #(label-lane config %) names)
+        listed   (if (and done-closes? (= "closed" state)) done-lane labelled)
+        fields   {:card/title title
+                  :card/body  (not-empty body)
+                  :card/lane  listed
+                  :card/tags  (into #{} (remove #(label-lane config %)) names)}]
+    (cond-> {:ref       (issue-ref repo number)
+             :remote-at (epoch-ms updated_at)
+             :import?   (boolean (or (some #{import-label} names) labelled))
+             :fields    fields}
+      ;; out of done; a reconcile, not knowing it was reopened, lists it in done
+      (and done-closes? reopened? (= listed done-lane))
+      (assoc :fields (assoc fields :card/lane nil) :listed fields)))))
 
 (defn event-items
   "The items of webhook delivery `{:event name :payload body}` for
@@ -339,6 +339,7 @@
   ;; closed is done; reopened leaves the done lane; the done label on an open issue is done
   (-> (issue->item cfg (assoc issue :state "closed")) :fields :card/lane) ;=> :done
   (-> (issue->item cfg (assoc issue :labels [{:name "lane:done"}]) true) :fields :card/lane) ;=> nil
+  (-> (issue->item cfg (assoc issue :labels [{:name "lane:done"}]) true) :listed :card/lane) ;=> :done
   (-> (issue->item cfg (assoc issue :labels [{:name "lane:done"}])) :fields :card/lane) ;=> :done
   ;; a project without the done lane: closing is not mirrored
   (:done-closes? (resolve-config {:repo "o/r"} [:todo :finished])) ;=> false

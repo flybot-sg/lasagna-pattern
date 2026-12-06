@@ -66,6 +66,7 @@
    (attr :link/card :string)
    (attr :link/synced :string)
    (attr :link/pushing :string)
+   (attr :link/seen :string)
    (attr :link/remote-at :long)])
 
 ;;=============================================================================
@@ -351,12 +352,13 @@
 
 (defn- link-key [connector-id ref] (str connector-id "|" ref))
 
-(def ^:private link-pull [:link/connector :link/ref :link/card :link/synced :link/pushing :link/remote-at])
+(def ^:private link-pull [:link/connector :link/ref :link/card :link/synced :link/pushing :link/seen :link/remote-at])
 
 (defn- read-link [l]
   (when (:link/ref l)
     (cond-> (update (select-keys l link-pull) :link/synced read-edn)
-      (:link/pushing l) (update :link/pushing read-edn))))
+      (:link/pushing l) (update :link/pushing read-edn)
+      (:link/seen l)    (update :link/seen read-edn))))
 
 (defn link
   "Link `ref` of connector `connector-id`, or nil."
@@ -372,17 +374,20 @@
 
 (defn save-link!
   "Write `link` of `connector-id`: its card, what is synced and pushing, and
-   the external time last seen. A nil `:link/pushing` or `:link/remote-at`
-   is retracted."
-  [conn connector-id {:keys [link/ref link/card link/synced link/pushing link/remote-at]}]
+   the external item last seen, its time and fields. A nil `:link/pushing`,
+   `:link/seen` or `:link/remote-at` is retracted."
+  [conn connector-id {:keys [link/ref link/card link/synced link/pushing link/seen link/remote-at]}]
   (let [k   (link-key connector-id ref)
         old (link @conn connector-id ref)]
     (d/transact conn (cond-> [(cond-> {:link/key k :link/connector connector-id :link/ref ref
                                        :link/card card :link/synced (pr-str (or synced {}))}
                                 pushing   (assoc :link/pushing (pr-str pushing))
+                                seen      (assoc :link/seen (pr-str seen))
                                 remote-at (assoc :link/remote-at remote-at))]
                        (and (nil? pushing) (:link/pushing old))
                        (conj [:db.fn/retractAttribute [:link/key k] :link/pushing])
+                       (and (nil? seen) (:link/seen old))
+                       (conj [:db.fn/retractAttribute [:link/key k] :link/seen])
                        (and (nil? remote-at) (:link/remote-at old))
                        (conj [:db.fn/retractAttribute [:link/key k] :link/remote-at])))))
 
@@ -407,9 +412,10 @@
 
   (def cid (:connector/id c))
   (save-link! conn cid {:link/ref "o/r#1" :link/card "c1" :link/synced {:card/title "T"}
-                        :link/pushing {:card/title "U"} :link/remote-at 5})
+                        :link/pushing {:card/title "U"} :link/seen {:card/title "T"} :link/remote-at 5})
   (dissoc (link @conn cid "o/r#1") :link/connector)
-  ;=> {:link/ref "o/r#1" :link/card "c1" :link/synced {:card/title "T"} :link/pushing {:card/title "U"} :link/remote-at 5}
+  ;=> {:link/ref "o/r#1" :link/card "c1" :link/synced {:card/title "T"} :link/pushing {:card/title "U"}
+  ;    :link/seen {:card/title "T"} :link/remote-at 5}
   ;; nil clears
   (save-link! conn cid {:link/ref "o/r#1" :link/card "c1" :link/synced {:card/title "U"}})
   (dissoc (link @conn cid "o/r#1") :link/connector) ;=> {:link/ref "o/r#1" :link/card "c1" :link/synced {:card/title "U"}}

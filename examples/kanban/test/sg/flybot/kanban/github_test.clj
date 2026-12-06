@@ -234,14 +234,33 @@
           (is (= ["bug" "kanban" "lane:done"] (map :name (get-in @gh [:issues 1 :labels])))))
 
         (testing "an edit on GitHub arrives by webhook"
-          (github/deliver! reg (edit-on-github! gh 1 #(assoc % :title "Renamed on GitHub")))
-          (is (eventually #(= "Renamed on GitHub" (:card/title (card "o/r#1"))))))
+          (let [d (edit-on-github! gh 1 #(assoc % :title "Renamed on GitHub"))]
+            (github/deliver! reg d)
+            (is (eventually #(= "Renamed on GitHub" (:card/title (card "o/r#1")))))
+
+            (testing "; a copy of it fetched before a later rename in the app was written does not undo that"
+              (is (uuid? (:result (change! ann #(board/edit-card % (:card/id (card "o/r#1")) {:card/title "Renamed in the app"})))))
+              (is (eventually #(= "Renamed in the app" (get-in @gh [:issues 1 :title]))))
+              (let [n (calls gh :patch "/repos/o/r/issues/1")]
+                (github/deliver! reg d)
+                (Thread/sleep 300)
+                (is (= "Renamed in the app" (:card/title (card "o/r#1"))))
+                (is (= n (calls gh :patch "/repos/o/r/issues/1")) "nothing written back")))))
 
         (testing "reopening moves the card out of done, to the first lane"
-          (github/deliver! reg (edit-on-github! gh 1 #(assoc % :state "open") :action "reopened"))
-          (is (eventually #(= :backlog (:card/lane (card "o/r#1")))))
-          (is (eventually #(some #{{:name "lane:backlog"}} (get-in @gh [:issues 1 :labels])))
-              "its lane goes out"))
+          (let [d (edit-on-github! gh 1 #(assoc % :state "open") :action "reopened")]
+            (github/deliver! reg d)
+            (is (eventually #(= :backlog (:card/lane (card "o/r#1")))))
+            (is (eventually #(some #{{:name "lane:backlog"}} (get-in @gh [:issues 1 :labels])))
+                "its lane goes out")
+
+            (testing "; a reconcile's copy from before its lane went out, still labelled done, changes nothing"
+              (let [n (calls gh :patch "/repos/o/r/issues/1")]
+                (github/deliver! reg (assoc-in d [:payload :action] "edited"))
+                (Thread/sleep 300)
+                (is (= :backlog (:card/lane (card "o/r#1"))))
+                (is (= "open" (get-in @gh [:issues 1 :state])))
+                (is (= n (calls gh :patch "/repos/o/r/issues/1")) "nothing written back")))))
 
         (testing "a second edit within the same second is taken too"
           (github/deliver! reg (edit-on-github! gh 1 #(assoc % :title "First")))
