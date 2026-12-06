@@ -641,6 +641,28 @@
     (testing "and is dropped once no one does"
       (is (not (sync/unread? (first (sync/notify (sync/unsubscribe reg :bad) {:changes []}))))))))
 
+(deftest unread-origin-test
+  ;; #54 review: what a commit reads from an earlier failure is not its own
+  (let [notes    (atom {1 {:note/id 1 :text "a"}})
+        down?    (atom false)
+        posts    (lookup-coll #(list {:post/id 1 :title "one"}))
+        note-c   (lookup-coll #(if @down? (throw (ex-info "down" {})) (vals @notes)))
+        tree     {:member {:posts posts :notes note-c}}
+        sub      (fn [k] {:pattern {k '?all} :mode :replica :scope [:member] :data tree :retry true})
+        [reg _]  (sync/subscribe (sync/registry {:replica (replica "server") :source {:posts posts :notes note-c}
+                                                 :on-unavailable (fn [_ _])})
+                                 :p (sub :posts))
+        [reg _]  (sync/subscribe reg :n (sub :notes))
+        _        (reset! down? true)
+        _        (swap! notes assoc-in [1 :text] "b")
+        [reg _]  (sync/notify reg {:changes [['?_ :notes]]})
+        _        (reset! down? false)
+        p        (:proposal (sync/propose reg :p {:change-id :c :delta {[:posts {:post/id 1} :title] (cell "uno")}}))
+        [_ ms]   (sync/commit reg p)
+        note-push (first (filter #(= :n (:sub %)) ms))]
+    (is (some? note-push))
+    (is (nil? (:origin note-push)))))
+
 ;; later than the server's cells, as a client's clock is after seeing them
 (defn- tomb [] {:deleted true :hlc [(+ 1000 (hlc/now-ms)) 0] :actor "m"})
 
