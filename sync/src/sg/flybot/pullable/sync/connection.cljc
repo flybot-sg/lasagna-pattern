@@ -107,7 +107,8 @@
   ((::send conn) msg))
 
 (defn- subscribe-msg [id {:keys [pattern mode scope]} version]
-  (cond-> {:type :subscribe :sub id :pattern pattern}
+  ;; :retry — this client sends again what is answered :unavailable
+  (cond-> {:type :subscribe :sub id :pattern pattern :retry true}
     mode    (assoc :mode mode)
     scope   (assoc :scope scope)
     version (assoc :version version)))

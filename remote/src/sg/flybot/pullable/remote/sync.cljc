@@ -121,12 +121,13 @@
                       e.g. its role tree (required). Called on every run of
                       the client's subscriptions. Nil shows nothing. If it
                       throws, the tree is unavailable: the client is sent
-                      none of its data and keeps what it holds, its
-                      changes are answered `:unavailable` and sent again,
-                      and a push it missed is caught up by a snapshot once
-                      the tree builds (see `sync`).
+                      none of its data and keeps what it holds, and its
+                      subscription and changes are answered `:unavailable`
+                      and sent again until the tree builds (see `sync`).
       - `:on-error` — fn of `[exception request]`, called when `:data`
-                      throws, e.g. to log it (default: nothing)
+                      throws, e.g. to log it (default: nothing). It may be
+                      called more than once for one failure: the tree is
+                      built inside a `swap!`, which can retry.
       - `:accept`   — as for `server/start`
       - `:formats`  — the `remote.format/Format`s it speaks, preferred
                       first; each client's transport settles on one of them
