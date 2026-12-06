@@ -628,14 +628,22 @@
         broken   (lookup-coll #(throw (ex-info "no index" {})))
         sub      (fn [k] {:pattern {k '?all} :mode :replica :scope [:member] :retry true
                           :data {:member {:posts posts :broken posts}}})
+        reads    (atom 0)
         reg      (sync/registry {:replica (replica "server") :source {:posts posts :broken broken}
-                                 :on-unavailable (fn [_ _])})
+                                 :on-unavailable (fn [_ _] (swap! reads inc))})
         [reg ms] (sync/subscribe reg :bad (sub :broken))
         _        (is (= [[:error :unavailable]] (mapv (juxt :type (comp :type :error)) ms)))
         [reg ms] (sync/subscribe reg :good (sub :posts))]
     (testing "a subscription reading elsewhere is not held back"
       (is (= [:snapshot] (map :type ms)))
       (is (nil? (proposal-error reg :good {[:posts {:post/id 1} :title] (cell "uno")}))))
+    (testing "before a change, only the paths its subscription reads are read again"
+      (is (= [false true] [(sync/unread? reg :good) (sync/unread? reg :bad)]))
+      (let [n @reads]
+        (sync/read-unread reg :good)
+        (is (= n @reads) "the failing path is not read for :good")
+        (sync/read-unread reg :bad)
+        (is (= (inc n) @reads))))
     (testing "the failing path stays unread while someone reads it"
       (is (sync/unread? (first (sync/notify reg {:changes []})))))
     (testing "and is dropped once no one does"

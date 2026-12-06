@@ -257,6 +257,7 @@
    the database failed, and push what changed; nothing otherwise. Run it
    periodically: until then, connected clients wait for the next change."
   [srv]
+  ;; `notify!` with no changes reads only what is unread: `sync/read-unread`
   (server/notify! srv {:changes []}))
 
 (defn projects-changed!

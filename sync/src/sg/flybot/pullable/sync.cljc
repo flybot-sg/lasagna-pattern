@@ -888,9 +888,12 @@
 
 (defn unread?
   "Is part of the registry's `:source` unread, because it could not be
-   read (see `registry`)? `(notify reg {:changes []})` reads it again."
-  [reg]
-  (boolean (seq (::unread reg))))
+   read (see `registry`)? With `id`, where subscription `id` reads.
+   `read-unread` reads it again."
+  ([reg]
+   (boolean (seq (::unread reg))))
+  ([reg id]
+   (if-let [sub (get-in reg [::subs id])] (behind? reg sub) false)))
 
 (defn- catch-up
   "A snapshot for each `:replica` subscription that missed a push or its
@@ -1164,6 +1167,19 @@
    (notify reg {}))
   ([reg {:keys [changes origin]}]
    (recorded (catch-up (notify* reg changes origin)))))
+
+(defn read-unread
+  "Read the registry's `:source` again where it could not be read before
+   (see `unread?`), and push what changed. Returns `[registry messages]`.
+   With `id`, only where subscription `id` reads, e.g. before a change of
+   its: a path that always fails is then not read again for everyone
+   else's changes."
+  ([reg]
+   (notify reg {:changes []}))
+  ([reg id]
+   (let [sub   (get-in reg [::subs id])
+         paths (when sub (filterv #(affected? (:reads sub) [%]) (::unread reg)))]
+     (recorded (catch-up (read-paths reg paths nil))))))
 
 (defn- notify* [reg changes origin]
   (let [opts           (::opts reg)
