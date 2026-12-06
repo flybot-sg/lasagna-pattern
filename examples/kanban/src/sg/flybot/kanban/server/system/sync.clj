@@ -227,18 +227,38 @@
                            {:error {:type :rejected :message "The change could not be saved"}}))))]
       (cb result))))
 
+(defn- context-user
+  "The user of an `:on-unavailable` context: `{:sub [client-id sub]}`, the
+   client id being `user:<uid>/<client>` (see `client-id`), or nil, e.g.
+   for `{:source paths}`."
+  [{[cid] :sub}]
+  (when (string? cid)
+    (second (re-find #"^user:([^/]+)/" cid))))
+
 (defn start
   "A `remote.sync` server for the board."
   [conn]
   (remote-sync/start
-   {:registry (sync/registry {:replica (lww/replica (assoc board/layout :actor "server"))
-                              :source  #(source conn)
-                              :history (sync/memory-history {:limit 500})})
+   {:registry (sync/registry {:replica        (lww/replica (assoc board/layout :actor "server"))
+                              :source         #(source conn)
+                              :history        (sync/memory-history {:limit 500})
+                              ;; a tree or the source that cannot be read, e.g.
+                              ;; the database failed: unavailable, never empty
+                              :on-unavailable (fn [e context]
+                                                (mu/log ::data-unavailable
+                                                        :user (context-user context)
+                                                        :context context
+                                                        :error (ex-message e)))})
     :data     #(role-tree conn %)
-    ;; a tree that cannot be built is unavailable to its client, not empty
-    :on-error (fn [e request]
-                (mu/log ::tree-failed :user (request-user request) :error (ex-message e)))
     :accept   (make-accept conn)}))
+
+(defn read-unread!
+  "Read the board's source again where it could not be read, e.g. while
+   the database failed, and push what changed; nothing otherwise. Run it
+   periodically: until then, connected clients wait for the next change."
+  [srv]
+  ;; `notify!` with no changes reads only what is unread: `sync/read-unread`
+  (server/notify! srv {:changes []}))
 
 (defn projects-changed!
   "Tell `srv` that projects changed outside sync."

@@ -11,7 +11,8 @@
    [sg.flybot.pullable.remote.format :as format]
    [sg.flybot.pullable.remote.sync.transport :as transport]
    [sg.flybot.pullable.sync :as sync]
-   [sg.flybot.pullable.sync.lww :as lww]))
+   [sg.flybot.pullable.sync.lww :as lww]
+   [sg.flybot.pullable.sync.server :as server]))
 
 (def ^:private db-cfg {:store {:backend :mem :id "sync-test"} :schema-flexibility :write :keep-history? true})
 
@@ -282,3 +283,40 @@
       (is (= :forbidden (answer #(throw (ex-info "no" {:type :forbidden}))))))
     (testing "a change the database refuses would fail again: rolled back, not retried"
       (is (= :rejected (answer (constantly [{:card/id "x" :card/title 42}])))))))
+
+(deftest unreadable-source-test
+  ;; #52: the board's source failing stops no one's updates, and the
+  ;; periodic `read-unread!` catches clients up once it reads again
+  (let [pid   (setup!)
+        dan   (connect! "dan")
+        real  ksync/source
+        down? (atom false)]
+    (deliver! dan)
+    (with-redefs [ksync/source (fn [conn] (if @down? (throw (ex-info "db down" {})) (real conn)))]
+      (reset! down? true)
+      (d/transact *conn* (db/card-tx "ann" nil {:card/id "c2" :card/project pid :card/title "Second"
+                                                :card/lane :todo :card/rank "W"} nil))
+      (testing "a notify while it is down: nothing thrown, nothing pushed"
+        (server/notify! *srv* {})
+        (is (= [] (deliver! dan)))
+        (is (= ["c1"] (mapv :card/id (cards dan)))))
+      (testing "while it is still down, reading again changes nothing"
+        (ksync/read-unread! *srv*)
+        (is (= [] (deliver! dan))))
+      (testing "once it is back: read again, and pushed"
+        (reset! down? false)
+        (ksync/read-unread! *srv*)
+        (deliver! dan)
+        (is (= #{"c1" "c2"} (set (map :card/id (cards dan)))))
+        (testing "then nothing is left to read"
+          (ksync/read-unread! *srv*)
+          (is (= [] (deliver! dan)))))
+      (testing "a change made once it is back, before it is read again: read
+                first, so the change is saved and acked, not taken for a no-op"
+        (reset! down? true)
+        (server/notify! *srv* {})
+        (reset! down? false)
+        (let [cid  (edit! dan #(assoc-in % [:cards {:card/id "c1"} :card/title] "Renamed"))
+              msgs (deliver! dan)]
+          (is (= {:type :ack} (answer msgs cid)))
+          (is (= "Renamed" (:card/title (db/card @*conn* "c1")))))))))

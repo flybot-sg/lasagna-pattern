@@ -42,7 +42,8 @@
   (outbound! [_ ref fields cb]
     (case (:outbound @mode :ok)
       :fail  (cb {:error {:type :unavailable}})
-      :throw (throw (ex-info "tracker down" {}))
+      :throw (do (swap! mode update :thrown (fnil inc 0))
+                 (throw (ex-info "tracker down" {})))
       :hang  nil
       :ok    (do (swap! t (fn [{:keys [clock] :as t}]
                             (-> t (assoc :clock (inc clock))
@@ -217,7 +218,9 @@
 
         (testing "a refused import is asked for again, and taken once it can be"
           (is (nil? (card "o/r#2")))
-          (is (nil? (db/link @conn cid "o/r#2")))
+          ;; reconciles keep asking for it, and each import links it until
+          ;; the server refuses it: the link does not stay
+          (is (eventually #(nil? (db/link @conn cid "o/r#2"))))
           (edit-outside! t "o/r#3" #(assoc % :card/tags #{"later"}))   ; moves the tracker's clock on
           (is (eventually #(= #{"later"} (:card/tags (card "o/r#3")))))
           ;; o/r#2 last changed at 2: later reconciles ask from before it
@@ -228,8 +231,10 @@
         (testing "an outbound! that throws frees the card"
           (swap! mode assoc :outbound :throw)
           (is (uuid? (:result (move! :doing))))
-          (settle! e)
-          (is (nil? (:link/pushing (db/link @conn cid "o/r#1"))))
+          ;; the push is tried, then the card freed in a later step: wait
+          ;; for both, as a slow machine may check in between
+          (is (eventually #(pos? (:thrown @mode 0))))
+          (is (eventually #(nil? (:link/pushing (db/link @conn cid "o/r#1")))))
           (swap! mode assoc :outbound :ok)
           (is (uuid? (:result (move! :review))))
           (is (eventually #(= :review (get-in @t [:items "o/r#1" :fields :card/lane])))))
