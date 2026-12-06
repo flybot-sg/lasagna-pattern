@@ -204,7 +204,7 @@
                              2 (issue 2 "Not on the board" ["bug"])
                              3 (issue 3 "A pull request" ["kanban"] :pull_request {:url "..."})
                              4 (issue 4 "Done already" ["kanban"] :state "closed")}})
-        app  (github/app {:app-id 1 :key (.getPrivate ^java.security.KeyPair @key-pair) :http (fake-github gh)})
+        app  (github/app {:app-id 1 :key (.getPrivate ^java.security.KeyPair @key-pair) :http (fake-github gh) :repos #{"o/*"}})
         dbc  (db/create-conn! db-cfg)
         srv  (ksync/start dbc)
         reg  (connector/registry {:conn dbc :hub srv :reconcile-ms 600000
@@ -306,7 +306,7 @@
   ;; #56 review: a project without the done lane must not reopen closed issues
   (let [gh   (atom {:clock 10 :labels #{"kanban"}
                     :issues {1 (issue 1 "Closed one" ["kanban"] :state "closed")}})
-        app  (github/app {:app-id 1 :key (.getPrivate ^java.security.KeyPair @key-pair) :http (fake-github gh)})
+        app  (github/app {:app-id 1 :key (.getPrivate ^java.security.KeyPair @key-pair) :http (fake-github gh) :repos #{"o/*"}})
         dbc  (db/create-conn! db-cfg)
         srv  (ksync/start dbc)
         reg  (connector/registry {:conn dbc :hub srv :reconcile-ms 600000 :factories {:github (github/factory app dbc)}})]

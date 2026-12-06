@@ -13,7 +13,17 @@
    | `{:member {:members {{:project/id id :user/id u} {:member/role r}}}}` | change role (admin) |
    | `{:member {:members {{:project/id id :user/id u} nil}}}` | remove (admin) |
 
-   A project always keeps at least one admin.
+   A project always keeps at least one admin. A lane that unarchived cards
+   are in cannot be removed; when the lane ids change, the project's
+   connectors run again, so that they know the new lanes.
+
+   | `'{:member {:connectors {{:project/id id} ?cs}}}` | a project's connectors, each with its `:connector/status` (admin) |
+   | `{:member {:connectors {nil {:project/id id :connector/system s :connector/config c}}}}` | add (admin) |
+   | `{:member {:connectors {{:connector/id id} {:connector/config c}}}}` | change its config (admin) |
+   | `{:member {:connectors {{:connector/id id} nil}}}` | remove; its cards stay (admin) |
+   | `'{:member {:connectors/systems ?ss}}` | the kinds of connector the server can run, e.g. `[:github]` |
+
+   Connectors start, run again or stop to match (see `server.connector`).
 
    | `'{:member {:cards/history {{:card/id id} ?events}}}` | a card's moves, with who and when |
    | `'{:member {:projects/flow {{:project/id id :days 30 :offset 480} ?flow}}}` | cards per lane per day; `:offset`: the reader's UTC offset in minutes |
@@ -24,7 +34,9 @@
    boards follow at once."
   (:require
    [flybot.oie.core :as oie]
+   [clojure.string :as str]
    [malli.core :as m]
+   [sg.flybot.kanban.server.connector :as connector]
    [sg.flybot.kanban.server.system.db :as db]
    [sg.flybot.kanban.server.system.progress :as progress]
    [sg.flybot.kanban.server.system.sync :as ksync]
@@ -55,16 +67,28 @@
 (defn- admin? [conn user-id project-id]
   (= :admin (get (db/memberships @conn user-id) project-id)))
 
-(defn- lanes-in-use
-  "Lanes of `project-id` that unarchived cards are in. Only a guard for the
-   UI: a card left in a removed lane (archived, or moved there meanwhile)
-   shows in the first lane and stays editable, see `board/card-lane`."
-  [db project-id]
-  (into #{} (comp (remove :card/archived?) (map :card/lane)) (db/cards db #{project-id})))
+(defn- held-lanes
+  "Why lanes of project `project-id` cannot change to `lanes`: a message
+   naming the removed lanes unarchived cards are still in, or nil. Only a
+   guard for the UI: a card left in a removed lane (archived, or moved
+   there meanwhile) shows in the first lane and stays editable, see
+   `board/card-lane`."
+  [db project-id lanes]
+  (let [kept    (set (map :lane/id lanes))
+        removed (remove (comp kept :lane/id) (:project/lanes (db/project db project-id)))
+        counts  (frequencies (keep #(when-not (:card/archived? %) (:card/lane %))
+                                   (db/cards db #{project-id})))
+        held    (filter (comp counts :lane/id) removed)]
+    (when (seq held)
+      (str "Lanes with cards cannot be removed: "
+           (str/join ", " (for [{:lane/keys [id name]} held
+                                :let [n (counts id)]]
+                            (str name " has " n (if (= 1 n) " card" " cards"))))
+           ". Move or archive them first."))))
 
 (defn- projects
   "My projects; create one, or change one I am admin of."
-  [conn srv user-id]
+  [conn srv reg user-id]
   (let [mine (fn [] (let [db @conn roles (db/memberships db user-id)]
                       (filterv (comp roles :project/id) (db/projects db))))]
     (coll-malli/validated
@@ -85,19 +109,24 @@
             p)
 
           (and (some? q) (some? value))
-          (let [pid    (:project/id q)
-                in-use (lanes-in-use @conn pid)]
+          (let [pid  (:project/id q)
+                held (some->> (:project/lanes value) (held-lanes @conn pid))]
             (cond
               (not (admin? conn user-id pid))
               (error :forbidden "Only a project's admins can change it")
 
-              (and (:project/lanes value)
-                   (seq (remove (set (map :lane/id (:project/lanes value))) in-use)))
-              (error :invalid-mutation "A lane with cards cannot be removed")
+              held
+              (error :invalid-mutation held)
 
               :else
-              (let [p (db/update-project! conn pid value)]
+              (let [lane-ids #(set (map :lane/id (:project/lanes %)))
+                    before   (db/project @conn pid)
+                    p        (db/update-project! conn pid value)]
                 (ksync/projects-changed! srv)
+                ;; a connector reads the lanes as it starts, e.g. GitHub's
+                ;; lane labels; their order it reads live
+                (when (not= (lane-ids before) (lane-ids p))
+                  (connector/restart! reg pid))
                 p)))
 
           :else
@@ -157,6 +186,64 @@
                        :member/role role)))))))
    member-writes))
 
+(def ^:private connector-writes
+  {:query  [:map {:closed true} [:connector/id :string]]
+   :create [:map {:closed true} [:project/id :string] [:connector/system :keyword] [:connector/config :map]]
+   :update [:map {:closed true} [:connector/config :map]]})
+
+(defn- with-status [reg c]
+  (assoc c :connector/status (connector/status reg (:connector/id c))))
+
+(defn- connectors
+  "The connectors of projects I am admin of, with their status; add,
+   change and remove them. Each change is run through `reg`, so running
+   connectors follow; a config the connector cannot run is refused."
+  [conn reg user-id]
+  (coll-malli/validated
+   (coll/wrap-mutable
+    (reify
+      clojure.lang.ILookup
+      (valAt [this q] (.valAt this q nil))
+      (valAt [_ q nf]
+        (let [pid (:project/id q)]
+          (if (and pid (admin? conn user-id pid))
+            (mapv #(with-status reg %) (db/connectors @conn pid))
+            nf)))
+      coll/Wireable
+      (->wire [_] nil))
+    (fn [_ q value]
+      (let [pid (if q
+                  (:connector/project (db/connector @conn (:connector/id q)))
+                  (:project/id value))]
+        (cond
+          (nil? pid)
+          (error :not-found "No such connector")
+
+          (not (admin? conn user-id pid))
+          (error :forbidden "Only a project's admins can change its connectors")
+
+          :else
+          (try
+            (cond
+              (nil? q)
+              (with-status reg (connector/add! reg {:project pid
+                                                    :system  (:connector/system value)
+                                                    :config  (:connector/config value)}))
+
+              (some? value)
+              (if-let [c (connector/update! reg (:connector/id q) (:connector/config value))]
+                (with-status reg c)
+                (error :not-found "No such connector"))
+
+              :else
+              (do (connector/remove! reg (:connector/id q))
+                  true))
+            (catch clojure.lang.ExceptionInfo e
+              (if (= :invalid (:type (ex-data e)))
+                (error :invalid-mutation (ex-message e))
+                (throw e))))))))
+   connector-writes))
+
 (defn- member-lookup
   "A read-only lookup: `(f query)` when `user-id` is a member of the
    project `(project-of query)` names, else nothing."
@@ -197,6 +284,8 @@
                               [:me :map]
                               [:projects [:vector :map]]
                               [:members [:map-of [:map [:project/id :string]] [:vector :map]]]
+                              [:connectors [:map-of :map [:vector :map]]]
+                              [:connectors/systems [:vector :keyword]]
                               [:cards/history [:map-of [:map [:card/id :string]] [:vector :map]]]
                               [:projects/flow [:map-of [:map
                                                         [:project/id :string]
@@ -205,9 +294,11 @@
                                                :map]]]])})
 
 (defn make-api
-  "The `wrap-api` fn: request → `{:data :schema :errors}`."
-  [{:keys [conn sync]}]
-  (let [lock (Object.)]
+  "The `wrap-api` fn: request → `{:data :schema :errors}`. `connectors`: the
+   connector registry (default: one that runs none)."
+  [{:keys [conn sync] reg :connectors}]
+  (let [lock (Object.)
+        reg  (or reg (connector/registry {:conn conn :hub sync}))]
     (fn [request]
       (let [{:keys [user-id] :as ident} (oie/get-identity request)]
         {:data   {:member (if user-id
@@ -216,8 +307,10 @@
                                                      :email       (:user-email ident)
                                                      :picture     (:user-picture ident)
                                                      :memberships (delay (db/memberships @conn user-id))})
-                             :projects (projects conn sync user-id)
+                             :projects (projects conn sync reg user-id)
                              :members  (members conn sync lock user-id)
+                             :connectors (connectors conn reg user-id)
+                             :connectors/systems (connector/systems reg)
                              :cards/history (card-history conn user-id)
                              :projects/flow (project-flow conn user-id)}
                             (error :forbidden "Log in first"))}

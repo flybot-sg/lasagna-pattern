@@ -17,6 +17,7 @@
    :editing  nil        ; {:id id :title :body :tags}: a card being edited
    :new-project ""
    :members  nil        ; {:project p :list [...] :email "" :role :editor}: the members panel
+   :settings nil        ; the settings panel, see `open-settings`
    :view     :board     ; :board or :progress
    :flow     nil        ; the selected project's flow (see `progress/flow` on the server)
    :flow-days 30
@@ -76,6 +77,127 @@
                :card/body  (when-not (str/blank? body) body)
                :card/tags  (not-empty (board/parse-tags tags))}]
     (into {} (remove (fn [[k v]] (= v (get c k)))) attrs)))
+
+;;=============================================================================
+;; Settings: the project's name and lanes, its connectors
+;;=============================================================================
+
+(defn open-settings
+  "Open the settings panel on the selected project: a draft of its name and
+   lanes, and its connectors once loaded."
+  [state]
+  (let [p (current-project state)]
+    (assoc state :settings {:name       (or (:project/name p) "")
+                            :lanes      (vec (:project/lanes p))
+                            :new-lane   ""
+                            :connectors nil       ; loaded: [connector ...]
+                            :systems    []        ; the kinds the server runs
+                            :adding     {:system nil :repo "" :pending? false}
+                            :editing    nil})))   ; {:id :repo :import-label :done-closes?}
+
+(def ^:private max-lane-id
+  "GitHub's labels are 50 characters at most, and a lane's is `lane:<id>`."
+  45)
+
+(defn lane-id-for
+  "The id of a new lane named `lane-name`, from its name, none of `taken`,
+   and short enough for its GitHub label. Ids never change after: GitHub's
+   lane labels name lanes by id."
+  [taken lane-name]
+  (let [slug (-> (str/lower-case (str/trim lane-name))
+                 (str/replace #"[^a-z0-9]+" "-")
+                 (str/replace #"^-+|-+$" ""))
+        base (cond
+               (str/blank? slug)        "lane"
+               (re-find #"^[0-9]" slug) (str "lane-" slug)
+               :else                    slug)
+        fit  (fn [suffix]
+               (str (str/replace (subs base 0 (min (count base) (- max-lane-id (count suffix)))) #"-+$" "")
+                    suffix))]
+    (first (remove (set taken) (map #(keyword (fit (if (= 1 %) "" (str "-" %)))) (iterate inc 1))))))
+
+(defn- used-lane-ids
+  "Lane ids a new lane must not take: the draft's, the project's, and any a
+   card of the project is in, archived ones too. A lane removed earlier
+   keeps its cards and its GitHub label; a new lane with its id would take
+   them back."
+  [state]
+  (let [pid (:project state)]
+    (-> #{}
+        (into (map :lane/id) (get-in state [:settings :lanes]))
+        (into (map :lane/id) (:project/lanes (current-project state)))
+        (into (keep #(when (= pid (:card/project %)) (:card/lane %))) (get-in state [:board :cards])))))
+
+(defn add-lane
+  "Add the lane named in the draft's `:new-lane` at the end."
+  [state]
+  (let [n (str/trim (get-in state [:settings :new-lane] ""))]
+    (if (str/blank? n)
+      state
+      (-> state
+          (update-in [:settings :lanes] conj {:lane/id (lane-id-for (used-lane-ids state) n) :lane/name n})
+          (assoc-in [:settings :new-lane] "")))))
+
+(defn rename-lane [state i lane-name]
+  (assoc-in state [:settings :lanes i :lane/name] lane-name))
+
+(defn move-lane
+  "Move lane `i` of the draft by `delta` places, within bounds."
+  [state i delta]
+  (let [lanes (get-in state [:settings :lanes])
+        j     (+ i delta)]
+    (if (and (< -1 i (count lanes)) (< -1 j (count lanes)))
+      (assoc-in state [:settings :lanes] (assoc lanes i (lanes j) j (lanes i)))
+      state)))
+
+(defn remove-lane [state i]
+  (update-in state [:settings :lanes] #(into (subvec % 0 i) (subvec % (inc i)))))
+
+(defn lane-counts
+  "`{lane-id n}`: unarchived cards of the selected project in each lane, as
+   the server counts them when a lane is removed."
+  [state]
+  (let [pid (:project state)]
+    (frequencies (keep #(when (and (= pid (:card/project %)) (not (:card/archived? %))) (:card/lane %))
+                       (get-in state [:board :cards])))))
+
+(defn settings-problem
+  "Why the draft's name and lanes cannot be saved, or nil."
+  [state]
+  (let [{:keys [name lanes]} (:settings state)]
+    (cond
+      (str/blank? name)                                  "The project needs a name"
+      (< 100 (count (str/trim name)))                    "The name is too long: 100 characters at most"
+      (empty? lanes)                                     "The project needs a lane"
+      (< 12 (count lanes))                               "12 lanes at most"
+      (some (comp str/blank? :lane/name) lanes)          "Every lane needs a name"
+      (some #(< 40 (count (str/trim (:lane/name %)))) lanes) "Lane names are 40 characters at most")))
+
+(defn settings-edits
+  "What the draft changes of the project: `:project/name` and
+   `:project/lanes`, those that differ."
+  [state]
+  (let [p     (current-project state)
+        {:keys [name lanes]} (:settings state)
+        lanes (mapv #(update % :lane/name str/trim) lanes)]
+    (cond-> {}
+      (not= (str/trim name) (:project/name p)) (assoc :project/name (str/trim name))
+      (not= lanes (:project/lanes p))          (assoc :project/lanes lanes))))
+
+(defn connector-form
+  "A connector's config as the form edits it (GitHub's)."
+  [config]
+  {:repo         (or (:repo config) "")
+   :import-label (or (:import-label config) "")
+   :done-closes? (not (false? (:done-closes? config)))})
+
+(defn form-config
+  "`config` with the form's values; a blank import label, or closing issues
+   (on by default), is left to the default."
+  [config {:keys [repo import-label done-closes?]}]
+  (cond-> (assoc (dissoc config :import-label :done-closes?) :repo (str/trim repo))
+    (not (str/blank? import-label)) (assoc :import-label (str/trim import-label))
+    (not done-closes?)              (assoc :done-closes? false)))
 
 (defn flow-requested
   "A new flow request: returns the state and the request's number."
@@ -160,6 +282,52 @@
   (let [[s n] (flow-requested initial)]
     (:flow-error (flow-replied s n nil "Failed to fetch")))
   ;=> "Failed to fetch"
+
+  ;; settings: a draft of the name and lanes
+  (def t (-> s
+             (assoc-in [:board :cards 2] {:card/id "c3" :card/project "a" :card/title "Old" :card/lane :old
+                                          :card/rank "V" :card/archived? true})
+             open-settings))
+  (lane-counts t) ;=> {:todo 1}
+  (settings-edits t) ;=> {}
+  (def ids (map :lane/id board/default-lanes))
+  (lane-id-for ids "In QA!") ;=> :in-qa
+  (lane-id-for ids " Doing ") ;=> :doing-2
+  (lane-id-for ids "完成") ;=> :lane
+  (lane-id-for ids "2nd pass") ;=> :lane-2nd-pass
+  ;; short enough for its label, `lane:<id>`, suffix and all
+  (count (name (lane-id-for [] (apply str (repeat 40 "ab"))))) ;=> 45
+  (let [long (apply str (repeat 45 "a"))]
+    (name (lane-id-for [(keyword long)] long)))
+  ;=> "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-2"
+  ;; a lane removed earlier, whose archived card is still there, keeps its id
+  (-> t (assoc-in [:settings :lanes] [{:lane/id :todo :lane/name "To do"}])
+      (assoc-in [:settings :new-lane] "Old") add-lane
+      (get-in [:settings :lanes 1 :lane/id]))
+  ;=> :old-2
+  (let [t (-> t
+              (assoc-in [:settings :name] " Alpha 2 ")
+              (assoc-in [:settings :new-lane] "QA")
+              add-lane
+              (rename-lane 1 "Next ")
+              (move-lane 1 -1)
+              (move-lane 0 -1)                  ; out of bounds: nothing
+              (remove-lane 2))]
+    [(get-in t [:settings :new-lane]) (settings-edits t)])
+  ;=> ["" {:project/name "Alpha 2"
+  ;        :project/lanes [{:lane/id :todo :lane/name "Next"} {:lane/id :backlog :lane/name "Backlog"}
+  ;                        {:lane/id :review :lane/name "Review"} {:lane/id :done :lane/name "Done"}
+  ;                        {:lane/id :qa :lane/name "QA"}]}]
+  (settings-problem t) ;=> nil
+  (settings-problem (assoc-in t [:settings :lanes] [])) ;=> "The project needs a lane"
+  (settings-problem (rename-lane t 0 " ")) ;=> "Every lane needs a name"
+  (settings-problem (assoc-in t [:settings :name] "")) ;=> "The project needs a name"
+
+  ;; a connector's config, through the form: other keys stay
+  (connector-form {:repo "o/r"}) ;=> {:repo "o/r" :import-label "" :done-closes? true}
+  (form-config {:repo "o/r" :installation-id 7 :import-label "kb"}
+               {:repo " o/s " :import-label "" :done-closes? false})
+  ;=> {:repo "o/s" :installation-id 7 :done-closes? false}
 
   (-> initial (add-toast :error "x") (add-toast :info "y") (remove-toast 1) :toasts)
   ;=> [{:id 2 :type :info :message "y"}]

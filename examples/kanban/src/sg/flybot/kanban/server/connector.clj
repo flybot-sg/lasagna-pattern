@@ -35,7 +35,8 @@
    [sg.flybot.pullable.sync.connection :as conn]
    [sg.flybot.pullable.sync.lww :as lww])
   (:import
-   [java.util.concurrent RejectedExecutionException ScheduledExecutorService ScheduledThreadPoolExecutor TimeUnit]))
+   [java.util.concurrent Executors ExecutorService RejectedExecutionException ScheduledExecutorService
+    ScheduledThreadPoolExecutor ThreadFactory TimeUnit]))
 
 (defprotocol Connector
   (mirrored [c]
@@ -245,6 +246,15 @@
   [{:keys [state]} remote-at]
   (swap! state update :since #(when (and % (int? remote-at)) (min % (dec remote-at)))))
 
+(defn- failed!
+  "Keep `error` of `step` as the connector's last error, for its status."
+  [{:keys [state]} step error]
+  (swap! state assoc :error {:at      (System/currentTimeMillis)
+                             :step    step
+                             :message (if (map? error)
+                                        (or (:message error) (some-> (:type error) name) (pr-str error))
+                                        (str error))}))
+
 (declare push-card!)
 
 (defn- push-link!
@@ -267,7 +277,8 @@
                                    (swap! state update :out disj card-id)
                                    (if error
                                      ;; the next reconcile tries again
-                                     (mu/log ::outbound-failed :connector id :ref (:link/ref link) :error error)
+                                     (do (mu/log ::outbound-failed :connector id :ref (:link/ref link) :error error)
+                                         (failed! e :outbound error))
                                      ;; edits made while it was writing
                                      (push-card! e card-id))))))]
           (try (outbound! impl (:link/ref link) fields done)
@@ -294,6 +305,7 @@
                   (when error
                     (on e (fn []
                             (mu/log ::inbound-refused :connector id :card card-id :error error)
+                            (failed! e :inbound error)
                             (on-error))))
                   (release nil))]
     (try (conn/change! client :board f answer)
@@ -371,9 +383,10 @@
                    (fn [{:keys [result error]}]
                      (on e (fn []
                              (if error
-                               (mu/log ::reconcile-failed :connector id :error error)
+                               (do (mu/log ::reconcile-failed :connector id :error error)
+                                   (failed! e :reconcile error))
                                ;; first, so that an item not taken in can move it back
-                               (do (swap! state assoc :since (:at result))
+                               (do (swap! state assoc :since (:at result) :reconciled-at (System/currentTimeMillis))
                                    (doseq [item (:items result) :while (not (:stopped? @state))]
                                      (handle-item! e item))))
                              (push-all! e)))))]
@@ -391,6 +404,7 @@
 
                      error
                      (do (mu/log ::subscribe-failed :connector id :error error)
+                         (failed! e :subscribe error)
                          (try (.schedule executor ^Runnable
                                          (fn [] (conn/unsubscribe! client :board (fn [_] (subscribe! e))))
                                          (long retry-ms) TimeUnit/MILLISECONDS)
@@ -417,7 +431,8 @@
    {:connector/keys [id project system config]} impl]
   (let [attrs  (set (mirrored impl))
         writer (ksync/connector-writer id)
-        state  (atom {:in #{} :out #{} :since nil :ready? false})
+        ;; `:reconciled-at` and `:error`, the last one, are its status
+        state  (atom {:in #{} :out #{} :since nil :ready? false :reconciled-at nil :error nil})
         client (remote-sync/connect
                 (local/transport hub {::ksync/connector {:id id :project project :attrs attrs}})
                 {:client-id writer
@@ -429,6 +444,10 @@
                             ;; on shutdown, timers and the periodic reconcile are dropped
                             (.setExecuteExistingDelayedTasksAfterShutdownPolicy false)
                             (.setContinueExistingPeriodicTasksAfterShutdownPolicy false))}]
+    ;; a write a stopped run left unanswered is not on its way: its value
+    ;; coming back must not be taken for our own (see `inbound-changes`)
+    (doseq [l (db/links @conn id) :when (:link/pushing l)]
+      (db/save-link! conn id (assoc l :link/pushing nil)))
     (subscribe! e)
     ;; through `on`: a reconcile that throws is logged, and the next one runs
     (.scheduleWithFixedDelay ^ScheduledExecutorService (:executor e)
@@ -472,48 +491,149 @@
 
 (defn registry
   "The connectors of the server. `factories`: `{system (fn [connector]
-   impl)}`, the kinds of connector it can run."
+   impl)}`, the kinds of connector it can run. A factory throws, with
+   `{:type :invalid}` in its data, for a config it cannot run."
   [{:keys [conn hub factories] :as opts}]
-  {:opts (assoc opts :factories (or factories {})) :running (atom {})})
+  {:opts    (assoc opts :factories (or factories {}))
+   :running (atom {})   ; id -> running connector
+   :failed  (atom {})   ; id -> why it could not start, as a status's `:error`
+   ;; adding, changing and removing, one at a time
+   :lock    (Object.)
+   ;; restarts, off the thread that asked: stopping waits on each connector
+   :worker  (Executors/newSingleThreadExecutor
+             (reify ThreadFactory
+               (newThread [_ r] (doto (Thread. ^Runnable r "connector-restarts") (.setDaemon true)))))})
 
-(defn- run-connector! [{:keys [opts running]} connector]
-  (if-let [make (get (:factories opts) (:connector/system connector))]
-    (swap! running assoc (:connector/id connector) (start opts connector (make connector)))
-    (mu/log ::no-factory :connector (:connector/id connector) :system (:connector/system connector))))
+(defn systems
+  "The kinds of connector `reg` can run."
+  [reg]
+  (vec (sort (keys (:factories (:opts reg))))))
+
+(defn- impl-of
+  "The `Connector` for `connector`, made by its system's factory. Throws
+   when there is no such factory, or the config is invalid."
+  [{:keys [opts]} {:connector/keys [system] :as connector}]
+  (let [make (or (get (:factories opts) system)
+                 (throw (ex-info (str "This server cannot run " (some-> system name) " connectors")
+                                 {:type :invalid :system system})))]
+    (make connector)))
+
+(defn- start-one!
+  "Start `connector`, with `impl` or its factory's, or keep why it cannot
+   start for its status."
+  ([reg connector] (start-one! reg connector nil))
+  ([{:keys [opts running failed] :as reg} {:connector/keys [id system] :as connector} impl]
+   (try
+     (swap! running assoc id (start opts connector (or impl (impl-of reg connector))))
+     (swap! failed dissoc id)
+     (catch Exception e
+       (swap! failed assoc id {:at (System/currentTimeMillis) :step :start :message (ex-message e)})
+       (mu/log ::start-failed :connector id :system system :error (ex-message e))))))
+
+(defn- stop-one! [{:keys [running failed]} connector-id]
+  (some-> (get @running connector-id) stop!)
+  (swap! running dissoc connector-id)
+  (swap! failed dissoc connector-id))
+
+(defn- target
+  "What a connector mirrors to: its system and repo (or whole config)."
+  [{:connector/keys [system config]}]
+  [system (if-let [repo (:repo config)] (str/lower-case repo) config)])
+
+(defn- refuse-twin!
+  "Throw when another connector of `c`'s project mirrors to the same
+   target: each would import every item, as a card of its own."
+  [{:keys [opts]} c]
+  (when (some #(and (not= (:connector/id c) (:connector/id %)) (= (target c) (target %)))
+              (db/connectors @(:conn opts) (:connector/project c)))
+    (throw (ex-info (str "This project has a connector to " (or (:repo (:connector/config c)) "that") " already")
+                    {:type :invalid}))))
 
 (defn start-all!
   "Run every connector in the database. One that fails to start, e.g. for
-   missing credentials, is logged and left out: the others, and the
-   server, still start."
-  [{:keys [opts] :as reg}]
-  (doseq [c (db/connectors @(:conn opts))]
-    (try (run-connector! reg c)
-         (catch Exception e
-           (mu/log ::start-failed :connector (:connector/id c) :system (:connector/system c) :error (ex-message e)))))
+   missing credentials, is logged, and its status says why: the others,
+   and the server, still start."
+  [{:keys [opts lock] :as reg}]
+  (locking lock
+    (run! #(start-one! reg %) (db/connectors @(:conn opts))))
   reg)
 
-(defn stop-all! [{:keys [running]}]
-  (run! stop! (vals @running))
-  (reset! running {}))
+(defn stop-all! [{:keys [running failed lock ^ExecutorService worker]}]
+  ;; restarts not begun are dropped; one under way ends first
+  (.shutdownNow worker)
+  (locking lock
+    (run! stop! (vals @running))
+    (reset! running {})
+    (reset! failed {})))
 
 (defn add!
   "Add a connector of `system` to project `project` with `config`, and run
-   it. Returns it."
-  [{:keys [opts] :as reg} {:keys [project system config]}]
-  (when-not (contains? (:factories opts) system)
-    (throw (ex-info (str "No connector of kind " system) {:type :invalid :system system})))
-  (let [c (db/create-connector! (:conn opts) {:connector/project project :connector/system system
-                                              :connector/config config})]
-    (run-connector! reg c)
-    c))
+   it. Returns it. Throws, adding nothing, when `reg` cannot run it (no
+   such system, or an invalid config) or the project has a connector to
+   the same repo, with `{:type :invalid}`. One that fails to start is
+   kept, and its status says why."
+  [{:keys [opts lock] :as reg} {:keys [project system config]}]
+  (locking lock
+    (let [c    {:connector/id (str (random-uuid)) :connector/project project
+                :connector/system system :connector/config (or config {})}
+          impl (impl-of reg c)
+          _    (refuse-twin! reg c)
+          c    (db/create-connector! (:conn opts) c)]
+      (start-one! reg c impl)
+      c)))
+
+(defn update!
+  "Replace the config of connector `connector-id` with `config`, and run it
+   again with it. Returns it, or nil when there is no such connector.
+   Throws, changing nothing, as `add!` does."
+  [{:keys [opts lock] :as reg} connector-id config]
+  (locking lock
+    (when-let [c (db/connector @(:conn opts) connector-id)]
+      (let [c    (assoc c :connector/config (or config {}))
+            impl (impl-of reg c)]
+        (refuse-twin! reg c)
+        (stop-one! reg connector-id)
+        (let [c (db/set-connector-config! (:conn opts) connector-id (:connector/config c))]
+          (start-one! reg c impl)
+          c)))))
+
+(defn restart!
+  "Run the connectors of project `project-id` again, e.g. when its lanes
+   changed: a connector reads them as it starts. One that could not start
+   is tried again. In the background: returns at once."
+  [{:keys [opts lock ^ExecutorService worker] :as reg} project-id]
+  (try
+    (.execute worker
+              #(try
+                 (locking lock
+                   (doseq [c (db/connectors @(:conn opts) project-id)]
+                     (stop-one! reg (:connector/id c))
+                     (start-one! reg c)))
+                 (catch Throwable t (mu/log ::restart-failed :project project-id :error (ex-message t)))))
+    (catch RejectedExecutionException _ nil)))
 
 (defn remove!
   "Stop connector `connector-id` and delete it with its links. Its cards
    stay."
-  [{:keys [opts running]} connector-id]
-  (some-> (get @running connector-id) stop!)
-  (swap! running dissoc connector-id)
-  (db/delete-connector! (:conn opts) connector-id))
+  [{:keys [opts lock] :as reg} connector-id]
+  (locking lock
+    (stop-one! reg connector-id)
+    (db/delete-connector! (:conn opts) connector-id)))
+
+(defn status
+  "How connector `connector-id` is doing: `{:running? :ready? :reconciled-at
+   :error}`, `:ready?` once it has its project, `:reconciled-at` the end of
+   its last reconcile, `:error` the last thing that failed, `{:at :step
+   :message}`, `:step` one of `:start`, `:subscribe`, `:reconcile`,
+   `:inbound` or `:outbound`. Times are epoch milliseconds."
+  [{:keys [running failed]} connector-id]
+  (if-let [{:keys [state]} (get @running connector-id)]
+    (let [{:keys [ready? reconciled-at error]} @state]
+      (cond-> {:running? true :ready? ready?}
+        reconciled-at (assoc :reconciled-at reconciled-at)
+        error         (assoc :error error)))
+    (cond-> {:running? false :ready? false}
+      (get @failed connector-id) (assoc :error (get @failed connector-id)))))
 
 (defn running
   "Running connector `connector-id`, or nil. Without an id, every running

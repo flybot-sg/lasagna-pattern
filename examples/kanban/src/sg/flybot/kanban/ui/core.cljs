@@ -176,6 +176,22 @@
 (defn- member-change! [pattern]
   (pull! pattern (fn [_] (load-members!)) api-error!))
 
+(defn- load-connectors!
+  "Fetch the selected project's connectors, with their status, and the
+   kinds the server runs, into the settings panel."
+  []
+  (let [pid (:project @app)]
+    (pull! {:member {:connectors {{:project/id pid} '?cs} :connectors/systems '?ss}}
+           (fn [r] (when (= pid (:project @app))
+                     (swap! app update :settings #(when % (assoc % :connectors (vec (get r 'cs))
+                                                                 :systems (vec (get r 'ss)))))))
+           api-error!)))
+
+(defn- connector-change!
+  "Run a change of connectors; then `then`, and the list again."
+  [pattern then]
+  (pull! pattern (fn [_] (then) (load-connectors!)) api-error!))
+
 (defn- handle! [[action & args] dom-event node]
   (let [s @app]
     (case action
@@ -273,6 +289,66 @@
                                                               {:member/role (keyword r)}}}}))
       :members/remove   (member-change! {:member {:members {{:project/id (:project s) :user/id (first args)} nil}}})
 
+      ;; settings: the project's name and lanes, its connectors
+      :settings/open        (do (swap! app state/open-settings)
+                                (load-connectors!))
+      :settings/close       (swap! app assoc :settings nil)
+      :settings/name        (swap! app assoc-in [:settings :name] (first args))
+      :settings/lane-name   (swap! app state/rename-lane (first args) (second args))
+      :settings/move-lane   (swap! app state/move-lane (first args) (second args))
+      :settings/remove-lane (swap! app state/remove-lane (first args))
+      :settings/new-lane    (swap! app assoc-in [:settings :new-lane] (first args))
+      :settings/new-lane-key (when (= "Enter" (first args))
+                               ;; not the form's submit: Enter adds the lane
+                               (.preventDefault dom-event)
+                               (swap! app state/add-lane))
+      :settings/add-lane    (swap! app state/add-lane)
+      :settings/save        (let [pid   (:project s)
+                                  edits (state/settings-edits s)]
+                              (.preventDefault dom-event)
+                              (when (and (seq edits) (not (state/settings-problem s)))
+                                (pull! {:member {:projects {{:project/id pid} edits}}}
+                                       (fn [r]
+                                         (let [p (get r 'projects)]
+                                           (swap! app update :settings
+                                                  #(when % (assoc % :name (:project/name p) :lanes (vec (:project/lanes p))))))
+                                         (toast! :info "Saved")
+                                         ;; new lanes run the connectors again
+                                         (when (:project/lanes edits) (load-connectors!)))
+                                       api-error!)))
+      :connectors/refresh   (load-connectors!)
+      :connector/system     (swap! app assoc-in [:settings :adding :system] (keyword (first args)))
+      :connector/repo       (swap! app assoc-in [:settings :adding :repo] (first args))
+      :connector/add        (let [{:keys [adding systems]} (:settings s)
+                                  system (or (:system adding) (first systems))
+                                  done   #(swap! app update :settings (fn [st] (some-> st (assoc-in [:adding :pending?] false))))]
+                              (.preventDefault dom-event)
+                              ;; one at a time: a second click would add the repo twice
+                              (when-not (or (:pending? adding) (str/blank? (:repo adding)))
+                                (swap! app assoc-in [:settings :adding :pending?] true)
+                                (pull! {:member {:connectors {nil {:project/id       (:project s)
+                                                                   :connector/system system
+                                                                   :connector/config {:repo (str/trim (:repo adding))}}}}}
+                                       (fn [_]
+                                         (done)
+                                         (swap! app update :settings (fn [st] (some-> st (assoc-in [:adding :repo] ""))))
+                                         (load-connectors!))
+                                       (fn [e] (done) (api-error! e)))))
+      :connector/edit       (let [c (some #(when (= (first args) (:connector/id %)) %) (get-in s [:settings :connectors]))]
+                              (swap! app assoc-in [:settings :editing]
+                                     (assoc (state/connector-form (:connector/config c)) :id (first args))))
+      :connector/draft      (swap! app assoc-in [:settings :editing (first args)] (second args))
+      :connector/cancel     (swap! app assoc-in [:settings :editing] nil)
+      :connector/save       (let [{:keys [id] :as form} (get-in s [:settings :editing])
+                                  c (some #(when (= id (:connector/id %)) %) (get-in s [:settings :connectors]))]
+                              (.preventDefault dom-event)
+                              (connector-change! {:member {:connectors {{:connector/id id}
+                                                                        {:connector/config (state/form-config (:connector/config c) form)}}}}
+                                                 #(swap! app assoc-in [:settings :editing] nil)))
+      :connector/remove     (when (js/confirm "Remove this connector? Its cards stay on the board.")
+                              (connector-change! {:member {:connectors {{:connector/id (first args)} nil}}}
+                                                 #(toast! :info "Connector removed")))
+
       :toast/dismiss (swap! app state/remove-toast (first args))
 
       :logout (let [uid (get-in s [:me :id])]
@@ -292,11 +368,13 @@
       (js/console.warn "Unknown action" (pr-str action)))))
 
 (defn- interpolate
-  "`:event/value` and `:event/key` in an action, from the DOM event."
+  "`:event/value`, `:event/checked` and `:event/key` in an action, from the
+   DOM event."
   [action e]
   (walk/postwalk (fn [x]
                    (case x
                      :event/value (some-> e .-target .-value)
+                     :event/checked (some-> e .-target .-checked)
                      :event/key   (some-> e .-key)
                      x))
                  action))

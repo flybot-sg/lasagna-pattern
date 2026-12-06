@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Project settings: a project's admins rename it, add, rename, reorder and remove its lanes, and manage its connectors from a Settings panel next to Members, instead of the REPL or raw pull API calls. A lane still holding cards can't be removed, and the panel says how many it has; renaming a lane keeps its id, and so its GitHub label. Each connector shows its repo, whether it is running, its last reconcile and its last error; GitHub connectors are added by repo, changed and removed there, with their cards kept. The pull API gains a `:connectors` collection, and lane changes start a project's connectors again so new lane labels are created. Only repos in the GitHub App config's new `:repos` can be connected, and `:installation-id` is no longer accepted in a connector's config - [#57](https://github.com/flybot-sg/lasagna-pattern/issues/57).
+
 - GitHub connector: a project's cards mirrored to a repo's issues through a GitHub App. Issues with the `kanban` label or a lane label become cards; title, body, lane (a `lane:<lane>` label) and tags (the other labels) go both ways, and done closes the issue. Edits arrive by signed webhooks at `/hooks/github` and by reconciles that cost a 304 when nothing changed. Configured with `KANBAN_GITHUB_APP` - [#55](https://github.com/flybot-sg/lasagna-pattern/issues/55).
 
 - Connector framework: a project's cards can be mirrored to an external tracker, imported from it, kept in step both ways, and reconciled after missed events or failures. The app stays the source of truth; no tracker ships yet - [#49](https://github.com/flybot-sg/lasagna-pattern/issues/49).
@@ -19,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Changing a project's lanes is no longer refused forever once an unarchived card sits in a lane removed earlier - [#57](https://github.com/flybot-sg/lasagna-pattern/issues/57).
 - A change that could not be saved, e.g. because the database failed, is kept and sent again instead of being undone, and a board that cannot be read for a moment is kept instead of emptied - [#51](https://github.com/flybot-sg/lasagna-pattern/issues/51).
 - A database failure while the board's source is read no longer stops updates and acks for everyone; boards and changes wait for it, the source is read again every 30 seconds until it can be, and the failure is logged as `::data-unavailable` - [#52](https://github.com/flybot-sg/lasagna-pattern/issues/52).
 
