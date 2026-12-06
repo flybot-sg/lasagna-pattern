@@ -42,7 +42,8 @@
   (outbound! [_ ref fields cb]
     (case (:outbound @mode :ok)
       :fail  (cb {:error {:type :unavailable}})
-      :throw (throw (ex-info "tracker down" {}))
+      :throw (do (swap! mode update :thrown (fnil inc 0))
+                 (throw (ex-info "tracker down" {})))
       :hang  nil
       :ok    (do (swap! t (fn [{:keys [clock] :as t}]
                             (-> t (assoc :clock (inc clock))
@@ -228,8 +229,10 @@
         (testing "an outbound! that throws frees the card"
           (swap! mode assoc :outbound :throw)
           (is (uuid? (:result (move! :doing))))
-          (settle! e)
-          (is (nil? (:link/pushing (db/link @conn cid "o/r#1"))))
+          ;; the push is tried, then the card freed in a later step: wait
+          ;; for both, as a slow machine may check in between
+          (is (eventually #(pos? (:thrown @mode 0))))
+          (is (eventually #(nil? (:link/pushing (db/link @conn cid "o/r#1")))))
           (swap! mode assoc :outbound :ok)
           (is (uuid? (:result (move! :review))))
           (is (eventually #(= :review (get-in @t [:items "o/r#1" :fields :card/lane])))))
