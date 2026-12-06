@@ -43,7 +43,10 @@
     "An external event, e.g. a webhook's body, as items: `[{:ref r
      :remote-at t :fields {card-attr v}}]`, `:fields` holding every
      mirrored attribute, `:remote-at` when the item last changed outside,
-     in epoch milliseconds. Pure.")
+     in epoch milliseconds. `:import? false` marks an item that becomes a
+     card only if it is linked already, e.g. one without the import label.
+     A `:card/lane` the project does not have, or none, is its first lane.
+     Pure.")
   (outbound! [c ref fields cb]
     "Write `fields`, every mirrored attribute of a card, to external item
      `ref`. `cb` gets `{:result _}` or `{:error _}`.")
@@ -277,6 +280,22 @@
                     #(do (db/delete-link! conn id ref)
                          (ask-again! e remote-at)))))))
 
+(defn- known-lane
+  "What linked `item` changes on `card` (see `inbound-changes`), with a
+   lane the project has: a lane to set that it does not have, or none, is
+   the first lane, as for a card whose lane was removed
+   (`board/card-lane`). What changed is decided on the item's own values,
+   and `:synced` keeps them, so that the card's lane goes out to it."
+  [{:keys [attrs project] :as e} link card item]
+  (let [p  (get (:projects (board-data e)) {:project/id project})
+        ch (inbound-changes attrs link card item)]
+    (if (and ch p (contains? (:set ch) :card/lane))
+      (let [lane (board/card-lane p {:card/lane (get-in ch [:set :card/lane])})]
+        (if (= lane (:card/lane card))
+          (update ch :set dissoc :card/lane)
+          (assoc-in ch [:set :card/lane] lane)))
+      ch)))
+
 (defn- handle-item! [{:keys [conn id attrs] :as e} {:keys [ref remote-at] :as item}]
   (cond
     (and (some? remote-at) (not (int? remote-at)))
@@ -286,7 +305,7 @@
     (if-let [link (db/link @conn id ref)]
       (let [card-id (:link/card link)]
         (if-let [card (card-of e card-id)]
-          (when-let [{to-set :set synced :synced} (inbound-changes attrs link card item)]
+          (when-let [{to-set :set synced :synced} (known-lane e link card item)]
             (let [after (assoc link :link/synced synced
                                :link/remote-at (or remote-at (:link/remote-at link)))]
               (db/save-link! conn id after)
@@ -301,7 +320,8 @@
           (let [moved? (not= (:project e) (:card/project (db/card @conn card-id)))]
             (mu/log ::card-not-shown :connector id :ref ref :card card-id :moved? moved?)
             (when-not moved? (ask-again! e remote-at)))))
-      (import-item! e item))))
+      (when-not (false? (:import? item))
+        (import-item! e item)))))
 
 (defn- reconcile-now! [{:keys [impl state id] :as e}]
   (let [done (once e {:error {:type :timeout}}
@@ -351,7 +371,7 @@
    Returns the running connector, for `receive!` and `stop!`."
   [{:keys [conn hub reconcile-ms callback-ms retry-ms]
     :or   {reconcile-ms 300000 callback-ms 60000 retry-ms 30000}}
-   {:connector/keys [id project]} impl]
+   {:connector/keys [id project system config]} impl]
   (let [attrs  (set (mirrored impl))
         writer (ksync/connector-writer id)
         state  (atom {:in #{} :out #{} :since nil :ready? false})
@@ -359,7 +379,8 @@
                 (local/transport hub {::ksync/connector {:id id :project project :attrs attrs}})
                 {:client-id writer
                  :replica   (lww/replica (assoc board/layout :actor writer))})
-        e      {:id id :project project :attrs attrs :conn conn :impl impl :client client :state state
+        e      {:id id :project project :system system :config config
+                :attrs attrs :conn conn :impl impl :client client :state state
                 :callback-ms callback-ms :retry-ms retry-ms
                 :executor (doto (ScheduledThreadPoolExecutor. 1)
                             ;; on shutdown, timers and the periodic reconcile are dropped
@@ -449,6 +470,9 @@
   (db/delete-connector! (:conn opts) connector-id))
 
 (defn running
-  "Running connector `connector-id`, or nil."
-  [reg connector-id]
-  (get @(:running reg) connector-id))
+  "Running connector `connector-id`, or nil. Without an id, every running
+   connector: each has its `:id`, `:project`, `:system` and `:config`."
+  ([reg]
+   (vals @(:running reg)))
+  ([reg connector-id]
+   (get @(:running reg) connector-id)))

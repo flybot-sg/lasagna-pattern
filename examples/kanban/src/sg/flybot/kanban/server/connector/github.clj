@@ -1,0 +1,459 @@
+(ns sg.flybot.kanban.server.connector.github
+  "The GitHub connector (DESIGN.md §9.8): a project's cards mirrored to a
+   repo's issues, through a GitHub App.
+
+   - The App: its id, private key and webhook secret are server config
+     (`read-app-config`), never in the database. The server signs a JWT
+     with the key and trades it for installation tokens, kept until they
+     are about to expire.
+   - A connector's `:connector/config`: `{:repo \"owner/repo\"
+     :installation-id n :lane-labels {lane-id label} :import-label
+     \"kanban\" :done-closes? true :done-lane :done}`. Everything but
+     `:repo` is optional: the installation is looked up, lane labels are
+     `lane:<lane>`.
+   - Mapping: an issue's title, body and labels are the card's title,
+     body, lane and tags. A lane label gives the lane; every other label
+     is a tag. With `:done-closes?`, a closed issue is in the done lane,
+     and a card moved there closes its issue. Labels are written in one
+     request, so the lane and the tags change together.
+   - Import: only issues with the import label or a lane label become
+     cards; a linked one stays linked whatever its labels.
+   - Webhooks: `wrap-webhook` checks each delivery's signature and hands
+     `issues` events to the connectors of that repo; a `label` event
+     (a rename or a delete) makes them reconcile.
+
+   HTTP goes through an `:http` fn (default `java-http`), so tests can
+   replace GitHub."
+  (:require
+   [clojure.edn :as edn]
+   [clojure.string :as str]
+   [com.brunobonacci.mulog :as mu]
+   [jsonista.core :as json]
+   [sg.flybot.kanban.server.connector :as connector]
+   [sg.flybot.kanban.server.system.db :as db])
+  (:import
+   [java.io InputStream]
+   [java.net URI URLEncoder]
+   [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse HttpResponse$BodyHandlers]
+   [java.nio.charset StandardCharsets]
+   [java.security KeyFactory MessageDigest PrivateKey Signature]
+   [java.security.spec PKCS8EncodedKeySpec]
+   [java.time Duration Instant]
+   [java.util Base64 HexFormat]
+   [java.util.concurrent Executors ThreadFactory]
+   [javax.crypto Mac]
+   [javax.crypto.spec SecretKeySpec]))
+
+;;=============================================================================
+;; The App's key and JWT
+;;=============================================================================
+
+(defn- der
+  "A DER element: `tag`, its length, then `content`."
+  ^bytes [tag ^bytes content]
+  (let [n   (alength content)
+        len (cond
+              (< n 0x80)    [n]
+              (< n 0x100)   [0x81 n]
+              (< n 0x10000) [0x82 (bit-shift-right n 8) (bit-and n 0xff)]
+              :else (throw (ex-info "DER content too long" {:length n})))]
+    (byte-array (concat [tag] len (seq content)))))
+
+(def ^:private rsa-algorithm
+  ;; SEQUENCE { OID 1.2.840.113549.1.1.1 (rsaEncryption), NULL }
+  (der 0x30 (byte-array (concat (seq (der 0x06 (byte-array [0x2a 0x86 0x48 0x86 0xf7 0x0d 0x01 0x01 0x01])))
+                                [0x05 0x00]))))
+
+(defn- pkcs1->pkcs8
+  "An RSA key in PKCS#1, as GitHub's `.pem` holds it, wrapped in the PKCS#8
+   structure Java reads."
+  ^bytes [^bytes pkcs1]
+  (der 0x30 (byte-array (concat [0x02 0x01 0x00] (seq rsa-algorithm) (seq (der 0x04 pkcs1))))))
+
+(defn private-key
+  "The RSA private key in PEM text `pem`: PKCS#1 (`BEGIN RSA PRIVATE KEY`,
+   as GitHub gives it) or PKCS#8 (`BEGIN PRIVATE KEY`)."
+  ^PrivateKey [^String pem]
+  (let [pkcs1? (str/includes? pem "BEGIN RSA PRIVATE KEY")
+        b64    (->> (str/split-lines pem) (remove #(str/starts-with? % "-----")) (map str/trim) str/join)
+        der    (.decode (Base64/getDecoder) b64)]
+    (.generatePrivate (KeyFactory/getInstance "RSA")
+                      (PKCS8EncodedKeySpec. (if pkcs1? (pkcs1->pkcs8 der) der)))))
+
+(defn- b64url ^String [^bytes b]
+  (.encodeToString (.withoutPadding (Base64/getUrlEncoder)) b))
+
+(defn app-jwt
+  "A JWT for App `app-id`, signed with `key`, valid from a minute before
+   `now-s` (epoch seconds, for clock drift) for 9 minutes; GitHub takes at
+   most 10."
+  [app-id ^PrivateKey key now-s]
+  (let [input (str (b64url (.getBytes "{\"alg\":\"RS256\",\"typ\":\"JWT\"}" StandardCharsets/UTF_8)) "."
+                   (b64url (json/write-value-as-bytes {:iat (- now-s 60) :exp (+ now-s 540) :iss (str app-id)})))
+        sig   (doto (Signature/getInstance "SHA256withRSA")
+                (.initSign key)
+                (.update (.getBytes input StandardCharsets/UTF_8)))]
+    (str input "." (b64url (.sign sig)))))
+
+(defn- private-key* [path] (private-key (slurp path)))
+
+(defn read-app-config
+  "The App's config from the EDN file at `path`: `{:app-id n :private-key
+   \"path/to/key.pem\" :webhook-secret \"...\"}`. Returns `{:app-id :key
+   :webhook-secret}`, `:key` the private key read."
+  [path]
+  (let [{:keys [app-id private-key webhook-secret]} (edn/read-string (slurp path))]
+    (when-not (and app-id private-key)
+      (throw (ex-info "The GitHub App config needs :app-id and :private-key" {:path path})))
+    {:app-id         app-id
+     :key            (private-key* private-key)
+     :webhook-secret (not-empty webhook-secret)}))
+
+;;=============================================================================
+;; HTTP
+;;=============================================================================
+
+(def ^:private http-client
+  (delay (-> (HttpClient/newBuilder) (.connectTimeout (Duration/ofSeconds 10)) .build)))
+
+(defn java-http
+  "Blocking HTTP: `{:method :get :url u :headers {} :body s}` to `{:status
+   :headers {lower-case-name value} :body s}`."
+  [{:keys [method url headers body]}]
+  (let [b    (reduce (fn [^java.net.http.HttpRequest$Builder b [k v]] (.header b k v))
+                     (-> (HttpRequest/newBuilder (URI/create url)) (.timeout (Duration/ofSeconds 30)))
+                     headers)
+        req  (.build (.method ^java.net.http.HttpRequest$Builder b
+                              (str/upper-case (name method))
+                              (if body (HttpRequest$BodyPublishers/ofString body) (HttpRequest$BodyPublishers/noBody))))
+        resp ^HttpResponse (.send ^HttpClient @http-client req (HttpResponse$BodyHandlers/ofString))]
+    {:status  (.statusCode resp)
+     :headers (into {} (map (fn [[k vs]] [(str/lower-case k) (first vs)])) (.map (.headers resp)))
+     :body    (.body resp)}))
+
+(def ^:private api-url "https://api.github.com")
+
+(defn- next-link
+  "The `rel=\"next\"` URL of a `Link` header, or nil."
+  [link]
+  (some->> link (re-find #"<([^>]+)>;\s*rel=\"next\"") second))
+
+(defn- call
+  "One API request; the parsed body, or throws with the status. A `:get`
+   answered 304 (`If-None-Match`, see `get-all`) is `::not-modified`."
+  [{:keys [http]} token method url & [{:keys [body etag]}]]
+  (let [{:keys [status headers] :as resp}
+        (http {:method  method
+               :url     (if (str/starts-with? url "http") url (str api-url url))
+               :headers (cond-> {"Accept"               "application/vnd.github+json"
+                                 "X-GitHub-Api-Version" "2022-11-28"
+                                 "User-Agent"           "flybot-kanban"
+                                 "Authorization"        (str "Bearer " token)}
+                          body (assoc "Content-Type" "application/json")
+                          etag (assoc "If-None-Match" etag))
+               :body    (some-> body json/write-value-as-string)})]
+    (cond
+      (= 304 status) ::not-modified
+      (<= 200 status 299) {:body    (some-> (:body resp) not-empty (json/read-value json/keyword-keys-object-mapper))
+                           :etag    (get headers "etag")
+                           :next    (next-link (get headers "link"))}
+      :else (throw (ex-info (str "GitHub answered " status " to " (str/upper-case (name method)) " " url)
+                            {:type :http :status status :body (:body resp)})))))
+
+;;=============================================================================
+;; The App: tokens, background work
+;;=============================================================================
+
+(defn app
+  "A GitHub App to run connectors with: `{:app-id :key :webhook-secret}`
+   (see `read-app-config`), plus `:http` (default `java-http`) and `:now`,
+   a fn of epoch milliseconds (default the clock)."
+  [{:keys [http now] :or {http java-http now #(System/currentTimeMillis)} :as cfg}]
+  (assoc cfg :http http :now now
+         :tokens (atom {})          ; installation id -> {:token :expires-ms}
+         :installations (atom {})   ; repo -> installation id
+         :etags (atom {})           ; url -> {:etag :pages}
+         :pool (Executors/newCachedThreadPool
+                (reify ThreadFactory
+                  (newThread [_ r] (doto (Thread. ^Runnable r "github-connector") (.setDaemon true)))))))
+
+(defn- jwt [{:keys [app-id key now]}]
+  (app-jwt app-id key (quot (now) 1000)))
+
+(defn- installation-id
+  "The installation of the App on `repo`: `:installation-id` of `config`,
+   else looked up once."
+  [{:keys [installations] :as app} {:keys [repo installation-id]}]
+  (or installation-id
+      (get @installations repo)
+      (let [id (-> (call app (jwt app) :get (str "/repos/" repo "/installation")) :body :id)]
+        (swap! installations assoc repo id)
+        id)))
+
+(defn- token
+  "An installation token for `config`'s repo, kept until 5 minutes before
+   it expires. Fetched one at a time: callers at once share one."
+  [{:keys [tokens now] :as app} config]
+  (locking tokens
+    (let [inst (installation-id app config)
+          {t :token exp :expires-ms} (get @tokens inst)]
+      (if (and t (< (now) (- exp 300000)))
+        t
+        (let [{:keys [token expires_at]} (:body (call app (jwt app) :post (str "/app/installations/" inst "/access_tokens")))]
+          (swap! tokens assoc inst {:token token :expires-ms (.toEpochMilli (Instant/parse expires_at))})
+          token)))))
+
+(defn- in-background
+  "Run `f` off the connector's thread, calling `cb` with `{:result r}` or
+   `{:error e}`: GitHub's answers can take seconds."
+  [{:keys [pool]} cb f]
+  (.execute ^java.util.concurrent.ExecutorService pool
+            #(cb (try {:result (f)}
+                      (catch Throwable t
+                        {:error (merge {:type :exception :message (ex-message t)}
+                                       (select-keys (ex-data t) [:type :status]))})))))
+
+(defn- get-all
+  "Every page of a list at `url`. A first page that has not changed since
+   the last call (`If-None-Match`, free of GitHub's rate limit) gives the
+   pages kept from then."
+  [{:keys [etags] :as app} token url]
+  (let [{:keys [etag pages]} (get @etags url)
+        first-page (call app token :get url {:etag (when pages etag)})]
+    (if (= ::not-modified first-page)
+      pages
+      (let [pages (loop [pages [(:body first-page)] next (:next first-page)]
+                    (if next
+                      (let [p (call app token :get next)]
+                        (recur (conj pages (:body p)) (:next p)))
+                      pages))]
+        (when (:etag first-page)
+          (swap! etags assoc url {:etag (:etag first-page) :pages pages}))
+        pages))))
+
+;;=============================================================================
+;; Mapping: pure
+;;=============================================================================
+
+(def attrs #{:card/title :card/body :card/lane :card/tags})
+
+(defn- lane-label [{:keys [lane-labels]} lane]
+  (when lane (get lane-labels lane (str "lane:" (name lane)))))
+
+(defn- label-lane
+  "The lane label `label` names, or nil: one of `:lane-labels`, or any
+   `lane:<lane>`."
+  [{:keys [lane-labels]} label]
+  (or (some (fn [[lane l]] (when (= l label) lane)) lane-labels)
+      (when (str/starts-with? label "lane:") (keyword (subs label 5)))))
+
+(defn resolve-config
+  "`config` with its defaults: `:import-label` \"kanban\", `:done-lane`
+   `:done`, `:done-closes?` true, `:lane-labels` `lane:<lane>` for each of
+   `lanes`."
+  [config lanes]
+  (merge {:import-label "kanban" :done-lane :done :done-closes? true}
+         config
+         {:lane-labels (merge (into {} (map (fn [l] [l (str "lane:" (name l))])) lanes)
+                              (:lane-labels config))}))
+
+(defn- epoch-ms [s] (some-> s Instant/parse .toEpochMilli))
+
+(defn issue-ref [repo number] (str repo "#" number))
+
+(defn- ref-number [ref] (parse-long (subs ref (inc (str/last-index-of ref "#")))))
+
+(defn issue->item
+  "GitHub `issue` of `config`'s repo as a connector item."
+  [{:keys [repo import-label done-lane done-closes?] :as config} {:keys [number title body state labels updated_at]}]
+  (let [names    (map :name labels)
+        lane     (some #(label-lane config %) names)
+        closed?  (= "closed" state)
+        lane     (cond
+                   (and done-closes? closed?)            done-lane
+                   ;; reopened: out of the done lane its label still names
+                   (and done-closes? (= lane done-lane)) nil
+                   :else                                 lane)]
+    {:ref       (issue-ref repo number)
+     :remote-at (epoch-ms updated_at)
+     :import?   (boolean (or (some #{import-label} names) (some #(label-lane config %) names)))
+     :fields    {:card/title title
+                 :card/body  (not-empty body)
+                 :card/lane  lane
+                 :card/tags  (into #{} (remove #(label-lane config %)) names)}}))
+
+(defn event-items
+  "The items of webhook delivery `{:event name :payload body}` for
+   `config`'s repo: those of an `issues` event, but for a deleted or
+   transferred issue, which leaves its card as it is."
+  [{:keys [repo] :as config} {:keys [event payload]}]
+  (let [{:keys [action issue repository]} payload]
+    (if (and (= "issues" event) issue
+             (= (str/lower-case repo) (str/lower-case (str (:full_name repository))))
+             (not (#{"deleted" "transferred"} action)))
+      [(issue->item config issue)]
+      [])))
+
+(defn issue-patch
+  "The issue update writing card `fields`: title, body, every label at
+   once, and with `:done-closes?` the state."
+  [{:keys [done-lane done-closes?] :as config} {:card/keys [title body lane tags]}]
+  (cond-> {:title  title
+           :body   (or body "")
+           :labels (vec (sort (cond-> (set tags) (lane-label config lane) (conj (lane-label config lane)))))}
+    done-closes? (assoc :state (if (= lane done-lane) "closed" "open"))))
+
+^:rct/test
+(comment
+  (def cfg (resolve-config {:repo "o/r"} [:backlog :doing :done]))
+  (:lane-labels cfg) ;=> {:backlog "lane:backlog" :doing "lane:doing" :done "lane:done"}
+
+  (def issue {:number 7 :title "Fix it" :body "" :state "open" :updated_at "2026-12-06T05:00:00Z"
+              :labels [{:name "lane:doing"} {:name "bug"} {:name "kanban"}]})
+  (issue->item cfg issue)
+  ;=> {:ref "o/r#7" :remote-at 1796533200000 :import? true
+  ;    :fields {:card/title "Fix it" :card/body nil :card/lane :doing :card/tags #{"bug" "kanban"}}}
+
+  ;; closed is done; reopened leaves the done lane
+  (-> (issue->item cfg (assoc issue :state "closed")) :fields :card/lane) ;=> :done
+  (-> (issue->item cfg (assoc issue :labels [{:name "lane:done"}])) :fields :card/lane) ;=> nil
+  ;; no import label, no lane label: not imported
+  (:import? (issue->item cfg (assoc issue :labels [{:name "bug"}]))) ;=> false
+
+  (issue-patch cfg {:card/title "Fix it" :card/body nil :card/lane :done :card/tags #{"bug"}})
+  ;=> {:title "Fix it" :body "" :labels ["bug" "lane:done"] :state "closed"}
+
+  ;; the repo's name in any case
+  (= [(issue->item cfg issue)]
+     (event-items cfg {:event "issues" :payload {:action "edited" :issue issue :repository {:full_name "O/R"}}})) ;=> true
+  (event-items cfg {:event "issues" :payload {:action "deleted" :issue issue :repository {:full_name "o/r"}}}) ;=> []
+  (event-items cfg {:event "label" :payload {:action "deleted" :repository {:full_name "o/r"}}}) ;=> []
+  )
+
+;;=============================================================================
+;; The connector
+;;=============================================================================
+
+(defn- iso-seconds
+  "`since`, epoch milliseconds, as GitHub's `since` takes it: whole seconds.
+   GitHub's `since` includes that second, so nothing is missed."
+  [since]
+  (str (.truncatedTo (Instant/ofEpochMilli since) java.time.temporal.ChronoUnit/SECONDS)))
+
+(defn- list-items [app {:keys [repo] :as config} since]
+  (let [url   (str "/repos/" repo "/issues?state=all&sort=updated&direction=asc&per_page=100"
+                   (when since (str "&since=" (URLEncoder/encode (iso-seconds since) "UTF-8"))))
+        items (->> (get-all app (token app config) url)
+                   (apply concat)
+                   (remove :pull_request)
+                   (mapv #(issue->item config %)))]
+    {:items items
+     :at    (reduce max (or since 0) (keep :remote-at items))}))
+
+(defn- write-issue! [app {:keys [repo] :as config} ref fields]
+  (call app (token app config) :patch (str "/repos/" repo "/issues/" (ref-number ref)) {:body (issue-patch config fields)})
+  :ok)
+
+(defn- ensure-labels!
+  "Create the lane labels and the import label `config`'s repo lacks."
+  [app {:keys [repo lane-labels import-label] :as config}]
+  (let [t      (token app config)
+        have   (into #{} (comp cat (map :name)) (get-all app t (str "/repos/" repo "/labels?per_page=100")))
+        wanted (cond-> (set (vals lane-labels)) import-label (conj import-label))]
+    (doseq [l (remove have wanted)]
+      (call app t :post (str "/repos/" repo "/labels")
+            {:body {:name l :color (if (= l import-label) "0e8a16" "c5def5")
+                    :description (if (= l import-label) "Mirrored to the kanban board" "Kanban lane")}})
+      (mu/log ::label-created :repo repo :label l))))
+
+(defrecord GitHub [app config]
+  connector/Connector
+  (mirrored [_] attrs)
+  (inbound [_ event] (event-items config event))
+  (outbound! [_ ref fields cb] (in-background app cb #(write-issue! app config ref fields)))
+  (reconcile! [_ since cb] (in-background app cb #(list-items app config since))))
+
+(defn factory
+  "The `:github` connector factory for `connector/registry`: `(fn
+   [connector] impl)`, running on `app` (see `app`), with `conn` to read the
+   project's lanes. The repo's missing labels are created in the
+   background."
+  [app conn]
+  (fn [{:connector/keys [id project config]}]
+    (when-not (:repo config)
+      (throw (ex-info "A GitHub connector needs :repo in its config" {:type :invalid :connector id})))
+    (let [lanes  (map :lane/id (:project/lanes (db/project @conn project)))
+          config (resolve-config config lanes)]
+      (in-background app #(when-let [e (:error %)] (mu/log ::labels-failed :connector id :error e))
+                     #(ensure-labels! app config))
+      (->GitHub app config))))
+
+;;=============================================================================
+;; Webhooks
+;;=============================================================================
+
+(defn valid-signature?
+  "Is `signature`, an `X-Hub-Signature-256` header, the HMAC-SHA256 of
+   `body` (bytes) with `secret`? Compared in constant time."
+  [^String secret ^bytes body signature]
+  (boolean
+   (when (and secret (string? signature) (str/starts-with? signature "sha256="))
+     (let [mac (doto (Mac/getInstance "HmacSHA256")
+                 (.init (SecretKeySpec. (.getBytes secret StandardCharsets/UTF_8) "HmacSHA256")))
+           expected (.formatHex (HexFormat/of) (.doFinal mac body))]
+       (MessageDigest/isEqual (.getBytes expected StandardCharsets/UTF_8)
+                              (.getBytes (subs signature 7) StandardCharsets/UTF_8))))))
+
+(defn deliver!
+  "Hand webhook delivery `{:event :payload}` to the running GitHub
+   connectors of `reg` whose repo it is about: an `issues` event to
+   `receive!`, a `label` event (a label renamed or deleted, changing many
+   issues) to a reconcile. Returns how many it went to."
+  [reg {:keys [payload event] :as delivery}]
+  (let [repo    (some-> payload :repository :full_name str/lower-case)
+        targets (filter #(and (= :github (:system %))
+                              (= repo (some-> % :config :repo str/lower-case)))
+                        (connector/running reg))]
+    (doseq [e targets]
+      (if (= "label" event)
+        (connector/reconcile-soon! e)
+        (connector/receive! e delivery)))
+    (count targets)))
+
+(defn- text [status body]
+  {:status status :headers {"Content-Type" "text/plain"} :body body})
+
+(defn webhook-handler
+  "A Ring handler for GitHub's deliveries: refused unless signed with
+   `secret`, then parsed and handed to `deliver` (a fn of `{:event
+   :payload}`)."
+  [{:keys [secret deliver]}]
+  (fn [{:keys [headers body]}]
+    (let [bytes (if (instance? InputStream body) (.readAllBytes ^InputStream body) (.getBytes (str body) StandardCharsets/UTF_8))
+          event (get headers "x-github-event")]
+      (cond
+        (not secret)
+        (text 503 "No webhook secret is configured")
+
+        (not (valid-signature? secret bytes (get headers "x-hub-signature-256")))
+        (do (mu/log ::bad-signature :event event :delivery (get headers "x-github-delivery"))
+            (text 401 "Bad signature"))
+
+        (= "ping" event)
+        (text 200 "pong")
+
+        :else
+        (let [payload (json/read-value bytes json/keyword-keys-object-mapper)]
+          (deliver {:event event :payload payload})
+          (text 202 "Accepted"))))))
+
+(defn wrap-webhook
+  "Serve GitHub's deliveries at `path` (POST), before any session or
+   authentication: they are authenticated by their signature. Options of
+   `webhook-handler`."
+  [handler {:keys [path] :as opts}]
+  (let [hook (webhook-handler opts)]
+    (fn [request]
+      (if (and (= path (:uri request)) (= :post (:request-method request)))
+        (hook request)
+        (handler request)))))

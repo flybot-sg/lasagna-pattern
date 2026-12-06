@@ -2,7 +2,7 @@
 
 A kanban board for the plans and progress of many projects. It is the example app for [`sync`](../../sync) and the sync side of [`remote`](../../remote), as [flybot-site](../flybot-site) is for the pull API. Several people work on the same boards, cards change often, and each person sees only their own projects.
 
-The design and its rationale are in [DESIGN.md](./DESIGN.md). **Status:** phases 1-4 of the design are built: the board, offline edits, progress, and the connector framework. No connector ships yet: GitHub is phase 5.
+The design and its rationale are in [DESIGN.md](./DESIGN.md). **Status:** phases 1-5 of the design are built: the board, offline edits, progress, the connector framework, and a GitHub issues connector.
 
 ## How the components are used
 
@@ -42,6 +42,22 @@ The app's database is the source of truth; an external tracker, such as GitHub i
 
 A kind of connector implements the `Connector` protocol (`mirrored`, `inbound`, `outbound!`, `reconcile!`) and is registered in the system's `::connector-factories`. `connector_test.clj` runs the framework against a fake tracker.
 
+### GitHub
+
+`server/connector/github.clj` mirrors a project to a repo's issues through a GitHub App (DESIGN.md §9.8). An issue's title, body and labels are the card's title, body, lane and tags: a `lane:<lane>` label gives the lane, and a closed issue is in the done lane. Issues with the `kanban` label or a lane label become cards. Moving a card writes its labels in one request, and moving it to done closes the issue.
+
+To set it up:
+
+1. Create a GitHub App with Issues read and write and Metadata read permissions, subscribed to the Issues and Label events, with a webhook secret. Its webhook URL is `https://<your server>/hooks/github`; in development, a [smee.io](https://smee.io) channel.
+2. Generate its private key, and install it on the repos to mirror.
+3. Point `KANBAN_GITHUB_APP` at an EDN file, kept out of the repo:
+   ```clojure
+   {:app-id 123456 :private-key "/path/to/app.pem" :webhook-secret "..."}
+   ```
+   `user/start!` uses `~/.config/flybot-kanban/github-app.edn` when it exists.
+4. Connect a project: `(user/add-github! project-id "owner/repo")` at the REPL (`(user/projects)` lists them). The lane labels are created on the repo.
+5. In development, forward the channel: `npx smee-client --url <channel> --target http://localhost:8080/hooks/github`.
+
 ## Quick start
 
 Commands run from the repository root unless noted. The backend needs JDK 11+ (Datahike), and the frontend needs Node.
@@ -78,6 +94,7 @@ As flybot-site, from environment variables or a config map (`server/system/cfg.c
 | `KANBAN_ALLOWED_EMAILS` | Regex of emails allowed to log in |
 | `SESSION_SECRET`, `SESSION_TIMEOUT` | 32 hex characters, required in `prod`; idle timeout in seconds |
 | `KANBAN_SEED` | `true` to seed a demo project for the dev user |
+| `KANBAN_GITHUB_APP` | Path to the GitHub App's EDN config; GitHub connectors run when set |
 
 ## Access
 
@@ -114,7 +131,8 @@ src/sg/flybot/kanban/
 │   ├── system.clj          fun-map system, Jetty
 │   ├── connector.clj       Connector protocol, inbound, outbound, reconcile
 │   ├── connector/
-│   │   └── local.clj       in-process sync transport
+│   │   ├── local.clj       in-process sync transport
+│   │   └── github.clj      GitHub App auth, issue mapping, webhooks
 │   └── system/
 │       ├── cfg.clj         config
 │       ├── db.clj          Datahike schema, reads, card transactions, links
@@ -136,4 +154,4 @@ src/sg/flybot/kanban/
 bb test examples/kanban
 ```
 
-RCT in the source files (the flow arithmetic and chart geometry among them), `api_test.clj` (two admins demoting each other at once; history and flow through the API), `sync_test.clj` (several users against the sync server: reads by membership, refused writes, concurrent tags), `connector_test.clj` (the connector framework against a fake tracker: import, webhooks, late and echoed events, writes out, retries, removal), and `system_test.clj` (the dev system on Jetty: the pull API over HTTP, the board over SSE with the JVM client).
+RCT in the source files (the flow arithmetic and chart geometry among them), `api_test.clj` (two admins demoting each other at once; history and flow through the API), `sync_test.clj` (several users against the sync server: reads by membership, refused writes, concurrent tags), `connector_test.clj` (the connector framework against a fake tracker: import, webhooks, late and echoed events, writes out, retries, removal, unknown lanes), `github_test.clj` (the App's key and JWT, webhook signatures, and a project mirrored to a fake GitHub API: import rule, labels written at once, done and reopen, tokens kept, 304s), and `system_test.clj` (the dev system on Jetty: the pull API over HTTP, the board over SSE with the JVM client).

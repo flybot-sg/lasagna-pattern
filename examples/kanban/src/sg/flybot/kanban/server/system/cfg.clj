@@ -114,7 +114,9 @@
   "Config from environment variables: KANBAN_MODE, KANBAN_PORT,
    KANBAN_BASE_URL, DATAHIKE_BACKEND, DATAHIKE_PATH, DATAHIKE_ID,
    GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, KANBAN_OWNER_EMAILS,
-   KANBAN_ALLOWED_EMAILS, SESSION_SECRET, SESSION_TIMEOUT, KANBAN_SEED."
+   KANBAN_ALLOWED_EMAILS, SESSION_SECRET, SESSION_TIMEOUT, KANBAN_SEED,
+   KANBAN_GITHUB_APP (the path to the GitHub App's EDN config, see
+   `connector.github/read-app-config`)."
   []
   (cond-> {:server {:port (some-> (env "KANBAN_PORT") parse-long)
                     :base-url (env "KANBAN_BASE_URL")}
@@ -127,7 +129,8 @@
                   :allowed-email-pattern (env "KANBAN_ALLOWED_EMAILS")}
            :session {:secret (env "SESSION_SECRET")
                      :timeout (some-> (env "SESSION_TIMEOUT") parse-long)}
-           :init {:seed? (= "true" (env "KANBAN_SEED"))}}
+           :init {:seed? (= "true" (env "KANBAN_SEED"))}
+           :github {:app (env "KANBAN_GITHUB_APP")}}
     (env "KANBAN_MODE") (assoc :mode (keyword (env "KANBAN_MODE")))))
 
 ^:rct/test

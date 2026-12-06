@@ -13,6 +13,7 @@
         io.github.studer-l/ring-oauth2 {:git/sha "db75c05284aa2a3458025ebb124efe9d3c14439b"} ;; fork: adds refresh token support (unmerged upstream)
         metosin/malli {:mvn/version "0.20.0"}
         com.brunobonacci/mulog {:mvn/version "0.10.1"}
+        metosin/jsonista {:mvn/version "0.3.13"}
         no.cjohansen/replicant {:mvn/version "2025.12.1"}}
  :aliases
  {:dev {:extra-paths ["dev" "test"]
