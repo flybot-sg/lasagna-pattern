@@ -204,7 +204,9 @@
                              2 (issue 2 "Not on the board" ["bug"] :state "closed")
                              3 (issue 3 "A pull request" ["kanban"] :pull_request {:url "..."})
                              4 (issue 4 "Done already" ["kanban"] :state "closed")
-                             5 (issue 5 "Open, unlabelled" ["bug"])}})
+                             5 (issue 5 "Open, unlabelled" ["bug"] :author_association "COLLABORATOR")
+                             6 (issue 6 "Closed, a lane label only" ["lane:todo"] :state "closed")
+                             7 (issue 7 "Opened by a stranger" [] :author_association "NONE")}})
         app  (github/app {:app-id 1 :key (.getPrivate ^java.security.KeyPair @key-pair) :http (fake-github gh) :repos #{"o/*"}})
         dbc  (db/create-conn! db-cfg)
         srv  (ksync/start dbc)
@@ -221,16 +223,15 @@
         (testing "the lane labels and the import label are created"
           (is (eventually #(every? (:labels @gh) ["kanban" "lane:backlog" "lane:todo" "lane:doing" "lane:review" "lane:done"]))))
 
-        (testing "open issues become cards, closed ones only with the import label; pull requests never"
+        (testing "issues with the import label or a lane label become cards; others, and pull requests, do not"
           (is (eventually #(card "o/r#1")))
           (is (= {:card/title "Tracked" :card/lane :doing :card/tags #{"kanban" "bug"}}
                  (select-keys (card "o/r#1") [:card/title :card/lane :card/tags])))
           (is (eventually #(= :done (:card/lane (card "o/r#4")))) "closed: done")
-          (is (eventually #(= :backlog (:card/lane (card "o/r#5")))) "unlabelled: the first lane")
-          (is (eventually #(= ["bug" "lane:backlog"] (map :name (get-in @gh [:issues 5 :labels]))))
-              "and its lane label written out")
+          (is (eventually #(= :done (:card/lane (card "o/r#6")))) "a lane label alone, closed: done")
           (is (nil? (db/link @dbc cid "o/r#2")))
-          (is (nil? (db/link @dbc cid "o/r#3"))))
+          (is (nil? (db/link @dbc cid "o/r#3")))
+          (is (nil? (db/link @dbc cid "o/r#5"))))
 
         (testing "moving a card writes its labels at once, and done closes the issue"
           (is (uuid? (:result (change! ann #(board/edit-card % (:card/id (card "o/r#1")) {:card/lane :done})))))
@@ -281,7 +282,7 @@
           (github/deliver! reg {:event "label" :payload {:action "edited" :repository {:full_name "o/r"}}})
           (is (eventually #(= :review (:card/lane (card "o/r#1"))))))
 
-        (testing "a closed issue given the import label later is imported"
+        (testing "an issue given the import label later is imported"
           (github/deliver! reg (edit-on-github! gh 2 #(update % :labels conj {:name "kanban"})))
           (is (eventually #(card "o/r#2"))))
 
@@ -301,7 +302,18 @@
             (is (eventually #(do (connector/reconcile-soon! e)
                                  (Thread/sleep 20)
                                  (pos? (:not-modified @gh 0)))))
-            (is (= patches (calls gh :patch "/repos/o/r/issues/1"))))))
+            (is (= patches (calls gh :patch "/repos/o/r/issues/1")))))
+
+        (testing "with `:import-open?`, open issues of the repo's people become cards, in the first lane"
+          (connector/update! reg cid {:repo "o/r" :import-open? true})
+          (is (eventually #(= :backlog (:card/lane (card "o/r#5")))))
+          (is (zero? (calls gh :patch "/repos/o/r/issues/5")) "no label written back")
+          (is (nil? (db/link @dbc cid "o/r#7")) "not a stranger's")
+          (testing "; a new one, by webhook"
+            (swap! gh assoc-in [:issues 8] (issue 8 "Opened just now" [] :author_association "OWNER"))
+            (github/deliver! reg (edit-on-github! gh 8 identity :action "opened"))
+            (is (eventually #(= :backlog (:card/lane (card "o/r#8")))))
+            (is (zero? (calls gh :patch "/repos/o/r/issues/8"))))))
       (finally
         (connector/stop-all! reg)
         (db/release-conn! dbc db-cfg)))))
@@ -326,6 +338,31 @@
         (connector/reconcile-soon! e)
         (Thread/sleep 300)
         (is (= "closed" (get-in @gh [:issues 1 :state])) "never reopened"))
+      (finally
+        (connector/stop-all! reg)
+        (github/shutdown! app)
+        (db/release-conn! dbc db-cfg)))))
+
+(deftest done-first-test
+  ;; a project whose first lane is done must not close open issues
+  (let [gh   (atom {:clock 10 :labels #{"kanban"}
+                    :issues {1 (issue 1 "Open one" ["kanban"])
+                             2 (issue 2 "Open, unlabelled" [] :author_association "OWNER")}})
+        app  (github/app {:app-id 1 :key (.getPrivate ^java.security.KeyPair @key-pair) :http (fake-github gh) :repos #{"o/*"}})
+        dbc  (db/create-conn! db-cfg)
+        srv  (ksync/start dbc)
+        reg  (connector/registry {:conn dbc :hub srv :reconcile-ms 600000 :factories {:github (github/factory app dbc)}})]
+    (try
+      (db/upsert-user! dbc {:user/id "ann" :user/email "ann@x.test" :user/name "Ann"})
+      (let [pid (:project/id (db/create-project! dbc "ann" {:project/name "P" :project/lanes [{:lane/id :done :lane/name "Done"}
+                                                                                                  {:lane/id :todo :lane/name "To do"}]}))
+            cid (:connector/id (connector/add! reg {:project pid :system :github :config {:repo "o/r" :import-open? true}}))
+            e   (connector/running reg cid)]
+        (is (eventually #(and (db/link @dbc cid "o/r#1") (db/link @dbc cid "o/r#2"))))
+        (connector/reconcile-soon! e)
+        (Thread/sleep 300)
+        (is (= ["open" "open"] (map #(get-in @gh [:issues % :state]) [1 2])) "never closed")
+        (is (zero? (+ (calls gh :patch "/repos/o/r/issues/1") (calls gh :patch "/repos/o/r/issues/2")))))
       (finally
         (connector/stop-all! reg)
         (github/shutdown! app)

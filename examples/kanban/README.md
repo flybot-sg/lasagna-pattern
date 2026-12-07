@@ -42,11 +42,11 @@ The app's database is the source of truth; an external tracker, such as GitHub i
 
 A kind of connector implements the `Connector` protocol (`mirrored`, `inbound`, `outbound!`, `reconcile!`) and is registered in the system's `::connector-factories`. `connector_test.clj` runs the framework against a fake tracker.
 
-A project's admins manage its connectors in its **Settings** panel: add one, change its config, remove it (its cards stay). Each shows whether it is running, when it last reconciled, and the last thing that failed. The panel offers only the kinds the server can run. A connector reads its project's lanes as it starts, so changing the lane ids starts it again.
+A project's admins manage its connectors in its **Settings** panel: add one, change its config, remove it (its cards stay). Each shows whether it is running, when it last reconciled, and the last thing that failed. The panel offers only the kinds the server can run. A connector reads its project's lanes as it starts, so changing the lane ids, or which lane is first, starts it again.
 
 ### GitHub
 
-`server/connector/github.clj` mirrors a project to a repo's issues through a GitHub App (DESIGN.md §9.8). An issue's title, body and labels are the card's title, body, lane and tags: a `lane:<lane>` label gives the lane, and a closed issue is in the done lane. Every open issue becomes a card, in the first lane unless a lane label names another, and that lane's label is written to it; a closed issue only with the `kanban` label or a lane label. Pull requests never do. Moving a card writes its labels in one request, and moving it to done closes the issue.
+`server/connector/github.clj` mirrors a project to a repo's issues through a GitHub App (DESIGN.md §9.8). An issue's title, body and labels are the card's title, body, lane and tags: a `lane:<lane>` label gives the lane, and a closed issue is in the done lane. Issues with the `kanban` label or a lane label become cards, an open one without a lane label in the first lane. A connector set to import open issues also takes every open issue that the repo's owner, a member or a collaborator opened, labelled or not; strangers' issues on a public repo stay out. Pull requests never become cards. Moving a card writes its labels in one request, and moving it to done closes the issue.
 
 To set it up:
 

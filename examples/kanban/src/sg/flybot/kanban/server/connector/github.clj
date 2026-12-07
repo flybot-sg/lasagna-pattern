@@ -7,18 +7,19 @@
      The server signs a JWT with the key and trades it for installation
      tokens, kept until they are about to expire.
    - A connector's `:connector/config`: `{:repo \"owner/repo\"
-     :lane-labels {lane-id label} :import-label \"kanban\" :done-closes?
-     true :done-lane :done}`. Everything but `:repo` is optional: lane
+     :lane-labels {lane-id label} :import-label \"kanban\" :import-open?
+     false :done-closes? true :done-lane :done}`. Everything but `:repo` is optional: lane
      labels are `lane:<lane>`. The repo must be one of the App's `:repos`;
      its installation is always looked up, never configured.
    - Mapping: an issue's title, body and labels are the card's title,
-     body, lane and tags. A lane label gives the lane; every other label
-     is a tag. With `:done-closes?`, a closed issue is in the done lane,
+     body, lane and tags. A lane label gives the lane, and an open issue
+     without one is in the first lane; every other label is a tag. With `:done-closes?`, a closed issue is in the done lane,
      and a card moved there closes its issue. Labels are written in one
      request, so the lane and the tags change together.
-   - Import: open issues become cards, in the lane their lane label names
-     or the first lane; closed ones only with the import label or a lane
-     label. A linked issue stays linked whatever its labels.
+   - Import: issues with the import label or a lane label become cards.
+     With `:import-open?`, so does every open issue that the repo's owner,
+     a member or a collaborator opened. A linked issue stays linked
+     whatever its labels.
    - Webhooks: `wrap-webhook` checks each delivery's signature and hands
      `issues` events to the connectors of that repo; a `label` event
      (a rename or a delete) makes them reconcile.
@@ -287,15 +288,19 @@
 (defn resolve-config
   "`config` with its defaults: `:import-label` \"kanban\", `:done-lane`
    `:done`, `:done-closes?` true, `:lane-labels` `lane:<lane>` for each of
-   `lanes`. `:done-closes?` is off when `lanes` lacks the done lane: a
-   closed issue would land in the first lane, and be reopened."
+   `lanes`, and `:first-lane`, where an open issue without a lane label
+   is. `:done-closes?` is off when the done lane is not among `lanes`, or
+   is the first: a closed issue would land in the first lane and be
+   reopened, or an open one without a lane label in done and be closed."
   [config lanes]
   (let [c (merge {:import-label "kanban" :done-lane :done :done-closes? true}
                  config
                  {:lane-labels (merge (into {} (map (fn [l] [l (str "lane:" (name l))])) lanes)
-                                      (:lane-labels config))})]
+                                      (:lane-labels config))
+                  :first-lane  (first lanes)})]
     (cond-> c
-      (not (some #{(:done-lane c)} lanes)) (assoc :done-closes? false))))
+      (or (not (some #{(:done-lane c)} lanes)) (= (:done-lane c) (first lanes)))
+      (assoc :done-closes? false))))
 
 (defn- epoch-ms [s] (some-> s Instant/parse .toEpochMilli))
 
@@ -303,25 +308,37 @@
 
 (defn- ref-number [ref] (parse-long (subs ref (inc (str/last-index-of ref "#")))))
 
+(def ^:private openers
+  "Who may open an issue that `:import-open?` imports: not anyone, on a
+   public repo."
+  #{"OWNER" "MEMBER" "COLLABORATOR"})
+
 (defn issue->item
-  "GitHub `issue` of `config`'s repo as a connector item. `reopened?`: the
+  "GitHub `issue` of `config`'s repo as a connector item. An open issue
+   without a lane label is in the first lane, so importing it writes no
+   label back. `reopened?`: the
    issue was just reopened (a webhook's `reopened` action), so it leaves
    the done lane its label still names; an open issue given the done
    lane's label otherwise moves its card to done. A reopen seen only by a
    reconcile, its webhook missed, leaves the card in done until the
    issue's labels change."
   ([config issue] (issue->item config issue false))
-  ([{:keys [repo import-label done-lane done-closes?] :as config} {:keys [number title body state labels updated_at]} reopened?]
+  ([{:keys [repo import-label import-open? first-lane done-lane done-closes?] :as config}
+    {:keys [number title body state labels updated_at author_association]} reopened?]
   (let [names    (map :name labels)
         labelled (some #(label-lane config %) names)
-        listed   (if (and done-closes? (= "closed" state)) done-lane labelled)
+        open?    (= "open" state)
+        listed   (cond (and done-closes? (= "closed" state)) done-lane
+                       labelled                           labelled
+                       open?                              first-lane)
         fields   {:card/title title
                   :card/body  (not-empty body)
                   :card/lane  listed
                   :card/tags  (into #{} (remove #(label-lane config %)) names)}]
     (cond-> {:ref       (issue-ref repo number)
              :remote-at (epoch-ms updated_at)
-             :import?   (boolean (or (= "open" state) (some #{import-label} names) labelled))
+             :import?   (boolean (or (some #{import-label} names) labelled
+                                     (and import-open? open? (openers author_association))))
              :fields    fields}
       ;; out of done; a reconcile, not knowing it was reopened, lists it in done
       (and done-closes? reopened? (= listed done-lane))
@@ -366,11 +383,19 @@
   (-> (issue->item cfg (assoc issue :labels [{:name "lane:done"}])) :fields :card/lane) ;=> :done
   ;; a project without the done lane: closing is not mirrored
   (:done-closes? (resolve-config {:repo "o/r"} [:todo :finished])) ;=> false
-  ;; open: imported, labelled or not; closed: only with the import label or a lane label
-  (:import? (issue->item cfg (assoc issue :labels [{:name "bug"}]))) ;=> true
-  (-> (issue->item cfg (assoc issue :labels [{:name "bug"}])) :fields :card/lane) ;=> nil
-  (:import? (issue->item cfg (assoc issue :labels [{:name "bug"}] :state "closed"))) ;=> false
-  (:import? (issue->item cfg (assoc issue :labels [{:name "kanban"}] :state "closed"))) ;=> true
+  ;; ... or the first: an open issue without a lane label would be closed
+  (:done-closes? (resolve-config {:repo "o/r"} [:done :todo])) ;=> false
+
+  ;; no import label, no lane label: not imported, unless open, opened by
+  ;; the repo's people, with `:import-open?`; in the first lane
+  (def bug (assoc issue :labels [{:name "bug"}] :author_association "COLLABORATOR"))
+  (:import? (issue->item cfg bug)) ;=> false
+  (:import? (issue->item (assoc cfg :import-open? true) bug)) ;=> true
+  (-> (issue->item (assoc cfg :import-open? true) bug) :fields :card/lane) ;=> :backlog
+  (:import? (issue->item (assoc cfg :import-open? true) (assoc bug :author_association "NONE"))) ;=> false
+  (:import? (issue->item (assoc cfg :import-open? true) (assoc bug :state "closed"))) ;=> false
+  ;; a lane label alone imports, closed too
+  (:import? (issue->item cfg (assoc issue :labels [{:name "lane:doing"}] :state "closed"))) ;=> true
 
   (issue-patch cfg {:card/title "Fix it" :card/body nil :card/lane :done :card/tags #{"bug"}})
   ;=> {:title "Fix it" :body "" :labels ["bug" "lane:done"] :state "closed"}
@@ -434,6 +459,7 @@
     [:repo [:re {:error/message "should be owner/repo"} #"^[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$"]]
     [:lane-labels {:optional true} [:map-of :keyword [:string {:min 1 :max 50}]]]
     [:import-label {:optional true} [:string {:min 1 :max 50}]]
+    [:import-open? {:optional true} :boolean]
     [:done-closes? {:optional true} :boolean]
     [:done-lane {:optional true} :keyword]]))
 
@@ -458,7 +484,7 @@
       (when (and (not (false? (:done-closes? (:connector/config connector))))
                  (not (:done-closes? config)))
         (mu/log ::done-closes-off :connector id :done-lane (:done-lane config)
-                :reason "the project has no such lane: closing issues is not mirrored"))
+                :reason "the project has no such lane, or it is the first: closing issues is not mirrored"))
       (in-background (:writer app) #(when-let [e (:error %)] (mu/log ::labels-failed :connector id :error e))
                      #(ensure-labels! app config))
       (->GitHub app config))))

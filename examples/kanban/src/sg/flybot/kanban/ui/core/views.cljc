@@ -224,12 +224,15 @@
 (defn- connector-fields
   "The fields of a GitHub connector's config form, `form` as
    `state/connector-form` gives it; `prefix` the action to put each in."
-  [{:keys [repo import-label done-closes?]} prefix]
+  [{:keys [repo import-label import-open? done-closes?]} prefix]
   (list
    [:label "Repository"
     [:input {:type "text" :placeholder "owner/repo" :value repo :on {:input [prefix :repo :event/value]}}]]
-   [:label "Import label " [:small "closed issues with it, or a lane label, become cards; open ones always do (default kanban)"]
+   [:label "Import label " [:small "issues with it, or a lane label, become cards (default kanban)"]
     [:input {:type "text" :placeholder "kanban" :value import-label :on {:input [prefix :import-label :event/value]}}]]
+   [:label.check
+    [:input {:type "checkbox" :checked import-open? :on {:change [prefix :import-open? :event/checked]}}]
+    "Import every open issue the repo's owner, members or collaborators opened, labelled or not"]
    [:label.check
     [:input {:type "checkbox" :checked done-closes? :on {:change [prefix :done-closes? :event/checked]}}]
     "Moving a card to Done closes its issue"]))

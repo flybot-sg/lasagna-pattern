@@ -171,14 +171,22 @@
             (let [n (count @made)]
               (as "ann" {:member {:projects {{:project/id pid} {:project/name "Q"}}}})
               (as "ann" {:member {:projects {{:project/id pid}
-                                             {:project/lanes [{:lane/id :todo :lane/name "Next"} {:lane/id :done :lane/name "Done"}]}}}})
+                                             {:project/lanes [{:lane/id :todo :lane/name "Next"} {:lane/id :doing :lane/name "Doing"}
+                                                              {:lane/id :done :lane/name "Done"}]}}}})
               (is (eventually #(= (inc n) (count @made))) "in the background")
-              (is (= [:todo :done] (peek @made)))
-              (testing "reordered only: not again"
+              (is (= [:todo :doing :done] (peek @made)))
+              (testing "reordered, the first lane kept: not again"
                 (as "ann" {:member {:projects {{:project/id pid}
-                                               {:project/lanes [{:lane/id :done :lane/name "Done"} {:lane/id :todo :lane/name "Next"}]}}}})
+                                               {:project/lanes [{:lane/id :todo :lane/name "Next"} {:lane/id :done :lane/name "Done"}
+                                                                {:lane/id :doing :lane/name "Doing"}]}}}})
                 (Thread/sleep 200)
-                (is (= (inc n) (count @made))))))
+                (is (= (inc n) (count @made))))
+              (testing "a new first lane: again"
+                (as "ann" {:member {:projects {{:project/id pid}
+                                               {:project/lanes [{:lane/id :doing :lane/name "Doing"} {:lane/id :todo :lane/name "Next"}
+                                                                {:lane/id :done :lane/name "Done"}]}}}})
+                (is (eventually #(= (+ 2 n) (count @made))))
+                (is (= [:doing :todo :done] (peek @made))))))
           (testing "a second connector to the same repo is refused"
             (is (= :invalid-mutation (code (as "ann" {:member {:connectors {nil {:project/id pid :connector/system :quiet
                                                                                   :connector/config {:repo "O/S"}}}}}))))
