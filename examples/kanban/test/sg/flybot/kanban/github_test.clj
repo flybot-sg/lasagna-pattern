@@ -313,7 +313,22 @@
             (swap! gh assoc-in [:issues 8] (issue 8 "Opened just now" [] :author_association "OWNER"))
             (github/deliver! reg (edit-on-github! gh 8 identity :action "opened"))
             (is (eventually #(= :backlog (:card/lane (card "o/r#8")))))
-            (is (zero? (calls gh :patch "/repos/o/r/issues/8"))))))
+            (is (zero? (calls gh :patch "/repos/o/r/issues/8"))))
+          (testing "; a new first lane leaves them where they are"
+            (db/update-project! dbc pid {:project/lanes [{:lane/id :todo :lane/name "To do"} {:lane/id :backlog :lane/name "Backlog"}
+                                                         {:lane/id :doing :lane/name "Doing"} {:lane/id :review :lane/name "Review"}
+                                                         {:lane/id :done :lane/name "Done"}]})
+            (ksync/projects-changed! srv)
+            (let [before (connector/running reg cid)]
+              (connector/restart! reg pid)
+              (is (eventually #(not (identical? before (connector/running reg cid))))))
+            ;; a later change to #5 makes it listed again, with a lane-less copy
+            (github/deliver! reg (edit-on-github! gh 5 #(assoc % :title "Still open")))
+            (is (eventually #(= "Still open" (:card/title (card "o/r#5")))))
+            (connector/reconcile-soon! (connector/running reg cid))
+            (Thread/sleep 300)
+            (is (= [:backlog :backlog] (map #(:card/lane (card %)) ["o/r#5" "o/r#8"])))
+            (is (zero? (+ (calls gh :patch "/repos/o/r/issues/5") (calls gh :patch "/repos/o/r/issues/8")))))))
       (finally
         (connector/stop-all! reg)
         (db/release-conn! dbc db-cfg)))))
@@ -333,10 +348,11 @@
             cid (:connector/id (connector/add! reg {:project pid :system :github :config {:repo "o/r"}}))
             e   (connector/running reg cid)]
         (is (eventually #(db/link @dbc cid "o/r#1")))
-        ;; imported into the first lane, which is written back: labels only
-        (is (eventually #(some #{{:name "lane:todo"}} (get-in @gh [:issues 1 :labels]))))
+        ;; imported into the first lane; it names no lane, so nothing is written back
+        (is (= :todo (:card/lane (db/card @dbc (:link/card (db/link @dbc cid "o/r#1"))))))
         (connector/reconcile-soon! e)
         (Thread/sleep 300)
+        (is (zero? (calls gh :patch "/repos/o/r/issues/1")))
         (is (= "closed" (get-in @gh [:issues 1 :state])) "never reopened"))
       (finally
         (connector/stop-all! reg)

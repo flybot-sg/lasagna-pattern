@@ -124,8 +124,8 @@
                     p        (db/update-project! conn pid value)]
                 (ksync/projects-changed! srv)
                 ;; a connector reads the lanes and the first lane as it
-                ;; starts, e.g. GitHub's lane labels and where an issue
-                ;; without one goes; the rest of their order it reads live
+                ;; starts, e.g. GitHub's lane labels, and whether done
+                ;; may close issues; the rest of their order it reads live
                 (when (not= (lanes-read before) (lanes-read p))
                   (connector/restart! reg pid))
                 p)))

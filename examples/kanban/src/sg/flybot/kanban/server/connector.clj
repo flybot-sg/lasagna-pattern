@@ -51,6 +51,10 @@
      GitHub's reopen), the fields as `reconcile!` would give them: they
      are what a copy of the same moment is compared with.
      A `:card/lane` the project does not have, or none, is its first lane.
+     `:no-lane? true` marks an item that names no lane, e.g. an issue
+     without a lane label: it is imported into the first lane, taken as
+     the item's own so that nothing is written back, and a linked card
+     keeps its lane, wherever the first lane is now.
      Pure.")
   (outbound! [c ref fields cb]
     "Write `fields`, every mirrored attribute of a card, to external item
@@ -91,8 +95,8 @@
    `:synced`, what the external item now has, and `:seen`. A field equal
    to `:link/synced` did not change; one equal to `:link/pushing` is our
    own write coming back. A blank title is not taken in: a card's title
-   cannot be blank."
-  [attrs link card {:keys [remote-at fields] :as item}]
+   cannot be blank. An item with `:no-lane?` leaves the lane as synced."
+  [attrs link card {:keys [remote-at fields no-lane?] :as item}]
   ;; an item as old as the last one seen is compared with it, not dropped:
   ;; a tracker's clock may count whole seconds (GitHub's does), so a second
   ;; edit within the second has the same time, as does an item whose
@@ -108,7 +112,8 @@
                                   (and (contains? pushing k) (= v (get pushing k)))
                                   ;; a card always has a title (see `import-item!`)
                                   (and (= :card/title k) (str/blank? v))))
-          changed (into {} (remove ours?) (normalize attrs fields))
+          changed (into {} (remove ours?) (cond-> (normalize attrs fields)
+                                            no-lane? (assoc :card/lane (:card/lane synced))))
           current (normalize attrs card)]
       {:set    (into {} (remove (fn [[k v]] (= v (get current k)))) changed)
        :synced (merge synced changed)
@@ -170,6 +175,10 @@
 
   ;; a blank title outside leaves the card's
   (:set (inbound-changes attrs link card {:remote-at 12 :fields {:card/title " " :card/lane :todo}})) ;=> {}
+  ;; naming no lane leaves the card's, and the one synced
+  (dissoc (inbound-changes attrs link (assoc card :card/lane :doing)
+                           {:remote-at 12 :fields {:card/title "U" :card/lane nil} :no-lane? true}) :seen)
+  ;=> {:set {:card/title "U"} :synced {:card/title "U" :card/lane :todo :card/archived? false}}
 
   (outbound-fields attrs link card) ;=> nil
   (outbound-fields attrs link (assoc card :card/lane :doing)) ;=> {:card/title "T" :card/lane :doing :card/archived? false}
@@ -315,8 +324,9 @@
   "A card and a link for an external item not seen before. A lane the
    project does not have is its first lane, and a blank title is the
    item's ref; the link keeps the item's own, so that the ref is not
-   written back as its title (see `outbound-fields`)."
-  [{:keys [conn id attrs project] :as e} {:keys [ref remote-at fields] :as item}]
+   written back as its title (see `outbound-fields`), but for an item
+   naming no lane, whose lane is the one it was given."
+  [{:keys [conn id attrs project] :as e} {:keys [ref remote-at fields no-lane?] :as item}]
   (let [p        (get (:projects (board-data e)) {:project/id project})
         lane-ids (set (map :lane/id (:project/lanes p)))
         fields   (normalize attrs fields)
@@ -325,7 +335,8 @@
     (if-not (and p lane)
       (do (mu/log ::import-skipped :connector id :ref ref :reason "the project is not loaded or has no lanes")
           (ask-again! e remote-at))
-      (do (db/save-link! conn id {:link/ref ref :link/card card-id :link/synced fields
+      (do (db/save-link! conn id {:link/ref ref :link/card card-id
+                                  :link/synced (cond-> fields no-lane? (assoc :card/lane lane))
                                   :link/seen (seen-fields attrs item) :link/remote-at remote-at})
           (changed! e card-id
                     #(-> %

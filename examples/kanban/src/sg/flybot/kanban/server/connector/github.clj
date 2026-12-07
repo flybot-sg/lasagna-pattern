@@ -12,8 +12,9 @@
      labels are `lane:<lane>`. The repo must be one of the App's `:repos`;
      its installation is always looked up, never configured.
    - Mapping: an issue's title, body and labels are the card's title,
-     body, lane and tags. A lane label gives the lane, and an open issue
-     without one is in the first lane; every other label is a tag. With `:done-closes?`, a closed issue is in the done lane,
+     body, lane and tags. A lane label gives the lane; an issue without
+     one names none, so its card goes to the first lane once and stays
+     where it is after. Every other label is a tag. With `:done-closes?`, a closed issue is in the done lane,
      and a card moved there closes its issue. Labels are written in one
      request, so the lane and the tags change together.
    - Import: issues with the import label or a lane label become cards.
@@ -288,16 +289,15 @@
 (defn resolve-config
   "`config` with its defaults: `:import-label` \"kanban\", `:done-lane`
    `:done`, `:done-closes?` true, `:lane-labels` `lane:<lane>` for each of
-   `lanes`, and `:first-lane`, where an open issue without a lane label
-   is. `:done-closes?` is off when the done lane is not among `lanes`, or
-   is the first: a closed issue would land in the first lane and be
-   reopened, or an open one without a lane label in done and be closed."
+   `lanes`. `:done-closes?` is off when the done lane is not among
+   `lanes`, or is the first: a closed issue would land in the first lane
+   and be reopened, or an open one without a lane label in done and be
+   closed."
   [config lanes]
   (let [c (merge {:import-label "kanban" :done-lane :done :done-closes? true}
                  config
                  {:lane-labels (merge (into {} (map (fn [l] [l (str "lane:" (name l))])) lanes)
-                                      (:lane-labels config))
-                  :first-lane  (first lanes)})]
+                                      (:lane-labels config))})]
     (cond-> c
       (or (not (some #{(:done-lane c)} lanes)) (= (:done-lane c) (first lanes)))
       (assoc :done-closes? false))))
@@ -314,23 +314,25 @@
   #{"OWNER" "MEMBER" "COLLABORATOR"})
 
 (defn issue->item
-  "GitHub `issue` of `config`'s repo as a connector item. An open issue
-   without a lane label is in the first lane, so importing it writes no
-   label back. `reopened?`: the
-   issue was just reopened (a webhook's `reopened` action), so it leaves
-   the done lane its label still names; an open issue given the done
-   lane's label otherwise moves its card to done. A reopen seen only by a
-   reconcile, its webhook missed, leaves the card in done until the
-   issue's labels change."
+  "GitHub `issue` of `config`'s repo as a connector item. An issue
+   without a lane label, and not closed into done, names no lane
+   (`:no-lane?`): it is imported into the first lane with no label
+   written back, and its card stays where it is after.
+   `reopened?`: the issue was just reopened (a webhook's `reopened`
+   action), so it leaves done for the first lane, whether its label still
+   names done or it has none; an open issue given the done lane's label
+   otherwise moves its card to done. A reopen seen only by a reconcile,
+   its webhook missed, leaves the card in done until the issue's labels
+   change."
   ([config issue] (issue->item config issue false))
-  ([{:keys [repo import-label import-open? first-lane done-lane done-closes?] :as config}
+  ([{:keys [repo import-label import-open? done-lane done-closes?] :as config}
     {:keys [number title body state labels updated_at author_association]} reopened?]
   (let [names    (map :name labels)
         labelled (some #(label-lane config %) names)
         open?    (= "open" state)
-        listed   (cond (and done-closes? (= "closed" state)) done-lane
-                       labelled                           labelled
-                       open?                              first-lane)
+        listed   (if (and done-closes? (= "closed" state)) done-lane labelled)
+        ;; out of done, to the first lane
+        leaves?  (and done-closes? reopened? (or (nil? listed) (= listed done-lane)))
         fields   {:card/title title
                   :card/body  (not-empty body)
                   :card/lane  listed
@@ -340,9 +342,9 @@
              :import?   (boolean (or (some #{import-label} names) labelled
                                      (and import-open? open? (openers author_association))))
              :fields    fields}
-      ;; out of done; a reconcile, not knowing it was reopened, lists it in done
-      (and done-closes? reopened? (= listed done-lane))
-      (assoc :fields (assoc fields :card/lane nil) :listed fields)))))
+      ;; a reconcile, not knowing it was reopened, lists it in done
+      (and leaves? listed)        (assoc :fields (assoc fields :card/lane nil) :listed fields)
+      (and (not leaves?) (nil? listed)) (assoc :no-lane? true)))))
 
 (defn event-items
   "The items of webhook delivery `{:event name :payload body}` for
@@ -381,6 +383,10 @@
   (-> (issue->item cfg (assoc issue :labels [{:name "lane:done"}]) true) :fields :card/lane) ;=> nil
   (-> (issue->item cfg (assoc issue :labels [{:name "lane:done"}]) true) :listed :card/lane) ;=> :done
   (-> (issue->item cfg (assoc issue :labels [{:name "lane:done"}])) :fields :card/lane) ;=> :done
+  ;; no lane label: names none, but closed (done) or just reopened (the first lane)
+  (:no-lane? (issue->item cfg (assoc issue :labels []))) ;=> true
+  (:no-lane? (issue->item cfg (assoc issue :labels [] :state "closed"))) ;=> nil
+  (:no-lane? (issue->item cfg (assoc issue :labels []) true)) ;=> nil
   ;; a project without the done lane: closing is not mirrored
   (:done-closes? (resolve-config {:repo "o/r"} [:todo :finished])) ;=> false
   ;; ... or the first: an open issue without a lane label would be closed
@@ -391,7 +397,7 @@
   (def bug (assoc issue :labels [{:name "bug"}] :author_association "COLLABORATOR"))
   (:import? (issue->item cfg bug)) ;=> false
   (:import? (issue->item (assoc cfg :import-open? true) bug)) ;=> true
-  (-> (issue->item (assoc cfg :import-open? true) bug) :fields :card/lane) ;=> :backlog
+  ((juxt (comp :card/lane :fields) :no-lane?) (issue->item (assoc cfg :import-open? true) bug)) ;=> [nil true]
   (:import? (issue->item (assoc cfg :import-open? true) (assoc bug :author_association "NONE"))) ;=> false
   (:import? (issue->item (assoc cfg :import-open? true) (assoc bug :state "closed"))) ;=> false
   ;; a lane label alone imports, closed too
