@@ -322,8 +322,10 @@
    action), so it leaves done for the first lane, whether its label still
    names done or it has none; an open issue given the done lane's label
    otherwise moves its card to done. A reopen seen only by a reconcile,
-   its webhook missed, leaves the card in done until the issue's labels
-   change."
+   its webhook missed, leaves the card in done until the issue is given
+   another lane label: a reconcile lists the issue in done while its
+   label still names done, and as naming no lane once it has none, which
+   keeps the card's lane. Its other labels never move it."
   ([config issue] (issue->item config issue false))
   ([{:keys [repo import-label import-open? done-lane done-closes?] :as config}
     {:keys [number title body state labels updated_at author_association]} reopened?]

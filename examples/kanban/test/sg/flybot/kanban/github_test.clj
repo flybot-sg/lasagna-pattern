@@ -349,7 +349,7 @@
             e   (connector/running reg cid)]
         (is (eventually #(db/link @dbc cid "o/r#1")))
         ;; imported into the first lane; it names no lane, so nothing is written back
-        (is (= :todo (:card/lane (db/card @dbc (:link/card (db/link @dbc cid "o/r#1"))))))
+        (is (eventually #(= :todo (:card/lane (db/card @dbc (:link/card (db/link @dbc cid "o/r#1")))))))
         (connector/reconcile-soon! e)
         (Thread/sleep 300)
         (is (zero? (calls gh :patch "/repos/o/r/issues/1")))
