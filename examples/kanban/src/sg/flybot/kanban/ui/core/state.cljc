@@ -189,14 +189,17 @@
   [config]
   {:repo         (or (:repo config) "")
    :import-label (or (:import-label config) "")
+   :import-open? (true? (:import-open? config))
    :done-closes? (not (false? (:done-closes? config)))})
 
 (defn form-config
-  "`config` with the form's values; a blank import label, or closing issues
-   (on by default), is left to the default."
-  [config {:keys [repo import-label done-closes?]}]
-  (cond-> (assoc (dissoc config :import-label :done-closes?) :repo (str/trim repo))
+  "`config` with the form's values; a blank import label, importing open
+   issues (off by default), or closing issues (on by default), is left to
+   the default."
+  [config {:keys [repo import-label import-open? done-closes?]}]
+  (cond-> (assoc (dissoc config :import-label :import-open? :done-closes?) :repo (str/trim repo))
     (not (str/blank? import-label)) (assoc :import-label (str/trim import-label))
+    import-open?                    (assoc :import-open? true)
     (not done-closes?)              (assoc :done-closes? false)))
 
 (defn flow-requested
@@ -324,10 +327,12 @@
   (settings-problem (assoc-in t [:settings :name] "")) ;=> "The project needs a name"
 
   ;; a connector's config, through the form: other keys stay
-  (connector-form {:repo "o/r"}) ;=> {:repo "o/r" :import-label "" :done-closes? true}
-  (form-config {:repo "o/r" :installation-id 7 :import-label "kb"}
-               {:repo " o/s " :import-label "" :done-closes? false})
+  (connector-form {:repo "o/r"}) ;=> {:repo "o/r" :import-label "" :import-open? false :done-closes? true}
+  (form-config {:repo "o/r" :installation-id 7 :import-label "kb" :import-open? true}
+               {:repo " o/s " :import-label "" :import-open? false :done-closes? false})
   ;=> {:repo "o/s" :installation-id 7 :done-closes? false}
+  (form-config {:repo "o/r"} (assoc (connector-form {:repo "o/r"}) :import-open? true))
+  ;=> {:repo "o/r" :import-open? true}
 
   (-> initial (add-toast :error "x") (add-toast :info "y") (remove-toast 1) :toasts)
   ;=> [{:id 2 :type :info :message "y"}]

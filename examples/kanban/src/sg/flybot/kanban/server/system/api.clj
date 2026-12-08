@@ -119,13 +119,14 @@
               (error :invalid-mutation held)
 
               :else
-              (let [lane-ids #(set (map :lane/id (:project/lanes %)))
+              (let [lanes-read (fn [p] (let [ids (map :lane/id (:project/lanes p))] [(set ids) (first ids)]))
                     before   (db/project @conn pid)
                     p        (db/update-project! conn pid value)]
                 (ksync/projects-changed! srv)
-                ;; a connector reads the lanes as it starts, e.g. GitHub's
-                ;; lane labels; their order it reads live
-                (when (not= (lane-ids before) (lane-ids p))
+                ;; a connector reads the lanes and the first lane as it
+                ;; starts, e.g. GitHub's lane labels, and whether done
+                ;; may close issues; the rest of their order it reads live
+                (when (not= (lanes-read before) (lanes-read p))
                   (connector/restart! reg pid))
                 p)))
 
