@@ -341,18 +341,52 @@
                     (or (= i (.-length a))
                         (and (== (aget a i) (aget b i)) (recur (inc i)))))))))
 
-(declare same-value?)
+(declare same-walk?)
 
 (defn- same-elements?
   "Sets `a` and `b`, of the same size: is each element of `a` the same
-   value as its own element of `b`?"
+   value as its own element of `b`? Elements one holds as the other does
+   (`contains?`) pair off at once; the rest, usually just byte arrays,
+   are matched one by one, greedily, which is enough since sameness is an
+   equivalence."
   [a b]
-  (loop [[x & xs :as more] (seq a) left (vec b)]
-    (if (empty? more)
-      true
-      (let [i (first (keep-indexed (fn [i y] (when (same-value? x y) i)) left))]
-        (and (some? i)
-             (recur xs (into (subvec left 0 i) (subvec left (inc i)))))))))
+  (let [xs (remove #(contains? b %) a)
+        ys (filterv #(not (contains? a %)) b)]
+    (and (= (count xs) (count ys))
+         (loop [xs (seq xs) ys (transient ys)]
+           (if (nil? xs)
+             true
+             (let [x (first xs)
+                   n (count ys)
+                   i (loop [i 0]
+                       (cond (= i n)                    nil
+                             (same-walk? x (nth ys i))  i
+                             :else                      (recur (inc i))))]
+               ;; a match leaves by the last element taking its place
+               (and (some? i)
+                    (recur (next xs) (pop! (assoc! ys i (nth ys (dec n))))))))))))
+
+(defn- same-walk?
+  "`same-value?` in one walk: `=` only on what holds no collection."
+  [a b]
+  (cond
+    (identical? a b) true
+    (byte-array? a)  (and (byte-array? b) (same-bytes? a b))
+    (map? a)         (and (map? b) (= (count a) (count b))
+                          (or (not (or (record? a) (record? b))) (= (type a) (type b)))
+                          (reduce-kv (fn [_ k v]
+                                       (let [w (get b k ::absent)]
+                                         (if (and (not= ::absent w) (same-walk? v w)) true (reduced false))))
+                                     true a))
+    (set? a)         (and (set? b) (= (count a) (count b)) (same-elements? a b))
+    (sequential? a)  (and (sequential? b) (= (count a) (count b))
+                          (if (and (vector? a) (vector? b))
+                            (let [n (count a)]
+                              (loop [i 0]
+                                (or (= i n) (and (same-walk? (nth a i) (nth b i)) (recur (inc i))))))
+                            (loop [xs (seq a) ys (seq b)]
+                              (or (nil? xs) (and (same-walk? (first xs) (first ys)) (recur (next xs) (next ys)))))))
+    :else            (= a b)))
 
 (defn same-value?
   "Are `a` and `b` the same value? `=`, except that byte arrays (`byte[]`
@@ -364,16 +398,9 @@
    `{:file/hash <bytes>}`, still matches by identity. Use a string (hex,
    base64) for an id or a lookup value."
   [a b]
-  (or (= a b)
-      (cond
-        (byte-array? a)  (and (byte-array? b) (same-bytes? a b))
-        (map? a)         (and (map? b) (= (count a) (count b))
-                              (if (or (record? a) (record? b)) (= (type a) (type b)) true)
-                              (every? (fn [[k v]] (and (contains? b k) (same-value? v (get b k)))) a))
-        (set? a)         (and (set? b) (= (count a) (count b)) (same-elements? a b))
-        (sequential? a)  (and (sequential? b) (= (count a) (count b))
-                              (every? true? (map same-value? a b)))
-        :else            false)))
+  ;; `=` first: as fast as it is where the values are equal (the usual
+  ;; case), then one walk where it fails, never one per level
+  (or (= a b) (same-walk? a b)))
 
 (defn shown-by
   "A `shown` fn for `restrict`: the value `tree` shows at a path, as plain
