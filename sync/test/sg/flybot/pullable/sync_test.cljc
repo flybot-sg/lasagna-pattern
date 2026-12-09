@@ -498,6 +498,32 @@
                                       :data {:member {:posts [{:id 1}]}}})]
       (is (#{:forbidden :invalid-delta} (proposal-error reg :m {[:posts] (cell [])}))))))
 
+(deftest write-check-concurrent-change-test
+  ;; issue #62: the check reads the source, then the tree; a change stored
+  ;; in between must not make it refuse
+  (let [db        (atom {1 {:post/id 1 :title "one" :secret "s"}})
+        meanwhile (atom nil)    ; run before the tree is read: a concurrent change
+        source    (lookup-coll #(sort-by :post/id (vals @db)))
+        tree      (lookup-coll #(do (when-let [f @meanwhile] (f))
+                                    (map (fn [p] (dissoc p :secret)) (sort-by :post/id (vals @db)))))
+        [reg _]   (sync/subscribe (sync/registry {:replica (replica "server") :source {:posts source}})
+                                  :m {:pattern '{:posts ?all} :mode :replica :scope [:member]
+                                      :data {:member {:posts tree}}})
+        write     {[:posts {:post/id 1} :title] (cell "ONE")}]
+    (testing "a change stored between the two reads: checked again, allowed"
+      (let [once (atom true)]
+        (reset! meanwhile #(when (compare-and-set! once true false)
+                             (swap! db assoc-in [1 :title] "other")))
+        (is (nil? (proposal-error reg :m write)))))
+    (testing "what the tree hides is still refused"
+      (reset! meanwhile nil)
+      (is (= :forbidden (proposal-error reg :m {[:posts {:post/id 1} :secret] (cell "pwned")}))))
+    (testing "a source that never settles is refused, after a bounded number of checks"
+      (let [n (atom 0)]
+        (reset! meanwhile #(swap! db assoc-in [1 :title] (str "t" (swap! n inc))))
+        (is (= :forbidden (proposal-error reg :m write)))
+        (is (= 5 @n) "five checks")))))
+
 (deftest unavailable-tree-test
   ;; issue #51: a subscriber's tree that cannot be built, e.g. its database
   ;; failed, is unavailable: never an empty tree, never a refusal
