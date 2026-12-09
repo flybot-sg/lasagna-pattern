@@ -137,6 +137,8 @@
       (let [d (edit a st #(update % :posts assoc {:post/id 2} nil))]
         (is (= [1] (map :post/id (:posts (sync/as-data a (both a d))))))))))
 
+(defrecord Point [x])
+
 (defn- utf8 [s]
   #?(:clj  (.getBytes ^String s "UTF-8")
      :cljs (.encode (js/TextEncoder.) s)))
@@ -167,7 +169,31 @@
     (is (sync/same-value? {:a [1 (utf8 "hi")]} {:a [1 (utf8 "hi")]}))
     (is (not (sync/same-value? (utf8 "hi") (utf8 "ho"))))
     (is (not (sync/same-value? [1 2] [1 3])))
-    (is (not (sync/same-value? {:a 1} {:a 1 :b 2})))))
+    (is (not (sync/same-value? {:a 1} {:a 1 :b 2})))
+    (is (sync/same-value? #{(utf8 "x") (utf8 "y")} #{(utf8 "y") (utf8 "x")}) "in sets too")
+    (is (not (sync/same-value? #{(utf8 "x") (utf8 "y")} (hash-set (utf8 "x") (utf8 "x")))))
+    (is (not (sync/same-value? {:x 1} (->Point 1))) "a record is not a plain map")
+    (is (sync/same-value? (->Point (utf8 "hi")) (->Point (utf8 "hi"))))
+    #?(:cljs (is (sync/same-value? (js/Uint8Array. #js [255]) (js/Int8Array. #js [-1])) "bytes, signed or not"))
+    #?(:cljs (is (not (sync/same-value? (js/Float64Array. #js [1]) (js/Float64Array. #js [1])))
+                 "only byte arrays, as on the JVM")))
+  (testing "digests count the bytes, the same on CLJ and CLJS"
+    (is (= (sync/digest {:a (utf8 "hi")}) (sync/digest {:a (utf8 "hi")})))
+    (is (not= (sync/digest {:a (utf8 "hi")}) (sync/digest {:a (utf8 "ho")})))
+    (is (= "3011472876-1515602385-13" (sync/digest {:a (utf8 "hé")})))))
+
+(deftest byte-arrays-connection-test
+  (let [tree    {:files (lookup-coll #(vector {:path "a" :content (utf8 "hi")}))}
+        to-conn (atom [])
+        srv     (server/start {:registry (sync/registry {}) :send #(swap! to-conn conj %)})
+        c       (conn/connect {:send (fn [m] (server/receive! srv m {:data tree}))})
+        pump!   (fn [] (let [ms @to-conn] (reset! to-conn []) (doseq [m ms] (conn/receive! c m))))
+        calls   (atom 0)]
+    (conn/subscribe! c :f '{:files ?all} {} (fn [_] (swap! calls inc)) (fn [_]))
+    (pump!)
+    (server/receive! srv {:type :resync :sub :f} {:data tree})
+    (pump!)
+    (is (= 0 @calls) "a snapshot of the same bytes, read again into new arrays, calls no listener")))
 
 (deftest replica-end-to-end-test
   (let [db       (atom {1 {:post/id 1 :title "one" :secret "s"}

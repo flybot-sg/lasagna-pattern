@@ -45,8 +45,9 @@
    Deleting the attribute itself is still last-writer-wins against them.
 
    Values are compared with `sync/same-value?`: byte arrays (`byte[]` on the
-   JVM, typed arrays in JavaScript), anywhere in a leaf, by their bytes, so
-   reading the same bytes again is no edit.
+   JVM, `Int8Array`/`Uint8Array` in JavaScript), anywhere in a leaf, by
+   their bytes, so reading the same bytes again is no edit. Not as ids or
+   lookup values, which match by identity: use a string there.
 
    Limits:
    - Concurrent edits to the same last-writer-wins leaf keep one of them.

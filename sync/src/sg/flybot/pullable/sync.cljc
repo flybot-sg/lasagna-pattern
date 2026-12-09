@@ -322,28 +322,55 @@
                 not-found
                 (recur v ks))))))
 
-(defn- byte-array? [x]
+(defn- byte-array?
+  "A `byte[]` on the JVM; an `Int8Array`, `Uint8Array` or
+   `Uint8ClampedArray` in JavaScript. Other typed arrays are not."
+  [x]
   #?(:clj  (bytes? x)
-     :cljs (and (some? x) (.isView js/ArrayBuffer x) (not (instance? js/DataView x)))))
+     :cljs (or (instance? js/Uint8Array x) (instance? js/Int8Array x)
+               (instance? js/Uint8ClampedArray x))))
+
+#?(:cljs
+   (defn- unsigned-bytes [x] (js/Uint8Array. (.-buffer x) (.-byteOffset x) (.-byteLength x))))
 
 (defn- same-bytes? [a b]
   #?(:clj  (java.util.Arrays/equals ^bytes a ^bytes b)
-     :cljs (and (= (.-length a) (.-length b))
-                (loop [i 0]
-                  (or (= i (.-length a))
-                      (and (= (aget a i) (aget b i)) (recur (inc i))))))))
+     :cljs (let [a (unsigned-bytes a) b (unsigned-bytes b)]
+             (and (= (.-length a) (.-length b))
+                  (loop [i 0]
+                    (or (= i (.-length a))
+                        (and (== (aget a i) (aget b i)) (recur (inc i)))))))))
+
+(declare same-value?)
+
+(defn- same-elements?
+  "Sets `a` and `b`, of the same size: is each element of `a` the same
+   value as its own element of `b`?"
+  [a b]
+  (loop [[x & xs :as more] (seq a) left (vec b)]
+    (if (empty? more)
+      true
+      (let [i (first (keep-indexed (fn [i y] (when (same-value? x y) i)) left))]
+        (and (some? i)
+             (recur xs (into (subvec left 0 i) (subvec left (inc i)))))))))
 
 (defn same-value?
   "Are `a` and `b` the same value? `=`, except that byte arrays (`byte[]`
-   on the JVM, typed arrays in JavaScript), anywhere in them, are compared
-   by their bytes: reading the same bytes again gives the same value."
+   on the JVM; `Int8Array`, `Uint8Array` and `Uint8ClampedArray` in
+   JavaScript), anywhere in a map, set or sequential, compare by their
+   bytes: reading the same bytes again gives the same value.
+
+   Only values compare so: a byte array in a query segment or a key, e.g.
+   `{:file/hash <bytes>}`, still matches by identity. Use a string (hex,
+   base64) for an id or a lookup value."
   [a b]
   (or (= a b)
       (cond
         (byte-array? a)  (and (byte-array? b) (same-bytes? a b))
         (map? a)         (and (map? b) (= (count a) (count b))
+                              (if (or (record? a) (record? b)) (= (type a) (type b)) true)
                               (every? (fn [[k v]] (and (contains? b k) (same-value? v (get b k)))) a))
-        (set? a)         false
+        (set? a)         (and (set? b) (= (count a) (count b)) (same-elements? a b))
         (sequential? a)  (and (sequential? b) (= (count a) (count b))
                               (every? true? (map same-value? a b)))
         :else            false)))
@@ -989,6 +1016,11 @@
     (map? x)        (str "{" (apply str (sort (map (fn [[k v]] (str (canon k) "=" (canon v) ",")) x))) "}")
     (set? x)        (str "#{" (apply str (sort (map #(str (canon %) ",") x))) "}")
     (sequential? x) (str "[" (apply str (map #(str (canon %) ",") x)) "]")
+    ;; by their bytes, unsigned, as hex
+    (byte-array? x) (str "b" (apply str (map #(let [h #?(:clj (Integer/toHexString (bit-and % 0xff))
+                                                         :cljs (.toString % 16))]
+                                                (if (= 1 (count h)) (str "0" h) h))
+                                             #?(:clj x :cljs (array-seq (unsigned-bytes x))))))
     ;; by type and text, not pr-str, which may print an identity hash
     :else           (str "?" #?(:clj (.getName (class x)) :cljs (pr-str (type x))) ":" x)))
 
@@ -1002,7 +1034,8 @@
 (defn digest
   "A digest of data, the same on CLJ and CLJS: equal data gives equal
    digests, whatever the order of map and set entries, and collection
-   objects count as the vectors of their entries. With `handlers` (see
+   objects count as the vectors of their entries. Byte arrays count as
+   their bytes (see `same-value?`). With `handlers` (see
    `sync.edn`), a value with a handler counts as its tagged form, so a
    value and its counterpart on the other platform digest the same. Not
    cryptographic."
