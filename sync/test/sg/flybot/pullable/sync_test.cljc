@@ -180,7 +180,7 @@
   (testing "digests count the bytes, the same on CLJ and CLJS"
     (is (= (sync/digest {:a (utf8 "hi")}) (sync/digest {:a (utf8 "hi")})))
     (is (not= (sync/digest {:a (utf8 "hi")}) (sync/digest {:a (utf8 "ho")})))
-    (is (= "3011472876-1515602385-13" (sync/digest {:a (utf8 "hé")})))))
+    (is (= "3040646571-3888840146-26" (sync/digest {:a (utf8 "hé")})))))
 
 (deftest byte-arrays-connection-test
   (let [tree    {:files (lookup-coll #(vector {:path "a" :content (utf8 "hi")}))}

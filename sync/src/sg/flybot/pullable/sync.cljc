@@ -999,6 +999,28 @@
              (.toFixed x 0)
              (str x))))
 
+(defn- bytes-hash
+  "The length and two 32-bit hashes (FNV-1a, polynomial) of a byte array's
+   bytes, unsigned: the same on CLJ and CLJS, in one pass, without a
+   string of the bytes."
+  [x]
+  #?(:clj  (let [^bytes a x n (alength a)]
+             (loop [i 0 h1 2166136261 h2 0]
+               (if (< i n)
+                 (let [b (bit-and (aget a i) 0xff)]
+                   (recur (inc i)
+                          (bit-and (unchecked-multiply (bit-xor h1 b) 16777619) 0xffffffff)
+                          (bit-and (unchecked-add (unchecked-multiply h2 31) b) 0xffffffff)))
+                 (str n ":" h1 "-" h2))))
+     :cljs (let [a (unsigned-bytes x) n (.-length a)]
+             (loop [i 0 h1 2166136261 h2 0]
+               (if (< i n)
+                 (let [b (aget a i)]
+                   (recur (inc i)
+                          (unsigned-bit-shift-right (js/Math.imul (bit-xor h1 b) 16777619) 0)
+                          (unsigned-bit-shift-right (+ (js/Math.imul h2 31) b) 0)))
+                 (str n ":" h1 "-" h2))))))
+
 (defn- canon
   "A string for plain data that is the same on CLJ and CLJS, whatever the
    order of map and set entries."
@@ -1016,11 +1038,8 @@
     (map? x)        (str "{" (apply str (sort (map (fn [[k v]] (str (canon k) "=" (canon v) ",")) x))) "}")
     (set? x)        (str "#{" (apply str (sort (map #(str (canon %) ",") x))) "}")
     (sequential? x) (str "[" (apply str (map #(str (canon %) ",") x)) "]")
-    ;; by their bytes, unsigned, as hex
-    (byte-array? x) (str "b" (apply str (map #(let [h #?(:clj (Integer/toHexString (bit-and % 0xff))
-                                                         :cljs (.toString % 16))]
-                                                (if (= 1 (count h)) (str "0" h) h))
-                                             #?(:clj x :cljs (array-seq (unsigned-bytes x))))))
+    ;; by length and a hash of their bytes
+    (byte-array? x) (str "b" (bytes-hash x))
     ;; by type and text, not pr-str, which may print an identity hash
     :else           (str "?" #?(:clj (.getName (class x)) :cljs (pr-str (type x))) ":" x)))
 
