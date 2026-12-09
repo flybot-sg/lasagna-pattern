@@ -165,13 +165,13 @@
 
 (defn- deliver-changed!
   "Call the listener when the current result differs from the last one it
-   was given."
+   was given (`sync/same-value?`: byte arrays by their bytes)."
   [conn id]
   (let [[old new] (swap-vals! (::state conn)
                               (fn [state]
                                 (assoc-in state [:delivered id] (current state id))))
         result    (get-in new [:delivered id])]
-    (when (not= result (get-in old [:delivered id]))
+    (when-not (sync/same-value? result (get-in old [:delivered id]))
       (when-let [listener (get-in new [:subs id :listener])]
         (listener result)))))
 

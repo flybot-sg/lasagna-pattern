@@ -322,6 +322,86 @@
                 not-found
                 (recur v ks))))))
 
+(defn- byte-array?
+  "A `byte[]` on the JVM; an `Int8Array`, `Uint8Array` or
+   `Uint8ClampedArray` in JavaScript. Other typed arrays are not."
+  [x]
+  #?(:clj  (bytes? x)
+     :cljs (or (instance? js/Uint8Array x) (instance? js/Int8Array x)
+               (instance? js/Uint8ClampedArray x))))
+
+#?(:cljs
+   (defn- unsigned-bytes [x] (js/Uint8Array. (.-buffer x) (.-byteOffset x) (.-byteLength x))))
+
+(defn- same-bytes? [a b]
+  #?(:clj  (java.util.Arrays/equals ^bytes a ^bytes b)
+     :cljs (let [a (unsigned-bytes a) b (unsigned-bytes b)]
+             (and (= (.-length a) (.-length b))
+                  (loop [i 0]
+                    (or (= i (.-length a))
+                        (and (== (aget a i) (aget b i)) (recur (inc i)))))))))
+
+(declare same-walk?)
+
+(defn- same-elements?
+  "Sets `a` and `b`, of the same size: is each element of `a` the same
+   value as its own element of `b`? Elements one holds as the other does
+   (`contains?`) pair off at once; the rest, usually just byte arrays,
+   are matched one by one, greedily, which is enough since sameness is an
+   equivalence."
+  [a b]
+  (let [xs (remove #(contains? b %) a)
+        ys (filterv #(not (contains? a %)) b)]
+    (and (= (count xs) (count ys))
+         (loop [xs (seq xs) ys (transient ys)]
+           (if (nil? xs)
+             true
+             (let [x (first xs)
+                   n (count ys)
+                   i (loop [i 0]
+                       (cond (= i n)                    nil
+                             (same-walk? x (nth ys i))  i
+                             :else                      (recur (inc i))))]
+               ;; a match leaves by the last element taking its place
+               (and (some? i)
+                    (recur (next xs) (pop! (assoc! ys i (nth ys (dec n))))))))))))
+
+(defn- same-walk?
+  "`same-value?` in one walk: `=` only on what holds no collection."
+  [a b]
+  (cond
+    (identical? a b) true
+    (byte-array? a)  (and (byte-array? b) (same-bytes? a b))
+    (map? a)         (and (map? b) (= (count a) (count b))
+                          (or (not (or (record? a) (record? b))) (= (type a) (type b)))
+                          (reduce-kv (fn [_ k v]
+                                       (let [w (get b k ::absent)]
+                                         (if (and (not= ::absent w) (same-walk? v w)) true (reduced false))))
+                                     true a))
+    (set? a)         (and (set? b) (= (count a) (count b)) (same-elements? a b))
+    (sequential? a)  (and (sequential? b) (= (count a) (count b))
+                          (if (and (vector? a) (vector? b))
+                            (let [n (count a)]
+                              (loop [i 0]
+                                (or (= i n) (and (same-walk? (nth a i) (nth b i)) (recur (inc i))))))
+                            (loop [xs (seq a) ys (seq b)]
+                              (or (nil? xs) (and (same-walk? (first xs) (first ys)) (recur (next xs) (next ys)))))))
+    :else            (= a b)))
+
+(defn same-value?
+  "Are `a` and `b` the same value? `=`, except that byte arrays (`byte[]`
+   on the JVM; `Int8Array`, `Uint8Array` and `Uint8ClampedArray` in
+   JavaScript), anywhere in a map, set or sequential, compare by their
+   bytes: reading the same bytes again gives the same value.
+
+   Only values compare so: a byte array in a query segment or a key, e.g.
+   `{:file/hash <bytes>}`, still matches by identity. Use a string (hex,
+   base64) for an id or a lookup value."
+  [a b]
+  ;; `=` first: as fast as it is where the values are equal (the usual
+  ;; case), then one walk where it fails, never one per level
+  (or (= a b) (same-walk? a b)))
+
 (defn shown-by
   "A `shown` fn for `restrict`: the value `tree` shows at a path, as plain
    data, with `realize` applied (default `identity`)."
@@ -383,7 +463,7 @@
   (let [v (source path ::absent)]
     (if (not= ::absent v)
       (let [s (shown path ::absent)]
-        (or (= v s)
+        (or (same-value? v s)
             ;; the delete exception. A path ending in a query is taken to
             ;; be an entity; sync does not know the replica's collections.
             ;; That is safe because the entity must be gone from `after`:
@@ -481,7 +561,7 @@
   "Delta turning `old` into `new` with `ViewDelta` `d`, or nil when they are
    equal."
   [d old new]
-  (when (not= old new)
+  (when-not (same-value? old new)
     (-diff d old new)))
 
 (defn patch
@@ -946,6 +1026,28 @@
              (.toFixed x 0)
              (str x))))
 
+(defn- bytes-hash
+  "The length and two 32-bit hashes (FNV-1a, polynomial) of a byte array's
+   bytes, unsigned: the same on CLJ and CLJS, in one pass, without a
+   string of the bytes."
+  [x]
+  #?(:clj  (let [^bytes a x n (alength a)]
+             (loop [i 0 h1 2166136261 h2 0]
+               (if (< i n)
+                 (let [b (bit-and (aget a i) 0xff)]
+                   (recur (inc i)
+                          (bit-and (unchecked-multiply (bit-xor h1 b) 16777619) 0xffffffff)
+                          (bit-and (unchecked-add (unchecked-multiply h2 31) b) 0xffffffff)))
+                 (str n ":" h1 "-" h2))))
+     :cljs (let [a (unsigned-bytes x) n (.-length a)]
+             (loop [i 0 h1 2166136261 h2 0]
+               (if (< i n)
+                 (let [b (aget a i)]
+                   (recur (inc i)
+                          (unsigned-bit-shift-right (js/Math.imul (bit-xor h1 b) 16777619) 0)
+                          (unsigned-bit-shift-right (+ (js/Math.imul h2 31) b) 0)))
+                 (str n ":" h1 "-" h2))))))
+
 (defn- canon
   "A string for plain data that is the same on CLJ and CLJS, whatever the
    order of map and set entries."
@@ -963,6 +1065,8 @@
     (map? x)        (str "{" (apply str (sort (map (fn [[k v]] (str (canon k) "=" (canon v) ",")) x))) "}")
     (set? x)        (str "#{" (apply str (sort (map #(str (canon %) ",") x))) "}")
     (sequential? x) (str "[" (apply str (map #(str (canon %) ",") x)) "]")
+    ;; by length and a hash of their bytes
+    (byte-array? x) (str "b" (bytes-hash x))
     ;; by type and text, not pr-str, which may print an identity hash
     :else           (str "?" #?(:clj (.getName (class x)) :cljs (pr-str (type x))) ":" x)))
 
@@ -976,7 +1080,8 @@
 (defn digest
   "A digest of data, the same on CLJ and CLJS: equal data gives equal
    digests, whatever the order of map and set entries, and collection
-   objects count as the vectors of their entries. With `handlers` (see
+   objects count as the vectors of their entries. Byte arrays count as
+   their bytes (see `same-value?`). With `handlers` (see
    `sync.edn`), a value with a handler counts as its tagged form, so a
    value and its counterpart on the other platform digest the same. Not
    cryptographic."
