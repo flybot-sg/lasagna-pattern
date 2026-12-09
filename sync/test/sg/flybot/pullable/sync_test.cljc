@@ -137,6 +137,38 @@
       (let [d (edit a st #(update % :posts assoc {:post/id 2} nil))]
         (is (= [1] (map :post/id (:posts (sync/as-data a (both a d))))))))))
 
+(defn- utf8 [s]
+  #?(:clj  (.getBytes ^String s "UTF-8")
+     :cljs (.encode (js/TextEncoder.) s)))
+
+(deftest byte-arrays-test
+  (testing "lww compares byte arrays by their bytes, anywhere in a leaf"
+    (let [r     (lww/replica {:actor "b" :collections {[:files] :path}})
+          d     (sync/local-delta r (sync/empty-state r) {:files [{:path "a" :content (utf8 "hi")
+                                                                   :parts [(utf8 "x")]}]})
+          s     (sync/merge-delta r (sync/empty-state r) d)]
+      (is (= {} (sync/local-delta r s {:files [{:path "a" :content (utf8 "hi") :parts [(utf8 "x")]}]}))
+          "the same bytes again are no edit")
+      (is (= 1 (count (sync/local-delta r s {:files [{:path "a" :content (utf8 "ho") :parts [(utf8 "x")]}]}))))
+      (is (= 1 (count (sync/local-delta r s {:files [{:path "a" :content (utf8 "hi") :parts [(utf8 "y")]}]})))
+          "inside a vector too")
+      (let [again (update-vals d (fn [cell] (update cell :value
+                                                    #(cond (string? %) %
+                                                           (vector? %) [(utf8 "x")]
+                                                           :else (utf8 "hi")))))]
+        (is (identical? (:data s) (:data (sync/merge-delta r s again)))
+            "the same cell again, its bytes in other arrays, changes nothing"))
+      (is (= (count d) (count (first (sync/restrict r d (sync/shown-by {:files {{:path "a"} {:path "a"
+                                                                                           :content (utf8 "hi")
+                                                                                           :parts [(utf8 "x")]}}})
+                                                    nil))))
+          "a push is kept where the subscriber's tree shows the same bytes")))
+  (testing "same-value?"
+    (is (sync/same-value? {:a [1 (utf8 "hi")]} {:a [1 (utf8 "hi")]}))
+    (is (not (sync/same-value? (utf8 "hi") (utf8 "ho"))))
+    (is (not (sync/same-value? [1 2] [1 3])))
+    (is (not (sync/same-value? {:a 1} {:a 1 :b 2})))))
+
 (deftest replica-end-to-end-test
   (let [db       (atom {1 {:post/id 1 :title "one" :secret "s"}
                         2 {:post/id 2 :title "two" :secret "s"}})

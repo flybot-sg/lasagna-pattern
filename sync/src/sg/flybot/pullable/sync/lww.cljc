@@ -44,6 +44,10 @@
 
    Deleting the attribute itself is still last-writer-wins against them.
 
+   Values are compared with `sync/same-value?`: byte arrays (`byte[]` on the
+   JVM, typed arrays in JavaScript), anywhere in a leaf, by their bytes, so
+   reading the same bytes again is no edit.
+
    Limits:
    - Concurrent edits to the same last-writer-wins leaf keep one of them.
    - Collections that are not declared are one leaf.
@@ -265,7 +269,7 @@
         :else
         (let [old (if (= ::absent before) {} (into {} (leaves-of collections path before)))
               new (if (= ::absent after) {} (into {} (leaves-of collections path after)))]
-          (concat (for [[p v] new :when (not= v (get old p ::absent))] [p v])
+          (concat (for [[p v] new :when (not (sync/same-value? v (get old p ::absent)))] [p v])
                   (for [p (keys old) :when (not (contains? new p))] [p ::gone])))))))
 
 (defn- diff-at
@@ -379,7 +383,7 @@
                (let [path    (vec path)
                      current (get-in trie (conj path ::cell))
                      merged  (merge-cell current cell)]
-                 (if (= merged current)
+                 (if (sync/same-value? merged current)
                    [trie changed]
                    [(assoc-in trie (conj path ::cell) merged) (conj changed path)])))
              [trie []]
@@ -687,7 +691,7 @@
                                                             true))
                                      ;; a counter or set delta is not the whole value
                                      (typed? cell)   (not= ::absent v)
-                                     :else           (= (:value cell) v)))))
+                                     :else           (sync/same-value? (:value cell) v)))))
                        delta)]
         [kept
          (reduce-kv (fn [seen path cell]

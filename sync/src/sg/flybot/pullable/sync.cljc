@@ -322,6 +322,32 @@
                 not-found
                 (recur v ks))))))
 
+(defn- byte-array? [x]
+  #?(:clj  (bytes? x)
+     :cljs (and (some? x) (.isView js/ArrayBuffer x) (not (instance? js/DataView x)))))
+
+(defn- same-bytes? [a b]
+  #?(:clj  (java.util.Arrays/equals ^bytes a ^bytes b)
+     :cljs (and (= (.-length a) (.-length b))
+                (loop [i 0]
+                  (or (= i (.-length a))
+                      (and (= (aget a i) (aget b i)) (recur (inc i))))))))
+
+(defn same-value?
+  "Are `a` and `b` the same value? `=`, except that byte arrays (`byte[]`
+   on the JVM, typed arrays in JavaScript), anywhere in them, are compared
+   by their bytes: reading the same bytes again gives the same value."
+  [a b]
+  (or (= a b)
+      (cond
+        (byte-array? a)  (and (byte-array? b) (same-bytes? a b))
+        (map? a)         (and (map? b) (= (count a) (count b))
+                              (every? (fn [[k v]] (and (contains? b k) (same-value? v (get b k)))) a))
+        (set? a)         false
+        (sequential? a)  (and (sequential? b) (= (count a) (count b))
+                              (every? true? (map same-value? a b)))
+        :else            false)))
+
 (defn shown-by
   "A `shown` fn for `restrict`: the value `tree` shows at a path, as plain
    data, with `realize` applied (default `identity`)."
@@ -383,7 +409,7 @@
   (let [v (source path ::absent)]
     (if (not= ::absent v)
       (let [s (shown path ::absent)]
-        (or (= v s)
+        (or (same-value? v s)
             ;; the delete exception. A path ending in a query is taken to
             ;; be an entity; sync does not know the replica's collections.
             ;; That is safe because the entity must be gone from `after`:
@@ -481,7 +507,7 @@
   "Delta turning `old` into `new` with `ViewDelta` `d`, or nil when they are
    equal."
   [d old new]
-  (when (not= old new)
+  (when-not (same-value? old new)
     (-diff d old new)))
 
 (defn patch
