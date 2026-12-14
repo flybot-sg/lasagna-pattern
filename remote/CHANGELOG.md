@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- With a `:schema`, a read such as `'{:user ?u}`, a write result and a match error returned data the schema does not declare. `remote` now drops it from reads and writes, and a match error holds no matched data. Needs the next `lasagna-pattern` release - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
 - A `:data` fn that throws no longer gives the client an empty tree, which wiped its replica and had its offline changes refused: the tree is unavailable, as `sync` now handles it. `start` takes `:on-error` to report the exception - [#51](https://github.com/flybot-sg/lasagna-pattern/issues/51).
 
 ## [0.1.8] - 2026-09-25
