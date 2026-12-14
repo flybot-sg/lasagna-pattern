@@ -6,7 +6,6 @@
    - Matcher primitives (mpred, mval, mmap, mseq, mor, etc.)
    - Pattern DSL and compilation (core->matcher, defmatcher)"
   (:require
-   [clojure.pprint :refer [cl-format]]
    [clojure.walk :as walk]
    [clojure.zip :as zip]
    [sg.flybot.pullable.schema :as schema]
@@ -108,7 +107,7 @@
       this
       ;; unification fails - conflicting values
       :else
-      (fail (str "binding conflict for '" sym "': had " (get vars sym) ", got " v) :bind val))))
+      (fail (str "binding conflict for '" sym "'") :bind val))))
 
 (defn vapply
   "apply `f` to a `mr`'s `:val`"
@@ -213,7 +212,7 @@
            (fn [{:keys [val] :as mr}]
              (if (pred val)
                mr
-               (fail (cl-format nil "Predicate fail for value ~A" val) :val val)))))
+               (fail "Predicate fail" :val val)))))
 
 (defn mval
   "a matcher that succeeds when mr's value equals v"
@@ -548,7 +547,7 @@
              (let [zip (:val zmr)]
                (if (zip/end? zip)
                  zmr
-                 (fail (str "expected end of sequence, but found: " (pr-str (zip/node zip))) :subseq (zip/node zip)))))))
+                 (fail "expected end of sequence" :subseq (zip/node zip)))))))
 
 ^:rct/test
 (comment
@@ -725,7 +724,7 @@
                       (recur (zip-advance z) (conj items node))
                       (if (>= (count items) min-len)
                         (-bind (assoc zmr :val z) sym items)
-                        (fail (str "element doesn't match: " (pr-str node)) :collect node))))))))))
+                        (fail "element doesn't match" :collect node))))))))))
 
 (defn mchain
   "Chain multiple matchers sequentially - output of one feeds into next"
@@ -1457,7 +1456,7 @@
 ;; Literal/Enum/Union/Optional:
 ;;   [:= value]     - literal, type inferred from value
 ;;   #{:a :b :c}    - enum (set), type inferred from elements
-;;   [:or s1 s2]    - union, common type or :any if mixed
+;;   [:or s1 s2]    - union, a key passes if one alternative declares it
 ;;   [:optional s]  - nullable, type inferred from inner schema
 ;;
 ;; Map schemas:
@@ -1486,10 +1485,11 @@
   "Infer type keyword from schema."
   schema/infer-schema-type)
 
-(defn- validate-pattern-schema!
-  "Validate pattern against schema. Throws on violation."
+(defn- check-pattern!
+  "Validate pattern against schema. Throws on violation.
+   Returns [ptn var-schemas], see schema/check-pattern!."
   [ptn s]
-  (schema/validate-pattern-schema! ptn s core-pattern?))
+  (schema/check-pattern! ptn s core-pattern?))
 
 ;;-----------------------------------------------------------------------------
 ;; Pattern Compilation (Phase 2)
@@ -1736,9 +1736,9 @@
    set-rewrite])
 
 (defn- wrap-with-schema-filter
-  "Wrap matcher to filter :val by schema structure."
-  [matcher s]
-  (schema/wrap-with-schema-filter matcher s failure?))
+  "Wrap matcher to filter :val and the vars by schema structure."
+  [matcher s var-schemas]
+  (schema/wrap-with-schema-filter matcher s var-schemas failure?))
 
 (defn compile-pattern
   "Compile a pattern through two phases:
@@ -1798,14 +1798,37 @@
                                (rewrite-pattern default-rewrite-rules))  ; then defaults
                      :else (rewrite-pattern ptn default-rewrite-rules))]
      (try
-       (when schema
-         (validate-pattern-schema! rewritten schema))
-       (binding [*resolve-sym* (or resolve *resolve-sym*)
-                 *eval-form* (or eval-fn *eval-form*)]
-         (cond-> (core->matcher rewritten)
-           schema (wrap-with-schema-filter schema)))
+       (let [[checked var-schemas] (check-pattern! rewritten schema)]
+         (binding [*resolve-sym* (or resolve *resolve-sym*)
+                   *eval-form* (or eval-fn *eval-form*)]
+           (cond-> (core->matcher checked)
+             schema (wrap-with-schema-filter schema var-schemas))))
        (catch #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) e
          (constantly (fail (ex-message e) :schema nil)))))))
+
+(defn restrict-vars
+  "Trim each variable in `vars` to the schema that `result`, the match that
+   bound it, recorded for it. A compiled matcher trims plain data already;
+   call this once the collections a variable holds are realized."
+  [vars result]
+  (schema/filter-vars-by-schema vars (::schema/var-schemas (meta result))))
+
+(defn restrict-element
+  "Trim `value`, an element written to the collection at `path`, to the keys
+   `schema` declares for one element. Steps through seq and [:map-of K V]
+   schemas until it reaches a record map or a leaf."
+  [value schema path]
+  (schema/filter-by-schema
+   value
+   (loop [s (reduce (fn [s k]
+                      (let [{:keys [type child-schema]} (get-schema-info s)]
+                        (if child-schema (child-schema k) (when (#{:any :map :seq} type) :any))))
+                    schema
+                    path)]
+     (let [{:keys [type child-schema valid-keys]} (get-schema-info s)]
+       (if (and child-schema (not valid-keys) (#{:seq :map} type))
+         (recur (child-schema 0))
+         s)))))
 
 ;;-----------------------------------------------------------------------------
 ;; Rule: Pattern → Template Transformation
@@ -1945,28 +1968,6 @@
                     ~'vars (:vars result#)
                     ~@bindings]
                 ~body))))))))
-
-;;-----------------------------------------------------------------------------
-;; Built-in Schema Rules (match-fn based)
-;;-----------------------------------------------------------------------------
-;; Wrap match-fn rules to return nil instead of MatchFailure on non-match.
-
-#?(:cljs nil
-   :default
-   (defn- schema-rule
-     "Wrap match-fn to return nil on non-match (for schema rules)."
-     [mf]
-     (fn [s] (let [r (mf s)] (when-not (failure? r) r)))))
-
-#?(:cljs nil
-   :default
-   (do
-     (register-schema-rule! (schema-rule (match-fn [:= ?v] {:type (schema/infer-value-type ?v)})))
-     (register-schema-rule! (schema-rule (match-fn [:map-of ?_ ?v] {:type :map :child-schema (constantly ?v)})))
-     (register-schema-rule! (schema-rule (match-fn [:or ?s*] {:type (let [ts (set (map infer-schema-type ?s))]
-                                                                      (if (= 1 (count ts)) (first ts) :any))})))
-     (register-schema-rule! (schema-rule (match-fn [:optional ?s] (get-schema-info ?s))))
-     (register-schema-rule! (schema-rule (match-fn [:tuple ?t*] {:type :seq :child-schema #(nth ?t % :any)})))))
 
 ^:rct/test
 (comment
@@ -2185,7 +2186,58 @@
    (vmr {:name "Alice" :password "secret"})) ;=>>
   {:val {:name "Alice" :password "secret"}}
 
-  ;; [:map-of k v] schema - no filtering (dictionary pattern)
+  ;; Bound vars are filtered to the schema at their position
+  (:vars ((compile-pattern '{:user ?u} {:schema {:user {:name :string}}})
+          (vmr {:user {:name "Alice" :age 30}})))
+  ;=> '{u {:name "Alice"}}
+
+  ;; A collection the schema declares no map or seq for is dropped
+  (:vars ((compile-pattern '{:user ?u} {:schema {:user {:name :string}}})
+          (vmr {:user [{:name "Alice" :age 30}]})))
+  ;=> '{u nil}
+
+  ;; A failure carries no data
+  (select-keys ((compile-pattern '[?x] {:schema [{:name :string}]})
+                (vmr [{:name "A"} {:name "B" :age 30}]))
+               [:reason :value])
+  ;=> {:reason "expected end of sequence" :value nil}
+
+  ;; A record schema checks and trims a non-keyword key too
+  (:reason ((compile-pattern '{"ssn" ?s} {:schema {:name :string}}) (vmr {})))
+  ;=> "Key \"ssn\" not in schema"
+  (:val ((compile-pattern '{} {:schema {"name" :string}}) (vmr {"name" "A" "ssn" "x"})))
+  ;=> {"name" "A"}
+
+  ;; A schema no rule knows declares no keys, so a map pattern is refused
+  (:reason ((compile-pattern '{:x {:a ?a}} {:schema {:x [:map [:a :int]]}}) (vmr {})))
+  ;=> "Schema violation: pattern ::map vs schema ::unknown (no schema rule knows it: for Malli, require sg.flybot.pullable.malli and pass m/schema)"
+
+  ;; Trimming a run bound by ?rest* trims each element and returns a seq
+  (let [r (get-in ((compile-pattern '[?first ?rest*] {:schema [{:id :number}]})
+                   (vmr [{:id 1} {:id 2 :views 20}]))
+                  [:vars 'rest])]
+    [(seq? r) r])
+  ;=> [true [{:id 2}]]
+
+  ;; restrict-vars trims vars realized after the match, with the schemas
+  ;; the match recorded
+  (let [result ((compile-pattern '{:posts ?all} {:schema {:posts [{:id :number}]}})
+                (vmr {:posts []}))]
+    (restrict-vars '{all [{:id 1 :views 10}]} result))
+  ;=> '{all [{:id 1}]}
+
+  ;; restrict-element trims one element of the collection at a path, through
+  ;; seq and [:map-of k v] schemas
+  (restrict-element {:role/name :admin :x 2}
+                    {:roles [:map-of :map [{:role/name :keyword}]]}
+                    [:roles])
+  ;=> {:role/name :admin}
+  ;; whole under a schema that declares no keys, dropped under an undeclared key
+  [(restrict-element {:id 3 :x 1} {:posts :any} [:posts])
+   (restrict-element {:id 3 :x 1} {:posts [{:id :number}]} [:secrets])]
+  ;=> [{:id 3 :x 1} nil]
+
+  ;; [:map-of k v] schema - every key passes, each value trimmed to v
   ((compile-pattern '{} {:schema [:map-of :keyword :any]})
    (vmr {:name "Alice" :password "secret"})) ;=>>
   {:val {:name "Alice" :password "secret"}}
@@ -2224,6 +2276,23 @@
   (let [m (compile-pattern '[{:a ?a} ?y] {:schema [:tuple :number :string]})]
     m ;=>> fn?
     (:matcher-type (m (vmr {})))) ;=> :schema
+
+  ;; Each element is trimmed to the schema at its position
+  (:val ((compile-pattern '[?x ?y] {:schema [:tuple {:a :number} {:b :number}]})
+         (vmr [{:a 1 :z 0} {:b 2 :z 0}])))
+  ;=> [{:a 1} {:b 2}]
+
+  ;; After a variable-length element too. A variable there gets the union of
+  ;; the positions it may hold, which restrict-vars trims to
+  (let [r ((compile-pattern '[?x ?mid* ?last]
+                            {:schema [:tuple {:a :number} {:b :number} {:c :number}]})
+           (vmr [{:a 1 :z 0} {:b 2 :z 0} {:c 3 :z 0}]))]
+    [(:vars r) (restrict-vars '{last {:a 9 :c 3}} r)])
+  ;=> '[{x {:a 1} mid ({:b 2}) last {:c 3}} {last {:c 3}}]
+
+  ;; A pattern element past the tuple is refused
+  (:reason ((compile-pattern '[?x ?y ?z] {:schema [:tuple :number :number]}) (vmr [])))
+  ;=> "Position 2 not in schema"
 
   ;;-------------------------------------------------------------------
   ;; Literal schema: [:= value]
@@ -2283,8 +2352,8 @@
   ;; Number enum infers as :number
   (infer-schema-type #{1 2 3}) ;=> :number
 
-  ;; Mixed enum infers as :any
-  (infer-schema-type #{:a 1 "x"}) ;=> :any
+  ;; Mixed enum is a leaf, which holds no keys
+  (infer-schema-type #{:a 1 "x"}) ;=> :leaf
 
   ;; Enum in record field
   ((compile-pattern '{:status ?s} {:schema {:status #{:active :inactive}}})
@@ -2301,14 +2370,38 @@
   ;; Same types -> that type
   (infer-schema-type [:or :string :string]) ;=> :string
 
-  ;; Different primitive types -> :any
-  (infer-schema-type [:or :string :number]) ;=> :any
+  ;; Different primitive types -> a leaf
+  (infer-schema-type [:or :string :number]) ;=> :leaf
 
   ;; Both maps -> :map
   (infer-schema-type [:or {:a :string} {:b :number}]) ;=> :map
 
   ;; Union of maps allows map pattern
   (compile-pattern '{:x ?x} {:schema [:or {:x :string} {:x :number}]}) ;=>> fn?
+
+  ;; A union keeps the keys one alternative declares
+  (:val ((compile-pattern '{} {:schema [:or {:a :number} {:b :number}]})
+         (vmr {:a 1 :b 2 :z 0})))
+  ;=> {:a 1 :b 2}
+
+  ;; Tuples merge position by position, a tuple and a vector element by element
+  [(:val ((compile-pattern '[?x] {:schema [:or [:tuple {:a :number}] [:tuple {:b :number}]]})
+          (vmr [{:a 1 :b 2 :z 0}])))
+   (:val ((compile-pattern '[?x] {:schema [:or [:tuple {:a :number}] [{:b :number}]]})
+          (vmr [{:a 1 :b 2 :z 0}])))]
+  ;=> [[{:a 1 :b 2}] [{:a 1 :b 2}]]
+
+  ;; A union of kinds trims a value by the alternatives of its kind, and
+  ;; refuses a pattern none of them accepts
+  (:val ((compile-pattern '{:x ?x} {:schema {:x [:or :string {:a :number}]}})
+         (vmr {:x {:a 1 :z 0}})))
+  ;=> {:x {:a 1}}
+  (:reason ((compile-pattern '{:x [?y]} {:schema {:x [:or :string {:a :number}]}}) (vmr {})))
+  ;=> "Schema violation: pattern ::seq vs schema ::union"
+
+  ;; An :any alternative keeps the value whole
+  (:val ((compile-pattern '{} {:schema [:or :any {:a :number}]}) (vmr {:a 1 :z 0})))
+  ;=> {:a 1 :z 0}
 
   ;; Union in record field
   (compile-pattern '{:value ?v} {:schema {:value [:or :string :number]}}) ;=>> fn?

@@ -14,6 +14,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `$` in a `match-fn` body is the matched value, not the raw input. It holds the `:default` values and the result of a transform such as `:regex`, a `:schema` trims it, and on an `ILookup` the matcher puts only the looked-up keys in it - [#64](https://github.com/flybot-sg/lasagna-pattern/issues/64).
+- With a `:schema`, a bound variable held every key of its value. The matcher now drops the undeclared keys - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
+- A `[:map-of K V]` schema trims each value to `V` instead of passing it through whole - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
+- A set schema such as `[:set [:map ...]]` trims each element, as a vector schema does - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
+- With a `:schema`, the matcher no longer turns a list or lazy seq in `:val` into a vector - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
+- With a `:schema`, the matcher drops a collection where the schema declares no map or seq, such as a vector under a record schema. It used to pass it through whole - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
+- A schema no rule knows refuses map and seq patterns. It counted as `:any`, so a Malli schema without `sg.flybot.pullable.malli` loaded checked and trimmed nothing. `get-schema-info` returns `:unknown` for it, and `:leaf` for a mixed enum or a union of leaves - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
+- `[:or ...]`, Malli `:or`, `:orn`, `:multi`, `:and`, `:ref`, registry keys, `:merge` and sequence schemas such as `[:* ...]` counted as `:any`, so they checked and trimmed nothing. A union now keeps the keys one of its alternatives declares, and a reference works as the schema it names - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
+- A record schema checks and trims every key, not only keywords - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
+- A pattern element past the end of a `[:tuple ...]` schema is refused - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
+- A failure `:reason` holds no matched data, and with a `:schema` a failure's `:value` is nil - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
+
+### Fixed
+
+- A `[:tuple ...]` schema trims each element to the schema at its position. It used the first position's schema for every element - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
+- On ClojureScript, `[:= v]`, `[:map-of K V]`, `[:or ...]`, `[:optional s]` and `[:tuple ...]` schemas counted as `:any`. They now work as on the JVM - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
 
 ## [0.1.4] - 2026-09-25
 

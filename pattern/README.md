@@ -223,9 +223,17 @@ Optional compile-time validation using `:schema` option:
 '{:users {{:id "1"} ?user}}  ; :schema failure — :id should be an integer
 ```
 
+A schema no rule knows refuses map and seq patterns, and a variable under it binds nil in place of a collection. Require `sg.flybot.pullable.malli` before you pass a Malli schema, and give each Malli form as an `m/schema`: inside a plain map, a raw form such as `[:vector X]` is a schema no rule knows.
+
 `[:map-of K V]` checks keys against `K` the same way. Give `:ilookup` a schema form, not an `m/schema`, so the schema serializes.
 
-Schemas also act as **visibility control** — only declared keys are accessible to patterns. Undeclared keys become effectively private.
+A schema also trims what a match returns. It keeps only the keys and elements the schema declares, in `$` and in every variable. A union such as `[:or ...]` keeps a key that one of its alternatives declares. `:any`, `:map` and `:seq` keep a value whole, and a collection where the schema declares a leaf is dropped. A failed match holds no data: its `:value` is nil.
+
+```clojure
+((match-fn {:user ?u} [$ ?u] {:schema {:user {:name :string}}})
+ {:user {:name "Alice" :age 30}})
+;=> [{:user {:name "Alice"}} {:name "Alice"}]
+```
 
 ## API Reference
 
