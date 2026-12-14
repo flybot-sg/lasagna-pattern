@@ -67,7 +67,8 @@
     [:user/email {:doc "User email"} :string]
     [:user/name {:doc "Display name"} :string]
     [:user/slug {:doc "URL-safe identifier"} :string]
-    [:user/picture {:doc "Profile picture URL"} :string]]))
+    [:user/picture {:doc "Profile picture URL"} :string]
+    [:user/roles {:doc "Granted role names"} [:set :keyword]]]))
 
 (def post-schema
   "Schema for a single post."
@@ -182,7 +183,8 @@
              [:roles [:vector role-detail-schema]]]))
 
 (def schema
-  "Public API schema (used by remote for validation).
+  "Public API schema. remote refuses a pattern on a key it does not declare,
+   and drops from each response the fields it does not declare.
    Role-as-top-level structure - each role key contains its accessible resources."
   {:guest (m/schema [:map
                      [:posts guest-posts-schema]])

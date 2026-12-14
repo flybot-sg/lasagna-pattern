@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The API schema declares `:user/roles`, which the owner's user list returns - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
+
 ## [0.4.6] - 2026-09-25
 
 ### Changed
