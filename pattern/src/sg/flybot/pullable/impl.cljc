@@ -1941,7 +1941,7 @@
           (let [result# (matcher# (vmr data#))]
             (if (failure? result#)
               result#
-              (let [~'$ data#
+              (let [~'$ (:val result#)
                     ~'vars (:vars result#)
                     ~@bindings]
                 ~body))))))))
@@ -2007,6 +2007,9 @@
   ;; access to matched value via $
   ((match-fn {:a ?x} (assoc $ :sum ?x)) {:a 1 :b 2}) ;=>>
   {:a 1 :b 2 :sum 1}
+  ;; $ holds only the keys a :schema declares
+  ((match-fn {:name ?n} $ {:schema {:name :string}}) {:name "Alice" :age 30})
+  ;=> {:name "Alice"}
   ;; failure returns MatchFailure
   ((match-fn {:a ?a} ?a) "not a map") ;=>> failure?
   ;; wildcard with body

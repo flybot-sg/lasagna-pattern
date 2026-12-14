@@ -45,7 +45,7 @@ Only hard dependency is `org.clojure/clojure`. Optional deps: `org.babashka/sci`
 ((match-fn '{:name ?n} ?n) {:name "Alice"})
 ;=> "Alice"
 
-;; Use $ to access the original matched value
+;; Use $ to access the matched value
 ((match-fn '{:a ?x} (assoc $ :sum ?x)) {:a 1 :b 2})
 ;=> {:a 1 :b 2 :sum 1}
 ```
@@ -166,7 +166,7 @@ Only hard dependency is `org.clojure/clojure`. Optional deps: `org.babashka/sci`
 | `{}` | Map pattern (maps + ILookup) |
 | `[]` | Sequence pattern (any seqable) |
 | `{{:id 1} ?result}` | Indexed lookup (ILookup) |
-| `$` | Original input (in `match-fn` body) |
+| `$` | Matched value (in `match-fn` body) |
 
 ### Map value shortcuts
 

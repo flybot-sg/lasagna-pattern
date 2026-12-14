@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `sg.flybot.pullable.sandbox`: compile options for untrusted patterns (whitelisted predicates, no code evaluation, nesting limit), moved from `remote` so other components can share it - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
 
+### Changed
+
+- `$` in a `match-fn` body is the matched value, not the raw input. It holds the `:default` values and the result of a transform such as `:regex`, a `:schema` trims it, and on an `ILookup` the matcher puts only the looked-up keys in it - [#64](https://github.com/flybot-sg/lasagna-pattern/issues/64).
+
 ## [0.1.4] - 2026-09-25
 
 ### Added
