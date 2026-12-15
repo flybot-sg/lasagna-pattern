@@ -265,18 +265,25 @@
   [db post]
   (let [user (:user db)
         roles (or (:roles user) #{})
-        author-email (get-in post [:post/author :user/email])]
+        author-slug (get-in post [:post/author :user/slug])]
     (boolean
      (and user
           (or (some #{:admin :owner} roles)
-              (= author-email (:email user)))))))
+              (and author-slug (= author-slug (:slug user))))))))
 
 ^:rct/test
 (comment
-  (can-edit-post? {:user nil} {:post/author {:user/email "a@b.com"}}) ;=> false
-  (can-edit-post? {:user {:roles #{:admin} :email "x@b.com"}} {:post/author {:user/email "a@b.com"}}) ;=> true
-  (can-edit-post? {:user {:roles #{:member} :email "a@b.com"}} {:post/author {:user/email "a@b.com"}}) ;=> true
-  (can-edit-post? {:user {:roles #{:member} :email "b@b.com"}} {:post/author {:user/email "a@b.com"}})) ;=> false)
+  (can-edit-post? {:user nil} {:post/author {:user/slug "a"}}) ;=> false
+  (can-edit-post? {:user {:roles #{:admin}}} {:post/author {:user/slug "a"}}) ;=> true
+
+  ;; a member edits the posts whose author has their slug
+  (map #(can-edit-post? {:user {:roles #{:member} :slug %}} {:post/author {:user/slug "a"}})
+       ["a" "b"])
+  ;=> [true false]
+
+  ;; no slug on either side is no match
+  (can-edit-post? {:user {:roles #{:member}}} {:post/author {}}) ;=> false
+  )
 
 (defn admin-or-owner?
   "Is the current user an admin or owner?"

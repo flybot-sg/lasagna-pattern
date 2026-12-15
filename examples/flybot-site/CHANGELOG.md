@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The API schema declares `:user/roles`, which the owner's user list returns - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
 
+### Fixed
+
+- A member sees the edit button on the cards of their own posts. The check read the author's email, which the post list does not carry - [#67](https://github.com/flybot-sg/lasagna-pattern/issues/67).
+
 ## [0.4.6] - 2026-09-25
 
 ### Changed
