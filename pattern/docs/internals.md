@@ -31,7 +31,8 @@ The parts of `pattern` below the [README](../README.md): the core forms patterns
 ## Extension handlers
 
 - `register-var-option!` takes a keyword and a handler `(fn [option-value] -> pattern)`. The returned pattern is chained after the base matcher and inside the variable binding, so the variable binds the chain's result rather than the raw value; this is how `:when` and `:default` are implemented. Example: `(register-var-option! :extract (fn [k] (list '? :sub k)))` enables `(?x :extract :name)`, binding `?x` to the `:name` of the matched value.
-- `register-schema-rule!` takes `(fn [schema] -> {:type kw, :child-schema fn, :valid-keys set} | nil)`. `:type` is one of `:map :seq :string :number :keyword :symbol :boolean :any`, `:child-schema` maps a key or index to its sub-schema, and `:valid-keys` restricts the keys of a record schema. Rules are tried last-registered first.
+- `register-schema-rule!` takes `(fn [schema] -> {:type kw, :child-schema fn, :valid-keys set, :key-error fn} | nil)`. `:type` is `:map`, `:seq` or `:any`; any other type, such as `:string`, is a leaf, which holds no keys or elements. `:child-schema` maps a key or index to its sub-schema, `:valid-keys` restricts the keys of a record schema, and `:key-error` says why a key is invalid. `:positional? true` marks a schema whose `:child-schema` takes an element's position in the data, as a tuple does; it returns nil past the last position. Rules are tried last-registered first. A schema no rule knows is the leaf `:unknown`.
+- With a schema, the matcher keeps only what the schema declares, in `$`, in each variable and in `restrict-vars`. It drops a collection where the schema declares a leaf, and keeps a value whole under `:any` or a `:map` or `:seq` that declares no keys or elements. A union (`union-info`) keeps a key or element that one of its alternatives declares. Alternatives of different kinds, such as a string or a map, stay apart, and a value meets the alternatives of its own kind.
 
 ## Symbol resolution
 
@@ -42,8 +43,6 @@ Symbols inside `:when` predicates and function forms are resolved in this order:
 3. `clojure.core/resolve` and `eval`, on CLJ only.
 
 `(? :pred ...)`, which is what `:when` compiles to, is the only form that resolves its argument. On CLJS with neither SCI nor `:resolve`, compiling such a predicate throws; a pattern without one needs no resolver.
-
-The schema rules for `[:= v]`, `[:map-of k v]`, `[:or ...]`, `[:optional s]`, and `[:tuple ...]` are defined with `match-fn` and registered on CLJ only. Type keywords, record maps, enum sets, `[elem]` sequences, and Malli schemas through `sg.flybot.pullable.malli` work on both platforms.
 
 ## Gotchas
 

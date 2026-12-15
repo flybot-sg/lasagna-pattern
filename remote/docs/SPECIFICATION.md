@@ -116,7 +116,7 @@ Nested schema:
       posts-collection-schema]]))
 ```
 
-API root schemas can also be plain Clojure maps (not Malli schemas) to allow middleware to `assoc` additional keys. In that case, use Clojure metadata for root-level properties.
+API root schemas can also be plain Clojure maps (not Malli schemas) to allow middleware to `assoc` additional keys. Give each value as an `m/schema`: no rule knows a raw form such as `[:vector post-schema]`, so a pattern under it is refused or binds nil. Use Clojure metadata for root-level properties.
 
 ### Schema Wire Format
 

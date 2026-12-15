@@ -225,6 +225,21 @@
     (let [resp (test-handler (pull-request '{:restricted {:secret ?s}}))]
       (is (= 403 (:status resp))))))
 
+(deftest schema-trims-response-test
+  (let [items   (coll/collection (coll/atom-source {:initial [{:id 1 :name "Alice" :age 30}]}))
+        handler (http/make-handler (fn [_req]
+                                     {:data   {:items items}
+                                      :schema {:items [{:id :number :name :string}]}}))]
+    (testing "A read returns only the declared keys of a bound collection"
+      (is (= [{:id 1 :name "Alice"}]
+             (get (decode-body (handler (pull-request '{:items ?all}))) 'all))))
+    (testing "A write returns only the declared keys of the entity"
+      (is (= {:name "Carol"}
+             (-> (handler (pull-request '{:items {nil {:name "Carol" :age 40}}}))
+                 decode-body
+                 (get 'items)
+                 (dissoc :id)))))))
+
 (deftest read-failure-without-errors-config-422-test
   (testing "Read failure without :errors config returns 422 (generic match-failure)"
     (let [api (fn [_req] {:data {:broken nil}})

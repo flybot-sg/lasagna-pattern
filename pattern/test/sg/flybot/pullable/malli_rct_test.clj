@@ -1,6 +1,7 @@
 (ns sg.flybot.pullable.malli-rct-test
   "RCT blocks that need Malli. Outside src so rct-clr skips them."
   (:require [malli.core :as m]
+            [malli.util :as mu]
             [sg.flybot.pullable.impl :refer [compile-pattern vmr]]
             [sg.flybot.pullable.malli]))
 
@@ -91,4 +92,52 @@
   ;=> "Invalid key {:id \"1\"}: {:id [\"should be an integer\"]}"
   (:reason ((compile-pattern '{:history {{:id 1} {:bogus ?x}}} {:schema by-id}) (vmr {})))
   ;=> "Key :bogus not in schema"
+
+  ;; Bound vars are trimmed: an element from an indexed lookup, each value of
+  ;; a :map-of, each element of a :set
+  (:vars ((compile-pattern '{:users {{:id 1} ?u}} {:schema keyed})
+          (vmr {:users {{:id 1} {:id 1 :name "A" :age 30}}})))
+  ;=> {'u {:id 1 :name "A"}}
+  (:vars ((compile-pattern '{:history ?h} {:schema by-id})
+          (vmr {:history {{:id 1} {:title "t" :draft "d"}}})))
+  ;=> {'h {{:id 1} {:title "t"}}}
+  (:vars ((compile-pattern '{:tags ?t}
+                           {:schema (m/schema [:map [:tags [:set [:map [:name :string]]]]])})
+          (vmr {:tags #{{:name "a" :id 1}}})))
+  ;=> {'t #{{:name "a"}}}
+
+  ;; A Malli :tuple trims each element to the schema at its position
+  (:vars ((compile-pattern '[?x ?rest*]
+                           {:schema (m/schema [:tuple [:map [:a :int]] [:map [:b :int]]])})
+          (vmr [{:a 1 :z 0} {:b 2 :z 0}])))
+  ;=> '{x {:a 1} rest ({:b 2})}
+
+  ;; References resolve before trimming: :ref, a registry key, :merge
+  (def registry (merge (m/default-schemas) (mu/schemas) {::a [:map [:a :int]]}))
+  (mapv #(:val ((compile-pattern '{} {:schema (m/schema % {:registry registry})})
+                (vmr {:a 1 :b 2 :z 0})))
+        [[:ref ::a] ::a [:merge ::a [:map [:b :int]]]])
+  ;=> [{:a 1} {:a 1} {:a 1 :b 2}]
+
+  ;; :or, :orn and :multi keep the keys one alternative declares
+  (mapv #(:val ((compile-pattern '{} {:schema (m/schema %)}) (vmr {:a 1 :b 2 :z 0})))
+        [[:or [:map [:a :int]] [:map [:b :int]]]
+         [:orn [:x [:map [:a :int]]] [:y [:map [:b :int]]]]
+         [:multi {:dispatch :a} [1 [:map [:a :int]]] [2 [:map [:b :int]]]]])
+  ;=> [{:a 1 :b 2} {:a 1 :b 2} {:a 1 :b 2}]
+
+  ;; :and trims to the children that declare keys
+  (:val ((compile-pattern '{} {:schema (m/schema [:and [:map [:a :int]] [:fn map?]])})
+         (vmr {:a 1 :z 0})))
+  ;=> {:a 1}
+
+  ;; A sequence schema trims each element to the union of its element schemas
+  (:val ((compile-pattern '[?n ?m*] {:schema (m/schema [:cat :int [:* [:map [:a :int]]]])})
+         (vmr [1 {:a 1 :z 0}])))
+  ;=> [1 {:a 1}]
+
+  ;; An empty :map keeps a map whole, unless closed
+  (mapv #(:val ((compile-pattern '{} {:schema (m/schema %)}) (vmr {:a 1})))
+        [[:map] [:map {:closed true}]])
+  ;=> [{:a 1} {}]
   )

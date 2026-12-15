@@ -41,7 +41,8 @@
    [sg.flybot.kanban.server.system.progress :as progress]
    [sg.flybot.kanban.server.system.sync :as ksync]
    [sg.flybot.pullable.collection :as coll]
-   [sg.flybot.pullable.collection.malli :as coll-malli]))
+   [sg.flybot.pullable.collection.malli :as coll-malli]
+   [sg.flybot.pullable.malli]))
 
 (def ^:private lanes-schema
   [:and
@@ -283,7 +284,7 @@
 (def schema
   {:member (m/schema [:maybe [:map
                               [:me :map]
-                              [:projects [:vector :map]]
+                              [:projects [:vector {:ilookup [:map [:project/id :string]]} :map]]
                               [:members [:map-of [:map [:project/id :string]] [:vector :map]]]
                               [:connectors [:map-of :map [:vector :map]]]
                               [:connectors/systems [:vector :keyword]]

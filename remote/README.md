@@ -30,14 +30,17 @@ Building APIs typically requires defining schemas, writing resolvers, and mainta
 ### Server
 
 ```clojure
-(require '[sg.flybot.pullable.remote :as remote])
+(require '[sg.flybot.pullable.remote :as remote]
+         '[sg.flybot.pullable.malli] ; lets :schema take Malli schemas
+         '[malli.core :as m])
 
 ;; Define API function: ring-request → {:data :schema :errors :sample}
 (defn my-api [ring-request]
   {:data   {:posts posts-collection
             :users users-collection}
-   :schema {:posts [:vector Post]
-            :users [:vector User]}
+   :schema (m/schema [:map
+                      [:posts [:vector {:ilookup true} Post]]
+                      [:users [:vector {:ilookup true} User]]])
    :errors {:detect :error
             :codes  {:forbidden 403
                      :not-found 404}}})
@@ -226,7 +229,7 @@ A pattern is a mutation when it is a chain of single-key maps ending in `{query 
 
 ## Security
 
-Patterns are sandboxed: `:when` predicates are limited to a whitelist of type checks (`string?`, `int?`, ...), `fn` forms are rejected, nesting is capped at 100 levels, and with a `:schema` any undeclared key or invalid lookup key fails with `:schema-violation` (403).
+Patterns are sandboxed: `:when` predicates are limited to a whitelist of type checks (`string?`, `int?`, ...), `fn` forms are rejected, nesting is capped at 100 levels, and with a `:schema` any undeclared key or invalid lookup key fails with `:schema-violation` (403). `remote` also drops from every response the data the schema does not declare, and a match error holds no matched data.
 
 ## Public API
 

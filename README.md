@@ -83,7 +83,7 @@ Core DSL. Compiles EDN patterns into matcher functions. Works with maps, sequenc
 ((match-fn '{{:post/id 1} ?post} ?post) posts-collection)
 ;=> {:post/id 1 :post/title "Hello" ...}
 
-;; Original input in body
+;; Matched value in body
 ((match-fn '{:a ?x} (assoc $ :sum ?x)) {:a 1 :b 2})  ;=> {:a 1 :b 2 :sum 1}
 ```
 

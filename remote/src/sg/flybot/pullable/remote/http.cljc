@@ -723,10 +723,11 @@
   "Returns success with the full mutation result, or failure when the
    path errors, the collection is missing, or :detect flags the result."
   [api-fn ring-request {:keys [path query value]}]
-  (let [{:keys [data errors]} (api-fn ring-request)
+  (let [{:keys [data schema errors]} (api-fn ring-request)
         detect-fn (make-detect-fn (:detect errors))
         [coll path-err] (detect-path-error data path detect-fn)
         result-key (last path)
+        result-sym (keyword->symbol result-key)
         res (if path-err
               (let [{:keys [type message]} path-err]
                 (failure (error type (or message (name type)) (:path path-err))))
@@ -734,7 +735,8 @@
                 (let [result (coll/mutate! coll query value)]
                   (if-let [{:keys [type message]} (when detect-fn (detect-fn result))]
                     (failure (error type (or message (name type)) (vec path)))
-                    (success {result-key result} {(keyword->symbol result-key) result})))
+                    (cond-> (success {result-key result} {result-sym result})
+                      schema (update result-sym pattern/restrict-element schema path))))
                 (failure (error :invalid-collection
                                 (str "Collection " (pr-str path) " not found or unavailable")))))]
     (vary-meta res assoc ::error-codes (:codes errors))))
@@ -774,6 +776,7 @@
               (failure all-errs)
               :else
               (cond-> (success (:val result) kept-vars)
+                schema (pattern/restrict-vars result)
                 (seq all-errs) (vary-meta assoc ::detected-errors all-errs)))))
         (vary-meta assoc ::error-codes (:codes errors)))))
 
