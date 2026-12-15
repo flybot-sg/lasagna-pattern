@@ -186,7 +186,8 @@
 (comment
   (page-mode? {:tag-filter "Home"}) ;=> true
   (page-mode? {:tag-filter "clojure"}) ;=> false
-  (page-mode? {:tag-filter nil})) ;=> false)
+  (page-mode? {:tag-filter nil}) ;=> false
+  )
 
 (defn author-mode?
   "Is the current view showing posts by a specific author?"
@@ -215,7 +216,8 @@
   (strip-frontmatter "---\nauthor: Bob\n---\n\nHello") ;=> "Hello"
   (strip-frontmatter "***\nauthor: Bob\n***\n\nHello") ;=> "Hello"
   (strip-frontmatter "Just content") ;=> "Just content"
-  (strip-frontmatter nil)) ;=> "")
+  (strip-frontmatter nil) ;=> ""
+  )
 
 (defn- has-h1?
   [content]
@@ -248,7 +250,8 @@
 ^:rct/test
 (comment
   (logged-in? {:user nil}) ;=> false
-  (logged-in? {:user {:email "t@t.com"}})) ;=> true)
+  (logged-in? {:user {:email "t@t.com"}}) ;=> true
+  )
 
 (defn can-edit?
   "Can the current user edit/create/delete posts?"
@@ -258,7 +261,8 @@
 ^:rct/test
 (comment
   (can-edit? {:user {:roles #{}}}) ;=> false
-  (can-edit? {:user {:roles #{:member}}})) ;=> true)
+  (can-edit? {:user {:roles #{:member}}}) ;=> true
+  )
 
 (defn can-edit-post?
   "Can the current user edit this specific post?"
@@ -293,7 +297,8 @@
 ^:rct/test
 (comment
   (admin-or-owner? {:user {:roles #{:admin}}}) ;=> true
-  (admin-or-owner? {:user {:roles #{:member}}})) ;=> false)
+  (admin-or-owner? {:user {:roles #{:member}}}) ;=> false
+  )
 
 ;;=============================================================================
 ;; State Transitions (pure db -> db updaters)
@@ -480,7 +485,8 @@
 (comment
   (:mobile-nav-open? (toggle-mobile-nav {:mobile-nav-open? false})) ;=> true
   (:mobile-nav-open? (toggle-mobile-nav {:mobile-nav-open? true})) ;=> false
-  (:mobile-nav-open? (close-mobile-nav {:mobile-nav-open? true}))) ;=> false)
+  (:mobile-nav-open? (close-mobile-nav {:mobile-nav-open? true})) ;=> false
+  )
 
 ;; --- Tag Filter / Pages ---
 
