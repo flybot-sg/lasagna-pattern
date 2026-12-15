@@ -12,6 +12,7 @@ Releases before 0.3.0 predate this file.
 ### Fixed
 
 - `bb serve` and `bb server` start the UI and the backend, as the README says. The playground had no such tasks - [#67](https://github.com/flybot-sg/lasagna-pattern/issues/67).
+- The "Optional [a b?]" example says `?second?` is not bound when the tag is absent. It said the tag is nil - [#67](https://github.com/flybot-sg/lasagna-pattern/issues/67).
 
 ## [0.4.6] - 2026-09-25
 
