@@ -67,6 +67,13 @@
   (-fapply [this _f] this)
   (-bind [this _sym _v] this))
 
+^:rct/test
+(comment
+  ;; a failure passes through -fapply and -bind unchanged
+  [(-fapply (fail "r" :t 1) (fn [_] 999)) (-bind (fail "r" :t 1) 'x 2)]
+  ;=>> [{:reason "r"} {:reason "r"}]
+  )
+
 (defn fail
   "Create a failure with given reason, matcher type, and value"
   ([reason mt value]
@@ -83,12 +90,26 @@
     (> (:depth f1) (:depth f2)) f1
     :else f2))
 
+^:rct/test
+(comment
+  ;; the failure that got further, the other one when one is nil
+  (map #(:reason (apply deeper-failure %))
+       [[nil (fail "b" :t 0)] [(fail "a" :t 0) nil]
+        [(fail "a" :t 0 [] 2) (fail "b" :t 0 [] 1)] [(fail "a" :t 0 [] 1) (fail "b" :t 0 [] 2)]])
+  ;=> ["b" "a" "a" "b"]
+  )
+
 (defn nest-failure
   "Add path segment and increment depth for nested matching"
   [failure segment]
   (-> failure
       (update :path #(into [segment] %))
       (update :depth inc)))
+
+^:rct/test
+(comment
+  (nest-failure (fail "r" :t 1 [:inner] 1) :outer) ;=>> {:path [:outer :inner] :depth 2}
+  )
 
 (defrecord ValMatchResult [val vars]
   IMatchResult
@@ -109,10 +130,26 @@
       :else
       (fail (str "binding conflict for '" sym "'") :bind val))))
 
+^:rct/test
+(comment
+  ;; -fapply puts the result of f in :val, or returns the failure f returns
+  [(-fapply (vmr 3) (fn [{:keys [val]}] (inc val))) (-fapply (vmr 3) (fn [_] (fail "r" :t 3)))]
+  ;=>> [{:val 4} failure?]
+
+  ;; -bind adds a binding, keeps an equal one, and fails on a conflict
+  (map #(-bind (vmr 3 {'a 4}) %1 %2) '[b a a] [5 4 5])
+  ;=>> [{:vars {'a 4 'b 5}} {:vars {'a 4}} {:reason "binding conflict for 'a'"}]
+  )
+
 (defn vapply
   "apply `f` to a `mr`'s `:val`"
   [mr f]
   (-fapply mr (comp f :val)))
+
+^:rct/test
+(comment
+  (vapply (vmr 3) inc) ;=>> {:val 4}
+  )
 
 (defn vmr
   "returns a mr with `val` and `vars`"
@@ -131,60 +168,11 @@
 
 ^:rct/test
 (comment
-  ;;-------------------------------------------------------------------
-  ;; vapply - applies function to val
-  ;;-------------------------------------------------------------------
-  ;; transforms val by applying f
-  (vapply (vmr 3) inc) ;=>> {:val 4}
-
-  ;;-------------------------------------------------------------------
-  ;; -fapply - applies function to full mr
-  ;;-------------------------------------------------------------------
-  ;; returns new val from function result
-  (-fapply (vmr 3) (fn [{:keys [val]}] (inc val))) ;=>> {:val 4}
-  ;; MatchFailure implements protocol, returns self unchanged
-  (-fapply (fail "test" :t 1) (fn [_] 999)) ;=>> failure?
-
-  ;;-------------------------------------------------------------------
-  ;; -bind - variable binding
-  ;;-------------------------------------------------------------------
-  ;; adds new binding to vars
-  (-bind (vmr 3) 'a 4) ;=>> {:vars {'a 4}}
-  ;; unification with same value succeeds
-  (-bind (vmr 3 {'a 4}) 'a 4) ;=>> {:vars {'a 4}}
-  ;; unification conflict returns failure
-  (-bind (vmr 3 {'a 4}) 'a 5) ;=>> failure?
-  ;; MatchFailure implements protocol, returns self unchanged
-  (-bind (fail "test" :t 1) 'x 2) ;=>> failure?
-
-  ;;-------------------------------------------------------------------
-  ;; merge-vars - merge variable bindings with unification
-  ;;-------------------------------------------------------------------
-  ;; merges vars from other into mr
   (merge-vars (vmr 1 {'a 1}) (vmr 2 {'b 2})) ;=>> {:val 1 :vars {'a 1 'b 2}}
-  ;; handles nil vars gracefully
-  (merge-vars (vmr 1 {'a 1}) (vmr 2)) ;=>> {:val 1 :vars {'a 1}}
-  ;; unification succeeds when same var has same value
-  (merge-vars (vmr 1 {'x 5}) (vmr 2 {'x 5})) ;=>> {:val 1 :vars {'x 5}}
-  ;; unification fails when same var has different values
-  (merge-vars (vmr 1 {'x 5}) (vmr 2 {'x 6})) ;=>> failure?
 
-  ;;-------------------------------------------------------------------
-  ;; deeper-failure - select best failure
-  ;;-------------------------------------------------------------------
-  ;; returns failure with greater depth
-  (deeper-failure (fail "a" :t 1 [] 1) (fail "b" :t 2 [] 2)) ;=>> {:depth 2}
-  ;; handles nil arguments
-  (deeper-failure nil (fail "b" :t 2)) ;=>> failure?
-  (deeper-failure (fail "a" :t 1) nil) ;=>> failure?
-
-  ;;-------------------------------------------------------------------
-  ;; nest-failure - add path segment
-  ;;-------------------------------------------------------------------
-  ;; adds segment to path and increments depth
-  (nest-failure (fail "reason" :t "val") :key) ;=>> {:path [:key] :depth 1}
-  ;; prepends to existing path
-  (nest-failure (fail "reason" :t "val" [:inner] 1) :outer)) ;=>> {:path [:outer :inner] :depth 2})
+  ;; other holds no vars
+  (merge-vars (vmr 1 {'a 1}) (vmr 2 nil)) ;=>> {:val 1 :vars {'a 1}}
+  )
 
 ;;=============================================================================
 ;; SECTION 2: Matcher Primitives
@@ -214,10 +202,20 @@
                mr
                (fail "Predicate fail" :val val)))))
 
+^:rct/test
+(comment
+  (map (mpred even?) [(vmr 4) (vmr 3)]) ;=>> [{:val 4} {:reason "Predicate fail"}]
+  )
+
 (defn mval
   "a matcher that succeeds when mr's value equals v"
   [v]
   (mpred #(= % v)))
+
+^:rct/test
+(comment
+  (map (mval 3) [(vmr 3) (vmr 5)]) ;=>> [{:val 3} failure?]
+  )
 
 (def wildcard
   "A matcher that matches anything"
@@ -228,12 +226,22 @@
   [f]
   (matcher :sub #(vapply % f)))
 
+^:rct/test
+(comment
+  ((msub inc) (vmr 3)) ;=>> {:val 4}
+  )
+
 (defn mf
   "A matcher that applies `f` to the full match result (not just :val).
    `f` receives the mr and its return value becomes the new :val.
    Use msub when you only need to transform :val."
   [f]
   (matcher :f #(-fapply % f)))
+
+^:rct/test
+(comment
+  ((mf (fn [{:keys [vars val]}] (+ val (vars 'a)))) (vmr 3 {'a 2})) ;=>> {:val 5}
+  )
 
 (defn mvar
   "bind a `child` matcher's `:val` to a `sym`"
@@ -248,18 +256,8 @@
 
 ^:rct/test
 (comment
-  ;; mpred succeeds when predicate passes, fails otherwise
-  (map (mvar 'a (mpred even?)) [(vmr 4) (vmr 3)]) ;=>>
-  [{:val 4 :vars {'a 4}} failure?]
-  ;; mval succeeds on exact value match
-  ((mval 3) (vmr 3)) ;=>> {:val 3}
-  ;; mval fails on value mismatch
-  ((mval 3) (vmr 5)) ;=>> failure?
-  ;; msub transforms val by applying function
-  ((msub inc) (vmr 3)) ;=>> {:val 4}
-  ;; mf transforms using full match result (access to both val and vars)
-  ((mf (fn [{:keys [vars val]}] (+ val (vars 'a)))) (vmr 3 {'a 2})) ;=>> 
-  {:val 5})
+  (map (mvar 'a (mpred even?)) [(vmr 4) (vmr 3)]) ;=>> [{:val 4 :vars {'a 4}} failure?]
+  )
 
 (defn regex?
   "Returns true if x is a regex pattern"
@@ -285,6 +283,16 @@
                    (or best-fail (fail "no matchers to try" :or (:val mr)))))))
     identity))
 
+^:rct/test
+(comment
+  ;; the first success, or a failure when none succeeds
+  (map (mor [(mpred neg?) (mpred even?)]) [(vmr -1) (vmr 2) (vmr 3)])
+  ;=>> [{:val -1} {:val 2} failure?]
+
+  ;; no matchers: the mr unchanged
+  ((mor nil) (vmr 42)) ;=>> {:val 42}
+  )
+
 (defn mcase
   "a matcher tests sequentially `kv-matchers`, which is a key to a matcher,
   bind the successful key to `sym`"
@@ -300,6 +308,16 @@
                      (cond-> result sym (-bind sym k))))
                  (or best-fail (fail "no matchers matched" :case (:val mr))))))))
 
+^:rct/test
+(comment
+  ;; binds the key of the first success to sym, or fails when none succeeds
+  (map (mcase [:neg (mpred neg?) :even (mpred even?)] 'k) [(vmr -1) (vmr 2) (vmr 3)])
+  ;=>> [{:vars {'k :neg}} {:vars {'k :even}} failure?]
+
+  ;; without sym, binds nothing
+  (:vars ((mcase [:neg (mpred neg?)] nil) (vmr -1))) ;=> {}
+  )
+
 (defn mnot
   "a matcher that succeeds when `child` fails, and fails when `child` succeeds"
   [child]
@@ -311,18 +329,8 @@
 
 ^:rct/test
 (comment
-  ;; mor returns first successful match (short-circuits)
-  (map (mor [(mpred neg?) (mpred even?)]) [(vmr -1) (vmr 2) (vmr 3)]) ;=>>
-  [{} {} failure?]
-  ;; mor with empty vector returns mr unmodified
-  ((mor []) (vmr 42)) ;=>>
-  {:val 42 :vars {}}
-  ;; mor with nil returns mr unmodified
-  ((mor nil) (vmr 42)) ;=>>
-  {:val 42 :vars {}}
-  ;; mcase tries matchers in order, binds key of first success to symbol
-  ((mcase [0 (mpred even?) 1 (mpred odd?)] 'b) (vmr 3)) ;=>> 
-  {:vars {'b 1}})
+  (map (mnot (mval 3)) [(vmr 4) (vmr 3)]) ;=>> [{:val 4} failure?]
+  )
 
 ;;## Map matcher
 
@@ -354,29 +362,22 @@
 
 ^:rct/test
 (comment
-  ;; mmap succeeds when all key matchers succeed, collects vars
-  (def mm (mmap {:a (mvar 'a (mval 4)) :b (mpred even?)}))
-  (mm (vmr {:a 4 :b 0})) ;=>> {:val {:a 4 :b 0} :vars {'a 4}}
-  ;; mmap fails when any key matcher fails
-  (mm (vmr {:a 4 :b 3})) ;=>>
-  failure?
+  ;; on a map, keeps the keys it does not match
+  ((mmap {:a (mvar 'a (mval 4))}) (vmr {:a 4 :b 0})) ;=>> {:val {:a 4 :b 0} :vars {'a 4}}
 
-  ;; mmap works with ILookup implementations (not just maps)
-  ;; This is essential for lazy data sources
-  (def test-ilookup
-    (reify clojure.lang.ILookup
-      (valAt [_ k] (get {:a 1 :b 2} k))
-      (valAt [_ k nf] (get {:a 1 :b 2} k nf))))
-  ((mmap {:a (mvar 'x wildcard)}) (vmr test-ilookup)) ;=>>
-  {:val {:a 1} :vars {'x 1}}
+  ;; on an ILookup, holds only the keys it matched
+  (:val ((mmap {:a wildcard})
+         (vmr (reify clojure.lang.ILookup
+                (valAt [_ k] (get {:a 1 :b 2} k))
+                (valAt [_ k nf] (get {:a 1 :b 2} k nf))))))
+  ;=> {:a 1}
 
-  ;; mmap with non-keyword keys (indexed lookup)
-  (def idx-lookup
-    (reify clojure.lang.ILookup
-      (valAt [_ k] (get {{:id 1} {:name "Alice"}} k))
-      (valAt [_ k nf] (get {{:id 1} {:name "Alice"}} k nf))))
-  ((mmap {{:id 1} (mvar 'result wildcard)}) (vmr idx-lookup)) ;=>>
-  {:val {{:id 1} {:name "Alice"}} :vars {'result {:name "Alice"}}})
+  ;; a key that fails gives a failure at its path
+  ((mmap {:a (mval 4)}) (vmr {:a 3})) ;=>> {:path [:a]}
+
+  ;; fails on what is neither a map nor an ILookup
+  ((mmap {:a wildcard}) (vmr 3)) ;=>> failure?
+  )
 
 ;;## Sequence matchers
 ;;
@@ -395,6 +396,12 @@
              (= :end meta)
              (map? meta)))))
 
+^:rct/test
+(comment
+  (map zipper? [(-> (zip/vector-zip [1 2]) zip/down) [nil :end] [1 nil] [1 2] [1 2 3] '(1 nil)])
+  ;=> [true true true false false false]
+  )
+
 (defn zip-advance
   "Advance zipper to next sibling. Returns end-marker if no more siblings.
    Unlike zip/next, this does NOT descend into nested sequences.
@@ -405,6 +412,15 @@
     ;; No more siblings - create end marker that preserves the tree
     ;; Store the root in metadata so zip/root equivalent can be retrieved
     (with-meta [nil :end] {::zip-root (zip/root z)})))
+
+^:rct/test
+(comment
+  ;; the next sibling, or an end marker that keeps the root
+  (zip/node (zip-advance (-> (zip/vector-zip [1 2]) zip/down))) ;=> 2
+  (let [z (zip-advance (-> (zip/vector-zip [1]) zip/down))]
+    [z (::zip-root (meta z))])
+  ;=> [[nil :end] [1]]
+  )
 
 (defn mzone
   "A sub-matcher means a single value matches by the `child` matcher"
@@ -432,22 +448,17 @@
 
 ^:rct/test
 (comment
-  ;; zipper? recognizes valid zipper structures
-  (zipper? (-> (zip/vector-zip [1 2]) zip/down)) ;=> true
-  (zipper? [nil :end]) ;=> true
-  (zipper? [1 nil]) ;=> true
-  ;; zipper? rejects non-zipper values
-  (zipper? '(1 2 3)) ;=> false
-  (zipper? [1 2 3]) ;=> false
-  (zipper? "hello") ;=> false
+  ;; matches the element and advances, replacing an element child changed
+  (let [z (-> (zip/vector-zip [3 4]) zip/down)]
+    [((mzone (mvar 'a (mval 3))) (vmr z))
+     (zip/root (:val ((mzone (msub inc)) (vmr z))))
+     ((mzone (mval 4)) (vmr z))])
+  ;=>> [{:vars {'a 3}} [4 4] failure?]
 
-  ;; mzone matches single element in zipper sequence
-  ((mzone (mvar 'a (mval 3))) (vmr (-> (zip/vector-zip [3 4]) zip/down))) ;=>> {:vars {'a 3}}
-  ;; mzone fails at end of sequence (no element to match)
-  ((mzone (mvar 'a (mval 3))) (vmr [nil :end])) ;=>> failure?
-  ;; mzone fails gracefully with non-zipper input (instead of throwing exception)
-  ((mzone wildcard) (vmr '("hello" "world"))) ;=>> 
-  failure?)
+  ;; fails at the end, and on a value that is not a zipper
+  [((mzone wildcard) (vmr [nil :end])) ((mzone wildcard) (vmr '(1 2)))]
+  ;=>> [{:reason "unexpected end of sequence"} failure?]
+  )
 
 (defn- optional [x] (some-> x meta ::optional))
 
@@ -462,6 +473,14 @@
               (cons head acc)))
           []
           (reverse sub-matchers)))
+
+^:rct/test
+(comment
+  ;; an optional takes the matchers after it as its continuation
+  (map (comp count expand-optionals)
+       [[(mzone wildcard) mterm] [(mzoption wildcard) (mzone wildcard) mterm]])
+  ;=> [2 1]
+  )
 
 (defn mzsubseq
   "a sub-matcher can contains `sub-matchers`, bind the result to `sym` if not nil,
@@ -486,6 +505,17 @@
                     (let [[rslt vals _] result]
                       (cond-> rslt sym (-bind sym (cond->> vals (some? len) (take len))))))))))))
 
+^:rct/test
+(comment
+  ;; binds the elements its matchers consumed
+  ((mseq [(mzsubseq (repeat 2 (mzone (mpred even?))) 'a) (mzone (mpred odd?)) mterm])
+   (vmr [2 4 7]))
+  ;=>> {:vars {'a [2 4]}}
+
+  ;; a failure carries the index of the matcher that failed
+  ((mseq [(mzsubseq [(mzone wildcard) (mzone (mval 2))] nil)]) (vmr [1 3])) ;=>> {:path [1]}
+  )
+
 (defn mzoption
   "a sub-matcher matches to `child` optionally"
   ([child]
@@ -498,6 +528,14 @@
                                m0 (mzsubseq nxt nil)]
                            (mor (if lazy? [m0 m1] [m1 m0])))))))
 
+^:rct/test
+(comment
+  ;; greedy takes the element when it can, lazy only when it must
+  (map #(:vars ((mseq [(mzoption (mvar 'a wildcard) %) (mzfilter any? {:sym 'r})]) (vmr [1])))
+       [false true])
+  ;=> '[{a 1 r []} {r [1]}]
+  )
+
 (defn- zip-root*
   "Get the root of a zipper, handling our custom end-marker.
    For end-markers, retrieves root from metadata."
@@ -505,6 +543,12 @@
   (if-let [root (::zip-root (meta z))]
     root
     (zip/root z)))
+
+^:rct/test
+(comment
+  [(zip-root* (with-meta [nil :end] {::zip-root [1]})) (zip-root* (-> (zip/vector-zip [1 2]) zip/down))]
+  ;=> [[1] [1 2]]
+  )
 
 (defn mseq
   "a matcher matches a sequence by its `sub-matchers`"
@@ -540,6 +584,23 @@
                                                 (into e matched)))
                                             matched))))))))))))
 
+^:rct/test
+(comment
+  ;; a vector stays a vector, a list a list
+  (let [m (mseq [(mzone wildcard) mterm])]
+    [(vector? (:val (m (vmr [1])))) (list? (:val (m (vmr '(1)))))])
+  ;=> [true true]
+
+  ;; a seqable that is not a collection, such as a string, gives a seq
+  (:val ((mseq [(mzone wildcard) mterm]) (vmr "a"))) ;=> [\a]
+
+  ;; an empty seq
+  ((mseq [mterm]) (vmr [])) ;=>> {:val []}
+
+  ;; fails on what is not seqable, and when a matcher fails
+  [((mseq []) (vmr 3)) ((mseq [(mzone (mval 1))]) (vmr [2]))] ;=>> [failure? failure?]
+  )
+
 (def mterm
   "a matcher tests if it is the end of a seq"
   (matcher :subseq
@@ -551,29 +612,9 @@
 
 ^:rct/test
 (comment
-  ;; mseq fails on non-seqable input
-  ((mseq []) (vmr 3)) ;=>> failure?
-  ;; mterm succeeds at end, fails when elements remain
-  (map mterm [(vmr [nil :end]) (vmr (-> (zip/vector-zip [3]) zip/down))]) ;=>>
-  [identity failure?]
-  ;; mseq single element match with termination check
-  (map (mseq [(mzone (mvar 'a (mpred even?))) mterm]) [(vmr [0]) (vmr [2 4]) (vmr [1])]) ;=>>
-  [{:vars {'a 0}} failure? failure?]
-  ;; mseq handles nil elements correctly
-  (map (mseq [(mzone (mpred nil?))]) [(vmr []) (vmr [nil])]) ;=>> [failure? {:val [nil]}]
-  ;; mseq result can be bound via mvar
-  ((mvar 'a (mseq [(mzone (mval 4))])) (vmr [4])) ;=>> {:vars {'a [4]}}
-  ;; mseq supports value transformation via msub
-  ((mseq [(mzone (mvar 'b (msub inc)))]) (vmr [3])) ;=>> {:val [4] :vars {'b 4}}
-  ;; mzoption optional element - present vs absent
-  (map (mseq [(mzoption (mvar 'a (mval 3))) (mzone (mval 0)) mterm]) [(vmr [3 0]) (vmr [0])]) ;=>>
-  [{:vars {'a 3}} {}]
-  ;; mzoption lazy mode prefers shorter match first
-  (map (mseq [(mzoption (mvar 'a (mval 5)) true) (mzone (mvar 'b (mval 5))) mterm]) [(vmr [5]) (vmr [5 5])]) ;=>>
-  [{:vars '{b 5}} {:vars '{a 5 b 5}}]
-  ;; mzsubseq captures fixed-length subsequence
-  ((mseq [(mzsubseq (repeat 3 (mzone (mpred even?))) 'a) (mzone (mpred odd?)) mterm]) (vmr [2 4 6 7])) ;=>>
-  {:vars {'a [2 4 6]}})
+  (map mterm [(vmr [nil :end]) (vmr (-> (zip/vector-zip [3]) zip/down))])
+  ;=>> [{:val [nil :end]} {:reason "expected end of sequence"}]
+  )
 
 (defn- try-match-elements
   "Try to match elements from zipper using child matcher.
@@ -596,6 +637,15 @@
           [items z]
           (recur (zip-advance z) (conj items (:val result))))))))
 
+^:rct/test
+(comment
+  ;; stops at max-len, at an element child refuses, or at the end
+  (let [zmr (vmr (-> (zip/vector-zip [2 4 5]) zip/down))]
+    (map #(first (try-match-elements (mpred even?) zmr %)) [1 nil]))
+  ;=> [[2] [2 4]]
+  (first (try-match-elements wildcard (vmr (-> (zip/vector-zip [1 2]) zip/down)) nil)) ;=> [1 2]
+  )
+
 (defn- try-lengths
   "Try matching at different lengths in order, returns first success or failure.
    `lengths` is a seq of lengths to try (e.g., (range min max) or (range max min -1))."
@@ -610,6 +660,15 @@
             (recur more)
             (cond-> (merge-vars zmr attempt)
               sym (-bind sym (take len items)))))))))
+
+^:rct/test
+(comment
+  ;; the first length after which the rest matches, its items bound to sym
+  (let [zmr (vmr (-> (zip/vector-zip [1 2 3]) zip/down))
+        nxt (mzsubseq [(mzone (mval 3)) mterm] nil)]
+    [(try-lengths zmr [1 2 3] [0 1 2] nxt 'a) (try-lengths zmr [1 2 3] [0 1] nxt 'a)])
+  ;=>> [{:vars {'a [1 2]}} failure?]
+  )
 
 (defn mzrepeat
   "a sub-matcher repeats the `child` matcher with minimum length of `min-len`,
@@ -641,13 +700,19 @@
 
 ^:rct/test
 (comment
-  ;; mzrepeat exact length matches exactly min-len elements
-  (map (mseq [(mzrepeat (mpred even?) 3 {:sym 'a}) mterm]) [(vmr [8 10 12]) (vmr [8 10]) (vmr [8 10 12 4])]) ;=>>
-  [{:vars {'a [8 10 12]}} failure? failure?]
-  ;; mzrepeat variable length (lazy) matches minimum needed
-  (map (mseq [(mzrepeat (mpred even?) 0 {:max-len 2 :sym 'a}) (mzone (mval 3)) mterm])
-       [(vmr [3]) (vmr [0 3]) (vmr [0 2 3]) (vmr [0 2 4 3])]) ;=>>
-  [{:vars '{a []}} {:vars '{a [0]}} {:vars '{a [0 2]}} failure?])
+  ;; without :max-len, exactly min-len elements
+  ((mseq [(mzrepeat (mpred even?) 2 {:sym 'a}) mterm]) (vmr [2 4])) ;=>> {:vars {'a [2 4]}}
+
+  ;; with :max-len, fewer than min-len elements fail
+  ((mseq [(mzrepeat (mpred even?) 2 {:max-len nil}) mterm]) (vmr [2 3])) ;=>> failure?
+
+  ;; lazy takes as few elements as it can, greedy as many
+  (map #(:vars ((mseq [(mzrepeat wildcard 0 {:max-len nil :sym 'a :greedy? %})
+                       (mzfilter any? {:sym 'r})])
+                (vmr [1 2])))
+       [false true])
+  ;=> '[{a () r [1 2]} {a (1 2) r []}]
+  )
 
 (defn mzfilter
   "A sub-matcher that filters remaining elements by `pred`, collecting matches.
@@ -668,13 +733,8 @@
 
 ^:rct/test
 (comment
-  ;; mzfilter collects elements matching predicate
-  ((mseq [(mzfilter even? {:sym 'evens})]) (vmr [1 2 3 4 5 6])) ;=>> {:vars '{evens [2 4 6]}}
-  ;; mzfilter returns empty when no matches
-  ((mseq [(mzfilter neg? {:sym 'negs})]) (vmr [1 2 3])) ;=>> {:vars '{negs []}}
-  ;; mzfilter combines with other sub-matchers
-  ((mseq [(mzone (mvar 'first wildcard)) (mzfilter even? {:sym 'rest-evens})]) (vmr [1 2 3 4 5 6])) ;=>>
-  {:vars '{first 1 rest-evens [2 4 6]}})
+  ((mseq [(mzfilter even? {:sym 'evens})]) (vmr [1 2 3 4])) ;=>> {:vars '{evens [2 4]}}
+  )
 
 (defn mzfirst
   "A sub-matcher that finds the first element matching `pred`.
@@ -698,13 +758,10 @@
 
 ^:rct/test
 (comment
-  ;; mzfirst finds first element matching predicate
-  ((mseq [(mzfirst even? {:sym 'first-even})]) (vmr [1 3 5 6 7 8])) ;=>> {:val 6 :vars '{first-even 6}}
-  ;; mzfirst fails when no element matches
-  ((mseq [(mzfirst neg? {})]) (vmr [1 2 3])) ;=>> failure?
-  ;; mzfirst combines with other sub-matchers
-  ((mseq [(mzone (mvar 'head wildcard)) (mzfirst even? {:sym 'first-even})]) (vmr [1 3 4 5 6])) ;=>>
-  {:val 4 :vars '{head 1 first-even 4}})
+  ;; the first element pred accepts, or a failure when none does
+  [((mseq [(mzfirst even? {:sym 'e})]) (vmr [1 4 6])) ((mseq [(mzfirst neg? {})]) (vmr [1]))]
+  ;=>> [{:val 4 :vars '{e 4}} failure?]
+  )
 
 (defn mzcollect
   "A sub-matcher that collects all remaining elements matching pred into sym.
@@ -726,6 +783,15 @@
                         (-bind (assoc zmr :val z) sym items)
                         (fail "element doesn't match" :collect node))))))))))
 
+^:rct/test
+(comment
+  ;; collects the elements pred accepts up to the first it refuses, at least min-len
+  (map #((mzcollect even? 'a 1) (vmr %))
+       [(-> (zip/vector-zip [2 4]) zip/down) (-> (zip/vector-zip [2 3]) zip/down)
+        (-> (zip/vector-zip [3]) zip/down) [nil :end]])
+  ;=>> [{:vars {'a [2 4]}} {:vars {'a [2]}} {:reason "element doesn't match"} failure?]
+  )
+
 (defn mchain
   "Chain multiple matchers sequentially - output of one feeds into next"
   [children]
@@ -737,6 +803,12 @@
                            (reduced result)
                            result)))
                      mr children))))
+
+^:rct/test
+(comment
+  ;; feeds each matcher's result to the next, stops at a failure
+  (map (mchain [(msub inc) (mpred even?)]) [(vmr 1) (vmr 2)]) ;=>> [{:val 2} failure?]
+  )
 
 ;;=============================================================================
 ;; SECTION 3: Pattern DSL and Compilation
@@ -849,61 +921,27 @@
 
 ^:rct/test
 (comment
-  ;; resolve-fn: resolves symbols and fn forms to functions at compile time
+  ;; a function as is
+  (resolve-fn odd?) ;=> odd?
 
-  ;; function passes through unchanged
-  (fn? (resolve-fn odd?)) ;=> true
-  ;; symbol resolves to function
-  (fn? (resolve-fn 'odd?)) ;=> true
-  ;; resolved function works correctly
+  ;; a symbol, through the resolver, which may return a var or a value
   ((resolve-fn 'odd?) 3) ;=> true
-  ((resolve-fn 'odd?) 4) ;=> false
-  ;; non-existent symbol throws
-  (try (resolve-fn 'nonexistent-fn-12345) (catch Exception e :threw)) ;=> :threw
+  (binding [*resolve-sym* (constantly #'odd?)] ((resolve-fn 'x) 3)) ;=> true
 
-  ;; fn forms are evaluated to create functions
-  (fn? (resolve-fn '(fn [x] (odd? x)))) ;=> true
+  ;; a symbol that does not resolve, or not to a function
+  (binding [*resolve-sym* (constantly nil)] (resolve-fn 'x))
+  ;throws=>> {:error/message "Cannot resolve symbol"}
+  (binding [*resolve-sym* (constantly 42)] (resolve-fn 'x))
+  ;throws=>> {:error/message "Symbol does not resolve to a function"}
+
+  ;; a fn form, through the evaluator
   ((resolve-fn '(fn [x] (odd? x))) 3) ;=> true
-  ;; fn* forms (from #(...) reader macro) also work
-  (fn? (resolve-fn '(fn* [p1__1#] (odd? p1__1#)))) ;=> true
+  (binding [*eval-form* (constantly 42)] (resolve-fn '(fn [] 42)))
+  ;throws=>> {:error/message "Form did not evaluate to a function"}
 
-  ;; Symbol resolution in patterns:
-  ;; '(? :pred odd?) now works - symbol is resolved to function
-  (let [m (compile-pattern '(? :pred odd?))]
-    (failure? (m (vmr 3)))) ;=> false
-  (let [m (compile-pattern '(? :pred odd?))]
-    (failure? (m (vmr 4)))) ;=> true
-
-  ;; Anonymous functions in patterns:
-  ;; '(? :pred #(zero? (mod % 3))) works - fn form is evaluated
-  (let [m (compile-pattern '(? :pred #(zero? (mod % 3))))]
-    (failure? (m (vmr 3)))) ;=> false
-  (let [m (compile-pattern '(? :pred #(zero? (mod % 3))))]
-    (failure? (m (vmr 4)))) ;=> true
-  (let [m (compile-pattern '(? :pred #(zero? (mod % 3))))]
-    (failure? (m (vmr 6)))) ;=> false
-
-  ;; :when option also works with symbols and fn forms
-  (let [m (compile-pattern (list '?x :when 'odd?))]
-    (:vars (m (vmr 3)))) ;=>> {'x 3}
-  (let [m (compile-pattern (list '?x :when 'odd?))]
-    (failure? (m (vmr 4)))) ;=> true
-
-  ;; Custom resolver/evaluator via dynamic vars
-  ;; Useful for sandboxing (SCI) or CLJS compatibility
-  (binding [*resolve-sym* (fn [sym] (when (= sym 'my-pred) #(> % 10)))
-            *eval-form* (fn [form] (clojure.core/eval form))]
-    (fn? (resolve-fn 'my-pred))) ;=> true
-  (binding [*resolve-sym* (fn [sym] (when (= sym 'my-pred) #(> % 10)))]
-    ((resolve-fn 'my-pred) 15)) ;=> true
-
-  ;; Custom resolver/evaluator via compile-pattern options
-  (let [my-resolve (fn [sym] (case sym pos? pos? neg? neg? nil))
-        m (compile-pattern '(? :pred pos?) {:resolve my-resolve})]
-    (failure? (m (vmr 5)))) ;=> false
-  (let [my-resolve (fn [sym] (case sym pos? pos? neg? neg? nil))
-        m (compile-pattern '(? :pred neg?) {:resolve my-resolve})]
-    (failure? (m (vmr 5))))) ;=> true)
+  ;; anything else
+  (resolve-fn 42) ;throws=>> {:error/message "Expected function, symbol, or fn form"}
+  )
 
 (def ^:private matcher-specs* (atom {}))
 
@@ -949,6 +987,12 @@
                             {:pairs pairs})))
           (mmap (apply hash-map pairs))))
 
+^:rct/test
+(comment
+  ;; keys and patterns must alternate
+  (core->matcher '(? :map :a)) ;throws=>> {:error/data {:pairs [:a]}}
+  )
+
 (defmatcher :one "(? :one <matcher>)"
   (mzone (mvar 'child (mpred matcher-type)))
   (vars-> [child] (mzone child))
@@ -972,6 +1016,12 @@
         (if (keyword? k)
           (recur rest (assoc result k v))
           result)))))
+
+^:rct/test
+(comment
+  ;; stops at the first argument that is not a keyword
+  (map parse-keyword-args [[:min 2 :greedy] [:min 2 'x 3]]) ;=> [{:min 2 :greedy nil} {:min 2}]
+  )
 
 (defmatcher :repeat "(? :repeat <matcher> :min <n> [:max <n>] [:as <sym>] [:greedy])"
   ;; Collect matcher and all remaining args
@@ -1029,6 +1079,13 @@
                             {:items items})))
           (mcase (vec items) sym)))
 
+^:rct/test
+(comment
+  ;; keys and patterns must alternate
+  (core->matcher '(? :case :a (? :any) :b))
+  ;throws=>> {:error/message "Invalid :case arguments. Expected: (? :case [<sym>] <key> <matcher>...)"}
+  )
+
 (defmatcher :filter "(? :filter <pred> [<sym>])"
   (mzsubseq [(mzone (mvar 'pred (mpred ifn?)))
              (mzoption (mvar 'sym (mpred symbol?)))]
@@ -1050,6 +1107,13 @@
   (vars-> [child f]
           (mchain [(or child wildcard) (msub f)])))
 
+^:rct/test
+(comment
+  ;; applies f to the value, after the matcher when there is one
+  (map #((core->matcher %) (vmr 1)) [(list '? :sub inc) (list '? :sub '(? :val 2) inc)])
+  ;=>> [{:val 2} failure?]
+  )
+
 (defmatcher :update "(? :update <fn>)"
   (mzone (mvar 'f (mpred ifn?)))
   (vars-> [f]
@@ -1070,6 +1134,16 @@
                            (assoc mr :val (if (string? result) [result] result))
                            (fail (str "regex " pattern " did not match: " (pr-str v)) :regex v))))))))
 
+^:rct/test
+(comment
+  ;; the match and its groups, in a vector
+  (map #(:val ((core->matcher (list '? :regex %)) (vmr "ab"))) [#"a(b)" #"ab"])
+  ;=> [["ab" "b"] ["ab"]]
+
+  ;; fails on a string it does not match, and on a value that is not a string
+  (map (core->matcher (list '? :regex #"a")) [(vmr "b") (vmr 1)]) ;=>> [failure? failure?]
+  )
+
 (defn- get-spec
   "Get spec for matcher type, throws if unknown"
   [t]
@@ -1077,6 +1151,11 @@
       (let [valid-types (keys @matcher-specs*)]
         (throw (ex-info (str "Unknown matcher type: " t "\nValid types: " (sort valid-types))
                         {:type t :valid-types valid-types})))))
+
+^:rct/test
+(comment
+  (get-spec :nope) ;throws=>> {:error/data {:type :nope}}
+  )
 
 (defn make-matcher
   "Construct a matcher from parsed vars using the spec's :make function"
@@ -1098,6 +1177,12 @@
                        :failure result}))
       result)))
 
+^:rct/test
+(comment
+  ;; arguments the spec does not parse
+  (core->matcher '(? :val)) ;throws=>> {:error/data {:matcher-type :val :expected "(? :val <value>)"}}
+  )
+
 (def core-rule
   "Rule for processing (? :type args...) forms"
   (mchain [(mseq [(mzone (mval '?))
@@ -1109,6 +1194,12 @@
   "Apply a rule to a pattern, returning the transformed value or nil"
   [rule ptn]
   (some-> ptn vmr rule :val))
+
+^:rct/test
+(comment
+  ;; the rule's value, or nil when it does not match
+  [(fn? (rule-of core-rule '(? :val 1))) (rule-of core-rule '(1 2))] ;=> [true nil]
+  )
 
 (defn- core-pattern?
   "Check if x is a core (? :type ...) pattern"
@@ -1139,6 +1230,13 @@
          :else (apply-rules (walk/walk walk identity x))))
      ptn)))
 
+^:rct/test
+(comment
+  ;; rewrites bottom-up, keeps map keys and fn forms as they are
+  (rewrite-pattern '{?k [?v (fn [?x] ?x)]} [matching-var-rewrite])
+  ;=> '{?k [(? :var v (? :any)) (fn [?x] ?x)]}
+  )
+
 (defn- wrap-map-value
   "Wrap a pattern value for use in (? :map ...).
    - Core patterns pass through
@@ -1148,6 +1246,11 @@
     v
     (list '? :val v)))
 
+^:rct/test
+(comment
+  (map wrap-map-value ['(? :any) 5]) ;=> '[(? :any) (? :val 5)]
+  )
+
 (defn map-rewrite
   "Rewrite map literal {} to (? :map ...) core pattern.
    Wraps non-pattern values in (? :val ...).
@@ -1155,6 +1258,14 @@
   [x]
   (when (and (map? x) (not (record? x)))
     (apply list '? :map (mapcat (fn [[k v]] [k (wrap-map-value v)]) x))))
+
+^:rct/test
+(comment
+  (map-rewrite {:a '(? :any)}) ;=> '(? :map :a (? :any))
+
+  ;; nil for anything else, a record included
+  [(map-rewrite [1]) (map-rewrite (vmr 1))] ;=> [nil nil]
+  )
 
 (defn- subseq-type?
   "Check if a matcher type keyword has :subseq? true in its spec"
@@ -1173,6 +1284,13 @@
              (and (= :-> t)
                   (subseq-pattern? (nth x 2 nil)))))))
 
+^:rct/test
+(comment
+  (map (comp boolean subseq-pattern?)
+       '[(? :one (? :any)) (? :-> (? :one (? :any))) (? :-> (? :any)) (? :any) 1])
+  ;=> [true true false false false]
+  )
+
 (defn- wrap-seq-element
   "Wrap a pattern element for use in (? :seq ...).
    - Subseq patterns (? :one ...), (? :repeat ...) etc. pass through
@@ -1190,6 +1308,12 @@
     :else
     (list '? :one (list '? :val elem))))
 
+^:rct/test
+(comment
+  (map wrap-seq-element '[(? :one (? :any)) (? :any) 3])
+  ;=> '[(? :one (? :any)) (? :one (? :any)) (? :one (? :val 3))]
+  )
+
 (defn vector-rewrite
   "Rewrite vector [] to (? :seq ...) core pattern.
    Automatically wraps non-subseq elements in (? :one ...).
@@ -1198,6 +1322,14 @@
   [x]
   (when (and (vector? x) (not (map-entry? x)))
     (apply list '? :seq (concat (map wrap-seq-element x) ['(? :term)]))))
+
+^:rct/test
+(comment
+  (vector-rewrite [3]) ;=> '(? :seq (? :one (? :val 3)) (? :term))
+
+  ;; nil for a map entry
+  (vector-rewrite (first {:a 1})) ;=> nil
+  )
 
 (defn- extended-var-form?
   "Check if x looks like an extended var form (?x :opt val ...).
@@ -1214,6 +1346,14 @@
           ;; Rewritten quantified var: ((? :repeat ...) :take ...)
           (and (seq? fst) (= '? (first fst)) (= :repeat (second fst)))))))
 
+^:rct/test
+(comment
+  (map (comp boolean extended-var-form?)
+       '[(?x :when odd?) ((? :var x (? :any)) :when odd?) ((? :any) :skip 2)
+         ((? :repeat (? :any)) :take 2) (foo bar) ?x])
+  ;=> [true true true true false false]
+  )
+
 (defn list-rewrite
   "Rewrite list () to (? :seq ...) core pattern.
    Same as vector-rewrite but for lists.
@@ -1225,6 +1365,14 @@
              (not (extended-var-form? x)))
     (apply list '? :seq (concat (map wrap-seq-element x) ['(? :term)]))))
 
+^:rct/test
+(comment
+  (list-rewrite '(1 2)) ;=> '(? :seq (? :one (? :val 1)) (? :one (? :val 2)) (? :term))
+
+  ;; nil for a core pattern and an extended var form
+  [(list-rewrite '(? :any)) (list-rewrite '(?x :when odd?))] ;=> [nil nil]
+  )
+
 (defn set-rewrite
   "Throws an error for set patterns - sets are not supported as patterns.
    Sets in schemas represent enums, but pattern syntax doesn't support them."
@@ -1232,6 +1380,12 @@
   (when (set? x)
     (throw (ex-info "Sets are not supported as patterns. Use (? :or ...) for alternatives or (? :pred #(contains? #{...} %)) for set membership."
                     {:set x}))))
+
+^:rct/test
+(comment
+  (set-rewrite #{1}) ;throws=>> {:error/data {:set #{1}}}
+  (set-rewrite [1]) ;=> nil
+  )
 
 (def ^:private forbidden-var-chars
   "Characters forbidden in matching variable names"
@@ -1248,6 +1402,17 @@
       {:sym (when (not= "_" base) (symbol (str "?" base)))
        :quantifier (case suffix "?" :optional "+" :one-or-more "*" :zero-or-more)
        :greedy? (= "!" greedy)})))
+
+^:rct/test
+(comment
+  (map parse-matching-var '[?x? ?x+ ?_*!])
+  ;=> '[{:sym ?x :quantifier :optional :greedy? false}
+  ;     {:sym ?x :quantifier :one-or-more :greedy? false}
+  ;     {:sym nil :quantifier :zero-or-more :greedy? true}]
+
+  ;; nil without a quantifier or a ? prefix
+  (map parse-matching-var '[?x x* 1]) ;=> [nil nil nil]
+  )
 
 (defn matching-var-rewrite
   "Rewrite matching variables:
@@ -1289,6 +1454,23 @@
                 '(? :any)
                 (list '? :var (symbol var-name) '(? :any))))))))))
 
+^:rct/test
+(comment
+  ;; ?x binds, ?_ does not
+  (map matching-var-rewrite '[?x ?_]) ;=> '[(? :var x (? :any)) (? :any)]
+  (map matching-var-rewrite '[?x? ?_?])
+  ;=> '[(? :optional (? :var x (? :any))) (? :optional (? :any))]
+
+  ;; ?x+ needs one element, ?x*! none and is greedy, ?_* binds nothing
+  (map matching-var-rewrite '[?x+ ?x*! ?_*])
+  ;=> '[(? :repeat (? :any) :min 1 :max nil :as x)
+  ;     (? :repeat (? :any) :min 0 :max nil :as x :greedy)
+  ;     (? :repeat (? :any) :min 0 :max nil)]
+
+  ;; nil without ?, for the bare ?, and for a name with a forbidden character
+  (map matching-var-rewrite '[x ? ?a!b]) ;=> [nil nil nil]
+  )
+
 ;;-----------------------------------------------------------------------------
 ;; Extended Matching Variables: (?var :opt1 val1 :opt2 val2 ...)
 ;;-----------------------------------------------------------------------------
@@ -1319,6 +1501,13 @@
 (register-var-option! :default
                       (fn [default-val]
                         (list '? :sub (fn [x] (if (nil? x) default-val x)))))
+
+^:rct/test
+(comment
+  ;; :default replaces nil only
+  (map (core->matcher ((@var-option-handlers :default) 42)) [(vmr nil) (vmr 5)])
+  ;=>> [{:val 42} {:val 5}]
+  )
 
 ;;-----------------------------------------------------------------------------
 ;; Structural Option Registry
@@ -1351,6 +1540,16 @@
                                          true seq)
                                 :wrap-var? false}))
 
+^:rct/test
+(comment
+  ((@structural-option-handlers* :take) 3 {:inner '(? :any) :var-sym 'x :min-len 1})
+  ;=> {:inner '(? :repeat (? :any) :min 1 :max 3 :as x :greedy) :wrap-var? false}
+
+  ;; without a var or min-len
+  (:inner ((@structural-option-handlers* :take) 3 {:inner '(? :any)}))
+  ;=> '(? :repeat (? :any) :min 0 :max 3 :greedy)
+  )
+
 (defn- apply-structural-options
   "Apply structural options that modify the base pattern.
    Handler can return a pattern or a map with :inner and optional :wrap-var?"
@@ -1365,6 +1564,14 @@
           ctx
           opt-pairs))
 
+^:rct/test
+(comment
+  ;; a handler's pattern replaces :inner, its map merges in, other options are skipped
+  (apply-structural-options {:inner '(? :any) :var-sym 'x} [[:skip 2] [:when 'odd?]])
+  ;=> {:inner '(? :repeat (? :any) :min 2 :max 2) :var-sym 'x}
+  (:wrap-var? (apply-structural-options {:inner '(? :any)} [[:take 2]])) ;=> false
+  )
+
 (defn- apply-chain-options
   "Apply chain options (like :when) that post-process the result."
   [base opt-pairs]
@@ -1375,6 +1582,14 @@
     (if (seq opt-patterns)
       (apply list '? :-> base opt-patterns)
       base)))
+
+^:rct/test
+(comment
+  (apply-chain-options '(? :any) [[:when 'odd?] [:take 3]]) ;=> '(? :-> (? :any) (? :pred odd?))
+
+  ;; no chain option
+  (apply-chain-options '(? :any) [[:take 3]]) ;=> '(? :any)
+  )
 
 (defn- structural-option? [k]
   (contains? @structural-option-handlers* k))
@@ -1422,6 +1637,27 @@
 
     :else nil))
 
+^:rct/test
+(comment
+  ;; a quantified var
+  (map parse-var-context '[?x* ?x+ ?x?])
+  ;=> '[{:var-sym x :inner (? :any) :min-len 0 :greedy? false}
+  ;     {:var-sym x :inner (? :any) :min-len 1 :greedy? false}
+  ;     {:var-sym x :inner (? :any) :min-len 0 :max-len 1}]
+
+  ;; a simple var, ?_ binding nothing
+  (map parse-var-context '[?x ?_]) ;=> '[{:var-sym x :inner (? :any)} {:var-sym nil :inner (? :any)}]
+
+  ;; a pattern an earlier rule rewrote
+  (map parse-var-context '[(? :any) (? :var x (? :val 1)) (? :repeat (? :any) :min 1 :max 2 :as x)])
+  ;=> '[{:inner (? :any)}
+  ;     {:var-sym x :inner (? :val 1)}
+  ;     {:var-sym x :inner (? :any) :min-len 1 :max-len 2 :greedy? false}]
+
+  ;; nil for anything else
+  (map parse-var-context '[(? :map) ?a*b foo]) ;=> [nil nil nil]
+  )
+
 (defn extended-var-rewrite
   "Rewrite extended var forms (?var :opt val ...) to patterns.
    Options are processed in two phases:
@@ -1443,6 +1679,22 @@
         (if (and var-sym wrap-var?)
           (list '? :var var-sym inner)
           inner)))))
+
+^:rct/test
+(comment
+  ;; a var with chain options
+  (extended-var-rewrite '(?a :when odd?)) ;=> '(? :var a (? :-> (? :any) (? :pred odd?)))
+
+  ;; a structural option that binds through :as
+  (extended-var-rewrite '(?items* :take 3))
+  ;=> '(? :repeat (? :any) :min 0 :max 3 :as items :greedy)
+
+  ;; no var to bind
+  (extended-var-rewrite '(?_ :skip 2)) ;=> '(? :repeat (? :any) :min 2 :max 2)
+
+  ;; nil for what is not a var form
+  (map extended-var-rewrite '[?x (foo bar)]) ;=> [nil nil]
+  )
 
 ;;-----------------------------------------------------------------------------
 ;; Schema Support
@@ -1467,7 +1719,7 @@
 ;;   [:element-type]         - homogeneous seq
 ;;   [:tuple type1 type2]    - positional tuple
 ;;
-;; Extensible via register-schema-rule! using match-fn patterns.
+;; Extensible via register-schema-rule!.
 
 ;;-----------------------------------------------------------------------------
 ;; Schema Support (delegated to schema namespace)
@@ -1514,212 +1766,9 @@
 
 ^:rct/test
 (comment
-  ;;-------------------------------------------------------------------
-  ;; map-rewrite - transforms {} to (? :map ...)
-  ;;-------------------------------------------------------------------
-  ;; basic map rewrite - core patterns pass through
-  (map-rewrite {:a '(? :any)}) ;=>>
-  '(? :map :a (? :any))
-  ;; literal values get wrapped in (? :val ...)
-  (map-rewrite {:a 5}) ;=>>
-  '(? :map :a (? :val 5))
-  ;; nested maps
-  (rewrite-pattern {:a {:b '(? :any)}} [map-rewrite]) ;=>>
-  '(? :map :a (? :map :b (? :any)))
-  ;; returns nil for non-maps
-  (map-rewrite [1 2 3]) ;=> nil
-  ;; returns nil for records
-  (map-rewrite (vmr 1)) ;=> nil
-
-  ;;-------------------------------------------------------------------
-  ;; vector-rewrite - transforms [] to (? :seq ... (? :term))
-  ;;-------------------------------------------------------------------
-  ;; wraps literal values in (? :one (? :val ...)), appends (? :term)
-  (vector-rewrite [3]) ;=>>
-  '(? :seq (? :one (? :val 3)) (? :term))
-  ;; wraps non-subseq patterns in (? :one ...)
-  (vector-rewrite ['(? :any)]) ;=>>
-  '(? :seq (? :one (? :any)) (? :term))
-  ;; subseq patterns pass through unwrapped
-  (vector-rewrite ['(? :one (? :any))]) ;=>>
-  '(? :seq (? :one (? :any)) (? :term))
-  (vector-rewrite ['(? :repeat (? :any) :min 0)]) ;=>>
-  '(? :seq (? :repeat (? :any) :min 0) (? :term))
-  ;; returns nil for map entries
-  (vector-rewrite (first {:a 1})) ;=> nil
-
-  ;;-------------------------------------------------------------------
-  ;; set-rewrite - throws error for set patterns
-  ;;-------------------------------------------------------------------
-  ;; sets throw error with helpful message
-  (try (set-rewrite #{1 2 3}) :no-error (catch Exception _ :threw)) ;=> :threw
-  ;; returns nil for non-sets
-  (set-rewrite [1 2 3]) ;=> nil
-  (set-rewrite {:a 1}) ;=> nil
-
-  ;;-------------------------------------------------------------------
-  ;; matching-var-rewrite - transforms ?x, ?x?, ?x+, ?x* etc.
-  ;;-------------------------------------------------------------------
-  ;; simple ?x becomes variable binding
-  (matching-var-rewrite '?x) ;=>>
-  '(? :var x (? :any))
-  ;; simple ?_ becomes wildcard
-  (matching-var-rewrite '?_) ;=>>
-  '(? :any)
-  ;; ?x? optional with binding
-  (matching-var-rewrite '?x?) ;=>>
-  '(? :optional (? :var x (? :any)))
-  ;; ?_? optional wildcard
-  (matching-var-rewrite '?_?) ;=>>
-  '(? :optional (? :any))
-  ;; ?x+ one-or-more with binding
-  (matching-var-rewrite '?x+) ;=>>
-  '(? :repeat (? :any) :min 1 :max nil :as x)
-  ;; ?x* zero-or-more with binding
-  (matching-var-rewrite '?x*) ;=>>
-  '(? :repeat (? :any) :min 0 :max nil :as x)
-  ;; ?_* zero-or-more wildcard (no binding)
-  (matching-var-rewrite '?_*) ;=>>
-  '(? :repeat (? :any) :min 0 :max nil)
-  ;; ?x+! greedy one-or-more
-  (matching-var-rewrite '?x+!) ;=>>
-  '(? :repeat (? :any) :min 1 :max nil :as x :greedy)
-  ;; ?x*! greedy zero-or-more
-  (matching-var-rewrite '?x*!) ;=>>
-  '(? :repeat (? :any) :min 0 :max nil :as x :greedy)
-  ;; returns nil for non-? symbols
-  (matching-var-rewrite 'x) ;=> nil
-
-  ;;-------------------------------------------------------------------
-  ;; extended-var-rewrite - transforms (?x :opt1 val1 ...)
-  ;;-------------------------------------------------------------------
-  ;; (?a) with no options - same as ?a
-  (extended-var-rewrite '(?a)) ;=>>
-  '(? :var a (? :any))
-  ;; (?_ ) wildcard with no options
-  (extended-var-rewrite '(?_)) ;=>>
-  '(? :any)
-  ;; (?a :when pred) - with predicate
-  (extended-var-rewrite (list '?a :when odd?)) ;=>>
-  #(and (seq? %) (= '? (first %)) (= :var (second %)))
-  ;; (?a :default val) - with default
-  (extended-var-rewrite (list '?a :default 42)) ;=>>
-  #(and (seq? %) (= '? (first %)) (= :var (second %)))
-  ;; (?a :default val :when pred) - both options chained
-  (extended-var-rewrite (list '?a :default 5 :when odd?)) ;=>>
-  #(and (seq? %) (= '? (first %)) (= :var (second %)))
-  ;; returns nil for non-matching-var lists
-  (extended-var-rewrite '(foo bar)) ;=> nil
-  ;; returns nil for invalid var names
-  (extended-var-rewrite '(?foo*bar :when odd?)) ;=> nil
-
-  ;;-------------------------------------------------------------------
-  ;; extended-var-rewrite - pagination: :take and :skip
-  ;;-------------------------------------------------------------------
-  ;; (?x* :take N) - zero-or-more with limit, greedy
-  (extended-var-rewrite '(?items* :take 3)) ;=>>
-  '(? :repeat (? :any) :min 0 :max 3 :as items :greedy)
-  ;; (?x+ :take N) - one-or-more with limit, greedy
-  (extended-var-rewrite '(?items+ :take 5)) ;=>>
-  '(? :repeat (? :any) :min 1 :max 5 :as items :greedy)
-  ;; (?x*! :take N) - already greedy, still greedy with limit
-  (extended-var-rewrite '(?items*! :take 3)) ;=>>
-  '(? :repeat (? :any) :min 0 :max 3 :as items :greedy)
-  ;; (?_* :take N) - wildcard zero-or-more with limit (no binding)
-  (extended-var-rewrite '(?_* :take 3)) ;=>>
-  '(? :repeat (? :any) :min 0 :max 3 :greedy)
-  ;; (?x* :take N :when pred) - take with filter
-  (extended-var-rewrite (list '?items* :take 3 :when seq)) ;=>>
-  #(and (seq? %) (= '? (first %)) (= :-> (second %)))
-  ;; (?_ :skip N) - skip exactly N elements
-  (extended-var-rewrite '(?_ :skip 2)) ;=>>
-  '(? :repeat (? :any) :min 2 :max 2)
-  ;; (?_ :skip N) with additional option (unusual but possible)
-  (extended-var-rewrite (list '?_ :skip 2 :when identity)) ;=>>
-  #(and (seq? %) (= '? (first %)) (= :-> (second %)))
-
-  ;;-------------------------------------------------------------------
-  ;; core->matcher - compiles core patterns to matchers
-  ;;-------------------------------------------------------------------
-  ;; compiles :var pattern
-  ((core->matcher '(? :var x (? :val 3))) (vmr 3)) ;=>>
-  {:val 3 :vars {'x 3}}
-  ;; compiles :map pattern (variadic syntax)
-  ((core->matcher '(? :map :a (? :any))) (vmr {:a 5})) ;=>>
-  {:val {:a 5}}
-  ;; compiles :seq pattern (variadic syntax)
-  ((core->matcher '(? :seq (? :one (? :any)) (? :term))) (vmr [5])) ;=>>
-  {:val [5]}
-
-  ;;-------------------------------------------------------------------
-  ;; Two-phase compilation: rewrite then compile
-  ;;-------------------------------------------------------------------
-  ;; {} syntax sugar
-  ((-> {:a '(? :val 3)}
-       (rewrite-pattern [map-rewrite])
-       core->matcher)
-   (vmr {:a 3})) ;=>>
-  {:val {:a 3}}
-  ;; [] syntax sugar with auto-wrapping
-  ((-> [3 4]
-       (rewrite-pattern [vector-rewrite])
-       core->matcher)
-   (vmr [3 4])) ;=>>
-  {:val [3 4]}
-  ;; nested: map inside vector
-  ((-> [{:a '(? :any)}]
-       (rewrite-pattern [map-rewrite vector-rewrite])
-       core->matcher)
-   (vmr [{:a 5}])) ;=>>
-  {:val [{:a 5}]}
-  ;; nested: vector inside map
-  ((-> {:items ['(? :any)]}
-       (rewrite-pattern [map-rewrite vector-rewrite])
-       core->matcher)
-   (vmr {:items [1]})) ;=>>
-  {:val {:items [1]}}
-  ;; ?x variable binding
-  ((-> {:name '?n}
-       (rewrite-pattern [map-rewrite matching-var-rewrite])
-       core->matcher)
-   (vmr {:name "Alice"})) ;=>>
-  {:val {:name "Alice"} :vars {'n "Alice"}}
-  ;; ?_ wildcard (no binding)
-  ((-> {:name '?_}
-       (rewrite-pattern [map-rewrite matching-var-rewrite])
-       core->matcher)
-   (vmr {:name "Alice"})) ;=>>
-  {:val {:name "Alice"} :vars {}}
-  ;; extended var with :when option (must use list for actual fn)
-  ((-> (list '?a :when odd?)
-       (rewrite-pattern [extended-var-rewrite])
-       core->matcher)
-   (vmr 3)) ;=>>
-  {:val 3 :vars {'a 3}}
-  ;; extended var :when fails on even
-  ((-> (list '?a :when odd?)
-       (rewrite-pattern [extended-var-rewrite])
-       core->matcher)
-   (vmr 4)) ;=>>
-  failure?
-  ;; extended var with :default option
-  ((-> (list '?a :default 42)
-       (rewrite-pattern [extended-var-rewrite])
-       core->matcher)
-   (vmr nil)) ;=>>
-  {:val 42 :vars {'a 42}}
-  ;; extended var :default passes through non-nil
-  ((-> (list '?a :default 42)
-       (rewrite-pattern [extended-var-rewrite])
-       core->matcher)
-   (vmr 5)) ;=>>
-  {:val 5 :vars {'a 5}}
-  ;; extended var with both :default and :when
-  ((-> (list '?a :default 5 :when odd?)
-       (rewrite-pattern [extended-var-rewrite])
-       core->matcher)
-   (vmr nil)) ;=>>
-  {:val 5 :vars {'a 5}})
+  ;; compiles nested core patterns, keeps literals such as map keys
+  ((core->matcher '(? :map :a (? :var x (? :any)))) (vmr {:a 5})) ;=>> {:vars {'x 5}}
+  )
 
 ;;=============================================================================
 ;; SECTION 4: Public API
@@ -1806,12 +1855,49 @@
        (catch #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) e
          (constantly (fail (ex-message e) :schema nil)))))))
 
+^:rct/test
+(comment
+  ;; rewrites with the default rules, then compiles
+  ((compile-pattern '{:user {:name ?n} :tags [?t ?more*]}) (vmr {:user {:name "A"} :tags [:a :b]}))
+  ;=>> {:vars {'n "A" 't :a 'more [:b]}}
+
+  ;; :rules run before the default rules
+  ((compile-pattern '(not-nil ?n) {:rules [(fn [x] (when (and (seq? x) (= 'not-nil (first x)))
+                                                     (list (second x) :when some?)))]})
+   (vmr "hello"))
+  ;=>> {:vars {'n "hello"}}
+
+  ;; :only replaces the default rules
+  ((compile-pattern 'foo {:only [(fn [x] (when (= x 'foo) '(? :val 42)))]}) (vmr 42)) ;=>> {:val 42}
+
+  ;; :resolve resolves the symbols of the pattern
+  ((compile-pattern '(? :pred big?) {:resolve {'big? #(> % 10)}}) (vmr 11)) ;=>> {:val 11}
+
+  ;; :schema trims the result
+  ((juxt :val :vars) ((compile-pattern '{:name ?n} {:schema {:name :string}})
+                      (vmr {:name "A" :age 30})))
+  ;=> [{:name "A"} '{n "A"}]
+
+  ;; a pattern the schema refuses compiles to a matcher that fails
+  ((compile-pattern '{:age ?a} {:schema {:name :string}}) (vmr {}))
+  ;=>> {:matcher-type :schema :reason "Key :age not in schema"}
+  )
+
 (defn restrict-vars
   "Trim each variable in `vars` to the schema that `result`, the match that
    bound it, recorded for it. A compiled matcher trims plain data already;
    call this once the collections a variable holds are realized."
   [vars result]
   (schema/filter-vars-by-schema vars (::schema/var-schemas (meta result))))
+
+^:rct/test
+(comment
+  ;; with the schemas the match recorded
+  (let [result ((compile-pattern '{:posts ?all} {:schema {:posts [{:id :number}]}})
+                (vmr {:posts []}))]
+    (restrict-vars '{all [{:id 1 :views 10}]} result))
+  ;=> '{all [{:id 1}]}
+  )
 
 (defn restrict-element
   "Trim `value`, an element written to the collection at `path`, to the keys
@@ -1829,6 +1915,20 @@
        (if (and child-schema (not valid-keys) (#{:seq :map} type))
          (recur (child-schema 0))
          s)))))
+
+^:rct/test
+(comment
+  ;; through seq and [:map-of k v] schemas, to the schema of one element
+  (restrict-element {:role/name :admin :x 2}
+                    {:roles [:map-of :map [{:role/name :keyword}]]}
+                    [:roles])
+  ;=> {:role/name :admin}
+
+  ;; whole under a schema that declares no keys, dropped under an undeclared key
+  [(restrict-element {:id 3 :x 1} {:posts :any} [:posts])
+   (restrict-element {:id 3 :x 1} {:posts [{:id :number}]} [:secrets])]
+  ;=> [{:id 3 :x 1} nil]
+  )
 
 ;;-----------------------------------------------------------------------------
 ;; Rule: Pattern → Template Transformation
@@ -1851,6 +1951,12 @@
          (get vars var-sym x))
        x))
    template))
+
+^:rct/test
+(comment
+  ;; strips a quantifier, leaves an unbound var
+  (substitute-template '[?x ?rest* ?z] {'x 1 'rest [2]}) ;=> '[1 [2] ?z]
+  )
 
 (defmacro rule
   "Create a transformation rule: pattern → template.
@@ -1883,6 +1989,12 @@
          (when-not (failure? result#)
            (substitute-template '~template (:vars result#)))))))
 
+^:rct/test
+(comment
+  ((rule (* 2 ?x) (+ ?x ?x)) '(* 2 5)) ;=> '(+ 5 5)
+  ((rule (* 2 ?x) (+ ?x ?x)) '(* 3 5)) ;=> nil
+  )
+
 (defn apply-rules
   "Apply rules recursively throughout a data structure (bottom-up).
    Each node is transformed by the first matching rule.
@@ -1892,6 +2004,12 @@
    (fn [x]
      (or (some #(% x) rules) x))
    data))
+
+^:rct/test
+(comment
+  ;; bottom-up, the first rule that matches a node wins
+  (apply-rules [(rule (* 2 ?x) (+ ?x ?x)) (rule (+ 0 ?x) ?x)] '(+ 0 (* 2 y))) ;=> '(+ y y)
+  )
 
 (defmacro match-fn
   "Create a pattern-matching function.
@@ -1971,473 +2089,12 @@
 
 ^:rct/test
 (comment
-  ;;-------------------------------------------------------------------
-  ;; compile-pattern - two-phase compilation
-  ;;-------------------------------------------------------------------
-  ;; basic map pattern with variable binding
-  ((compile-pattern '{:name ?n}) (vmr {:name "Alice"})) ;=>>
-  {:val {:name "Alice"} :vars {'n "Alice"}}
-  ;; wildcard ?_ doesn't bind
-  ((compile-pattern '{:name ?n :age ?_}) (vmr {:name "Bob" :age 30})) ;=>>
-  {:val {:name "Bob" :age 30} :vars {'n "Bob"}}
-  ;; vector pattern with variable
-  ((compile-pattern '[?first ?rest*]) (vmr [1 2 3])) ;=>>
-  {:val [1 2 3] :vars {'first 1 'rest [2 3]}}
-  ;; nested patterns
-  ((compile-pattern '{:user {:name ?n}}) (vmr {:user {:name "Eve"}})) ;=>>
-  {:vars {'n "Eve"}}
-  ;; map unification: same var with same value succeeds
-  ((compile-pattern '{:a ?x :b ?x}) (vmr {:a 1 :b 1})) ;=>>
-  {:vars {'x 1}}
-  ;; map unification: same var with different values fails
-  ((compile-pattern '{:a ?x :b ?x}) (vmr {:a 1 :b 2})) ;=>>
-  failure?
+  ;; binds $ to the matched value, here trimmed by the schema
+  ((match-fn {:a ?x} [$ ?x] {:schema {:a :number}}) {:a 1 :b 2}) ;=> [{:a 1} 1]
 
-  ;; error maps pass through as regular data (wildcard binds them)
-  ((compile-pattern '{:a ?x}) (vmr {:a {:error {:type :forbidden}}})) ;=>>
-  {:val {:a {:error {:type :forbidden}}} :vars {'x {:error {:type :forbidden}}}}
+  ;; a quantified var binds under its name
+  ((match-fn [?a ?_ ?rest*] [?a ?rest]) [1 2 3 4]) ;=> [1 [3 4]]
 
-  ;;-------------------------------------------------------------------
-  ;; match-fn macro - pattern matching function
-  ;;-------------------------------------------------------------------
-  ;; basic binding extraction
-  ((match-fn {:a ?a :b ?b} (+ ?a ?b)) {:a 1 :b 2}) ;=> 3
-  ;; sequence pattern
-  ((match-fn [?first ?rest*] {:first ?first :rest ?rest}) [1 2 3]) ;=>>
-  {:first 1 :rest [2 3]}
-  ;; access to matched value via $
-  ((match-fn {:a ?x} (assoc $ :sum ?x)) {:a 1 :b 2}) ;=>>
-  {:a 1 :b 2 :sum 1}
-  ;; $ holds only the keys a :schema declares
-  ((match-fn {:name ?n} $ {:schema {:name :string}}) {:name "Alice" :age 30})
-  ;=> {:name "Alice"}
-  ;; failure returns MatchFailure
+  ;; a failure as is
   ((match-fn {:a ?a} ?a) "not a map") ;=>> failure?
-  ;; wildcard with body
-  ((match-fn {:name ?_} :ok) {:name "ignored"}) ;=> :ok
-
-  ;;-------------------------------------------------------------------
-  ;; substitute-template - variable substitution in templates
-  ;;-------------------------------------------------------------------
-  ;; replaces ?vars with values from vars map
-  (substitute-template '(+ ?x ?y) {'x 1 'y 2}) ;=>> '(+ 1 2)
-  ;; leaves unbound vars unchanged
-  (substitute-template '(+ ?x ?z) {'x 1}) ;=>> '(+ 1 ?z)
-  ;; works with nested structures
-  (substitute-template '{:a ?x :b [?y ?z]} {'x 1 'y 2 'z 3}) ;=>>
-  {:a 1 :b [2 3]}
-
-  ;;-------------------------------------------------------------------
-  ;; rule macro - pattern → template transformation
-  ;;-------------------------------------------------------------------
-  ;; basic rule: algebraic simplification
-  ((rule (* 2 ?x) (+ ?x ?x)) '(* 2 5)) ;=>> '(+ 5 5)
-  ;; rule returns nil on no match
-  ((rule (* 2 ?x) (+ ?x ?x)) '(* 3 5)) ;=> nil
-  ;; rule with map patterns
-  ((rule {:type :add :a ?a :b ?b} (+ ?a ?b)) {:type :add :a 1 :b 2}) ;=>>
-  '(+ 1 2)
-  ;; rule with sequence patterns
-  ((rule [?first ?rest*] [?rest* ?first]) [1 2 3]) ;=>>
-  #(and (vector? %) (= (first %) [2 3]))
-
-  ;;-------------------------------------------------------------------
-  ;; apply-rules - recursive tree transformation
-  ;;-------------------------------------------------------------------
-  ;; applies rules bottom-up throughout tree
-  (apply-rules [(rule (* 2 ?x) (+ ?x ?x))]
-               '(foo (* 2 3) bar)) ;=>>
-  '(foo (+ 3 3) bar)
-  ;; multiple rules, first match wins
-  (apply-rules [(rule (* 2 ?x) (+ ?x ?x))
-                (rule (+ 0 ?x) ?x)]
-               '(+ 0 (* 2 y))) ;=>>
-  '(+ y y)
-  ;; nested application
-  (apply-rules [(rule (* 2 ?x) (+ ?x ?x))]
-               '(* 2 (* 2 z))) ;=>>
-  '(+ (+ z z) (+ z z))
-
-  ;;-------------------------------------------------------------------
-  ;; compile-pattern with custom rules (function-based rewrite rules)
-  ;;-------------------------------------------------------------------
-  ;; custom rewrite rule as a function - use actual fn, not symbol
-  (let [not-nil-rewrite (fn [x]
-                          (when (and (seq? x) (= 'not-nil (first x)))
-                            (let [var (second x)]
-                              (list var :when some?))))]  ; some? not 'some?
-    ((compile-pattern '(not-nil ?n) {:rules [not-nil-rewrite]}) (vmr "hello"))) ;=>>
-  {:vars {'n "hello"}}
-  ;; custom rule fails when predicate fails
-  (let [not-nil-rewrite (fn [x]
-                          (when (and (seq? x) (= 'not-nil (first x)))
-                            (let [var (second x)]
-                              (list var :when some?))))]
-    ((compile-pattern '(not-nil ?n) {:rules [not-nil-rewrite]}) (vmr nil))) ;=>>
-  failure?
-  ;; :only option uses only specified rules (no defaults)
-  (let [identity-rule (fn [x] (when (= x 'foo) '(? :val 42)))]
-    ((compile-pattern 'foo {:only [identity-rule]}) (vmr 42))) ;=>>
-  {:val 42}
-
-  ;;-------------------------------------------------------------------
-  ;; Pagination: :take and :skip
-  ;;-------------------------------------------------------------------
-  ;; Note: Vector patterns add (? :term) at end, so use ?_* to consume rest
-  ;; (?items* :take 3) - take first 3 elements, ignore rest
-  ((compile-pattern '[(?items* :take 3) ?_*]) (vmr [1 2 3 4 5])) ;=>>
-  {:vars {'items [1 2 3]}}
-  ;; (?items* :take 3) - works when fewer elements available
-  ((compile-pattern '[(?items* :take 3)]) (vmr [1 2])) ;=>>
-  {:vars {'items [1 2]}}
-  ;; (?items+ :take 3) - one-or-more with limit
-  ((compile-pattern '[(?items+ :take 3) ?_*]) (vmr [1 2 3 4 5])) ;=>>
-  {:vars {'items [1 2 3]}}
-  ;; (?items+ :take 3) - fails on empty (needs at least 1)
-  ((compile-pattern '[(?items+ :take 3)]) (vmr [])) ;=>> failure?
-  ;; (?_ :skip 2) - skip first 2 elements
-  ((compile-pattern '[(?_ :skip 2) ?rest*]) (vmr [1 2 3 4 5])) ;=>>
-  {:vars {'rest [3 4 5]}}
-  ;; Pagination: skip 2, take 3, ignore rest
-  ((compile-pattern '[(?_ :skip 2) (?page* :take 3) ?_*]) (vmr [1 2 3 4 5 6 7 8 9 10])) ;=>>
-  {:vars {'page [3 4 5]}}
-  ;; Pagination: skip 2, take 3, capture rest
-  ((compile-pattern '[(?_ :skip 2) (?page* :take 3) ?rest*]) (vmr [1 2 3 4 5 6 7 8 9 10])) ;=>>
-  {:vars {'page [3 4 5] 'rest [6 7 8 9 10]}}
-  ;; Note: :when on quantified vars applies to individual elements, not the collection
-  ;; To filter the collected result, use match-fn with post-processing
-
-  ;;-------------------------------------------------------------------
-  ;; Schema validation: compile-time type checking
-  ;;-------------------------------------------------------------------
-  ;; Valid: map pattern on :map schema
-  (compile-pattern '{:a ?x} {:schema :map}) ;=>> fn?
-
-  ;; Valid: seq pattern on :seq schema
-  (compile-pattern '[?x ?y] {:schema :seq}) ;=>> fn?
-
-  ;; Valid: variable pattern on any schema (vars match any type)
-  (compile-pattern '?x {:schema :map}) ;=>> fn?
-  (compile-pattern '?x {:schema :string}) ;=>> fn?
-
-  ;; Valid: :default and :when chain patterns on scalar schema
-  (compile-pattern '{:name (?n :default "anon")} {:schema {:name :string}}) ;=>> fn?
-  (compile-pattern '{:age (?a :when pos?)} {:schema {:age :number}}) ;=>> fn?
-
-  ;; Invalid: key not in schema returns matcher that always fails
-  (let [m (compile-pattern '{:debug (?d :default false)} {:schema {:version :string}})]
-    m ;=>> fn?
-    (m (vmr {})) ;=>> failure?
-    (:matcher-type (m (vmr {})))) ;=> :schema
-
-  ;; Invalid: seq pattern on :map schema returns failing matcher
-  (let [m (compile-pattern '[?x] {:schema :map})]
-    m ;=>> fn?
-    (m (vmr {})) ;=>> failure?
-    (:matcher-type (m (vmr {})))) ;=> :schema
-
-  ;; Invalid: map pattern on :seq schema returns failing matcher
-  (let [m (compile-pattern '{:a ?x} {:schema :seq})]
-    m ;=>> fn?
-    (m (vmr {})) ;=>> failure?
-    (:matcher-type (m (vmr {})))) ;=> :schema
-
-  ;; Nested schema: map with field types
-  (compile-pattern '{:items [?x ?y]} {:schema {:items [:any]}}) ;=>> fn?
-
-  ;; Nested schema: field is seq, pattern correctly uses seq
-  (compile-pattern '{:name ?n :tags [?first ?rest*]}
-                   {:schema {:name :string :tags [:string]}}) ;=>> fn?
-
-  ;; Invalid nested: map pattern where seq expected returns failing matcher
-  (let [m (compile-pattern '{:items {:x ?x}} {:schema {:items [:any]}})]
-    m ;=>> fn?
-    (m (vmr {})) ;=>> failure?
-    (:matcher-type (m (vmr {})))) ;=> :schema
-
-  ;; Invalid nested: seq pattern where map expected returns failing matcher
-  (let [m (compile-pattern '{:user [?a ?b]} {:schema {:user {:name :string}}})]
-    m ;=>> fn?
-    (m (vmr {})) ;=>> failure?
-    (:matcher-type (m (vmr {})))) ;=> :schema
-
-  ;; Schema without option still compiles normally
-  ((compile-pattern '{:a ?x}) (vmr {:a 42})) ;=>> {:vars {'x 42}}
-
-  ;; Schema :any allows everything
-  (compile-pattern '{:a ?x} {:schema :any}) ;=>> fn?
-  (compile-pattern '[?x] {:schema :any}) ;=>> fn?
-
-  ;;-------------------------------------------------------------------
-  ;; Schema output filtering: record schemas filter :val to valid-keys
-  ;;-------------------------------------------------------------------
-  ;; Empty {} pattern with record schema - filters to schema keys only
-  ((compile-pattern '{} {:schema {:name :string :age :number}})
-   (vmr {:name "Alice" :age 30 :password "secret"})) ;=>>
-  {:val {:name "Alice" :age 30}}
-
-  ;; Pattern with explicit keys - $ also filtered to schema keys
-  ((compile-pattern '{:name ?n} {:schema {:name :string :age :number}})
-   (vmr {:name "Alice" :age 30 :password "secret"})) ;=>>
-  {:val {:name "Alice" :age 30} :vars {'n "Alice"}}
-
-  ;; Generic :map schema - no filtering (any keys allowed)
-  ((compile-pattern '{} {:schema :map})
-   (vmr {:name "Alice" :password "secret"})) ;=>>
-  {:val {:name "Alice" :password "secret"}}
-
-  ;; Bound vars are filtered to the schema at their position
-  (:vars ((compile-pattern '{:user ?u} {:schema {:user {:name :string}}})
-          (vmr {:user {:name "Alice" :age 30}})))
-  ;=> '{u {:name "Alice"}}
-
-  ;; A collection the schema declares no map or seq for is dropped
-  (:vars ((compile-pattern '{:user ?u} {:schema {:user {:name :string}}})
-          (vmr {:user [{:name "Alice" :age 30}]})))
-  ;=> '{u nil}
-
-  ;; A failure carries no data
-  (select-keys ((compile-pattern '[?x] {:schema [{:name :string}]})
-                (vmr [{:name "A"} {:name "B" :age 30}]))
-               [:reason :value])
-  ;=> {:reason "expected end of sequence" :value nil}
-
-  ;; A record schema checks and trims a non-keyword key too
-  (:reason ((compile-pattern '{"ssn" ?s} {:schema {:name :string}}) (vmr {})))
-  ;=> "Key \"ssn\" not in schema"
-  (:val ((compile-pattern '{} {:schema {"name" :string}}) (vmr {"name" "A" "ssn" "x"})))
-  ;=> {"name" "A"}
-
-  ;; A schema no rule knows declares no keys, so a map pattern is refused
-  (:reason ((compile-pattern '{:x {:a ?a}} {:schema {:x [:map [:a :int]]}}) (vmr {})))
-  ;=> "Schema violation: pattern ::map vs schema ::unknown (no schema rule knows it: for Malli, require sg.flybot.pullable.malli and pass m/schema)"
-
-  ;; Trimming a run bound by ?rest* trims each element and returns a seq
-  (let [r (get-in ((compile-pattern '[?first ?rest*] {:schema [{:id :number}]})
-                   (vmr [{:id 1} {:id 2 :views 20}]))
-                  [:vars 'rest])]
-    [(seq? r) r])
-  ;=> [true [{:id 2}]]
-
-  ;; restrict-vars trims vars realized after the match, with the schemas
-  ;; the match recorded
-  (let [result ((compile-pattern '{:posts ?all} {:schema {:posts [{:id :number}]}})
-                (vmr {:posts []}))]
-    (restrict-vars '{all [{:id 1 :views 10}]} result))
-  ;=> '{all [{:id 1}]}
-
-  ;; restrict-element trims one element of the collection at a path, through
-  ;; seq and [:map-of k v] schemas
-  (restrict-element {:role/name :admin :x 2}
-                    {:roles [:map-of :map [{:role/name :keyword}]]}
-                    [:roles])
-  ;=> {:role/name :admin}
-  ;; whole under a schema that declares no keys, dropped under an undeclared key
-  [(restrict-element {:id 3 :x 1} {:posts :any} [:posts])
-   (restrict-element {:id 3 :x 1} {:posts [{:id :number}]} [:secrets])]
-  ;=> [{:id 3 :x 1} nil]
-
-  ;; [:map-of k v] schema - every key passes, each value trimmed to v
-  ((compile-pattern '{} {:schema [:map-of :keyword :any]})
-   (vmr {:name "Alice" :password "secret"})) ;=>>
-  {:val {:name "Alice" :password "secret"}}
-
-  ;; No schema - no filtering (backward compatible)
-  ((compile-pattern '{})
-   (vmr {:name "Alice" :password "secret"})) ;=>>
-  {:val {:name "Alice" :password "secret"}}
-
-  ;; Nested record schema - filters recursively at all levels
-  ((compile-pattern '{} {:schema {:user {:name :string :age :number}}})
-   (vmr {:user {:name "Alice" :age 30 :password "secret"} :extra "removed"})) ;=>>
-  {:val {:user {:name "Alice" :age 30}}}
-
-  ;; Sequence of records - filters each element
-  ((compile-pattern '{} {:schema {:users [{:name :string}]}})
-   (vmr {:users [{:name "Alice" :password "x"} {:name "Bob" :ssn "y"}]})) ;=>>
-  {:val {:users [{:name "Alice"} {:name "Bob"}]}}
-
-  ;; Deeply nested: records inside sequences inside records
-  ((compile-pattern '{} {:schema {:dept {:employees [{:name :string}]}}})
-   (vmr {:dept {:employees [{:name "Alice" :salary 100}] :budget 999} :secret "x"})) ;=>>
-  {:val {:dept {:employees [{:name "Alice"}]}}}
-
-  ;;-------------------------------------------------------------------
-  ;; Tuple schema: [:tuple type1 type2 ...]
-  ;;-------------------------------------------------------------------
-  ;; Valid: pattern matches tuple positionally
-  (compile-pattern '[?x ?y] {:schema [:tuple :number :string]}) ;=>> fn?
-
-  ;; Tuple in nested schema
-  ((compile-pattern '{:point [?x ?y]} {:schema {:point [:tuple :number :number]}})
-   (vmr {:point [10 20]})) ;=>> {:vars {'x 10 'y 20}}
-
-  ;; Invalid: map pattern where tuple expects :number returns failing matcher
-  (let [m (compile-pattern '[{:a ?a} ?y] {:schema [:tuple :number :string]})]
-    m ;=>> fn?
-    (:matcher-type (m (vmr {})))) ;=> :schema
-
-  ;; Each element is trimmed to the schema at its position
-  (:val ((compile-pattern '[?x ?y] {:schema [:tuple {:a :number} {:b :number}]})
-         (vmr [{:a 1 :z 0} {:b 2 :z 0}])))
-  ;=> [{:a 1} {:b 2}]
-
-  ;; After a variable-length element too. A variable there gets the union of
-  ;; the positions it may hold, which restrict-vars trims to
-  (let [r ((compile-pattern '[?x ?mid* ?last]
-                            {:schema [:tuple {:a :number} {:b :number} {:c :number}]})
-           (vmr [{:a 1 :z 0} {:b 2 :z 0} {:c 3 :z 0}]))]
-    [(:vars r) (restrict-vars '{last {:a 9 :c 3}} r)])
-  ;=> '[{x {:a 1} mid ({:b 2}) last {:c 3}} {last {:c 3}}]
-
-  ;; A pattern element past the tuple is refused
-  (:reason ((compile-pattern '[?x ?y ?z] {:schema [:tuple :number :number]}) (vmr [])))
-  ;=> "Position 2 not in schema"
-
-  ;;-------------------------------------------------------------------
-  ;; Literal schema: [:= value]
-  ;;-------------------------------------------------------------------
-  ;; Literal keyword - infers as :keyword
-  (infer-schema-type [:= :active]) ;=> :keyword
-
-  ;; Literal string - infers as :string
-  (infer-schema-type [:= "hello"]) ;=> :string
-
-  ;; Literal number - infers as :number
-  (infer-schema-type [:= 42]) ;=> :number
-
-  ;; Literal map - infers as :map
-  (infer-schema-type [:= {:type :user}]) ;=> :map
-
-  ;; Valid: var pattern for literal keyword
-  (compile-pattern '{:status ?s} {:schema {:status [:= :active]}}) ;=>> fn?
-
-  ;; Invalid: map pattern where literal keyword expected returns failing matcher
-  (let [m (compile-pattern '{:status {:x ?x}} {:schema {:status [:= :active]}})]
-    m ;=>> fn?
-    (:matcher-type (m (vmr {})))) ;=> :schema
-
-  ;; Mixed: types and literals together
-  ((compile-pattern '{:name ?n :status ?s}
-                    {:schema {:name :string :status [:= :active]}})
-   (vmr {:name "Alice" :status :active})) ;=>> {:vars {'n "Alice" 's :active}}
-
-  ;;-------------------------------------------------------------------
-  ;; Dictionary schema: [:map-of key-type value-type]
-  ;;-------------------------------------------------------------------
-  ;; Dictionary schema infers as :map
-  (infer-schema-type [:map-of :keyword :number]) ;=> :map
-
-  ;; Valid: map pattern with dictionary schema
-  ((compile-pattern '{:x ?x :y ?y} {:schema [:map-of :keyword :number]})
-   (vmr {:x 10 :y 20})) ;=>> {:vars {'x 10 'y 20}}
-
-  ;; Invalid: nested map where number expected returns failing matcher
-  (let [m (compile-pattern '{:x {:a ?a}} {:schema [:map-of :keyword :number]})]
-    m ;=>> fn?
-    (:matcher-type (m (vmr {})))) ;=> :schema
-
-  ;; Nested dictionary in record
-  (compile-pattern '{:data {:a ?a}} {:schema {:data [:map-of :keyword :any]}}) ;=>> fn?
-
-  ;;-------------------------------------------------------------------
-  ;; Enum schema: #{value1 value2 ...}
-  ;;-------------------------------------------------------------------
-  ;; Keyword enum infers as :keyword
-  (infer-schema-type #{:active :inactive}) ;=> :keyword
-
-  ;; String enum infers as :string
-  (infer-schema-type #{"foo" "bar"}) ;=> :string
-
-  ;; Number enum infers as :number
-  (infer-schema-type #{1 2 3}) ;=> :number
-
-  ;; Mixed enum is a leaf, which holds no keys
-  (infer-schema-type #{:a 1 "x"}) ;=> :leaf
-
-  ;; Enum in record field
-  ((compile-pattern '{:status ?s} {:schema {:status #{:active :inactive}}})
-   (vmr {:status :active})) ;=>> {:vars {'s :active}}
-
-  ;; Invalid: map pattern for keyword enum returns failing matcher
-  (let [m (compile-pattern '{:status {:x ?x}} {:schema {:status #{:active :inactive}}})]
-    m ;=>> fn?
-    (:matcher-type (m (vmr {})))) ;=> :schema
-
-  ;;-------------------------------------------------------------------
-  ;; Union schema: [:or schema1 schema2 ...]
-  ;;-------------------------------------------------------------------
-  ;; Same types -> that type
-  (infer-schema-type [:or :string :string]) ;=> :string
-
-  ;; Different primitive types -> a leaf
-  (infer-schema-type [:or :string :number]) ;=> :leaf
-
-  ;; Both maps -> :map
-  (infer-schema-type [:or {:a :string} {:b :number}]) ;=> :map
-
-  ;; Union of maps allows map pattern
-  (compile-pattern '{:x ?x} {:schema [:or {:x :string} {:x :number}]}) ;=>> fn?
-
-  ;; A union keeps the keys one alternative declares
-  (:val ((compile-pattern '{} {:schema [:or {:a :number} {:b :number}]})
-         (vmr {:a 1 :b 2 :z 0})))
-  ;=> {:a 1 :b 2}
-
-  ;; Tuples merge position by position, a tuple and a vector element by element
-  [(:val ((compile-pattern '[?x] {:schema [:or [:tuple {:a :number}] [:tuple {:b :number}]]})
-          (vmr [{:a 1 :b 2 :z 0}])))
-   (:val ((compile-pattern '[?x] {:schema [:or [:tuple {:a :number}] [{:b :number}]]})
-          (vmr [{:a 1 :b 2 :z 0}])))]
-  ;=> [[{:a 1 :b 2}] [{:a 1 :b 2}]]
-
-  ;; A union of kinds trims a value by the alternatives of its kind, and
-  ;; refuses a pattern none of them accepts
-  (:val ((compile-pattern '{:x ?x} {:schema {:x [:or :string {:a :number}]}})
-         (vmr {:x {:a 1 :z 0}})))
-  ;=> {:x {:a 1}}
-  (:reason ((compile-pattern '{:x [?y]} {:schema {:x [:or :string {:a :number}]}}) (vmr {})))
-  ;=> "Schema violation: pattern ::seq vs schema ::union"
-
-  ;; An :any alternative keeps the value whole
-  (:val ((compile-pattern '{} {:schema [:or :any {:a :number}]}) (vmr {:a 1 :z 0})))
-  ;=> {:a 1 :z 0}
-
-  ;; Union in record field
-  (compile-pattern '{:value ?v} {:schema {:value [:or :string :number]}}) ;=>> fn?
-
-  ;;-------------------------------------------------------------------
-  ;; Optional schema: [:optional inner-schema]
-  ;;-------------------------------------------------------------------
-  ;; Optional unwraps to inner type
-  (infer-schema-type [:optional :string]) ;=> :string
-  (infer-schema-type [:optional {:a :number}]) ;=> :map
-  (infer-schema-type [:optional #{:a :b}]) ;=> :keyword
-
-  ;; Optional in record field
-  (compile-pattern '{:name ?n :nick ?nick}
-                   {:schema {:name :string :nick [:optional :string]}}) ;=>> fn?
-
-  ;; Invalid: map pattern for optional string returns failing matcher
-  (let [m (compile-pattern '{:nick {:x ?x}} {:schema {:nick [:optional :string]}})]
-    m ;=>> fn?
-    (:matcher-type (m (vmr {})))) ;=> :schema
-
-  ;;-------------------------------------------------------------------
-  ;; Indexed lookup: map keys that are not keywords
-  ;;-------------------------------------------------------------------
-  ;; Map keys that are maps themselves should be used as literal lookup keys,
-  ;; not rewritten as patterns. This is essential for indexed lookup patterns
-  ;; like {:posts/history {{:post/id 1} ?versions}}
-
-  ;; Map with map key - key should be treated as literal, not a pattern
-  ((compile-pattern '{{:id 1} ?result}) (vmr {{:id 1} {:name "Alice"}})) ;=>>
-  {:val {{:id 1} {:name "Alice"}} :vars {'result {:name "Alice"}}}
-
-  ;; Map with vector key - key should be treated as literal
-  ((compile-pattern '{[1 2] ?result}) (vmr {[1 2] "found"})) ;=>>
-  {:val {[1 2] "found"} :vars {'result "found"}}
-
-  ;; Nested indexed lookup
-  ((compile-pattern '{:data {{:id 1} ?x}}) (vmr {:data {{:id 1} 42}})) ;=>>
-  {:vars {'x 42}})
+  )

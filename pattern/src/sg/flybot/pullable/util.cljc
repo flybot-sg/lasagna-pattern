@@ -43,7 +43,8 @@
 
   ;; contains-variables? — nil and scalars
   (contains-variables? nil) ;=> false
-  (contains-variables? 42)) ;=> false)
+  (contains-variables? 42) ;=> false
+  )
 
 (defmacro vars->
   "Create a fn that destructures vars map.
