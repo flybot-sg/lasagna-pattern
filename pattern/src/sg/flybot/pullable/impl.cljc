@@ -1627,7 +1627,7 @@
       :var    (let [args (drop 2 fst)]
                 {:var-sym (first args) :inner (second args)})
       :repeat (let [args (drop 2 fst)
-                    kw-args (apply hash-map (rest args))]
+                    kw-args (parse-keyword-args (rest args))]
                 {:var-sym (get kw-args :as)
                  :inner (first args)
                  :min-len (get kw-args :min 0)
@@ -1649,10 +1649,10 @@
   (map parse-var-context '[?x ?_]) ;=> '[{:var-sym x :inner (? :any)} {:var-sym nil :inner (? :any)}]
 
   ;; a pattern an earlier rule rewrote
-  (map parse-var-context '[(? :any) (? :var x (? :val 1)) (? :repeat (? :any) :min 1 :max 2 :as x)])
+  (map parse-var-context '[(? :any) (? :var x (? :val 1)) (? :repeat (? :any) :min 1 :as x :greedy)])
   ;=> '[{:inner (? :any)}
   ;     {:var-sym x :inner (? :val 1)}
-  ;     {:var-sym x :inner (? :any) :min-len 1 :max-len 2 :greedy? false}]
+  ;     {:var-sym x :inner (? :any) :min-len 1 :max-len nil :greedy? true}]
 
   ;; nil for anything else
   (map parse-var-context '[(? :map) ?a*b foo]) ;=> [nil nil nil]
