@@ -4,7 +4,7 @@
    Quick Start:
      (start!)                        ; server with dev mode
      (def api (client/connect))      ; connect client
-     (api '{:posts ?all})            ; pull data
+     (api '{:guest {:posts ?all}})   ; pull data
      (sys/stop!)                     ; stop server"
   (:require
    [sg.flybot.flybot-site.server.system :as sys]

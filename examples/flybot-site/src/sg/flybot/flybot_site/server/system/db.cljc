@@ -569,7 +569,8 @@ This makes your API both flexible and efficient."})
 ^:rct/test
 (comment
   (add 1 2) ;=> 3
-  (add -1 1) ;=> 0)
+  (add -1 1) ;=> 0
+  )
 ```
 
 They're evaluated during development but *ignored in production*."})

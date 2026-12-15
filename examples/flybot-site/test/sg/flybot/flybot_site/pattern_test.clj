@@ -91,18 +91,12 @@
               {:schema api/schema})))))
 
 (deftest invalid-pattern-detection-test
-  (testing "Invalid key in post pattern detected at runtime"
-    ;; Schema allows the pattern to compile (via :any union)
-    ;; but runtime matching will fail for non-existent keys
+  (testing "A key the post schema does not declare is refused"
     (let [matcher (impl/compile-pattern
                    '{:guest {:posts [{:post/invalid-key ?x}]}}
-                   {:schema api/schema})
-          result (matcher (impl/vmr {:guest sample-api}))]
-      ;; The pattern compiles but matching may fail or return nil for invalid keys
-      ;; This is acceptable behavior - schema validation is best-effort
-      (is (or (p/failure? result)
-              (nil? (get (:vars result) 'x)))
-          "Invalid key should either fail or return nil"))))
+                   {:schema api/schema})]
+      (is (= {:matcher-type :schema :reason "Key :post/invalid-key not in schema"}
+             (select-keys (matcher (impl/vmr {:guest sample-api})) [:matcher-type :reason]))))))
 
 ;;=============================================================================
 ;; Pattern Matching Tests (match-fn macro)
@@ -185,8 +179,7 @@
    {:guest pt/sample-api})
   ;=> 1
 
-  ;; Pattern compiles but matching invalid structures returns nil/failure at runtime
-  ;; Note: With Malli schemas, type checking for primitives happens at runtime, not compile time
-  (fn? (eval '(p/match-fn {:post/id ?id} ?id {:schema api/post-schema})))
-  ;=> true
+  ;; The schema checks keys and shapes, not leaf values
+  ((p/match-fn {:post/id ?id} ?id {:schema api/post-schema}) {:post/id "x"})
+  ;=> "x"
   )

@@ -85,7 +85,7 @@ Patterns use role as top-level key:
 ```clojure
 '{:guest {:posts ?all}}                                          ; List posts (public)
 '{:guest {:posts {{:post/id 1} ?post}}}                          ; Read post (public)
-{:member {:posts {nil {:post/title "New"}}}}                     ; Create (member)
+{:member {:posts {nil {:post/title "New" :post/content "Hi"}}}}   ; Create (member)
 {:member {:posts {{:post/id 1} {:post/title "X"}}}}              ; Update own (member)
 '{:member {:posts/history {{:post/id 1} ?versions}}}             ; Post history (member)
 '{:member {:me ?user}}                                           ; Current user (member)

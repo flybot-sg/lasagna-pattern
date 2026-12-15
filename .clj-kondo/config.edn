@@ -5,6 +5,4 @@
    sg.flybot.pullable.impl/match-fn hooks.match-fn/match-fn
    sg.flybot.pullable/match-fn hooks.match-fn/match-fn
    sg.flybot.pullable.impl/rule hooks.rule/rule
-   sg.flybot.pullable/rule hooks.rule/rule}}
- :lint-as
- {sg.flybot.pullable.impl/defmatcher clojure.core/comment}}
+   sg.flybot.pullable/rule hooks.rule/rule}}}

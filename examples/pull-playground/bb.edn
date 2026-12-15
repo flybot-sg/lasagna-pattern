@@ -9,9 +9,13 @@
         For backend server: (start!) for server on 8081."
    :task (clojure "-M:dev:cljs -m nrepl.cmdline --middleware \"[cider.nrepl/cider-middleware]\"")}
 
-  watch
-  {:doc "Start shadow-cljs watch + dev server on port 3002 (standalone, no REPL)"
+  serve
+  {:doc "Start shadow-cljs watch + dev server on port 3001 (standalone, no REPL)"
    :task (shell "npx shadow-cljs -A:dev:cljs watch app")}
+
+  server
+  {:doc "Start the backend on port 8081, serving the sample data"
+   :task (clojure "-M:run")}
 
   test
   {:doc "Run RCT (no kaocha needed)"

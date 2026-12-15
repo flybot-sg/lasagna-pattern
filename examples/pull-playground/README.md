@@ -74,7 +74,7 @@ Bump `resources/version.edn` before tagging.
 ```bash
 bb dev examples/pull-playground     # nREPL with CLJ + CLJS support
 bb serve examples/pull-playground   # Serve UI on port 3001
-bb server examples/pull-playground  # Start backend on port 8081
+bb server examples/pull-playground  # Backend on port 8081, serving the sample data
 bb clean examples/pull-playground   # Clean build artifacts
 ```
 
@@ -85,3 +85,5 @@ For hot reload, from the `bb dev` REPL:
 (shadow.cljs.devtools.api/watch :app)   ; http://localhost:3001
 (start!)                                ; backend, Remote mode only
 ```
+
+To query the local backend, switch to Remote and set the URL to `http://localhost:8081/api`. The Remote examples target the flybot.sg API, so write patterns for the sample data, as in the Sandbox examples.

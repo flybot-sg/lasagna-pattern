@@ -55,7 +55,7 @@
     :pattern "{:posts {{:id 1} {:tags [?t+]}}}"}
 
    {:name "Optional [a b?]"
-    :description "Second tag is nil when absent (post 3 has one tag)"
+    :description "?second? binds only when a second tag exists (post 3 has one tag)"
     :pattern "{:posts {{:id 3} {:tags [?first ?second?]}}}"}
 
    ;; --- Composition: combine features ---

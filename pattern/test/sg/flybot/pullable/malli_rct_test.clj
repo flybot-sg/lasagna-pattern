@@ -93,11 +93,11 @@
   (:reason ((compile-pattern '{:history {{:id 1} {:bogus ?x}}} {:schema by-id}) (vmr {})))
   ;=> "Key :bogus not in schema"
 
-  ;; Bound vars are trimmed: an element from an indexed lookup, each value of
-  ;; a :map-of, each element of a :set
-  (:vars ((compile-pattern '{:users {{:id 1} ?u}} {:schema keyed})
-          (vmr {:users {{:id 1} {:id 1 :name "A" :age 30}}})))
-  ;=> {'u {:id 1 :name "A"}}
+  ;; Results are trimmed: a map of elements by lookup key and an element from
+  ;; an indexed lookup, each value of a :map-of, each element of a :set
+  ((juxt :val :vars) ((compile-pattern '{:users {{:id 1} ?u}} {:schema keyed})
+                      (vmr {:users {{:id 1} {:id 1 :name "A" :age 30}}})))
+  ;=> [{:users {{:id 1} {:id 1 :name "A"}}} {'u {:id 1 :name "A"}}]
   (:vars ((compile-pattern '{:history ?h} {:schema by-id})
           (vmr {:history {{:id 1} {:title "t" :draft "d"}}})))
   ;=> {'h {{:id 1} {:title "t"}}}

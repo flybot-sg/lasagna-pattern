@@ -186,7 +186,8 @@
 (comment
   (page-mode? {:tag-filter "Home"}) ;=> true
   (page-mode? {:tag-filter "clojure"}) ;=> false
-  (page-mode? {:tag-filter nil})) ;=> false)
+  (page-mode? {:tag-filter nil}) ;=> false
+  )
 
 (defn author-mode?
   "Is the current view showing posts by a specific author?"
@@ -215,7 +216,8 @@
   (strip-frontmatter "---\nauthor: Bob\n---\n\nHello") ;=> "Hello"
   (strip-frontmatter "***\nauthor: Bob\n***\n\nHello") ;=> "Hello"
   (strip-frontmatter "Just content") ;=> "Just content"
-  (strip-frontmatter nil)) ;=> "")
+  (strip-frontmatter nil) ;=> ""
+  )
 
 (defn- has-h1?
   [content]
@@ -248,7 +250,8 @@
 ^:rct/test
 (comment
   (logged-in? {:user nil}) ;=> false
-  (logged-in? {:user {:email "t@t.com"}})) ;=> true)
+  (logged-in? {:user {:email "t@t.com"}}) ;=> true
+  )
 
 (defn can-edit?
   "Can the current user edit/create/delete posts?"
@@ -258,25 +261,33 @@
 ^:rct/test
 (comment
   (can-edit? {:user {:roles #{}}}) ;=> false
-  (can-edit? {:user {:roles #{:member}}})) ;=> true)
+  (can-edit? {:user {:roles #{:member}}}) ;=> true
+  )
 
 (defn can-edit-post?
   "Can the current user edit this specific post?"
   [db post]
   (let [user (:user db)
         roles (or (:roles user) #{})
-        author-email (get-in post [:post/author :user/email])]
+        author-slug (get-in post [:post/author :user/slug])]
     (boolean
      (and user
           (or (some #{:admin :owner} roles)
-              (= author-email (:email user)))))))
+              (and author-slug (= author-slug (:slug user))))))))
 
 ^:rct/test
 (comment
-  (can-edit-post? {:user nil} {:post/author {:user/email "a@b.com"}}) ;=> false
-  (can-edit-post? {:user {:roles #{:admin} :email "x@b.com"}} {:post/author {:user/email "a@b.com"}}) ;=> true
-  (can-edit-post? {:user {:roles #{:member} :email "a@b.com"}} {:post/author {:user/email "a@b.com"}}) ;=> true
-  (can-edit-post? {:user {:roles #{:member} :email "b@b.com"}} {:post/author {:user/email "a@b.com"}})) ;=> false)
+  (can-edit-post? {:user nil} {:post/author {:user/slug "a"}}) ;=> false
+  (can-edit-post? {:user {:roles #{:admin}}} {:post/author {:user/slug "a"}}) ;=> true
+
+  ;; a member edits the posts whose author has their slug
+  (map #(can-edit-post? {:user {:roles #{:member} :slug %}} {:post/author {:user/slug "a"}})
+       ["a" "b"])
+  ;=> [true false]
+
+  ;; no slug on either side is no match
+  (can-edit-post? {:user {:roles #{:member}}} {:post/author {}}) ;=> false
+  )
 
 (defn admin-or-owner?
   "Is the current user an admin or owner?"
@@ -286,7 +297,8 @@
 ^:rct/test
 (comment
   (admin-or-owner? {:user {:roles #{:admin}}}) ;=> true
-  (admin-or-owner? {:user {:roles #{:member}}})) ;=> false)
+  (admin-or-owner? {:user {:roles #{:member}}}) ;=> false
+  )
 
 ;;=============================================================================
 ;; State Transitions (pure db -> db updaters)
@@ -473,7 +485,8 @@
 (comment
   (:mobile-nav-open? (toggle-mobile-nav {:mobile-nav-open? false})) ;=> true
   (:mobile-nav-open? (toggle-mobile-nav {:mobile-nav-open? true})) ;=> false
-  (:mobile-nav-open? (close-mobile-nav {:mobile-nav-open? true}))) ;=> false)
+  (:mobile-nav-open? (close-mobile-nav {:mobile-nav-open? true})) ;=> false
+  )
 
 ;; --- Tag Filter / Pages ---
 
