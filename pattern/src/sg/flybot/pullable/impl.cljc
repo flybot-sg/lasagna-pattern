@@ -346,7 +346,7 @@
                    is-map? (map? m)]
                (if-not #?(:cljs (satisfies? ILookup m)
                           :default (instance? clojure.lang.ILookup m))
-                 (fail (str "expected map, got " (type m)) :map m)
+                 (fail (str "expected map, got " (pr-str (type m))) :map m)
                  (reduce
                   (fn [mr' [k mch]]
                     (let [result (mch (vmr (get m k)))]
@@ -375,8 +375,8 @@
   ;; a key that fails gives a failure at its path
   ((mmap {:a (mval 4)}) (vmr {:a 3})) ;=>> {:path [:a]}
 
-  ;; fails on what is neither a map nor an ILookup
-  ((mmap {:a wildcard}) (vmr 3)) ;=>> failure?
+  ;; fails on what is neither a map nor an ILookup, naming its type
+  ((mmap {:a wildcard}) (vmr nil)) ;=>> {:reason "expected map, got nil"}
   )
 
 ;;## Sequence matchers
@@ -558,7 +558,7 @@
              (fn [mr]
                (let [original (:val mr)]
                  (if-not (seqable? original)
-                   (fail (str "expected seqable, got " (type original)) :seq original)
+                   (fail (str "expected seqable, got " (pr-str (type original))) :seq original)
                    ;; Use zip/down to enter sequence. For empty seqs, down returns nil,
                    ;; so we use end-marker with original preserved in metadata.
                    (let [z (zip/seq-zip (seq original))
@@ -1128,7 +1128,7 @@
                    (fn [mr]
                      (let [v (:val mr)]
                        (if-not (string? v)
-                         (fail (str "expected string for regex match, got " (type v)) :regex v)
+                         (fail (str "expected string for regex match, got " (pr-str (type v))) :regex v)
                          (if-let [result (re-matches pattern v)]
                            ;; re-matches returns: string (no groups), or vector [full-match & groups]
                            (assoc mr :val (if (string? result) [result] result))
@@ -1141,7 +1141,8 @@
   ;=> [["ab" "b"] ["ab"]]
 
   ;; fails on a string it does not match, and on a value that is not a string
-  (map (core->matcher (list '? :regex #"a")) [(vmr "b") (vmr 1)]) ;=>> [failure? failure?]
+  (map (core->matcher (list '? :regex #"a")) [(vmr "b") (vmr nil)])
+  ;=>> [failure? {:reason "expected string for regex match, got nil"}]
   )
 
 (defn- get-spec

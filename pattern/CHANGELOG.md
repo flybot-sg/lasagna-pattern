@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `[:tuple ...]` schema trims each element to the schema at its position. It used the first position's schema for every element - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
 - A greedy var with an option, such as `(?x*! :take 2)`, compiles. It threw "No value supplied for key: :greedy" - [#67](https://github.com/flybot-sg/lasagna-pattern/issues/67).
 - A schema violation message shows each type with one colon, such as `pattern :map vs schema :string`. It showed two - [#67](https://github.com/flybot-sg/lasagna-pattern/issues/67).
+- A type mismatch reason names `nil`, as in `expected map, got nil`. It ended on "got" with nothing after it - [#67](https://github.com/flybot-sg/lasagna-pattern/issues/67).
 - On ClojureScript, `[:= v]`, `[:map-of K V]`, `[:or ...]`, `[:optional s]` and `[:tuple ...]` schemas counted as `:any`. They now work as on the JVM - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
 
 ## [0.1.4] - 2026-09-25

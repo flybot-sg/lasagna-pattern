@@ -256,7 +256,7 @@
    :value    (:value result)       ; the value that failed
    :path     (:path result)})      ; location in data structure
 ;=> {:failed? true
-;    :reason "expected map, got class java.lang.String"
+;    :reason "expected map, got java.lang.String"
 ;    :value "not a map"
 ;    :path []}
 
