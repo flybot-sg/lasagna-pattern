@@ -9,6 +9,10 @@ Releases before 0.3.0 predate this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- `bb serve` and `bb server` start the UI and the backend, as the README says. The playground had no such tasks - [#67](https://github.com/flybot-sg/lasagna-pattern/issues/67).
+
 ## [0.4.6] - 2026-09-25
 
 ### Changed
