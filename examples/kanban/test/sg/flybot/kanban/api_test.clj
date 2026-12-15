@@ -109,6 +109,8 @@
           (set-lanes! [[:todo "Next"] [:backlog "Backlog"] [:doing "Doing"] [:review "Review"] [:done "Done"] [:qa "QA"]])
           (is (= [[:todo "Next"] [:backlog "Backlog"] [:doing "Doing"] [:review "Review"] [:done "Done"] [:qa "QA"]]
                  (lanes))))
+        (testing "read by its id"
+          (is (= "P" (get-in (as "ann" {:member {:projects {{:project/id pid} '?p}}}) ['p :project/name]))))
         (testing "a lane with cards stays, and the refusal says how many"
           (let [r (set-lanes! [[:todo "Next"] [:done "Done"]])]
             (is (re-find #"Doing has 2 cards" (:reason (first (:errors r)))))

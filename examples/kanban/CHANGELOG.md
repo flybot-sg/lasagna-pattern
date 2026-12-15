@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The pull API checked no pattern against its schema and trimmed no response, because the server did not load `sg.flybot.pullable.malli` - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
 - Changing a project's lanes is no longer refused forever once an unarchived card sits in a lane removed earlier - [#57](https://github.com/flybot-sg/lasagna-pattern/issues/57).
 - A change that could not be saved, e.g. because the database failed, is kept and sent again instead of being undone, and a board that cannot be read for a moment is kept instead of emptied - [#51](https://github.com/flybot-sg/lasagna-pattern/issues/51).
 - A database failure while the board's source is read no longer stops updates and acks for everyone; boards and changes wait for it, the source is read again every 30 seconds until it can be, and the failure is logged as `::data-unavailable` - [#52](https://github.com/flybot-sg/lasagna-pattern/issues/52).

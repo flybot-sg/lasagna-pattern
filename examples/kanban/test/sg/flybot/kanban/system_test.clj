@@ -88,7 +88,8 @@
               (is (= 200 (first (pull base {:member {:members {{:project/id pid :user/id "bob"} {:member/role :admin}}}}))))
               (is (= 200 (first (pull base {:member {:members {{:project/id pid :user/id "dev-ann"} {:member/role :editor}}}})))))))
         (testing "users are not listed"
-          (is (nil? (get (second (pull base '{:member {:users ?us}})) 'us))))))))
+          (let [[status body] (pull base '{:member {:users ?us}})]
+            (is (= [403 :schema-violation] [status (:code (first (:errors body)))]))))))))
 
 (deftest board-over-sse-test
   (with-system
