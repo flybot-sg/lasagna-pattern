@@ -443,13 +443,42 @@
                       :else false)))
                 read))))
 
+(defn- allowed-at?
+  "`write-allowed?`'s rule, for `v`, the source's value at `path`."
+  [shown source after path v]
+  (if (not= ::absent v)
+    (let [s (shown path ::absent)]
+      (or (same-value? v s)
+          ;; the delete exception. A path ending in a query is taken to
+          ;; be an entity; sync does not know the replica's collections.
+          ;; That is safe because the entity must be gone from `after`:
+          ;; a tombstone that removes nothing (stamped in the past, in an
+          ;; undeclared collection, or followed by a re-create) leaves
+          ;; it there, and the strict rule above applies
+          (and (map? (peek path)) (map? s)
+               (= ::absent (get-path after path ::absent)))))
+    (let [deepest (loop [p (pop (vec path))]
+                    (if (or (empty? p) (not= ::absent (source p ::absent)))
+                      p
+                      (recur (pop p))))]
+      (or (empty? deepest) (not= ::absent (shown deepest ::absent))))))
+
+(def ^:private write-checks
+  "How many times `write-allowed?` checks a path whose source keeps moving
+   under it."
+  5)
+
 (defn- write-allowed?
   "May a subscriber change `path`? The rule for reads, applied to writes:
    where the unrestricted source has a value at `path`, the subscriber's
    tree must show exactly that value, so a write never replaces anything
    the tree hides or shows differently. Both are read now (`shown` and
    `source`, see `shown-by`), so they differ only where the role does,
-   not because a concurrent change is not committed yet. One exception:
+   not because a concurrent change is not committed yet. They are read
+   one after the other, though, and a change stored in between, e.g. by
+   another subscriber's accept, would make them differ: so a refusal
+   reads the source again, and when it is not what the check started
+   from, checks again, up to `write-checks` times. One exception:
    an entity (a path ending in a query, e.g. `[:posts {:post/id 1}]`) the
    tree shows may be removed (`after` has nothing there) even if the tree
    hides some of its fields, since a delete reveals and writes nothing
@@ -460,23 +489,12 @@
    the accept function, e.g. through `validated` collections in the
    subscriber's tree."
   [shown source after path]
-  (let [v (source path ::absent)]
-    (if (not= ::absent v)
-      (let [s (shown path ::absent)]
-        (or (same-value? v s)
-            ;; the delete exception. A path ending in a query is taken to
-            ;; be an entity; sync does not know the replica's collections.
-            ;; That is safe because the entity must be gone from `after`:
-            ;; a tombstone that removes nothing (stamped in the past, in an
-            ;; undeclared collection, or followed by a re-create) leaves
-            ;; it there, and the strict rule above applies
-            (and (map? (peek path)) (map? s)
-                 (= ::absent (get-path after path ::absent)))))
-      (let [deepest (loop [p (pop (vec path))]
-                      (if (or (empty? p) (not= ::absent (source p ::absent)))
-                        p
-                        (recur (pop p))))]
-        (or (empty? deepest) (not= ::absent (shown deepest ::absent)))))))
+  (loop [n 1]
+    (let [v (source path ::absent)]
+      (or (allowed-at? shown source after path v)
+          (if (and (< n write-checks) (not (same-value? v (source path ::absent))))
+            (recur (inc n))
+            false)))))
 
 (defn affected?
   "Can a change at any of `changes` affect a pattern with read-set `rs`?
