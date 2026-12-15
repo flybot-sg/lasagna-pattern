@@ -398,7 +398,7 @@
                     (check-pattern! x s core-pattern?)
                     [x {}]))]
       (when-not (accepts? info ptn-type)
-        (throw (ex-info (str "Schema violation: pattern :" ptn-type " vs schema :" (:type info)
+        (throw (ex-info (str "Schema violation: pattern " ptn-type " vs schema " (:type info)
                              (case [ptn-type (:type info)]
                                [:map :seq] " (add :ilookup to schema for indexed lookup)"
                                ([:map :unknown] [:seq :unknown])
@@ -456,13 +456,13 @@
   (check-pattern! '(? :map :b (? :any)) {:a :number} seq?)
   ;throws=>> {:error/message "Key :b not in schema"}
   (check-pattern! '(? :map :a (? :any)) :string seq?)
-  ;throws=>> {:error/message "Schema violation: pattern ::map vs schema ::string"}
+  ;throws=>> {:error/message "Schema violation: pattern :map vs schema :string"}
 
   ;; with a hint for a seq schema, and for a schema no rule knows
   (check-pattern! '(? :map :a (? :any)) [:number] seq?)
-  ;throws=>> {:error/message "Schema violation: pattern ::map vs schema ::seq (add :ilookup to schema for indexed lookup)"}
+  ;throws=>> {:error/message "Schema violation: pattern :map vs schema :seq (add :ilookup to schema for indexed lookup)"}
   (check-pattern! '(? :map :a (? :any)) 42 seq?)
-  ;throws=>> {:error/message "Schema violation: pattern ::map vs schema ::unknown (no schema rule knows it: for Malli, require sg.flybot.pullable.malli and pass m/schema)"}
+  ;throws=>> {:error/message "Schema violation: pattern :map vs schema :unknown (no schema rule knows it: for Malli, require sg.flybot.pullable.malli and pass m/schema)"}
 
   ;; each element against the schema at its position, none past the end
   (second (check-pattern! '(? :seq (? :one (? :var x (? :any))) (? :term)) [:tuple :number] seq?))
