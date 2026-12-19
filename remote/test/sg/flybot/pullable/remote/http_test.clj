@@ -234,11 +234,14 @@
       (is (= [{:id 1 :name "Alice"}]
              (get (decode-body (handler (pull-request '{:items ?all}))) 'all))))
     (testing "A write returns only the declared keys of the entity"
-      (is (= {:name "Carol"}
-             (-> (handler (pull-request '{:items {nil {:name "Carol" :age 40}}}))
-                 decode-body
-                 (get 'items)
-                 (dissoc :id)))))))
+      (let [handler (http/make-handler (fn [_req]
+                                         {:data   {:items items}
+                                          :schema {:items [:map-of :any {:id :number :name :string}]}}))]
+        (is (= {:name "Carol"}
+               (-> (handler (pull-request '{:items {[nil {:name "Carol" :age 40}] ?c}}))
+                   decode-body
+                   (get 'c)
+                   (dissoc :id))))))))
 
 (deftest read-failure-without-errors-config-422-test
   (testing "Read failure without :errors config returns 422 (generic match-failure)"
@@ -251,37 +254,32 @@
 
 (deftest mutation-success-200-test
   (testing "Successful mutation returns 200 with created entity"
-    (let [resp (test-handler (pull-request '{:guarded {:items {nil {:name "Carol"}}}}))
+    (let [resp (test-handler (pull-request '{:guarded {:items {[nil {:name "Carol"}] ?c}}}))
           body (decode-body resp)]
       (is (= 200 (:status resp)))
-      (is (= "Carol" (:name (get body 'items))) "Created entity returned"))))
+      (is (= "Carol" (:name (get body 'c))) "Created entity returned"))))
 
 (deftest mutation-error-detected-403-test
   (testing "Mutation error from wrap-mutable detected via :detect returns 403"
-    (let [resp (test-handler (pull-request '{:guarded {:items {{:id 1} {:name "Bob"}}}}))
+    (let [resp (test-handler (pull-request '{:guarded {:items {[{:id 1} {:name "Bob"}] ?r}}}))
           body (decode-body resp)]
       (is (= 403 (:status resp)))
       (is (= :forbidden (get-in body [:errors 0 :code]))))))
 
 (deftest mutation-role-gated-forbidden-test
   (testing "Mutation through role-gated error map returns 403 (forbidden detected before collection)"
-    (let [resp (test-handler (pull-request '{:private {:items {nil {:name "X"}}}}))]
+    (let [resp (test-handler (pull-request '{:private {:items {[nil {:name "X"}] ?r}}}))]
       (is (= 403 (:status resp))))))
 
 ;;--- exceptions ---
 
 (deftest mutation-exception-500-test
   (testing "Exception during mutation returns 500"
-    (let [throwing-coll (reify
-                          clojure.lang.ILookup
-                          (valAt [_ _] nil)
-                          (valAt [_ _ nf] nf)
-                          coll/Mutable
-                          (mutate! [_ _ _]
-                            (throw (ex-info "DB connection lost" {}))))
+    (let [throwing-coll (coll/wrap-mutable (coll/collection (coll/atom-source))
+                                           (fn [_ _ _] (throw (ex-info "DB connection lost" {}))))
           api (fn [_req] {:data {:items throwing-coll}})
           handler (http/make-handler api)
-          resp (handler (pull-request '{:items {nil {:name "X"}}}))]
+          resp (handler (pull-request '{:items {[nil {:name "X"}] ?r}}))]
       (is (= 500 (:status resp))))))
 
 (deftest read-exception-500-test
@@ -295,7 +293,7 @@
   (testing "Exception from api-fn on mutation returns 500"
     (let [api (fn [_req] (throw (ex-info "Service unavailable" {})))
           handler (http/make-handler api)
-          resp (handler (pull-request '{:x {nil {:a 1}}}))]
+          resp (handler (pull-request '{:x {[nil {:a 1}] ?r}}))]
       (is (= 500 (:status resp))))))
 
 ;;--- ILookup error detection ---

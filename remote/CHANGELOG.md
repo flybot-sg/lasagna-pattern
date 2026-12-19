@@ -19,11 +19,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The pull API's formats now come from `remote.format`, and `Accept` q-values are honoured. Ties between equally weighted entries still go to the one listed first. A request body with an EDN or transit tag that has no handler is now a `:decode-error`, where transit used to pass it through.
 - The pattern sandbox now comes from `sg.flybot.pullable.sandbox` in `lasagna-pattern`; behaviour is unchanged, but its error messages say "sandboxed patterns" instead of "remote patterns". Needs the next `lasagna-pattern` release - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
+- Writes use write keys, the arguments of `mutate!` as a lookup key. The value pattern reads the result back, a request can hold reads and several writes, and the schema checks writes as it checks reads. The old form is now a read, and a write result is no longer bound to the collection's symbol - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+
+  | Before | After |
+  |---|---|
+  | `{:posts {nil v}}` | `{:posts {[nil v] ?p}}` |
+  | `{:posts {q v}}` | `{:posts {[q v] ?p}}` |
+  | `{:posts {q nil}}` | `{:posts {[q nil] ?_}}` |
+  | `(get r 'posts)` | `(get r 'p)` |
+
+- A pattern that does not compile or does not fit the schema is `:invalid-pattern` (422), not `:schema-violation` (403), e.g. a predicate the sandbox refuses, a seq pattern on a map, a key that holds a variable, or a lookup key with a wrong value such as `{:id "1"}` where the schema wants an int. A key the schema does not declare stays 403 - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- Partial success covers writes: a write next to a detected error runs, and the response holds its bindings and `:errors` - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+
+### Removed
+
+- `parse-mutation`, and the `:invalid-collection` error (404) - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 
 ### Fixed
 
 - With a `:schema`, a read such as `'{:user ?u}`, a write result and a match error returned data the schema does not declare. `remote` now drops it from reads and writes, and a match error holds no matched data. Needs the next `lasagna-pattern` release - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
 - A `:data` fn that throws no longer gives the client an empty tree, which wiped its replica and had its offline changes refused: the tree is unavailable, as `sync` now handles it. `start` takes `:on-error` to report the exception - [#51](https://github.com/flybot-sg/lasagna-pattern/issues/51).
+- A read of an error with `?_` or `{}`, e.g. `{:private ?_}`, returned 200: error detection walked only the paths of bound variables. It now walks every path the pattern reaches - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- With a `:schema`, a refused read returned 200 and an empty map: the schema trimmed the `{:error ...}` value away before it was detected - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- An `{:error ...}` value from a collection lookup was matched against the pattern under its key. A nested pattern such as `{{:id 1} {:author {:name ?n}}}` returned 422 `:match-failure`, and the reads next to it were lost. The error now fails only its path, whatever the pattern under it - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 
 ## [0.1.8] - 2026-09-25
 

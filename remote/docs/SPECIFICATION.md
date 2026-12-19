@@ -8,10 +8,10 @@ Reference specification for the remote pull wire protocol. For usage and API doc
 |------|-------------|-------------|
 | `:invalid-request` | 400 | Malformed request structure |
 | `:decode-error` | 400 | Failed to decode request body |
-| `:schema-violation` | 403 | Pattern requests disallowed key or invalid lookup key |
+| `:schema-violation` | 403 | Pattern asks for a key or position the schema does not declare, or uses a lookup key of a form its key schema does not take |
+| `:invalid-pattern` | 422 | Pattern does not compile or does not fit the schema, e.g. a lookup key with a wrong value |
 | `:binding-conflict` | 422 | Same variable bound to different values |
 | `:match-failure` | 422 | Pattern failed to match data |
-| `:invalid-collection` | 404 | Collection not found or unavailable |
 | `:not-found` | 404 | Resource/endpoint not found |
 | `:method-not-allowed` | 405 | Wrong HTTP method |
 | `:execution-error` | 500 | Server error during pattern execution |
@@ -25,10 +25,30 @@ Custom error codes from the `:errors` config (e.g., `:forbidden`, `:not-found`) 
 | 200 | Successful operation |
 | 400 | Malformed request (invalid syntax, decode error) |
 | 403 | Forbidden (schema violation, access denied) |
-| 404 | Not found (unknown endpoint, missing schema, invalid collection) |
+| 404 | Not found (unknown endpoint, missing schema) |
 | 405 | Wrong HTTP method |
-| 422 | Unprocessable content (binding conflict, match failure) |
+| 422 | Unprocessable content (invalid pattern, binding conflict, match failure) |
 | 500 | Server error (execution error) |
+
+## Writes
+
+A write is a lookup key `[query value]`, each part a map or nil. The value pattern reads the result back.
+
+| Key | Operation |
+|-----|-----------|
+| `[nil value]` | create |
+| `[query value]` | update |
+| `[query nil]` | delete |
+
+```clojure
+{:posts {[nil {:post/title "Hi"}] {:post/id ?id}}}
+```
+
+An `{:error ...}` value on another path gives a partial success: status 200, the variables and `:errors`. A write next to it runs.
+
+A failure on another path fails the whole request: a key that does not match (422) or throws (500). A write may already have run, depending on the order of the keys, and the response does not say so. Send a write with nothing else that can fail.
+
+A write runs wherever it sits in the pattern, even under `:not`. In a sequence pattern, it runs on each element the matcher tries: `{:cols [?a* {[nil v] {:ok 2}} ?b*]}` writes to every collection in `:cols` until one returns `{:ok 2}`.
 
 ## Headers
 
@@ -100,7 +120,7 @@ Collection schema with ILookup and operation docs:
      post-schema]))
 ```
 
-The `:ilookup` property tells the pattern compiler that this collection supports indexed lookup patterns like `{{:id 1} ?post}`. Without this annotation, such patterns are rejected at compile time. With a key schema instead of `true`, e.g. `{:ilookup [:map {:closed true} [:id :int]]}`, `{{:id "1"} ?post}` fails with `:schema-violation`. `[:map-of <key-schema> <value-schema>]` does the same.
+The `:ilookup` property tells the pattern compiler that this collection supports indexed lookup patterns like `{{:id 1} ?post}`. Without this annotation, such patterns are rejected at compile time. With a key schema instead of `true`, e.g. `{:ilookup [:map {:closed true} [:id :int]]}`, `{{:id "1"} ?post}` fails with `:invalid-pattern`, and `{{:slug "a"} ?post}` with `:schema-violation`. `[:map-of <key-schema> <value-schema>]` does the same.
 
 Nested schema:
 
@@ -146,7 +166,8 @@ map-pat     = "{" (key pattern)* "}"
 seq-pat     = "[" pattern* "]"
 variable    = "?" name ["?" | "*" | "+"]
 param       = "$" name
-key         = keyword | map-pat
+key         = keyword | map-pat | write-key
+write-key   = "[" "nil" map "]" | "[" map (map | "nil") "]"
 literal     = string | number | keyword | boolean | nil | map | vector
 params      = "{" (keyword literal)* "}"
 name        = symbol-chars

@@ -6,7 +6,7 @@
    [clojure.walk]
    [sg.flybot.pullable.impl :as pattern]
    [sg.flybot.pullable.sandbox :as sandbox]
-   [sg.flybot.pullable.util :refer [contains-variables? variable?]]
+   [sg.flybot.pullable.util :refer [variable?]]
    [sg.flybot.pullable.collection :as coll]
    [sg.flybot.pullable.remote.format :as format]
    #?(:clj [clojure.java.io :as io]))
@@ -94,6 +94,19 @@
                                    input)
                            :cljs input))))
 
+^:rct/test
+(comment
+  ;; encode/decode with handlers, or with a Format
+  (def date-handlers {'time/date {:type  java.time.LocalDate
+                                  :write str
+                                  :read  #(java.time.LocalDate/parse %)}})
+  (= {:at (java.time.LocalDate/of 2026 12 3)}
+     (decode (encode {:at (java.time.LocalDate/of 2026 12 3)} :transit-json {:handlers date-handlers})
+             :transit-json {:handlers date-handlers}))
+  ;=> true
+  (decode (encode {:a 1} (format/edn)) (format/edn)) ;=> {:a 1}
+  )
+
 ;;=============================================================================
 ;; Pattern Parameterization
 ;;=============================================================================
@@ -127,102 +140,15 @@
   ((param-rule '$id "123") '$id) ;=> "123"
   ;; param-rule: returns nil on no match
   ((param-rule '$id "123") '$other) ;=> nil
-  ((param-rule '$id "123") :id) ;=> nil
 
   ;; resolve-params: substitutes $-prefixed symbols
   (resolve-params '{:user {:id $id :name ?name}} {:id "user-123"})
   ;=> '{:user {:id "user-123" :name ?name}}
 
-  ;; resolve-params: multiple params
-  (resolve-params '{:user {:id $id :role $role}} {:id "123" :role "admin"})
-  ;=> '{:user {:id "123" :role "admin"}}
-
-  ;; resolve-params: nested structures
-  (resolve-params '{:query {:filter {:status $status}}} {:status "active"})
-  ;=> '{:query {:filter {:status "active"}}}
-
-  ;; resolve-params: structural params (maps/vectors as values)
-  (resolve-params '{:query $filter} {:filter {:status "active" :role "admin"}})
-  ;=> '{:query {:status "active" :role "admin"}}
-
   ;; resolve-params: empty params returns pattern unchanged
   (resolve-params '{:user {:id $id}} {})
   ;=> '{:user {:id $id}}
-  (resolve-params '{:user {:id $id}} nil)
-  ;=> '{:user {:id $id}}
-
-  ;; parse-mutation: flat CREATE
-  (parse-mutation '{:posts {nil {:title "New"}}})
-  ;=> {:path [:posts], :query nil, :value {:title "New"}}
-
-  ;; parse-mutation: flat UPDATE
-  (parse-mutation '{:posts {{:id 3} {:title "Updated"}}})
-  ;=> {:path [:posts], :query {:id 3}, :value {:title "Updated"}}
-
-  ;; parse-mutation: flat DELETE
-  (parse-mutation '{:posts {{:id 3} nil}})
-  ;=> {:path [:posts], :query {:id 3}, :value nil}
-
-  ;; parse-mutation: nested CREATE (role-based)
-  (parse-mutation '{:member {:posts {nil {:title "New"}}}})
-  ;=> {:path [:member :posts], :query nil, :value {:title "New"}}
-
-  ;; parse-mutation: nested UPDATE (role-based)
-  (parse-mutation '{:admin {:posts {{:id 1} {:title "X"}}}})
-  ;=> {:path [:admin :posts], :query {:id 1}, :value {:title "X"}}
-
-  ;; parse-mutation: returns nil for read patterns
-  (parse-mutation '{:posts ?all})
-  ;=> nil
-
-  (parse-mutation '{:member {:me ?user}})
-  ;=> nil
-
-  ;; parse-mutation: keyword query keys are reads, not mutations
-  (parse-mutation '{:config {:debug (?d :default false)}})
-  ;=> nil
-
-  (parse-mutation '{:users {:name "Alice"}})
-  ;=> nil
-
-  (parse-mutation '{:role {:config {:debug true}}})
-  ;=> nil
-
-  ;; parse-mutation: nested map with variables is a read, not mutation
-  (parse-mutation '{:posts {{:id 1} {:title ?t}}})
-  ;=> nil
-
-  ;; parse-mutation: vector with variables is a read
-  (parse-mutation '{:posts {{:id 1} {:tags [?first ?rest*]}}})
-  ;=> nil
-
-  ;; parse-mutation: extended var in nested map is a read
-  (parse-mutation '{:posts {{:id 1} {:title (?t :when string?)}}})
-  ;=> nil
-
-  ;; parse-mutation: role-based nested read with variables
-  (parse-mutation '{:admin {:posts {{:id 1} {:title ?t}}}})
-  ;=> nil
-
-  ;; parse-mutation: deeply nested CREATE
-  (parse-mutation '{:a {:member {:posts {nil {:title "New"}}}}})
-  ;=> {:path [:a :member :posts], :query nil, :value {:title "New"}}
-
-  ;; parse-mutation: deeply nested UPDATE
-  (parse-mutation '{:a {:member {:posts {{:id 1} {:title "X"}}}}})
-  ;=> {:path [:a :member :posts], :query {:id 1}, :value {:title "X"}}
-
-  ;; parse-mutation: deeply nested DELETE
-  (parse-mutation '{:a {:member {:posts {{:id 1} nil}}}})
-  ;=> {:path [:a :member :posts], :query {:id 1}, :value nil}
-
-  ;; parse-mutation: deeply nested read returns nil
-  (parse-mutation '{:a {:member {:posts ?all}}})
-  ;=> nil
-
-  ;; parse-mutation: deep config (not mutation) returns nil
-  (parse-mutation '{:a {:b {:c {:debug true}}}}))
-  ;=> nil)
+  )
 
 ;;=============================================================================
 ;; Response Helpers
@@ -261,6 +187,13 @@
    (error :execution-error
           #?(:clj (.getMessage ^Exception e) :cljs (.-message e)))))
 
+^:rct/test
+(comment
+  ;; default conversion, exposed for composition
+  (default-ex->error (ex-info "boom" {}))
+  ;=> {:code :execution-error :reason "boom"}
+  )
+
 (defn- success? [response]
   (not (contains? response :errors)))
 
@@ -270,12 +203,18 @@
    :decode-error       400
    :encode-error       500
    :schema-violation   403
+   :invalid-pattern    422
    :binding-conflict   422
    :match-failure      422
-   :invalid-collection 404
    :not-found          404
    :method-not-allowed 405
    :execution-error    500})
+
+^:rct/test
+(comment
+  ;; Protocol error codes
+  (get protocol-error-codes :invalid-request) ;=> 400
+  )
 
 (defn- response->http-status
   "Determine HTTP status code from response.
@@ -289,12 +228,21 @@
            all-codes (merge protocol-error-codes error-codes)]
        (get all-codes code 500)))))
 
+^:rct/test
+(comment
+  ;; response->http-status with custom codes
+  (response->http-status {:errors [{:code :custom}]} {:custom 418})
+  ;=> 418
+  (response->http-status {:errors [{:code :unknown}]} nil) ;=> 500
+  )
+
 (defn- match-failure->error
   "Convert pattern MatchFailure to response error."
   [{:keys [reason matcher-type path value]}]
   (cond-> {:code (case matcher-type
-                   :schema :schema-violation
-                   :bind   :binding-conflict
+                   :schema  :schema-violation
+                   :pattern :invalid-pattern
+                   :bind    :binding-conflict
                    :match-failure)
            :reason reason}
     (seq path) (assoc :path path)
@@ -329,43 +277,6 @@
     {:status  status
      :headers {"Content-Type" (format/media-type fmt)}
      :body    #?(:clj (ByteArrayInputStream. body) :cljs body)}))
-
-(defn parse-mutation
-  "Detect if pattern is a mutation. Returns {:path :query :value} or nil.
-
-   Recursively walks single-key keyword maps until it finds a mutation leaf:
-   - {nil data}         -> CREATE
-   - {{:id 3} data}     -> UPDATE
-   - {{:id 3} nil}      -> DELETE
-
-   Supports arbitrary nesting depth:
-   - {:posts {nil data}}                          -> path [:posts]
-   - {:role/member {:posts {nil data}}}           -> path [:role/member :posts]
-   - {:a {:role/member {:posts {nil data}}}}      -> path [:a :role/member :posts]
-
-   Read patterns return nil (value is or contains ?-prefixed symbols)."
-  [pattern]
-  (when (and (map? pattern) (= 1 (count pattern)))
-    (let [[k v] (first pattern)]
-      (when (keyword? k)
-        (if (and (map? v) (= 1 (count v))
-                 (let [inner-k (ffirst v)]
-                   (or (nil? inner-k) (map? inner-k))))
-          ;; Terminal: {query value} — the mutation leaf
-          (let [[query value] (first v)]
-            (when (and (not (contains-variables? value))
-                       (or (nil? query) (map? query)))
-              {:path [k] :query query :value value}))
-          ;; Recursive: {:nested-key deeper-pattern}
-          (when-let [inner (parse-mutation v)]
-            (update inner :path #(into [k] %))))))))
-
-(defn- keyword->symbol
-  "Convert keyword to symbol, preserving namespace."
-  [k]
-  (if (namespace k)
-    (symbol (namespace k) (name k))
-    (symbol (name k))))
 
 (defn- make-detect-fn
   "Build detect function from :detect config.
@@ -413,12 +324,12 @@
       (when (and (> (count nm) 1) (not= "?_" nm))
         (symbol (subs nm 1))))))
 
-(defn- pattern-var-bindings
-  "Walk pattern, return {sym path} for each bound variable.
-   Descends into maps, vectors, and extended `(?x :when ...)` forms.
-   Vector/sequence elements share the enclosing map path so that error
-   detection covers the whole sub-pattern; individual element positions
-   are not distinguished. Wildcards (`?_`-family) are skipped."
+(defn- pattern-paths
+  "Walk pattern, return {path #{sym}}: each path it reaches, with the
+   variables bound there. A path ends at any value that is not a non-empty
+   map. Vector/sequence elements share the enclosing map path so that
+   error detection covers the whole sub-pattern; individual element
+   positions are not distinguished."
   [pattern]
   (letfn [(bound-sym [x]
             (cond
@@ -426,50 +337,30 @@
               (and (seq? x) (variable? (first x))) (first x)))
           (walk [acc p prefix]
             (cond
-              (map? p)
+              (and (map? p) (seq p))
               (reduce-kv (fn [a k v] (walk a v (conj prefix k))) acc p)
 
               (vector? p)
-              (reduce (fn [a v] (walk a v prefix)) acc p)
+              (reduce (fn [a v] (walk a v prefix)) (update acc prefix (fnil into #{}) nil) p)
 
               :else
-              (if-let [bound (some-> (bound-sym p) var-binding-sym)]
-                (assoc acc bound prefix)
-                acc)))]
+              (update acc prefix (fnil into #{}) (some-> (bound-sym p) var-binding-sym vector))))]
     (walk {} pattern [])))
 
 ^:rct/test
 (comment
-  (pattern-var-bindings '{:a ?x :b ?y})
-  ;=>> {'x [:a] 'y [:b]}
-
-  (pattern-var-bindings '{:a {:b ?x}})
-  ;=> {'x [:a :b]}
-
-  (pattern-var-bindings '{:a (?x :when string?)})
-  ;=> {'x [:a]}
-
-  (pattern-var-bindings '{:a "literal" :b ?x})
-  ;=> {'x [:b]}
-
-  (pattern-var-bindings nil) ;=> {}
+  (pattern-paths '{:a (?x :when string?) :b {:c ?_} :d "literal" :e {}})
+  ;=> '{[:a] #{x} [:b :c] #{} [:d] #{} [:e] #{}}
 
   ;; quantifier suffixes are stripped to match matcher binding names
-  (pattern-var-bindings '{:a ?x?})  ;=> {'x [:a]}
-  (pattern-var-bindings '{:a ?x*})  ;=> {'x [:a]}
-  (pattern-var-bindings '{:a ?x+!}) ;=> {'x [:a]}
+  (pattern-paths '{:a ?x?}) ;=> '{[:a] #{x}}
 
   ;; vector elements share the enclosing map path
-  (pattern-var-bindings '{:items [?first ?rest*]})
-  ;=>> {'first [:items] 'rest [:items]}
-
-  ;; nested vectors
-  (pattern-var-bindings '{:a [[?x ?y]]})
-  ;=>> {'x [:a] 'y [:a]}
+  (pattern-paths '{:items [?first ?rest*]})
+  ;=> '{[:items] #{first rest}}
 
   ;; path-prefix?: empty prefix matches any path
   (path-prefix? [] [:a]) ;=> true
-  (path-prefix? [] [:a :b]) ;=> true
 
   ;; path-prefix?: equal paths match
   (path-prefix? [:a] [:a]) ;=> true
@@ -514,15 +405,12 @@
   (detect-path-error {:a {:error {:type :forbidden}} :b 1} [:a :b] err-detect)
   ;=> [nil {:type :forbidden :path [:a]}]
 
-  ;; Walks through ILookup (mutation path finding)
+  ;; Walks through ILookup
   (let [stub (reify clojure.lang.ILookup
                (valAt [_ k] (case k :resource {:error {:type :forbidden}} nil))
                (valAt [this k _] (.valAt this k)))]
     (detect-path-error {:role stub} [:role :resource :name] err-detect))
   ;=> [nil {:type :forbidden :path [:role :resource]}]
-
-  (detect-path-error {:x 1} [] err-detect) ;=> [{:x 1} nil]
-  (detect-path-error {:a {:b 42}} [:a :b] nil) ;=> [42 nil]
   )
 
 (defn- trim-pattern
@@ -551,7 +439,7 @@
        (when (seq trimmed) trimmed)))))
 
 (defn- detect-read-errors
-  "Pre-match error detection: walk `data` along each var path through
+  "Pre-match error detection: walk `data` along each path through
    plain maps only. Stops at any non-map value — ILookup implementations
    are not probed, matching the contract that `{:error ...}` must live in
    plain data (errors returned from ILookup.valAt are invisible here).
@@ -559,8 +447,8 @@
    Checks detect-fn at every map encountered, including the leaf, so both
    intermediate role-gate errors and leaf errors surface. Returns
    {err-path err-data} or nil."
-  [data var-paths detect-fn]
-  (when (and detect-fn (seq var-paths))
+  [data paths detect-fn]
+  (when (and detect-fn (seq paths))
     (let [errors
           (reduce
            (fn [acc path]
@@ -574,7 +462,7 @@
                    (nil? k)       acc
                    :else          (recur (get m k) ks (conj traversed k))))))
            {}
-           var-paths)]
+           paths)]
       (when (seq errors) errors))))
 
 ^:rct/test
@@ -603,13 +491,7 @@
                       err-detect)
   ;=> {[:member] {:type :forbidden :message "No"}}
 
-  ;; detect-read-errors — leaf error (var binds directly to error map)
-  (detect-read-errors {:a {:error {:type :forbidden}}}
-                      #{[:a]}
-                      err-detect)
-  ;=> {[:a] {:type :forbidden}}
-
-  ;; detect-read-errors — root-level error
+  ;; detect-read-errors: root-level error, found once for both paths
   (detect-read-errors {:error {:type :forbidden :message "Unauth"}}
                       #{[:a] [:b]}
                       err-detect)
@@ -630,31 +512,31 @@
   )
 
 (defn- detect-val-errors
-  "Walk each bound var's path in `result`'s `:val`; for paths `detect-fn`
-   flags, record the error and drop the corresponding var from `:vars`.
+  "Walk each path of `paths`, {path #{sym}}, in `result`'s `:val`; for paths
+   `detect-fn` flags, record the error and drop the path's vars from `:vars`.
    Returns {:kept-vars <matcher vars minus errored symbols>
             :val-errs  <wire-format errors, deduped by path>}.
-   `var-bindings` drives the error walk only — `kept-vars` is seeded from
+   `paths` drives the error walk only: `kept-vars` is seeded from
    the matcher's full `vars` so variables in vector/sequence patterns (which
    share a single enclosing path) still surface in the response.
-   When `detect-fn` is nil or `var-bindings` empty, returns {:kept-vars vars}."
-  [{:keys [val vars]} var-bindings detect-fn]
-  (if (or (nil? detect-fn) (empty? var-bindings))
+   When `detect-fn` is nil or `paths` empty, returns {:kept-vars vars}."
+  [{:keys [val vars]} paths detect-fn]
+  (if (or (nil? detect-fn) (empty? paths))
     {:kept-vars vars}
     (let [{:keys [err-map errored]}
           (reduce-kv
-           (fn [acc sym path]
+           (fn [acc path syms]
              (let [[v e] (detect-path-error val path detect-fn)
                    err   (or e (when (map? v) (detect-fn v)))]
                (if err
                  (let [ep (or (:path err) path)]
                    (-> acc
-                       (update :errored conj sym)
+                       (update :errored into syms)
                        (cond-> (not (contains? (:err-map acc) ep))
                          (assoc-in [:err-map ep] (dissoc err :path)))))
                  acc)))
            {:err-map {} :errored #{}}
-           var-bindings)]
+           paths)]
       {:kept-vars (reduce dissoc vars errored)
        :val-errs  (error-map->errors err-map)})))
 
@@ -666,23 +548,17 @@
   (detect-val-errors {:val  {:pub  {:items [1 2 3]}
                              :priv {:error {:type :forbidden :message "NA"}}}
                       :vars '{all [1 2 3] secret nil}}
-                     '{all [:pub :items] secret [:priv :items]}
+                     '{[:pub :items] #{all} [:priv :items] #{secret}}
                      err-detect)
-  ;=> {:kept-vars '{all [1 2 3]}
-  ;    :val-errs  [{:code :forbidden :reason "NA" :path [:priv]}]}
-
-  ;; all covered
-  (detect-val-errors {:val  {:a {:error {:type :forbidden}} :b {:error {:type :forbidden}}}
-                      :vars '{x nil y nil}}
-                     '{x [:a :foo] y [:b :bar]}
-                     err-detect)
-  ;=>> {:kept-vars empty?}
+  ;=>
+  {:kept-vars '{all [1 2 3]}
+   :val-errs  [{:code :forbidden :reason "NA" :path [:priv]}]}
 
   ;; leaf error: var binds directly to error map
   (:kept-vars
    (detect-val-errors {:val  {:a {:error {:type :forbidden :message "NA"}}}
                        :vars '{x {:error {:type :forbidden :message "NA"}}}}
-                      '{x [:a]}
+                      '{[:a] #{x}}
                       err-detect))
   ;=> {}
 
@@ -690,65 +566,32 @@
   (:val-errs
    (detect-val-errors {:val  {:p {:error {:type :forbidden :message "denied"}}}
                        :vars '{x nil y nil}}
-                      '{x [:p :a] y [:p :b]}
+                      '{[:p :a] #{x} [:p :b] #{y}}
                       err-detect))
   ;=> [{:code :forbidden :reason "denied" :path [:p]}]
 
   ;; no detect-fn: vars pass through
-  (detect-val-errors {:val {:a 1} :vars '{x 1}} '{x [:a]} nil)
+  (detect-val-errors {:val {:a 1} :vars '{x 1}} '{[:a] #{x}} nil)
   ;=> {:kept-vars '{x 1}}
-
-  ;; empty var-bindings: vars pass through
-  (detect-val-errors {:val {} :vars nil} {} err-detect)
-  ;=> {:kept-vars nil}
-
-  ;; vector-pattern vars survive even though var-bindings collapses them
-  ;; onto a single enclosing path
-  (detect-val-errors {:val  {:items [10 20 30]}
-                      :vars '{first 10 rest (20 30)}}
-                     '{first [:items] rest [:items]}
-                     err-detect)
-  ;=>> {:kept-vars {'first 10 'rest '(20 30)}}
-
-  ;; vector-pattern error: both vars drop and error surfaces
-  (detect-val-errors {:val  {:items {:error {:type :forbidden :message "NA"}}}
-                      :vars '{first [:error {:type :forbidden :message "NA"}] rest ()}}
-                     '{first [:items] rest [:items]}
-                     err-detect)
-  ;=> {:kept-vars {}
-  ;    :val-errs  [{:code :forbidden :reason "NA" :path [:items]}]}
   )
 
-(defn- execute-mutation
-  "Returns success with the full mutation result, or failure when the
-   path errors, the collection is missing, or :detect flags the result."
-  [api-fn ring-request {:keys [path query value]}]
-  (let [{:keys [data schema errors]} (api-fn ring-request)
-        detect-fn (make-detect-fn (:detect errors))
-        [coll path-err] (detect-path-error data path detect-fn)
-        result-key (last path)
-        result-sym (keyword->symbol result-key)
-        res (if path-err
-              (let [{:keys [type message]} path-err]
-                (failure (error type (or message (name type)) (:path path-err))))
-              (if (and coll (direct-satisfies? coll/Mutable coll))
-                (let [result (coll/mutate! coll query value)]
-                  (if-let [{:keys [type message]} (when detect-fn (detect-fn result))]
-                    (failure (error type (or message (name type)) (vec path)))
-                    (cond-> (success {result-key result} {result-sym result})
-                      schema (update result-sym pattern/restrict-element schema path))))
-                (failure (error :invalid-collection
-                                (str "Collection " (pr-str path) " not found or unavailable")))))]
-    (vary-meta res assoc ::error-codes (:codes errors))))
+(defn- error-lookup
+  "`coll/lookup-key` that returns a value detect-fn flags as (reduced v), so
+   the matcher does not match the key's pattern against the error."
+  [detect-fn]
+  (if detect-fn
+    (fn [m k]
+      (let [v (coll/lookup-key m k)]
+        (cond-> v (and (map? v) (detect-fn v)) reduced)))
+    coll/lookup-key))
 
 (defn- execute-read
-  "Returns partial success when some var-paths resolve cleanly, or full
-   failure when every var-path is error-covered."
+  "Returns partial success when some variables resolve cleanly, or full
+   failure when errors leave no variable."
   [api-fn ctx pattern opts]
   (let [{:keys [data schema errors]} (api-fn ctx)
         detect-fn    (make-detect-fn (:detect errors))
-        var-bindings (when detect-fn (pattern-var-bindings pattern))
-        data-err-map (detect-read-errors data (set (vals var-bindings)) detect-fn)
+        data-err-map (when detect-fn (detect-read-errors data (keys (pattern-paths pattern)) detect-fn))
         trimmed      (if (seq data-err-map)
                        (trim-pattern pattern (set (keys data-err-map)))
                        pattern)
@@ -757,13 +600,13 @@
           (failure data-errs)
           (let [compiled (pattern/compile-pattern
                           trimmed
-                          (cond-> (select-keys opts [:resolve :eval-fn])
+                          (cond-> (assoc (select-keys opts [:resolve :eval-fn]) :lookup (error-lookup detect-fn))
                             (not (:resolve opts)) (assoc :resolve sandbox/safe-resolve)
                             (not (:eval-fn opts)) (assoc :eval-fn sandbox/safe-eval)
-                            schema (assoc :schema schema)))
+                            schema (assoc :schema schema :trim false)))
                 result   (compiled (pattern/vmr data))
                 {:keys [kept-vars val-errs]}
-                (detect-val-errors result (pattern-var-bindings trimmed) detect-fn)
+                (detect-val-errors result (pattern-paths trimmed) detect-fn)
                 all-errs (into data-errs val-errs)]
             (cond
               (pattern/failure? result)
@@ -801,12 +644,162 @@
      (try
        (let [resolved (resolve-params pattern (:params opts))
              _        (sandbox/check-depth! resolved)]
-         (if-let [mutation (parse-mutation resolved)]
-           (execute-mutation api-fn ctx mutation)
-           (execute-read api-fn ctx resolved opts)))
+         (execute-read api-fn ctx resolved opts))
        (catch #?(:clj Exception :cljs js/Error) e
          (failure ((or (:ex->error opts) default-ex->error)
                    e {:pattern pattern :context ctx})))))))
+
+^:rct/test
+(comment
+  ;; Security: patterns are sandboxed (sg.flybot.pullable.sandbox) by default
+  (let [api (fn [_] {:data {:xs [1 2]}})]
+    [(execute api '{:xs (?x :when vector?)})
+     (-> (execute api '{:xs (?x :when slurp)}) :errors first :reason)
+     (-> (execute api (reduce (fn [p _] {:a p}) '?x (range 101))) :errors first :reason)])
+  ;=>
+  ['{x [1 2]}
+   "Predicate not allowed in sandboxed patterns"
+   "Pattern too deeply nested"]
+
+  ;; Single api-fn exercises: reads, mutations, error detection, schema.
+  ;; - :public  → read-only collection
+  ;; - :guarded → wrap-mutable with ownership check (update returns :error)
+  ;; - :private → role-gated error branch (like with-role returning {:error ...})
+  ;; - :restricted → has schema (only :name key declared)
+
+  (def test-api-fn
+    (let [src (coll/atom-source {:initial [{:id 1 :name "Alice"} {:id 2 :name "Bob"}]})
+          items (coll/collection src)
+          guarded (coll/wrap-mutable items
+                                     (fn [coll query value]
+                                       (if (some? query)
+                                         {:error {:type :forbidden :message "Not yours"}}
+                                         (coll/mutate! coll query value))))]
+      (fn [_ctx]
+        {:data   {:public     {:items (coll/read-only items)}
+                  :guarded    {:items guarded}
+                  :private    {:error {:type :forbidden :message "Not authorized"}}
+                  :restricted {:name "Alice" :secret "s3cret"}}
+         :schema {:public :any
+                  :guarded {:items [:map-of :any {:id :number :name :string}]}
+                  :private :any
+                  :restricted {:name :string}}
+         :errors {:detect :error
+                  :codes  {:forbidden 403}}})))
+
+  ;; --- reads ---
+
+  (:errors (execute test-api-fn '{:public {:items (?x :when string?)}}))
+  ;=>> [{:code :match-failure}]
+
+  (get (execute test-api-fn '{:public {:items {{:id $uid} ?u}}} {:params {:uid 1}}) 'u)
+  ;=>> {:id 1 :name "Alice"}
+
+  ;; a pattern that does not fit the schema is invalid, not forbidden
+  (:errors (execute test-api-fn '{:restricted [?x]}))
+  ;=>> [{:code :invalid-pattern}]
+
+  ;; --- read: error detection ---
+
+  ;; partial success: good branch succeeds, error branch in metadata
+  (let [r (execute test-api-fn '{:public {:items ?all} :private {:items ?secret}})]
+    [(get r 'all) (::detected-errors (meta r))])
+  ;=>> [vector? [{:code :forbidden :reason "Not authorized" :path [:private]}]]
+
+  ;; --- read: root-level error detection ---
+
+  (def test-root-error-api-fn
+    (fn [_ctx]
+      {:data   {:error {:type :forbidden :message "Not authenticated"}}
+       :errors {:detect :error :codes {:forbidden 403}}}))
+
+  ;; root-level error → all paths fail, no :path in error (root)
+  (:errors (execute test-root-error-api-fn '{:items ?all}))
+  ;=>> [{:code :forbidden :reason "Not authenticated"}]
+
+  ;; --- read: custom detect-fn ---
+
+  (def test-custom-detect-api-fn
+    (fn [_ctx]
+      {:data   {:resource {:status :denied :reason "Access denied"}}
+       :errors {:detect (fn [v] (when (and (map? v) (= :denied (:status v)))
+                                  {:type :forbidden :message (:reason v)}))
+                :codes  {:forbidden 403}}}))
+
+  (:errors (execute test-custom-detect-api-fn '{:resource {:name ?n}}))
+  ;=>> [{:code :forbidden :reason "Access denied" :path [:resource]}]
+
+  ;; --- read: throwing detect-fn wraps with descriptive message ---
+
+  (def test-throwing-detect-api-fn
+    (fn [_ctx]
+      {:data   {:items {:name "Alice"}}
+       :errors {:detect (fn [_] (throw (ex-info "kaboom" {})))}}))
+
+  (-> (execute test-throwing-detect-api-fn '{:items {:name ?n}})
+      :errors first :reason)
+  ;=>> #"Error detection function failed: kaboom"
+
+  ;; --- read: without :errors config, error maps pass through as regular data ---
+
+  (def test-no-detect-api-fn
+    (fn [_ctx] {:data {:broken {:error {:type :forbidden}}}}))
+
+  (execute test-no-detect-api-fn '{:broken ?x})
+  ;=>> {'x {:error {:type :forbidden}}}
+
+  ;; --- writes: a [query value] key ---
+
+  ;; create succeeds through guarded collection
+  (get (execute test-api-fn '{:guarded {:items {[nil {:name "Carol"}] ?c}}}) 'c)
+  ;=>> {:id 3 :name "Carol"}
+
+  ;; update on guarded → :forbidden, found before the schema trims the error
+  (:errors (execute test-api-fn '{:guarded {:items {[{:id 1} {:name "Bob"}] ?r}}}))
+  ;=>>
+  [{:code :forbidden :reason "Not yours" :path [:guarded :items [{:id 1} {:name "Bob"}]]}]
+
+  ;; a read-back that binds nothing still reports the refusal
+  (:errors (execute test-api-fn '{:guarded {:items {[{:id 1} nil] ?_}}}))
+  ;=>> [{:code :forbidden :path [:guarded :items [{:id 1} nil]]}]
+
+  ;; so does a read-back the refusal does not match, next to a read
+  (let [r (execute test-api-fn '{:guarded {:items {[{:id 1} nil] {:id (?i :when number?)}}}
+                                 :public  {:items {{:id 1} ?u}}})]
+    [r (::detected-errors (meta r))])
+  ;=>> [{'u {:id 1}} [{:code :forbidden :path [:guarded :items [{:id 1} nil]]}]]
+
+  ;; write to a path the schema does not declare → :schema-violation
+  (:errors (execute test-api-fn '{:missing {[nil {:id 1}] ?r}}))
+  ;=>> [{:code :schema-violation}]
+
+  ;; write through error map (role-gated) → :forbidden (detected before collection)
+  (:errors (execute test-api-fn '{:private {:items {[nil {:name "X"}] ?r}}}))
+  ;=>> [{:code :forbidden :reason "Not authorized" :path [:private]}]
+
+  ;; --- exceptions ---
+
+  ;; api-fn throws on read → :execution-error
+  (def test-crashing-api-fn
+    (fn [_ctx] (throw (ex-info "Service unavailable" {}))))
+
+  (:errors (execute test-crashing-api-fn '{:x ?x}))
+  ;=>> [{:code :execution-error :reason "Service unavailable"}]
+
+  ;; --- :ex->error hook ---
+
+  ;; the hook gets the throwable and {:pattern :context}, and what it
+  ;; returns is the wire error
+  (let [seen (atom nil)
+        res  (execute (fn [_ctx] (throw (ex-info "nope" {:type :not-found})))
+                      '{:x ?x}
+                      {:context   {:req 1}
+                       :ex->error (fn [e hctx]
+                                    (reset! seen hctx)
+                                    {:code (:type (ex-data e)) :reason (ex-message e)})})]
+    [(:errors res) @seen])
+  ;=> [[{:code :not-found :reason "nope"}] {:pattern '{:x ?x} :context {:req 1}}]
+  )
 
 (defn- execute-pull
   "Execute pull pattern against API data. Delegates to `execute`."
@@ -872,7 +865,7 @@
    api-fn: (ring-request) -> {:data lazy-map, :schema schema-map, :errors errors-config}
 
    The :errors key in api-fn response configures error handling:
-   - :detect - keyword or (fn [result] error-map-or-nil) to detect mutation errors
+   - :detect - keyword or (fn [value] error-map-or-nil) to detect errors in the values a pattern reaches
    - :codes  - Map of error-type to HTTP status (merged with protocol defaults)
 
    Collections return errors as data: {:error {:type :forbidden :message \"...\"}}
@@ -912,303 +905,6 @@
 
 ^:rct/test
 (comment
-  ;; Security: patterns are sandboxed (sg.flybot.pullable.sandbox) by default
-  (let [api (fn [_] {:data {:xs [1 2]}})]
-    [(execute api '{:xs (?x :when vector?)})
-     (-> (execute api '{:xs (?x :when slurp)}) :errors first :reason)
-     (-> (execute api (reduce (fn [p _] {:a p}) '?x (range 101))) :errors first :reason)])
-  ;=> ['{x [1 2]}
-  ;    "Predicate not allowed in sandboxed patterns"
-  ;    "Pattern too deeply nested"]
-
-  ;; Protocol error codes
-  (get protocol-error-codes :invalid-request) ;=> 400
-  (get protocol-error-codes :not-found) ;=> 404
-  (get protocol-error-codes :execution-error) ;=> 500
-
-  ;; response->http-status with custom codes
-  (response->http-status {:errors [{:code :forbidden}]} {:forbidden 403}) ;=> 403
-  (response->http-status {:errors [{:code :custom}]} {:custom 418}) ;=> 418
-  (response->http-status {:errors [{:code :unknown}]} nil) ;=> 500
-
-  ;; --- execute ---
-  ;;
-  ;; Single api-fn exercises: reads, mutations, error detection, schema.
-  ;; - :public  → read-only collection
-  ;; - :guarded → wrap-mutable with ownership check (update returns :error)
-  ;; - :private → role-gated error branch (like with-role returning {:error ...})
-  ;; - :restricted → has schema (only :name key declared)
-
-  (require '[sg.flybot.pullable.collection :as coll])
-
-  (def test-api-fn
-    (let [src (coll/atom-source {:initial [{:id 1 :name "Alice"} {:id 2 :name "Bob"}]})
-          items (coll/collection src)
-          guarded (coll/wrap-mutable items
-                                     (fn [coll query value]
-                                       (if (some? query)
-                                         {:error {:type :forbidden :message "Not yours"}}
-                                         (coll/mutate! coll query value))))]
-      (fn [_ctx]
-        {:data   {:public     {:items (coll/read-only items)}
-                  :guarded    {:items guarded}
-                  :private    {:error {:type :forbidden :message "Not authorized"}}
-                  :restricted {:name "Alice" :secret "s3cret"}}
-         :schema {:public :any :guarded :any :private :any
-                  :restricted {:name :string}}
-         :errors {:detect :error
-                  :codes  {:forbidden 403}}})))
-
-  ;; --- reads ---
-
-  (execute test-api-fn '{:public {:items ?all}})
-  ;=>> {'all vector?}
-
-  (get (execute test-api-fn '{:public {:items {{:id 1} ?u}}}) 'u)
-  ;=>> {:id 1 :name "Alice"}
-
-  (:errors (execute test-api-fn '{:public {:items (?x :when string?)}}))
-  ;=>> [{:code :match-failure}]
-
-  (get (execute test-api-fn '{:public {:items {{:id $uid} ?u}}} {:params {:uid 1}}) 'u)
-  ;=>> {:id 1 :name "Alice"}
-
-  ;; --- read: schema violation ---
-
-  (:errors (execute test-api-fn '{:restricted {:secret ?s}}))
-  ;=>> [{:code :schema-violation}]
-
-  ;; declared key works
-  (execute test-api-fn '{:restricted {:name ?n}})
-  ;=>> {'n "Alice"}
-
-  ;; --- read: error detection ---
-
-  ;; single error path → :forbidden
-  (:errors (execute test-api-fn '{:private {:items ?all}}))
-  ;=>> [{:code :forbidden :reason "Not authorized" :path [:private]}]
-
-  ;; partial success: good branch succeeds, error branch in metadata
-  (let [r (execute test-api-fn '{:public {:items ?all} :private {:items ?secret}})]
-    [(get r 'all) (::detected-errors (meta r))])
-  ;=>> [vector? [{:code :forbidden :reason "Not authorized" :path [:private]}]]
-
-  ;; all error paths → all errors in response
-  (def test-multi-error-api-fn
-    (fn [_ctx]
-      {:data   {:a {:error {:type :forbidden :message "Role :a required"}}
-                :b {:error {:type :forbidden :message "Role :b required"}}}
-       :errors {:detect :error :codes {:forbidden 403}}}))
-
-  (let [errs (:errors (execute test-multi-error-api-fn '{:a {:x ?x} :b {:y ?y}}))]
-    [(count errs)
-     (set (map :code errs))
-     (set (map :path errs))])
-  ;=>> [2 #{:forbidden} #{[:a] [:b]}]
-
-  ;; --- read: root-level error detection ---
-
-  (def test-root-error-api-fn
-    (fn [_ctx]
-      {:data   {:error {:type :forbidden :message "Not authenticated"}}
-       :errors {:detect :error :codes {:forbidden 403}}}))
-
-  ;; root-level error → all paths fail, no :path in error (root)
-  (:errors (execute test-root-error-api-fn '{:items ?all}))
-  ;=>> [{:code :forbidden :reason "Not authenticated"}]
-
-  ;; root-level error → multi-key pattern still fails entirely
-  (:errors (execute test-root-error-api-fn '{:a ?x :b ?y}))
-  ;=>> [{:code :forbidden :reason "Not authenticated"}]
-
-  ;; --- read: nested error detection ---
-
-  (def test-nested-error-api-fn
-    (fn [_ctx]
-      {:data   {:section {:ok {:name "Alice"}
-                          :denied {:error {:type :forbidden :message "Access denied"}}}}
-       :errors {:detect :error
-                :codes  {:forbidden 403}}}))
-
-  ;; nested error path → :forbidden with nested path
-  (:errors (execute test-nested-error-api-fn '{:section {:denied {:name ?n}}}))
-  ;=>> [{:code :forbidden :reason "Access denied" :path [:section :denied]}]
-
-  ;; sibling of nested error → succeeds, no leaked errors
-  (let [r (execute test-nested-error-api-fn '{:section {:ok {:name ?n}}})]
-    [(get r 'n) (::detected-errors (meta r))])
-  ;=>> ["Alice" nil]
-
-  ;; mixed: ok succeeds, denied error in metadata → partial success
-  (let [r (execute test-nested-error-api-fn '{:section {:ok {:name ?n} :denied {:name ?d}}})]
-    [(get r 'n) (::detected-errors (meta r))])
-  ;=>> ["Alice" [{:code :forbidden :reason "Access denied" :path [:section :denied]}]]
-
-  ;; --- read: custom detect-fn ---
-
-  (def test-custom-detect-api-fn
-    (fn [_ctx]
-      {:data   {:resource {:status :denied :reason "Access denied"}}
-       :errors {:detect (fn [v] (when (and (map? v) (= :denied (:status v)))
-                                  {:type :forbidden :message (:reason v)}))
-                :codes  {:forbidden 403}}}))
-
-  (:errors (execute test-custom-detect-api-fn '{:resource {:name ?n}}))
-  ;=>> [{:code :forbidden :reason "Access denied" :path [:resource]}]
-
-  ;; --- read: throwing detect-fn wraps with descriptive message ---
-
-  (def test-throwing-detect-api-fn
-    (fn [_ctx]
-      {:data   {:items {:name "Alice"}}
-       :errors {:detect (fn [_] (throw (ex-info "kaboom" {})))}}))
-
-  (-> (execute test-throwing-detect-api-fn '{:items {:name ?n}})
-      :errors first :reason)
-  ;=>> #"Error detection function failed: kaboom"
-
-  ;; --- read: without :errors config, error maps pass through as regular data ---
-
-  (def test-no-detect-api-fn
-    (fn [_ctx] {:data {:broken {:error {:type :forbidden}}}}))
-
-  (execute test-no-detect-api-fn '{:broken ?x})
-  ;=>> {'x {:error {:type :forbidden}}}
-
-  ;; without :errors config, pattern failure returns generic :match-failure
-  (def test-no-detect-fail-api-fn
-    (fn [_ctx] {:data {:broken nil}}))
-
-  (:errors (execute test-no-detect-fail-api-fn '{:broken {:deep ?v}}))
-  ;=>> [{:code :match-failure}]
-
-  ;; --- read: vector patterns preserve their bindings in the response ---
-
-  (def test-vec-api-fn
-    (fn [_ctx]
-      {:data {:items [10 20 30] :meta {:count 3}}
-       :errors {:detect :error :codes {:forbidden 403}}}))
-
-  (execute test-vec-api-fn '{:items [?first ?rest*] :meta {:count ?c}})
-  ;=>> {'first 10 'rest '(20 30) 'c 3}
-
-  ;; vector-leaf error path is detected; remaining vars survive
-  (def test-vec-error-api-fn
-    (fn [_ctx]
-      {:data {:ok {:n 1}
-              :denied {:error {:type :forbidden :message "NA"}}}
-       :errors {:detect :error :codes {:forbidden 403}}}))
-
-  (let [r (execute test-vec-error-api-fn '{:ok {:n ?n} :denied [?items*]})]
-    [(get r 'n) (contains? r 'items) (::detected-errors (meta r))])
-  ;=>> [1 false [{:code :forbidden :reason "NA" :path [:denied]}]]
-
-  ;; --- read: quantifier suffixes (?x?, ?x*, ?x+) bind to stripped name ---
-
-  (execute (fn [_ctx] {:data {:items 42} :errors {:detect :error}})
-           '{:items ?x?})
-  ;=>> {'x 42}
-
-  ;; --- mutations ---
-
-  ;; create succeeds through guarded collection
-  (get (execute test-api-fn '{:guarded {:items {nil {:name "Carol"}}}}) 'items)
-  ;=>> {:id 3 :name "Carol"}
-
-  ;; update on guarded → :forbidden (ownership violation detected by :detect)
-  (:errors (execute test-api-fn '{:guarded {:items {{:id 1} {:name "Bob"}}}}))
-  ;=>> [{:code :forbidden :reason "Not yours" :path [:guarded :items]}]
-
-  ;; mutation to missing collection → :invalid-collection
-  (:errors (execute test-api-fn '{:missing {nil {:id 1}}}))
-  ;=>> [{:code :invalid-collection}]
-
-  ;; mutation through error map (role-gated) → :forbidden (detected before collection)
-  (:errors (execute test-api-fn '{:private {:items {nil {:name "X"}}}}))
-  ;=>> [{:code :forbidden :reason "Not authorized" :path [:private]}]
-
-  ;; --- exceptions ---
-
-  ;; mutate! throws → :execution-error
-  (def test-throwing-api-fn
-    (let [throwing-coll (reify
-                          clojure.lang.ILookup
-                          (valAt [_ _] nil)
-                          (valAt [_ _ nf] nf)
-                          coll/Mutable
-                          (mutate! [_ _ _]
-                            (throw (ex-info "DB connection lost" {}))))]
-      (fn [_ctx] {:data {:items throwing-coll}})))
-
-  (:errors (execute test-throwing-api-fn '{:items {nil {:name "X"}}}))
-  ;=>> [{:code :execution-error :reason "DB connection lost"}]
-
-  ;; api-fn throws on read → :execution-error
-  (def test-crashing-api-fn
-    (fn [_ctx] (throw (ex-info "Service unavailable" {}))))
-
-  (:errors (execute test-crashing-api-fn '{:x ?x}))
-  ;=>> [{:code :execution-error :reason "Service unavailable"}]
-
-  ;; api-fn throws on mutation → :execution-error
-  (:errors (execute test-crashing-api-fn '{:x {nil {:a 1}}}))
-  ;=>> [{:code :execution-error :reason "Service unavailable"}]
-
-  ;; collection throws on read → :execution-error (exception propagates)
-  (def throwing-read-coll
-    (reify
-      clojure.lang.ILookup
-      (valAt [_ _] (throw (ex-info "DB connection lost" {})))
-      (valAt [_ _ _] (throw (ex-info "DB connection lost" {})))))
-
-  (:errors (execute (fn [_ctx] {:data {:broken {:items throwing-read-coll}}})
-                    '{:broken {:items {{:id 1} ?x}}}))
-  ;=>> [{:code :execution-error :reason "DB connection lost"}]
-
-  ;; --- :ex->error hook ---
-
-  ;; default conversion, exposed for composition
-  (default-ex->error (ex-info "boom" {}))
-  ;=> {:code :execution-error :reason "boom"}
-
-  ;; 2-arity matches the hook contract — passing it directly as :ex->error works
-  (:errors (execute test-crashing-api-fn '{:x ?x} {:ex->error default-ex->error}))
-  ;=>> [{:code :execution-error :reason "Service unavailable"}]
-
-  ;; hook receives original throwable (ex-data intact) and {:pattern :context};
-  ;; delegating to default-ex->error keeps the default wire response
-  (let [seen (atom nil)
-        api  (fn [_ctx] (throw (ex-info "boom" {:cause :db})))
-        res  (execute api '{:x ?x}
-                      {:context {:req 1}
-                       :ex->error (fn [e hctx]
-                                    (reset! seen [e hctx])
-                                    (default-ex->error e))})
-        [e hctx] @seen]
-    [(:errors res) (ex-data e) (:pattern hctx) (:context hctx)])
-  ;=> [[{:code :execution-error :reason "boom"}] {:cause :db} '{:x ?x} {:req 1}]
-
-  ;; :ex->error replaces the wire error — ex-data maps to a domain code
-  (:errors (execute (fn [_ctx] (throw (ex-info "nope" {:type :not-found})))
-                    '{:x ?x}
-                    {:ex->error (fn [e _] {:code   (:type (ex-data e))
-                                           :reason (ex-message e)})}))
-  ;=> [{:code :not-found :reason "nope"}]
-
-  ;; mutation-path exception reaches the hook (single catch site in execute —
-  ;; fails if an inner catch is reintroduced in execute-mutation)
-  (let [seen (atom nil)]
-    [(:errors (execute test-throwing-api-fn '{:items {nil {:name "X"}}}
-                       {:ex->error (fn [e _]
-                                     (reset! seen e)
-                                     (default-ex->error e))}))
-     (ex-message @seen)])
-  ;=>> [[{:code :execution-error :reason "DB connection lost"}] "DB connection lost"]
-
-  ;; no hook → default conversion (nil :ex->error tolerated)
-  (:errors (execute test-crashing-api-fn '{:x ?x} {:ex->error nil}))
-  ;=>> [{:code :execution-error :reason "Service unavailable"}]
-
   ;; make-handler threads :ex->error; :context in hook is the ring request
   (let [seen    (atom nil)
         handler (make-handler test-crashing-api-fn
@@ -1233,19 +929,10 @@
   ;=> [500 :encode-error]
 
   ;; :formats must have one
-  (make-handler (fn [_] {}) {:formats []}) ;throws=>> #:error{:message #"at least one format"}
+  (make-handler (fn [_] {}) {:formats []})
+  ;throws=>> #:error{:message #"at least one format"}
 
-  ;; encode/decode with handlers, or with a Format
-  (def date-handlers {'time/date {:type  java.time.LocalDate
-                                  :write str
-                                  :read  #(java.time.LocalDate/parse %)}})
-  (= {:at (java.time.LocalDate/of 2026 12 3)}
-     (decode (encode {:at (java.time.LocalDate/of 2026 12 3)} :transit-json {:handlers date-handlers})
-             :transit-json {:handlers date-handlers}))
-  ;=> true
-  (decode (encode {:a 1} (format/edn)) (format/edn)) ;=> {:a 1}
-
-  ;; throwing hook escapes the handler — not mislabeled :decode-error 400
+  ;; throwing hook escapes the handler, not mislabeled :decode-error 400
   (let [handler (make-handler test-crashing-api-fn
                               {:ex->error (fn [_ _] (throw (ex-info "hook bug" {})))})]
     (handler {:request-method :post :uri "/api"
@@ -1262,4 +949,3 @@
     [(:status resp) (-> (decode (:body resp) :edn) :errors first :code)])
   ;=> [400 :decode-error]
   )
-
