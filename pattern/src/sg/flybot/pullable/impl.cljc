@@ -9,7 +9,7 @@
    [clojure.walk :as walk]
    [clojure.zip :as zip]
    [sg.flybot.pullable.schema :as schema]
-   [sg.flybot.pullable.util :refer [vars-> variable?]])
+   [sg.flybot.pullable.util :refer [contains-variables? vars-> variable?]])
   #?(:cljs (:require-macros [sg.flybot.pullable.impl])))
 
 ;;=============================================================================
@@ -50,7 +50,9 @@
 ;;
 ;; A MatchFailure represents a failed match with diagnostic information.
 ;; - reason: Human-readable failure message
-;; - matcher-type: Keyword identifying the matcher (e.g., :pred, :map)
+;; - matcher-type: Keyword identifying the matcher (e.g., :pred, :map), or, from
+;;   compile-pattern, :schema for what the schema does not declare and
+;;   :pattern for a pattern that does not compile or fit the schema
 ;; - path: Vector of keys/indices showing location in data
 ;; - value: The value that failed to match
 ;; - depth: Integer tracking match progress (for "best failure" selection)
@@ -266,21 +268,61 @@
      :cljr (instance? System.Text.RegularExpressions.Regex x)
      :cljs (regexp? x)))
 
+;;## Alternatives
+
+(def ^:private ^:dynamic *lookup-cache*
+  "Inside alternatives, a volatile of [ilookup key value] for each lookup on
+   an ILookup that is not a map. Alternatives match eagerly, on one thread,
+   inside its binding: a lookup made after the binding ends, for instance by
+   a lazy sequence, runs again."
+  nil)
+
+(def ^:private ^:dynamic *lookup*
+  "(fn [ilookup k]) a map matcher calls to look up a key in an ILookup that
+   is not a map, set by the :lookup option of compile-pattern. A lookup that
+   returns (reduced v) gives v without matching the key's pattern."
+  get)
+
+(defn- lookup-once
+  "`(get m k)` in a map. In any other ILookup `(lookup m k)`, run once across
+   alternatives: such a lookup can have effects, and each alternative matches
+   the same value again."
+  [lookup m k]
+  (cond
+    (map? m) (get m k)
+    *lookup-cache*
+    (if-let [[_ _ v] (some (fn [[m' k' :as e]] (when (and (identical? m m') (= k k')) e))
+                           @*lookup-cache*)]
+      v
+      (let [v (lookup m k)]
+        (vswap! *lookup-cache* conj [m k v])
+        v))
+    :else (lookup m k)))
+
+(defn- with-lookups
+  "Matcher fn `f` whose alternatives share one `*lookup-cache*`."
+  [f]
+  (fn [mr]
+    (if *lookup-cache*
+      (f mr)
+      (binding [*lookup-cache* (volatile! [])] (f mr)))))
+
 (defn mor
   "a matcher tests `matchers` and returns the first success, or the best (deepest) failure.
    Returns identity matcher if `matchers` is empty or nil."
   [matchers]
   (if (seq matchers)
     (matcher :or
-             (fn [mr]
-               (loop [[m & rest] matchers
-                      best-fail nil]
-                 (if m
-                   (let [result (m mr)]
-                     (if (failure? result)
-                       (recur rest (deeper-failure best-fail result))
-                       result))
-                   (or best-fail (fail "no matchers to try" :or (:val mr)))))))
+             (with-lookups
+              (fn [mr]
+                (loop [[m & rest] matchers
+                       best-fail nil]
+                  (if m
+                    (let [result (m mr)]
+                      (if (failure? result)
+                        (recur rest (deeper-failure best-fail result))
+                        result))
+                    (or best-fail (fail "no matchers to try" :or (:val mr))))))))
     identity))
 
 ^:rct/test
@@ -298,15 +340,16 @@
   bind the successful key to `sym`"
   [kv-matchers sym]
   (matcher :case
-           (fn [mr]
-             (loop [kvs (partition 2 kv-matchers)
-                    best-fail nil]
-               (if-let [[[k mch] & rest] (seq kvs)]
-                 (let [result (mch mr)]
-                   (if (failure? result)
-                     (recur rest (deeper-failure best-fail result))
-                     (cond-> result sym (-bind sym k))))
-                 (or best-fail (fail "no matchers matched" :case (:val mr))))))))
+           (with-lookups
+            (fn [mr]
+              (loop [kvs (partition 2 kv-matchers)
+                     best-fail nil]
+                (if-let [[[k mch] & rest] (seq kvs)]
+                  (let [result (mch mr)]
+                    (if (failure? result)
+                      (recur rest (deeper-failure best-fail result))
+                      (cond-> result sym (-bind sym k))))
+                  (or best-fail (fail "no matchers matched" :case (:val mr)))))))))
 
 ^:rct/test
 (comment
@@ -338,27 +381,31 @@
   "A matcher that matches on `matcher-map`, a map of keys to matchers.
    Supports maps and ILookup implementations (for lazy data sources).
    For maps: preserves unmatched keys in :val (passthrough semantics).
-   For ILookup: returns only matched keys (can't enumerate all keys)."
+   For ILookup: returns only matched keys (can't enumerate all keys), each
+   looked up with `*lookup*` as it was when the matcher was made. A lookup
+   that returns (reduced v) puts v at its key and binds nothing under it."
   [matcher-map]
-  (matcher :map
-           (fn [mr]
-             (let [m (:val mr)
-                   is-map? (map? m)]
-               (if-not #?(:cljs (satisfies? ILookup m)
-                          :default (instance? clojure.lang.ILookup m))
-                 (fail (str "expected map, got " (pr-str (type m))) :map m)
-                 (reduce
-                  (fn [mr' [k mch]]
-                    (let [result (mch (vmr (get m k)))]
-                      (if (failure? result)
-                        (reduced (nest-failure result k))
-                        (-> mr'
-                            (update :val assoc k (:val result))
-                            (merge-vars result)))))
-                  ;; For maps: preserve unmatched keys (passthrough)
-                  ;; For ILookup: start with empty map (can't enumerate)
-                  (if is-map? mr (assoc mr :val {}))
-                  matcher-map))))))
+  (let [lookup *lookup*]
+    (matcher :map
+             (fn [mr]
+               (let [m (:val mr)
+                     is-map? (map? m)]
+                 (if-not #?(:cljs (satisfies? ILookup m)
+                            :default (instance? clojure.lang.ILookup m))
+                   (fail (str "expected map, got " (pr-str (type m))) :map m)
+                   (reduce
+                    (fn [mr' [k mch]]
+                      (let [v      (lookup-once lookup m k)
+                            result (if (reduced? v) (vmr @v) (mch (vmr v)))]
+                        (if (failure? result)
+                          (reduced (nest-failure result k))
+                          (-> mr'
+                              (update :val assoc k (:val result))
+                              (merge-vars result)))))
+                    ;; For maps: preserve unmatched keys (passthrough)
+                    ;; For ILookup: start with empty map (can't enumerate)
+                    (if is-map? mr (assoc mr :val {}))
+                    matcher-map)))))))
 
 ^:rct/test
 (comment
@@ -985,12 +1032,18 @@
                          (every? matcher-type (take-nth 2 (rest pairs))))
             (throw (ex-info "Invalid :map args: expected alternating keys and matchers"
                             {:pairs pairs})))
+          (when-let [k (some #(when (contains-variables? %) %) (take-nth 2 pairs))]
+            (throw (ex-info (str "Key " (pr-str k) " holds a variable") {:key k})))
           (mmap (apply hash-map pairs))))
 
 ^:rct/test
 (comment
   ;; keys and patterns must alternate
   (core->matcher '(? :map :a)) ;throws=>> {:error/data {:pairs [:a]}}
+
+  ;; a key is looked up as it is, so a variable in it never binds
+  (core->matcher '(? :map [nil {:name ?n}] (? :any)))
+  ;throws=>> {:error/message "Key [nil {:name ?n}] holds a variable"}
   )
 
 (defmatcher :one "(? :one <matcher>)"
@@ -1407,9 +1460,10 @@
 ^:rct/test
 (comment
   (map parse-matching-var '[?x? ?x+ ?_*!])
-  ;=> '[{:sym ?x :quantifier :optional :greedy? false}
-  ;     {:sym ?x :quantifier :one-or-more :greedy? false}
-  ;     {:sym nil :quantifier :zero-or-more :greedy? true}]
+  ;=>
+  '[{:sym ?x :quantifier :optional :greedy? false}
+    {:sym ?x :quantifier :one-or-more :greedy? false}
+    {:sym nil :quantifier :zero-or-more :greedy? true}]
 
   ;; nil without a quantifier or a ? prefix
   (map parse-matching-var '[?x x* 1]) ;=> [nil nil nil]
@@ -1464,9 +1518,10 @@
 
   ;; ?x+ needs one element, ?x*! none and is greedy, ?_* binds nothing
   (map matching-var-rewrite '[?x+ ?x*! ?_*])
-  ;=> '[(? :repeat (? :any) :min 1 :max nil :as x)
-  ;     (? :repeat (? :any) :min 0 :max nil :as x :greedy)
-  ;     (? :repeat (? :any) :min 0 :max nil)]
+  ;=>
+  '[(? :repeat (? :any) :min 1 :max nil :as x)
+    (? :repeat (? :any) :min 0 :max nil :as x :greedy)
+    (? :repeat (? :any) :min 0 :max nil)]
 
   ;; nil without ?, for the bare ?, and for a name with a forbidden character
   (map matching-var-rewrite '[x ? ?a!b]) ;=> [nil nil nil]
@@ -1642,18 +1697,20 @@
 (comment
   ;; a quantified var
   (map parse-var-context '[?x* ?x+ ?x?])
-  ;=> '[{:var-sym x :inner (? :any) :min-len 0 :greedy? false}
-  ;     {:var-sym x :inner (? :any) :min-len 1 :greedy? false}
-  ;     {:var-sym x :inner (? :any) :min-len 0 :max-len 1}]
+  ;=>
+  '[{:var-sym x :inner (? :any) :min-len 0 :greedy? false}
+    {:var-sym x :inner (? :any) :min-len 1 :greedy? false}
+    {:var-sym x :inner (? :any) :min-len 0 :max-len 1}]
 
   ;; a simple var, ?_ binding nothing
   (map parse-var-context '[?x ?_]) ;=> '[{:var-sym x :inner (? :any)} {:var-sym nil :inner (? :any)}]
 
   ;; a pattern an earlier rule rewrote
   (map parse-var-context '[(? :any) (? :var x (? :val 1)) (? :repeat (? :any) :min 1 :as x :greedy)])
-  ;=> '[{:inner (? :any)}
-  ;     {:var-sym x :inner (? :val 1)}
-  ;     {:var-sym x :inner (? :any) :min-len 1 :max-len nil :greedy? true}]
+  ;=>
+  '[{:inner (? :any)}
+    {:var-sym x :inner (? :val 1)}
+    {:var-sym x :inner (? :any) :min-len 1 :max-len nil :greedy? true}]
 
   ;; nil for anything else
   (map parse-var-context '[(? :map) ?a*b foo]) ;=> [nil nil nil]
@@ -1786,9 +1843,10 @@
    set-rewrite])
 
 (defn- wrap-with-schema-filter
-  "Wrap matcher to filter :val and the vars by schema structure."
-  [matcher s var-schemas]
-  (schema/wrap-with-schema-filter matcher s var-schemas failure?))
+  "Wrap matcher to record the var schemas and, when `trim?`, filter :val and
+   the vars by schema structure."
+  [matcher s var-schemas trim?]
+  (schema/wrap-with-schema-filter matcher s var-schemas trim? failure?))
 
 (defn compile-pattern
   "Compile a pattern through two phases:
@@ -1799,8 +1857,13 @@
      :rules   - additional rewrite rules run BEFORE defaults (separate pass)
      :only    - use only these rules, ignoring defaults
      :schema  - schema to validate pattern against at compile time
+     :trim    - false keeps the result whole; trim it later with
+                restrict-vars, for instance after looking for errors in it
      :resolve - custom symbol resolver (fn [sym] -> var-or-value)
      :eval-fn - custom form evaluator (fn [form] -> value)
+     :lookup  - (fn [ilookup k]) to look up a key in an ILookup that is not
+                a map, `get` by default. (reduced v) gives v without
+                matching the key's pattern
    The :resolve and :eval-fn options enable:
    - Sandboxed evaluation for security (e.g., using SCI)
    - CLJS compatibility (provide SCI's resolve/eval)
@@ -1840,21 +1903,24 @@
                       {:resolve sci/resolve :eval-fn sci/eval})"
   ([ptn]
    (compile-pattern ptn nil))
-  ([ptn {:keys [rules only schema resolve eval-fn]}]
-   (let [rewritten (cond
-                     only (rewrite-pattern ptn only)
-                     rules (-> ptn
-                               (rewrite-pattern rules)  ; custom rules first
-                               (rewrite-pattern default-rewrite-rules))  ; then defaults
-                     :else (rewrite-pattern ptn default-rewrite-rules))]
-     (try
-       (let [[checked var-schemas] (check-pattern! rewritten schema)]
-         (binding [*resolve-sym* (or resolve *resolve-sym*)
-                   *eval-form* (or eval-fn *eval-form*)]
-           (cond-> (core->matcher checked)
-             schema (wrap-with-schema-filter schema var-schemas))))
-       (catch #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) e
-         (constantly (fail (ex-message e) :schema nil)))))))
+  ([ptn {:keys [rules only schema trim resolve eval-fn lookup]}]
+   (try
+     (let [rewritten (cond
+                       only (rewrite-pattern ptn only)
+                       rules (-> ptn
+                                 (rewrite-pattern rules)  ; custom rules first
+                                 (rewrite-pattern default-rewrite-rules))  ; then defaults
+                       :else (rewrite-pattern ptn default-rewrite-rules))
+           [checked var-schemas] (check-pattern! rewritten schema)]
+       (binding [*resolve-sym* (or resolve *resolve-sym*)
+                 *eval-form* (or eval-fn *eval-form*)
+                 *lookup* (or lookup *lookup*)]
+         (cond-> (core->matcher checked)
+           schema (wrap-with-schema-filter schema var-schemas (not (false? trim))))))
+     (catch #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) e
+       (constantly (fail (ex-message e)
+                         (if (::schema/undeclared (ex-data e)) :schema :pattern)
+                         nil))))))
 
 ^:rct/test
 (comment
@@ -1879,15 +1945,39 @@
                       (vmr {:name "A" :age 30})))
   ;=> [{:name "A"} '{n "A"}]
 
-  ;; a pattern the schema refuses compiles to a matcher that fails
-  ((compile-pattern '{:age ?a} {:schema {:name :string}}) (vmr {}))
-  ;=>> {:matcher-type :schema :reason "Key :age not in schema"}
+  ;; a pattern that asks for what the schema does not declare compiles to a
+  ;; matcher that fails with :schema, any other invalid pattern with :pattern
+  (map #(:matcher-type ((compile-pattern % {:schema {:name :string}}) (vmr {})))
+       ['{:age ?a} '[?n] '{:name #{"A"}}])
+  ;=> [:schema :pattern :pattern]
+
+  ;; a lookup on an ILookup that is not a map runs once, even when :or tries it again
+  (let [n (atom 0)
+        src (reify clojure.lang.ILookup
+              (valAt [this k] (.valAt this k nil))
+              (valAt [_ _ _] (swap! n inc)))]
+    ((compile-pattern '(? :or {:a 0} {:a ?x})) (vmr src))
+    @n)
+  ;=> 1
+
+  ;; :lookup looks a key up in an ILookup that is not a map, get in a map
+  (let [src (reify clojure.lang.ILookup (valAt [_ _] :got) (valAt [_ _ _] :got))]
+    (:vars ((compile-pattern '{:a {:b ?x}} {:lookup (fn [_ k] [:via k])}) (vmr {:a src}))))
+  ;=> '{x [:via :b]}
+
+  ;; a lookup that returns (reduced v) gives v without matching the key's pattern
+  (let [src (reify clojure.lang.ILookup (valAt [_ _] nil) (valAt [_ _ _] nil))]
+    ((juxt :val :vars)
+     ((compile-pattern '{:a {:b (?x :when number?)}} {:lookup (fn [_ _] (reduced :e))})
+      (vmr {:a src}))))
+  ;=> [{:a {:b :e}} {}]
   )
 
 (defn restrict-vars
   "Trim each variable in `vars` to the schema that `result`, the match that
-   bound it, recorded for it. A compiled matcher trims plain data already;
-   call this once the collections a variable holds are realized."
+   bound it, recorded for it. A compiled matcher trims plain data already,
+   unless compiled with :trim false; call this once the collections a
+   variable holds are realized."
   [vars result]
   (schema/filter-vars-by-schema vars (::schema/var-schemas (meta result))))
 
@@ -1898,37 +1988,6 @@
                 (vmr {:posts []}))]
     (restrict-vars '{all [{:id 1 :views 10}]} result))
   ;=> '{all [{:id 1}]}
-  )
-
-(defn restrict-element
-  "Trim `value`, an element written to the collection at `path`, to the keys
-   `schema` declares for one element. Steps through seq and [:map-of K V]
-   schemas until it reaches a record map or a leaf."
-  [value schema path]
-  (schema/filter-by-schema
-   value
-   (loop [s (reduce (fn [s k]
-                      (let [{:keys [type child-schema]} (get-schema-info s)]
-                        (if child-schema (child-schema k) (when (#{:any :map :seq} type) :any))))
-                    schema
-                    path)]
-     (let [{:keys [type child-schema valid-keys]} (get-schema-info s)]
-       (if (and child-schema (not valid-keys) (#{:seq :map} type))
-         (recur (child-schema 0))
-         s)))))
-
-^:rct/test
-(comment
-  ;; through seq and [:map-of k v] schemas, to the schema of one element
-  (restrict-element {:role/name :admin :x 2}
-                    {:roles [:map-of :map [{:role/name :keyword}]]}
-                    [:roles])
-  ;=> {:role/name :admin}
-
-  ;; whole under a schema that declares no keys, dropped under an undeclared key
-  [(restrict-element {:id 3 :x 1} {:posts :any} [:posts])
-   (restrict-element {:id 3 :x 1} {:posts [{:id :number}]} [:secrets])]
-  ;=> [{:id 3 :x 1} nil]
   )
 
 ;;-----------------------------------------------------------------------------
@@ -2043,6 +2102,9 @@
      :schema  - schema for compile-time validation
      :resolve - custom symbol resolver (fn [sym] -> value)
      :eval-fn - custom form evaluator (fn [form] -> value)
+     :lookup  - (fn [ilookup k]) to look up a key in an ILookup that is not
+                a map, `get` by default. (reduced v) gives v without
+                matching the key's pattern
 
    Special binding: $ is bound to the matched/transformed value.
 

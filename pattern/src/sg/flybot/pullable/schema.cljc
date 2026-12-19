@@ -21,7 +21,9 @@
                       :positional? bool} | nil
    `:type` :map, :seq or :any. Any other type is a leaf, which holds no keys
    or elements.
-   `:key-error` (fn [k]) -> why `k` is invalid, or nil.
+   `:key-error` (fn [k]) -> nil when `k` is valid, {::undeclared why} when
+   the schema does not declare `k`, why naming what it lacks or nil, or why
+   `k`, a key the schema declares, has a wrong value.
    `:positional?` true when `:child-schema` takes an element's position, as in
    a tuple. `:child-schema` then returns nil past the last position.
    Return nil if rule doesn't apply. Rules tried in reverse order."
@@ -75,15 +77,15 @@
   )
 
 (defn- key-problem
-  "Why map or seq `info` refuses key `k`, or nil."
+  "Why map or seq `info` refuses key `k`, as `:key-error` says, or nil."
   [{:keys [valid-keys key-error]} k]
   (or (when key-error (key-error k))
-      (when (and valid-keys (not (valid-keys k))) "not in schema")))
+      (when (and valid-keys (not (valid-keys k))) {::undeclared nil})))
 
 ^:rct/test
 (comment
   (map #(key-problem {:valid-keys #{:a :x} :key-error (fn [k] (when (= :x k) "bad"))} %) [:x :b :a])
-  ;=> ["bad" "not in schema" nil]
+  ;=> ["bad" {::undeclared nil} nil]
   )
 
 (defn- elements
@@ -282,31 +284,37 @@
   )
 
 (defn ^:no-doc wrap-with-schema-filter
-  "Wrap matcher to filter :val by schema, and each var by its schema in
-   var-schemas, which it records as ::var-schemas on the result's metadata.
-   A failure loses its :value, the data where the match failed.
-   failure? checks for MatchFailure."
-  [matcher schema var-schemas failure?]
+  "Wrap matcher to record var-schemas as ::var-schemas on the result's
+   metadata and, when `trim?`, to filter :val by schema and each var by its
+   schema in var-schemas. A failure loses its :value, the data where the
+   match failed. failure? checks for MatchFailure."
+  [matcher schema var-schemas trim? failure?]
   (fn [mr]
     (let [result (matcher mr)]
       (if (failure? result)
         (assoc result :value nil)
-        (-> result
-            (update :val filter-by-schema schema)
-            (update :vars filter-vars-by-schema var-schemas)
+        (-> (cond-> result
+              trim? (-> (update :val filter-by-schema schema)
+                        (update :vars filter-vars-by-schema var-schemas)))
             (vary-meta assoc ::var-schemas var-schemas))))))
 
 ^:rct/test
 (comment
   ;; trims :val and each var, and records the var schemas
   (let [r ((wrap-with-schema-filter (constantly {:val {:a 1 :z 0} :vars '{x {:a 1 :z 0}}})
-                                    {:a :number} '{x {:a :number}} :reason)
+                                    {:a :number} '{x {:a :number}} true :reason)
            nil)]
     [r (::var-schemas (meta r))])
   ;=> '[{:val {:a 1} :vars {x {:a 1}}} {x {:a :number}}]
 
+  ;; without trim? it only records the var schemas
+  (let [r ((wrap-with-schema-filter (constantly {:val {:a 1 :z 0}}) {:a :number} '{x :any} false :reason)
+           nil)]
+    [r (::var-schemas (meta r))])
+  ;=> '[{:val {:a 1 :z 0}} {x :any}]
+
   ;; a failure loses its :value
-  ((wrap-with-schema-filter (constantly {:reason "r" :value {:z 0}}) :any {} :reason) nil)
+  ((wrap-with-schema-filter (constantly {:reason "r" :value {:z 0}}) :any {} true :reason) nil)
   ;=> {:reason "r" :value nil}
   )
 
@@ -405,7 +413,7 @@
                                " (no schema rule knows it: for Malli, require sg.flybot.pullable.malli and pass m/schema)"
                                nil))
                         {:pattern-type ptn-type :schema-type (:type info) :schema schema})))
-      (let [{:keys [type child-schema valid-keys key-error positional?]} (narrow info ptn-type)
+      (let [{:keys [type child-schema positional?] :as narrowed} (narrow info ptn-type)
             var-len (when (and positional? (= :seq ptn-type))
                       (first-var-length ptn core-pattern?))
             tail (when var-len
@@ -416,12 +424,12 @@
               (into []
                     (mapcat
                      (fn [[k child]]
-                       (when-let [err (and key-error (key-error k))]
-                         (throw (ex-info (str "Invalid key " (pr-str k) ": " (pr-str err))
-                                         {:key k :error err})))
-                       (when (and valid-keys (not (valid-keys k)))
-                         (throw (ex-info (str "Key " (pr-str k) " not in schema")
-                                         {:key k :valid-keys valid-keys})))
+                       (when-let [why (key-problem narrowed k)]
+                         (throw (if-let [[_ detail] (when (map? why) (find why ::undeclared))]
+                                  (ex-info (cond-> (str "Key " (pr-str k) " not in schema")
+                                             detail (str ": " (pr-str detail)))
+                                           {:key k ::undeclared true})
+                                  (ex-info (str "Invalid key " (pr-str k) ": " (pr-str why)) {:key k :error why}))))
                        ;; On a :seq schema with :ilookup, a key looks up an element
                        [[k {}] (check child (when child-schema (child-schema (if (= :seq type) 0 k))))]))
                     (partition 2 (drop 2 ptn)))
@@ -432,7 +440,7 @@
                        (let [s (if (and var-len (>= i var-len)) tail (when child-schema (child-schema i)))]
                          (when (and child-schema (nil? s) (core-pattern? child) (= :one (second child)))
                            (throw (ex-info (str "Position " i " not in schema")
-                                           {:position i :schema schema})))
+                                           {:position i :schema schema ::undeclared true})))
                          (check child s))))
                     (drop 2 ptn))
               ;; Other pattern types
@@ -480,8 +488,9 @@
                                            seq?)
         trim (-> ptn (nth 2) (nth 2))]
     [(second ptn) (trim [{:a 1 :z 0} {:b 1 :z 0}]) var-schemas])
-  ;=> [:-> [{:a 1} {:b 1}]
-  ;    '{x {:a :number} mid [[:or {:b :number} {:c :number}]] y [:or {:b :number} {:c :number}]}]
+  ;=>
+  [:-> [{:a 1} {:b 1}]
+   '{x {:a :number} mid [[:or {:b :number} {:c :number}]] y [:or {:b :number} {:c :number}]}]
   )
 
 ;;=============================================================================

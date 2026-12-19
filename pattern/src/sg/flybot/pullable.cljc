@@ -53,7 +53,10 @@
    - :type        - Schema type keyword (:map, :seq, :string, :number, etc.)
    - :child-schema - (optional) fn: (key-or-index) -> sub-schema for children
    - :valid-keys   - (optional) set of allowed keys (for record schemas)
-   - :key-error    - (optional) fn: (key) -> why a pattern key is invalid, or nil
+   - :key-error    - (optional) fn: (key) -> nil when valid,
+                     {:sg.flybot.pullable.schema/undeclared why} when it is
+                     not declared, why naming what is missing or nil, or why
+                     it is invalid
 
    Use match-fn to define rules that pattern-match the schema structure.
    Rules are tried in reverse order (last registered wins).
@@ -74,7 +77,7 @@
    - :type        - Schema type keyword (:map, :seq, :string, :number, etc.)
    - :child-schema - (optional) fn: (key-or-index) -> sub-schema for children
    - :valid-keys   - (optional) set of allowed keys (for record schemas)
-   - :key-error    - (optional) fn: (key) -> why a pattern key is invalid, or nil
+   - :key-error    - (optional) see register-schema-rule!
 
    Example:
      (get-schema-info {:name :string :age :number})
@@ -101,6 +104,8 @@
      :schema  - schema for compile-time validation
      :resolve - custom symbol resolver (fn [sym] -> value)
      :eval-fn - custom form evaluator (fn [form] -> value)
+     :lookup  - (fn [ilookup k]) to look up a key in an ILookup that is not
+                a map, `get` by default
 
    Special binding: $ is bound to the matched/transformed value.
 

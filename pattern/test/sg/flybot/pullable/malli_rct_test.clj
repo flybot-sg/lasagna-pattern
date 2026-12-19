@@ -13,7 +13,7 @@
   (let [m (compile-pattern '{:users {{:id 1} ?u}}
                            {:schema (m/schema [:map [:users [:vector [:map [:id :int] [:name :string]]]]])})]
     m ;=>> fn?
-    (:matcher-type (m (vmr {})))) ;=> :schema
+    (:matcher-type (m (vmr {})))) ;=> :pattern
 
   ;; With :ilookup true - indexed lookup pattern compiles
   (compile-pattern '{:users {{:id 1} ?u}}
@@ -57,11 +57,7 @@
   ;=> "Invalid key {:id \"1\"}: {:id [\"should be an integer\"]}"
 
   (:reason ((compile-pattern '{:users {{:id 1 :x 2} ?u}} {:schema keyed}) (vmr {})))
-  ;=> "Invalid key {:id 1, :x 2}: {:x [\"disallowed key\"]}"
-  (:matcher-type ((compile-pattern '{:users {nil ?u}} {:schema keyed}) (vmr {})))
-  ;=> :schema
-  (:matcher-type ((compile-pattern '{:users {:admin ?u}} {:schema keyed}) (vmr {})))
-  ;=> :schema
+  ;=> "Key {:id 1, :x 2} not in schema: {:x [\"disallowed key\"]}"
 
   (:reason ((compile-pattern '{:users {{:id "1"} {:name (?n :when string?)}}}
                              {:schema keyed})
@@ -92,6 +88,33 @@
   ;=> "Invalid key {:id \"1\"}: {:id [\"should be an integer\"]}"
   (:reason ((compile-pattern '{:history {{:id 1} {:bogus ?x}}} {:schema by-id}) (vmr {})))
   ;=> "Key :bogus not in schema"
+
+  ;; A union key schema reports why the branch that takes the key refuses it
+  (def unioned (m/schema [:map [:xs [:vector {:ilookup [:or [:map {:closed true} [:id :int]]
+                                                        [:tuple {:key-shape [:tuple :nil :map]}
+                                                         :nil [:map [:title :string]]]]}
+                                     :any]]]))
+  (map #(:reason ((compile-pattern {:xs {% '?x}} {:schema unioned}) (vmr {})))
+       [{:id "1"} [nil {:title 42}]])
+  ;=>
+  ["Invalid key {:id \"1\"}: {:id [\"should be an integer\"]}"
+   "Invalid key [nil {:title 42}]: [nil {:title [\"should be a string\"]}]"]
+
+  ;; a branch that declares every map key of the key goes before one that
+  ;; does not
+  (:reason ((compile-pattern '{:xs {{:b "x"} ?v}}
+                             {:schema (m/schema [:map [:xs [:vector {:ilookup [:or [:map {:closed true} [:a :int]]
+                                                                                    [:map {:closed true} [:b :int]]]}
+                                                            :any]]])})
+            (vmr {})))
+  ;=> "Invalid key {:b \"x\"}: {:b [\"should be an integer\"]}"
+
+  ;; a key no branch takes is :schema: the key itself fails, it holds a map
+  ;; key no branch declares, or no :key-shape takes it. A key a branch takes
+  ;; with a wrong value is :pattern, a nil value and a missing map key too
+  (map #(:matcher-type ((compile-pattern {:xs {% '?x}} {:schema unioned}) (vmr {})))
+       [nil {:id 1 :x 2} [{:id 1} {:title "T"}] {:id nil} {} [nil {:title 42}]])
+  ;=> [:schema :schema :schema :pattern :pattern :pattern]
 
   ;; Results are trimmed: a map of elements by lookup key and an element from
   ;; an indexed lookup, each value of a :map-of, each element of a :set
