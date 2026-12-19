@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Project boards: lanes and cards that every member sees change live, edits that show at once and are kept while offline, and per-project viewer, editor and admin roles. Log in with Google, as on flybot-site - [#45](https://github.com/flybot-sg/lasagna-pattern/issues/45).
 
+### Changed
+
+- The API and the UI use write keys. The API schema declares the writes of projects, members and connectors, so a write it refuses, such as deleting a project, never runs - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+
 ### Fixed
 
 - The pull API checked no pattern against its schema and trimmed no response, because the server did not load `sg.flybot.pullable.malli` - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).

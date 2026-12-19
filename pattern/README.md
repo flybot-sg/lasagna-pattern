@@ -193,6 +193,7 @@ Map patterns work with both standard Clojure maps and any `ILookup` implementati
 ;; Indexed lookup with non-keyword keys
 {{:id 1} ?user}      ; lookup by map query
 {[0 1] ?cell}        ; lookup by vector key
+{{:id ?id} ?user}    ; fails to compile: a key holds no variable
 ```
 
 ## Schema Validation
@@ -220,7 +221,8 @@ Optional compile-time validation using `:schema` option:
 ;; A key schema instead of true also checks each key
 (m/schema [:map [:users [:vector {:ilookup [:map {:closed true} [:id :int]]}
                          [:map [:id :int] [:name :string]]]]])
-'{:users {{:id "1"} ?user}}  ; :schema failure — :id should be an integer
+'{:users {{:id "1"} ?user}}     ; :pattern failure: :id should be an integer
+'{:users {{:name "A"} ?user}}   ; :schema failure: Key {:name "A"} not in schema
 ```
 
 A schema no rule knows refuses map and seq patterns, and a variable under it binds nil in place of a collection. Require `sg.flybot.pullable.malli` before you pass a Malli schema, and give each Malli form as an `m/schema`: inside a plain map, a raw form such as `[:vector X]` is a schema no rule knows.
@@ -255,6 +257,10 @@ A schema also trims what a match returns. It keeps only the keys and elements th
 | `:only` | Replace all default rules with these |
 | `:resolve` | Custom symbol resolver `(fn [sym])` |
 | `:eval-fn` | Custom form evaluator `(fn [form])` |
+| `:lookup` | `(fn [ilookup k])` to look up a key in an `ILookup` that is not a map, `get` by default. Inside `:or` and `:case`, it runs once per key across the alternatives |
+| `:opaque` | `(fn [v])`. The matcher accepts a value `(opaque v)` flags as it is, binds nothing to it and looks nothing up under it, wherever it sits: under a key, in a sequence, under `:or` |
+| `:passthrough` | `false` makes a map pattern's matched value hold only the keys it matched. By default, on a map, it also holds the keys the pattern does not name |
+| `:trim` | `false` keeps the matched value and the variables whole under a `:schema`. `sg.flybot.pullable.impl/restrict-vars` trims the variables later, for instance after looking for errors in them |
 
 ### Untrusted patterns (`sg.flybot.pullable.sandbox`)
 

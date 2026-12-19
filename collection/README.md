@@ -36,7 +36,7 @@ posts                                                             ; unrestricted
 [sg.flybot/lasagna-collection "RELEASE"]
 ```
 
-The only hard dependency is `org.clojure/clojure`. Add `metosin/malli` to use [`validated`](#validated). The core namespace runs on [ClojureCLR](https://github.com/clojure/clojure-clr); `validated` and `sample` need Malli, which has no CLR port.
+The only hard dependency is `org.clojure/clojure`. Add `metosin/malli` to use [`validated`](#validated) and [`write-key-schema`](#write-key-schema). The core namespace runs on [ClojureCLR](https://github.com/clojure/clojure-clr); `validated`, `write-key-schema` and `sample` need Malli, which has no CLR port.
 
 ## Quick Start
 
@@ -164,6 +164,22 @@ Example:
 (count (coll/snapshot src))  ;=> 1
 ```
 
+## Write keys
+
+A pattern writes through a lookup key `[query value]`, the arguments of `mutate!`. `lookup-key` runs it: `mutate!` on a `Mutable` collection, a `:forbidden` error on any other. Any other key goes to `get`, which only reads.
+
+```clojure
+(coll/lookup-key items [nil {:name "Alice"}])     ;=> {:name "Alice" :id 1}
+(coll/lookup-key items [{:id 1} {:name "Bob"}])   ;=> {:name "Bob" :id 1}
+(coll/lookup-key items {:id 1})                   ;=> {:name "Bob" :id 1}, as get
+(coll/lookup-key items [{:id 1} nil])             ;=> true
+
+(coll/lookup-key (coll/read-only items) [{:id 1} nil])
+;=> {:error {:type :forbidden :message "Collection is read-only"}}
+```
+
+`write-key?` tells a write key, and `write-op` names its write: `:create`, `:update` or `:delete`.
+
 ## Wrappers
 
 ### read-only
@@ -204,13 +220,13 @@ Custom mutation logic (e.g., authorization, field injection) while delegating re
 
 ### validated
 
-Malli validation of mutation input before it reaches the inner collection. Requires `metosin/malli`. Takes a map of schemas; omitted keys are not checked:
+Malli validation of mutation input before it reaches the inner collection. Requires `metosin/malli`. The map of schemas is the write policy, and it allows only the writes it names:
 
-| Key | Checks | Applies to |
-|-----|--------|------------|
-| `:query` | the query | UPDATE, DELETE |
-| `:create` | the value | CREATE |
-| `:update` | the value | UPDATE |
+| Keys | Allows | Checks |
+|------|--------|--------|
+| `:create` | CREATE | the value |
+| `:query` and `:update` | UPDATE | the query and the value |
+| `:query` and `:delete true` | DELETE | the query |
 
 ```clojure
 (require '[sg.flybot.pullable.collection.malli :as coll-malli])
@@ -223,8 +239,9 @@ Malli validation of mutation input before it reaches the inner collection. Requi
                                   [:content {:optional true} :string]]}))
 
 (coll/mutate! checked nil {:title "New" :content "..."})   ; passes through
-(coll/mutate! checked nil {:title "New"})                  ;=> {:error {:type :invalid-mutation :message "{:content [\"missing required key\"]}"}}
-(coll/mutate! checked {:post/id "1"} nil)                  ;=> {:error {:type :invalid-mutation ...}} — query checked first
+(coll/mutate! checked nil {:title "New"})                  ;=> {:error {:type :invalid-mutation :message "[nil {:content [\"missing required key\"]}]"}}
+(coll/mutate! checked {:post/id "1"} {:title "x"})         ;=> {:error {:type :invalid-mutation :message "[#:post{:id [\"should be an integer\"]}]"}}
+(coll/mutate! checked {:post/id 1} nil)                    ;=> {:error {:type :invalid-mutation :message "delete is not allowed"}}
 ```
 
 Invalid input returns `{:error {:type :invalid-mutation :message <humanized>}}` and never reaches the inner collection. Wrap outermost so it sees the raw client input, before other wrappers inject server-side fields.
@@ -232,6 +249,17 @@ Invalid input returns `{:error {:type :invalid-mutation :message <humanized>}}` 
 The schemas are the write policy: usually a closed subset of the entity schema, not the read schema.
 
 When serving over `remote`, map `:invalid-mutation` to a status in the `:codes` of the api-fn's `:errors` map, e.g. `{:errors {:detect :error :codes {:invalid-mutation 422}}}`. Unmapped codes fall back to 500.
+
+### write-key-schema
+
+The same policy as a Malli key schema. `lookup-key-schema` puts it next to a read key: in the `:ilookup` of a collection schema, it checks reads and writes in a pattern before they run:
+
+```clojure
+[:vector {:ilookup (coll-malli/lookup-key-schema [:map [:post/id :int]] post-writes)}
+ Post]
+```
+
+For the status `remote` answers, see its [specification](../remote/docs/SPECIFICATION.md). `validated` is for code that calls `mutate!` directly.
 
 ### lookup
 
@@ -284,6 +312,11 @@ Queries must match a declared index or include the `id-key`, otherwise throws `"
 | `read-only` | `[coll]` | Wrap collection to disable mutations |
 | `wrap-mutable` | `[coll mutate-fn]` | Wrap collection with custom mutation logic |
 | `validated` | `[target schemas]` | Wrap collection with Malli validation of mutation input (`sg.flybot.pullable.collection.malli`) |
+| `write-key-schema` | `[schemas]` | Malli key schema of the writes `schemas` allow (`sg.flybot.pullable.collection.malli`) |
+| `lookup-key-schema` | `[read-key schemas]` | `[:or read-key (write-key-schema schemas)]`, the keys `lookup-key` takes (`sg.flybot.pullable.collection.malli`) |
+| `lookup-key` | `[coll k]` | `mutate!` for a write key, `get` for any other key |
+| `write-key?` | `[k]` | True for a write key `[query value]` |
+| `write-op` | `[query value]` | `:create`, `:update`, `:delete`, or nil for nil nil |
 | `lookup` | `[field-map]` | Create ILookup + Wireable from keyword→value map |
 | `mutate!` | `[coll query value]` | Protocol: create/update/delete |
 | `->wire` | `[x]` | Protocol: convert to serializable data |

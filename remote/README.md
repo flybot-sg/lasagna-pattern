@@ -63,7 +63,7 @@ Building APIs typically requires defining schemas, writing resolvers, and mainta
 ;; Pull patterns over HTTP
 (api '{:posts ?all})
 (api '{:posts {{:id 1} ?post}})
-(api {:posts {nil {:title "New Post"}}})  ; mutations
+(api '{:posts {[nil {:title "New Post"}] {:id ?id}}})  ; create, read back the id
 
 ;; Introspect schema
 (client/schema api)
@@ -163,13 +163,11 @@ The `:errors` config tells the handler how to detect and translate these:
          :invalid   422}}
 ```
 
-Role-gate errors must be plain data in the tree, for example `{:error {:type :forbidden}}`, so the pre-match walk sees them before the pattern descends. An error returned from inside an `ILookup` is only seen by the post-match walk: it is reported when the match succeeds, but a pattern that nests past it far enough for the match to fail returns `:match-failure` (422) instead of the mapped code.
+[collection](../collection) reports its own refusals as `{:error {:type .. :message ..}}`: an API that sets its own `:detect` must also recognize that shape.
 
-**Mutations** are all-or-nothing — a detected error fails the entire mutation. Errors along the path (e.g., a role gate) are detected before attempting the mutation.
+With `:detect`, the matcher does not look inside an error, wherever the pattern meets it: under a key, in a sequence or under `:or`, in plain data or from a collection lookup. Each error the matcher meets fails its own path, map keys and sequence positions included, and a variable whose value holds one is dropped. A variable takes its value whole, so an error inside that value that no matcher meets is returned as data.
 
-**Reads** support partial success — when some branches succeed and others contain detected errors, the response includes both the successful bindings and an `:errors` array for the failed paths. If all paths fail, the response is a full error.
-
-Partial success applies to **reads only**. Mutations remain all-or-nothing.
+A detected error fails its path only. When other paths succeed, the response holds their bindings and an `:errors` array for the failed paths. When every path fails, the response is a full error. A write is a path like the others: a refused write fails its path, and a write next to a failed path runs. A key that does not match or throws fails the whole request, see [Writes](docs/SPECIFICATION.md#writes).
 
 Example:
 
@@ -208,7 +206,7 @@ Example:
 ;; Error
 {:errors [{:code :forbidden :reason "You don't own this post"}]}
 
-;; Partial success (reads only): bindings + errors for failed paths
+;; Partial success: bindings + errors for failed paths
 {'all [{:id 1 :title "Hello"}]
  :errors [{:code :forbidden :reason "Not authorized" :path [:private]}]}
 ```
@@ -218,18 +216,35 @@ Example:
 Same as [pattern](../pattern) DSL, sent over the wire:
 
 ```clojure
-'{:posts ?all}                           ; List
-'{:posts {{:id 1} ?post}}                ; Read by key
-{:posts {nil {:title "New"}}}            ; Create
-{:posts {{:id 1} {:title "Updated"}}}    ; Update
-{:posts {{:id 1} nil}}                   ; Delete
+'{:posts ?all}                                        ; List
+'{:posts {{:id 1} ?post}}                             ; Read by key
+'{:posts {[nil {:title "New"}] {:id ?id}}}            ; Create, read back the id
+'{:posts {[{:id 1} {:title "Updated"}] {:title ?t}}}  ; Update, read back the title
+'{:posts {[{:id 1} nil] ?_}}                          ; Delete
 ```
 
-A pattern is a mutation when it is a chain of single-key maps ending in `{query value}` with no `?` variables in the value. A multi-key map is always a read, and a request carries at most one mutation.
+A write is a lookup key `[query value]`, the arguments of [collection](../collection)'s `mutate!`: a nil query creates, a nil value deletes, two maps update. The value pattern reads the result back. One request can hold reads and writes on several paths. Any other key is a read, so a literal in a read is a condition, as in `match-fn`.
+
+Writes in one request run in no fixed order, because a map pattern holds its keys in a hash map. Send writes that depend on each other, such as a create and then an update of the same item, in separate requests.
+
+The schema checks writes as it checks reads, when the key schema declares them with `lookup-key-schema`:
+
+```clojure
+(require '[sg.flybot.pullable.collection.malli :as coll-malli])
+
+[:posts [:vector {:ilookup (coll-malli/lookup-key-schema [:map [:id :int]]
+                                                         {:query  [:map [:id :int]]
+                                                          :create CreatePost
+                                                          :update UpdatePost
+                                                          :delete true})}
+         Post]]
+```
+
+The key check runs before any lookup, so a write the schema refuses never runs. `{:ilookup true}` and `:any` accept every key, so they refuse no write. A write on a collection that is not `Mutable` gets a `:forbidden` error.
 
 ## Security
 
-Patterns are sandboxed: `:when` predicates are limited to a whitelist of type checks (`string?`, `int?`, ...), `fn` forms are rejected, nesting is capped at 100 levels, and with a `:schema` any undeclared key or invalid lookup key fails with `:schema-violation` (403). `remote` also drops from every response the data the schema does not declare, and a match error holds no matched data.
+Patterns are sandboxed: `:when` predicates are limited to a whitelist of type checks (`string?`, `int?`, ...), `fn` forms are rejected, nesting is capped at 100 levels, and with a `:schema` an undeclared key or a lookup key of a form the schema does not take fails with `:schema-violation` (403), and a lookup key with a wrong value with `:invalid-pattern` (422). `remote` also drops from every response the data the schema does not declare, and a match error holds no matched data.
 
 ## Public API
 
@@ -239,7 +254,6 @@ Patterns are sandboxed: `:when` predicates are limited to a whitelist of type ch
 |----------|-----------|-------------|
 | `make-handler` | `[api-fn]` or `[api-fn opts]` | Create Ring handler for pull API |
 | `wrap-api` | `[handler api-fn]` or `[handler api-fn opts]` | Ring middleware that adds pull API |
-| `parse-mutation` | `[pattern]` | Detect mutation in pattern → `{:path :query :value}` or nil |
 | `execute` | `[api-fn pattern]` or `[api-fn pattern opts]` | Execute pattern directly (no HTTP) |
 | `encode` | `[value format]` | Encode to bytes (for custom clients) |
 | `decode` | `[bytes format]` | Decode from bytes (for custom clients) |

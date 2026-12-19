@@ -60,10 +60,11 @@
    - api-fn: Function (ring-request) → {:data lazy-map, :schema schema-map, :errors errors-config}
 
    The api-fn returns :errors config for error handling:
-   - :detect - keyword or fn to detect errors in mutation results
+   - :detect - keyword or fn to detect errors in the values a pattern reaches
    - :codes  - Map of error-type to HTTP status
 
-   Collections return errors as data: {:error {:type :forbidden :message \"...\"}}
+   collection reports its own refusals as {:error {:type .. :message ..}}:
+   an api-fn that sets its own :detect must also recognize that shape.
 
    Options:
    - :path      - Base path for API (default \"/api\")
@@ -111,13 +112,6 @@
          (pull-handler request)
          (next-handler request))))))
 
-(def parse-mutation
-  "Detect if pattern is a mutation. Returns {:path :query :value} or nil.
-
-   Mutations use nil (create) or map (update/delete) as query keys.
-   Read patterns (keyword query keys or ?-variable values) return nil."
-  http/parse-mutation)
-
 (def execute
   "Execute a pull pattern directly (no HTTP). Used by in-process callers
    like browser sandboxes that share the same execution engine as the server.
@@ -132,7 +126,9 @@
                                ; {:code _ :reason _}; default
                                ; `default-ex->error`; must not throw
 
-   Returns vars map on success, {:errors [...]} on failure.
+   Returns vars map on success, {:errors [...]} on failure. On a partial
+   success, the vars map holds the errors in its metadata, under
+   :sg.flybot.pullable.remote.http/detected-errors.
 
    ```clojure
    (def api-fn
@@ -161,7 +157,6 @@
 (comment
   make-handler ;=>> fn?
   wrap-api ;=>> fn?
-  parse-mutation ;=>> fn?
   execute ;=>> fn?
   default-ex->error ;=>> fn?
   encode ;=>> fn?

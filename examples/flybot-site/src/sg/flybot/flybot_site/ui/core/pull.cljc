@@ -52,23 +52,23 @@
            :then    (fn [r] {:db #(db/post-detail-fetched % r)})}))
 
       :create-post
-      {:pattern {:member {:posts {nil (db/form->post-data db)}}}
-       :then    (fn [r] {:db #(db/post-created % (get r 'posts))
+      {:pattern {:member {:posts {[nil (db/form->post-data db)] '?post}}}
+       :then    (fn [r] {:db #(db/post-created % (get r 'post))
                          :history :push
                          :toast {:type :success :title "Post saved"}})}
 
       :update-post
       (let [id       (:selected-id db)
             role-key (if (db/admin-or-owner? db) :admin :member)]
-        {:pattern {role-key {:posts {{:post/id id} (db/form->post-data db)}}}
-         :then    (fn [r] {:db #(db/post-updated % (get r 'posts))
+        {:pattern {role-key {:posts {[{:post/id id} (db/form->post-data db)] '?post}}}
+         :then    (fn [r] {:db #(db/post-updated % (get r 'post))
                            :history :push
                            :toast {:type :success :title "Post saved"}})})
 
       :delete-post
       (let [id       (first args)
             role-key (if (db/admin-or-owner? db) :admin :member)]
-        {:pattern {role-key {:posts {{:post/id id} nil}}}
+        {:pattern {role-key {:posts {[{:post/id id} nil] '?_}}}
          :then    (fn [_] {:db #(db/post-deleted % id)
                            :history :push
                            :toast {:type :success :title "Post deleted"}})})
@@ -77,9 +77,10 @@
       (let [version  (first args)
             id       (:post/id version)
             role-key (if (db/admin-or-owner? db) :admin :member)]
-        {:pattern {role-key {:posts {{:post/id id} {:post/title   (:post/title version)
-                                                    :post/content (:post/content version)}}}}
-         :then    (fn [r] {:db #(db/post-updated % (get r 'posts))
+        {:pattern {role-key {:posts {[{:post/id id} {:post/title   (:post/title version)
+                                                     :post/content (:post/content version)}]
+                                     '?post}}}
+         :then    (fn [r] {:db #(db/post-updated % (get r 'post))
                            :history :push
                            :toast {:type :success :title "Post saved"}})})
 
@@ -90,13 +91,13 @@
 
       :grant-admin
       (let [user-id (first args)]
-        {:pattern {:owner {:users/roles {nil {:user/id user-id :role/name :admin}}}}
+        {:pattern {:owner {:users/roles {[nil {:user/id user-id :role/name :admin}] '?_}}}
          :then    {:db #(assoc % :loading? false) :pull refresh-users-spec
                    :toast {:type :success :title "Role updated"}}})
 
       :revoke-admin
       (let [user-id (first args)]
-        {:pattern {:owner {:users/roles {{:user/id user-id :role/name :admin} nil}}}
+        {:pattern {:owner {:users/roles {[{:user/id user-id :role/name :admin} nil] '?_}}}
          :then    {:db #(assoc % :loading? false) :pull refresh-users-spec
                    :toast {:type :success :title "Role updated"}}})
 
@@ -104,20 +105,16 @@
 
       (do (log/warn "Unknown pull operation:" op-key) nil))))
 
-;;=============================================================================
-;; Tests
-;;=============================================================================
-
 ^:rct/test
 (comment
   ;; --- init ---
 
   ;; init pattern always includes :guest and :member
   (:pattern (resolve-pull :init {:user nil}))
-  ;=> {:guest {:posts ?posts} :member {:me ?user}}
+  ;=> '{:guest {:posts ?posts} :member {:me ?user}}
 
   (:pattern (resolve-pull :init {:user {:roles #{:member}}}))
-  ;=> {:guest {:posts ?posts} :member {:me ?user}}
+  ;=> '{:guest {:posts ?posts} :member {:me ?user}}
 
   ;; :then merges posts and user into db
   (let [effect ((:then (resolve-pull :init {:user {:roles #{:member}}}))
@@ -142,11 +139,11 @@
   (:pattern (resolve-pull :select-post {:selected-id 1
                                         :posts [{:post/id 1}]
                                         :user {:roles #{:member}}}))
-  ;=> {:member {:posts/history {{:post/id 1} ?versions}}}
+  ;=> '{:member {:posts/history {{:post/id 1} ?versions}}}
 
   ;; not cached + guest → fetch post only
   (:pattern (resolve-pull :select-post {:selected-id 42 :posts [] :user nil}))
-  ;=> {:guest {:posts {{:post/id 42} ?post}}}
+  ;=> '{:guest {:posts {{:post/id 42} ?post}}}
 
   ;; not cached + logged in → fetch post + history
   (let [p (:pattern (resolve-pull :select-post {:selected-id 42
@@ -161,13 +158,13 @@
   (let [db (assoc db/initial-state
                   :form {:title "Hi" :content "x" :tags "" :pages #{} :featured? false})
         spec (resolve-pull :create-post db)]
-    (get-in spec [:pattern :member :posts nil :post/title]))
+    (-> spec (get-in [:pattern :member :posts]) ffirst second :post/title))
   ;=> "Hi"
 
   ;; :then returns history push + toast
   (let [spec (resolve-pull :create-post (assoc db/initial-state
                                                :form {:title "" :content "" :tags "" :pages #{} :featured? false}))
-        effect ((:then spec) {'posts {:post/id 42}})]
+        effect ((:then spec) {'post {:post/id 42}})]
     [(:history effect) (get-in effect [:toast :type])])
   ;=> [:push :success]
 
@@ -189,15 +186,15 @@
 
   ;; member → :member role key
   (:pattern (resolve-pull [:delete-post 5] {:user {:roles #{:member}}}))
-  ;=> {:member {:posts {{:post/id 5} nil}}}
+  ;=> '{:member {:posts {[{:post/id 5} nil] ?_}}}
 
   ;; admin → :admin role key
   (:pattern (resolve-pull [:delete-post 5] {:user {:roles #{:admin}}}))
-  ;=> {:admin {:posts {{:post/id 5} nil}}}
+  ;=> '{:admin {:posts {[{:post/id 5} nil] ?_}}}
 
   ;; :then removes post from list
   (let [spec (resolve-pull [:delete-post 1] {:user {:roles #{:member}}})
-        effect ((:then spec) {'posts true})
+        effect ((:then spec) {})
         db ((:db effect) {:posts [{:post/id 1} {:post/id 2}] :loading? true :view :detail})]
     [(count (:posts db)) (:view db)])
   ;=> [1 :list]
@@ -206,29 +203,29 @@
 
   (let [version {:post/id 7 :post/title "Old Title" :post/content "Old Content"}
         spec (resolve-pull [:restore-version version] {:user {:roles #{:member}}})]
-    (get-in spec [:pattern :member :posts {:post/id 7} :post/title]))
+    (-> spec (get-in [:pattern :member :posts]) ffirst second :post/title))
   ;=> "Old Title"
 
   ;; --- fetch-profile ---
 
   ;; member: only :member branch
   (:pattern (resolve-pull :fetch-profile {:user {:roles #{:member}}}))
-  ;=> {:member {:me/profile ?profile}}
+  ;=> '{:member {:me/profile ?profile}}
 
   ;; owner: includes :owner branch
   (:pattern (resolve-pull :fetch-profile {:user {:roles #{:owner}}}))
-  ;=> {:member {:me/profile ?profile} :owner {:users ?users}}
+  ;=> '{:member {:me/profile ?profile} :owner {:users ?users}}
 
   ;; --- grant/revoke admin ---
 
-  (get-in (:pattern (resolve-pull [:grant-admin "u1"] {}))
-          [:owner :users/roles nil :role/name])
+  (-> (resolve-pull [:grant-admin "u1"] {}) (get-in [:pattern :owner :users/roles]) ffirst second :role/name)
   ;=> :admin
 
   (:pattern (resolve-pull [:revoke-admin "u1"] {}))
-  ;=> {:owner {:users/roles {{:user/id "u1" :role/name :admin} nil}}}
+  ;=> '{:owner {:users/roles {[{:user/id "u1" :role/name :admin} nil] ?_}}}
 
   ;; --- unknown operation ---
 
-  (resolve-pull :nonexistent {}))
-  ;=> nil)
+  (resolve-pull :nonexistent {})
+  ;=> nil
+  )

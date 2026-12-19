@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Write keys: `lookup-key` runs a lookup key `[query value]` as `mutate!` on a `Mutable` collection and returns a `:forbidden` error on any other. Any other key goes to `get`, which only reads. `write-key?` tells a write key, and `write-op` names its write - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- `write-key-schema` in `collection.malli`: the `validated` policy as a Malli key schema, to check write keys in a pattern before they run. `lookup-key-schema` puts it next to a read key - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+
+### Changed
+
+- `validated` allows only the writes its policy names: a create with `:create`, an update with `:query` and `:update`, a delete with `:query` and `:delete true`. Before, an omitted schema allowed any value, so an update policy also allowed deletes. Any other write returns `:invalid-mutation` with `"<op> is not allowed"`, and the message of a refused write is the humanized `[query value]` pair - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- `wrap-mutable` refuses a `mutate!` with a nil query and a nil value before its function runs, as a collection does - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+
 ## [0.1.5] - 2026-09-25
 
 ### Added

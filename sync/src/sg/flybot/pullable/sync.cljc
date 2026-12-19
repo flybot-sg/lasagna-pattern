@@ -116,7 +116,7 @@
   "Compile `pattern`, sandboxed unless `opts` give their own `:resolve` /
    `:eval-fn`. Returns `{:matcher f}` or an error map. Most invalid patterns
    do not throw here: pattern compiles them to a matcher that always fails
-   with matcher type `:schema`, which `evaluate` reports as
+   with matcher type `:schema` or `:pattern`, which `evaluate` reports as
    `:invalid-pattern`."
   [pattern opts]
   ;; a client's pattern is untrusted input: however it fails to compile, it
@@ -167,8 +167,8 @@
   (try
     (let [r (matcher (impl/vmr d))]
       (cond
-        ;; only compile errors produce :schema failures
-        (and (impl/failure? r) (= :schema (:matcher-type r)))
+        ;; only compile errors produce :schema and :pattern failures
+        (and (impl/failure? r) (#{:schema :pattern} (:matcher-type r)))
         (error :invalid-pattern (:reason r))
 
         (impl/failure? r)
