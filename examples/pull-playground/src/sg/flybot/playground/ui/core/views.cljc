@@ -25,6 +25,25 @@
 (defn- format-result-pretty [v]
   (str/trim (edn/pretty-str v)))
 
+(defn- format-error
+  "An error as text: a message as is, a wire error as its code, reason and
+   path."
+  [e]
+  (if (string? e)
+    e
+    (let [{:keys [code reason path]} e]
+      (str (name code) ": " reason
+           (when (seq path)
+             (str " at " (pr-str path)))))))
+
+^:rct/test
+(comment
+  (map format-error ["HTTP 500"
+                     {:code :validation :reason "bad input"}
+                     {:code :schema :reason "invalid" :path [:users :name]}])
+  ;=> ["HTTP 500" "validation: bad input" "schema: invalid at [:users :name]"]
+  )
+
 ;;=============================================================================
 ;; Icons
 ;;=============================================================================
@@ -89,7 +108,7 @@
     [:button.connect-btn
      {:disabled schema-loading?
       :on {:click #(dispatch! {:db   (fn [db] (assoc db :schema-error nil :data nil :schema nil
-                                                     :result nil :error nil :schema-loading? true))
+                                                     :result nil :errors nil :schema-loading? true))
                                :pull :init})}}
      (if schema-loading? "Connecting..." "Connect")]]
    (when schema-error
@@ -144,7 +163,7 @@
                     :on {:input #(dispatch! {:db (fn [db] (assoc db :server-url (.. % -target -value)))})}}]
            [:button.connect-btn
             {:on {:click #(dispatch! {:db   (fn [db] (assoc db :schema-error nil :data nil :schema nil
-                                                            :result nil :error nil :schema-loading? true))
+                                                            :result nil :errors nil :schema-loading? true))
                                       :pull :init})}}
             "Connect"]]]])
       [::data-display
@@ -164,7 +183,7 @@
 
 (defalias pattern-results-panel
   [{::keys [db dispatch!]}]
-  (let [{:keys [pattern-text loading? schema autocomplete result error active-tab]} db]
+  (let [{:keys [pattern-text loading? schema autocomplete result errors active-tab]} db]
     [:div.panel.pattern-results-panel {:class (when (not= active-tab :pattern) "mobile-hidden")}
      [:div.pattern-section
       [:div.section-header
@@ -208,12 +227,12 @@
          loading?
          [:div.loading "Executing pattern..."]
 
-         error
-         [:div.result-value.error error]
-
-         result
-         [:div.result-value.success
-          (edn/highlight-edn (format-result-pretty result))]
+         (or result (seq errors))
+         (cons (when result
+                 [:div.result-value.success
+                  (edn/highlight-edn (format-result-pretty result))])
+               (for [e errors]
+                 [:div.result-value.error (format-error e)]))
 
          :else
          [:div.result-value.empty "Enter a pattern and data, then click Execute"])]]]))

@@ -9,6 +9,11 @@ Releases before 0.3.0 predate this file.
 
 ## [Unreleased]
 
+### Changed
+
+- The examples and the syntax reference use write keys: Create, Update, Create + read, Two writes and Delete. The data panel refreshes after a sandbox write - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- The result panel shows the variables and every error: a partial success shows both, a failure lists all its errors. The sandbox has a "Partial success" example - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+
 ### Fixed
 
 - `bb serve` and `bb server` start the UI and the backend, as the README says. The playground had no such tasks - [#67](https://github.com/flybot-sg/lasagna-pattern/issues/67).

@@ -71,22 +71,30 @@
     :description "Selective fields + sequence destructure in one lookup"
     :pattern "{:posts {{:id 2} {:title ?title :tags [?first ?rest*]}}}"}
 
-   ;; --- Mutations: create, update, delete ---
-   {:name "Create (nil key)"
-    :description "nil key = create — auto-detected as mutation"
-    :pattern "{:users {nil {:name \"Dave\" :email \"dave@example.com\" :role :user}}}"}
+   ;; --- Writes: a [query value] key writes, its value pattern binds the result ---
+   {:name "Partial success"
+    :description ":config is read, :admin is forbidden: the result shows both"
+    :pattern "{:config {:version ?v} :admin {:stats ?s}}"}
 
-   {:name "Update fields"
-    :description "Map value = update — click 'Read back' next to verify"
-    :pattern "{:posts {{:id 1} {:title \"Hello Patterns!\"}}}"}
+   {:name "Create"
+    :description "[nil data] key = create, the value pattern binds fields of the new user"
+    :pattern "{:users {[nil {:name \"Dave\" :email \"dave@example.com\" :role :user}] {:id ?id :name ?name}}}"}
 
-   {:name "Read back"
-    :description "Read post 1 — title reflects the update above"
-    :pattern "{:posts {{:id 1} {:title ?t :tags [?first ?second]}}}"}
+   {:name "Update"
+    :description "[query data] key = update, the value pattern binds fields of the updated post"
+    :pattern "{:posts {[{:id 1} {:title \"Hello Patterns!\"}] {:title ?t :author ?a}}}"}
 
-   {:name "Delete (nil value)"
-    :description "nil value = delete — use Reset in Data panel to restore"
-    :pattern "{:users {{:id 2} nil}}"}])
+   {:name "Create + read"
+    :description "Create a post and read the config, on another path, in one pattern"
+    :pattern "{:posts {[nil {:title \"Draft\" :author \"Carol\" :tags [\"draft\"]}] {:id ?id}} :config {:version ?v}}"}
+
+   {:name "Two writes"
+    :description "Create a user and retitle a post, on two paths, in one pattern"
+    :pattern "{:users {[nil {:name \"Erin\" :email \"erin@example.com\" :role :user}] {:id ?uid}} :posts {[{:id 2} {:title \"Retitled\"}] {:title ?t}}}"}
+
+   {:name "Delete"
+    :description "[query nil] key = delete. Use Reset in the Data panel to restore"
+    :pattern "{:users {[{:id 2} nil] ?deleted}}"}])
 
 (def remote-examples
   [;; --- Basics: role-as-top-level API ---
@@ -157,6 +165,6 @@
    {:syntax "[]" :description "Sequence pattern"}
    {:syntax ":when" :description "Predicate constraint"}
    {:syntax ":default" :description "Fallback value"}
-   {:syntax "{nil data}" :description "Create entity"}
-   {:syntax "{{:id 1} data}" :description "Update entity"}
-   {:syntax "{{:id 1} nil}" :description "Delete entity"}])
+   {:syntax "{[nil data] ?e}" :description "Create entity"}
+   {:syntax "{[{:id 1} data] ?e}" :description "Update entity"}
+   {:syntax "{[{:id 1} nil] ?ok}" :description "Delete entity"}])

@@ -46,29 +46,6 @@
   nil)
 
 ;;=============================================================================
-;; Error Formatting
-;;=============================================================================
-
-(defn- format-error
-  "Format an error response to a user-friendly string."
-  [errors]
-  (let [{:keys [code reason path]} (first errors)]
-    (str (name code) ": " reason
-         (when (seq path)
-           (str " at " (pr-str path))))))
-
-^:rct/test
-(comment
-  ;; formats code + reason
-  (format-error [{:code :validation :reason "bad input"}])
-  ;=> "validation: bad input"
-
-  ;; includes path when present
-  (format-error [{:code :schema :reason "invalid" :path [:users :name]}])
-  ;=> "schema: invalid at [:users :name]"
-  nil)
-
-;;=============================================================================
 ;; App State
 ;;=============================================================================
 
@@ -107,7 +84,8 @@
    (defn- pull!
      "Execute a pull pattern against a remote server via HTTP POST.
       Takes pattern as data (not string).
-      Callback-based: (on-success vars) or (on-error message)."
+      Callback-based: (on-success vars) or (on-error errors), each error a
+      wire error map or a message."
      [url pattern on-success on-error]
      (-> (js/fetch url
                    #js {:method "POST"
@@ -121,18 +99,13 @@
                                 :status (.-status resp)
                                 :text text})))))
          (.then (fn [{:keys [ok text status]}]
-                  (if ok
-                    (if-let [body (safe-decode text)]
-                      (on-success body)
-                      (on-error "Invalid response — is this a Pull Pattern server?"))
-                    (if-let [body (safe-decode text)]
-                      (let [error (if-let [err (first (:errors body))]
-                                    (format-error [err])
-                                    (str "HTTP " status))]
-                        (on-error error))
-                      (on-error (str "HTTP " status))))))
+                  (let [body (safe-decode text)]
+                    (cond
+                      (and ok body) (on-success body)
+                      ok (on-error ["Invalid response — is this a Pull Pattern server?"])
+                      :else (on-error (or (seq (:errors body)) [(str "HTTP " status)]))))))
          (.catch (fn [err]
-                   (on-error (.-message err)))))))
+                   (on-error [(.-message err)]))))))
 
 ;;=============================================================================
 ;; HTTP GET (schema fetch, browser only)
@@ -168,16 +141,16 @@
 #?(:cljs
    (defn- make-executor
      "Build executor for current mode.
-      Returns (fn [pattern on-success on-error]).
+      Returns (fn [pattern on-success on-error]), as `pull!` takes them.
       Sandbox: remote/execute in-process. Remote: HTTP POST."
      [db]
      (case (:mode db)
        :sandbox (fn [pattern on-success on-error]
-                  (let [{:keys [result error]}
+                  (let [{:keys [result errors]}
                         (sandbox/execute! (:sandbox/store db) sandbox/store-schema pattern)]
                     ;; Defer callback via microtask to avoid recursive dispatch
-                    (if error
-                      (js/queueMicrotask #(on-error error))
+                    (if errors
+                      (js/queueMicrotask #(on-error errors))
                       (js/queueMicrotask #(on-success result)))))
        :remote  (fn [pattern on-success on-error]
                   (pull! (:server-url db) pattern on-success on-error)))))
@@ -214,7 +187,7 @@
                                     (pull/resolve-pull effect-def db))]
                          (cond
                            (:error spec)
-                           (@self {:db #(db/set-error % (:error spec))})
+                           (@self {:db #(db/set-error % [(:error spec)])})
 
                            (:fetch spec)
                            (let [{:keys [fetch then]} spec]
