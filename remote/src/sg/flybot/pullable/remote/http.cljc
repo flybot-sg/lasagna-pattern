@@ -476,6 +476,21 @@
   (:errors (execute test-api-fn '{:restricted [?x]}))
   ;=>> [{:code :invalid-pattern}]
 
+  ;; --- read: a variable is trimmed by the schema of the place that bound it ---
+
+  (defn by-role [data]
+    (fn [_ctx] {:data   data
+                :schema {:member {:u {:name :string}} :admin {:u {:name :string :secret :string}}}
+                :errors {:detect :error :codes {:forbidden 403}}}))
+
+  (map #(execute (by-role {% {:u {:name "ann" :secret "pw"}}}) '(? :or {:member {:u ?u}} {:admin {:u ?u}}))
+       [:member :admin])
+  ;=> '[{u {:name "ann"}} {u {:name "ann" :secret "pw"}}]
+
+  ;; a key the schema does not declare, in one alternative, is still a :schema-violation
+  (:errors (execute (by-role {}) '(? :or {:member {:u ?u}} {:guest {:u ?u}})))
+  ;=>> [{:code :schema-violation}]
+
   ;; --- read: error detection ---
 
   ;; partial success: good branch succeeds, error branch in metadata

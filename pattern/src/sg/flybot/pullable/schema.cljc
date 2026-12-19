@@ -283,38 +283,48 @@
   (filter-vars-by-schema '{a {:x 1 :z 0}} '{a {:x :number} b :string}) ;=> '{a {:x 1}}
   )
 
+(defn- var-schemas
+  "{sym schema} for the symbols in `syms` that `check-pattern!` marked."
+  [syms]
+  (into {} (keep #(when-let [s (::schema (meta %))] [% s])) syms))
+
 (defn ^:no-doc wrap-with-schema-filter
-  "Wrap matcher to record var-schemas as ::var-schemas on the result's
-   metadata and, when `trim?`, to filter :val by schema and each var by its
-   schema in var-schemas. A failure loses its :value, the data where the
-   match failed. failure? checks for MatchFailure."
-  [matcher schema var-schemas trim? failure?]
+  "Wrap matcher to record the schema of each var as ::var-schemas on the
+   result's metadata: the schema `check-pattern!` marked the symbol that
+   bound it with. When `trim?`, also filter :val by schema and each var by
+   its schema. A failure loses its :value, the data where the match failed.
+   failure? checks for MatchFailure."
+  [matcher schema trim? failure?]
   (fn [mr]
     (let [result (matcher mr)]
       (if (failure? result)
         (assoc result :value nil)
-        (-> (cond-> result
-              trim? (-> (update :val filter-by-schema schema)
-                        (update :vars filter-vars-by-schema var-schemas)))
-            (vary-meta assoc ::var-schemas var-schemas))))))
+        (let [schemas (var-schemas (keys (:vars result)))]
+          (-> (cond-> result
+                trim? (-> (update :val filter-by-schema schema)
+                          (update :vars filter-vars-by-schema schemas)))
+              (vary-meta assoc ::var-schemas schemas)))))))
 
 ^:rct/test
 (comment
   ;; trims :val and each var, and records the var schemas
-  (let [r ((wrap-with-schema-filter (constantly {:val {:a 1 :z 0} :vars '{x {:a 1 :z 0}}})
-                                    {:a :number} '{x {:a :number}} true :reason)
+  (let [x (with-meta 'x {::schema {:a :number}})
+        r ((wrap-with-schema-filter (constantly {:val {:a 1 :z 0} :vars {x {:a 1 :z 0}}})
+                                    {:a :number} true :reason)
            nil)]
     [r (::var-schemas (meta r))])
   ;=> '[{:val {:a 1} :vars {x {:a 1}}} {x {:a :number}}]
 
   ;; without trim? it only records the var schemas
-  (let [r ((wrap-with-schema-filter (constantly {:val {:a 1 :z 0}}) {:a :number} '{x :any} false :reason)
+  (let [x (with-meta 'x {::schema {:a :number}})
+        r ((wrap-with-schema-filter (constantly {:val {:a 1 :z 0} :vars {x {:a 1 :z 0}}})
+                                    {:a :number} false :reason)
            nil)]
     [r (::var-schemas (meta r))])
-  ;=> '[{:val {:a 1 :z 0}} {x :any}]
+  ;=> '[{:val {:a 1 :z 0} :vars {x {:a 1 :z 0}}} {x {:a :number}}]
 
   ;; a failure loses its :value
-  ((wrap-with-schema-filter (constantly {:reason "r" :value {:z 0}}) :any {} true :reason) nil)
+  ((wrap-with-schema-filter (constantly {:reason "r" :value {:z 0}}) :any true :reason) nil)
   ;=> {:reason "r" :value nil}
   )
 
@@ -330,6 +340,7 @@
   "Whether a pattern of `ptn-type` may meet a value `info` describes."
   [{:keys [type indexed-lookup? parts]} ptn-type]
   (or (subseq-pattern-types ptn-type)
+      (#{:or :not :case} ptn-type)
       (case type
         :any true
         :map (#{:map :var :any} ptn-type)
@@ -345,8 +356,8 @@
   (map (fn [[t info]] (boolean (accepts? info t)))
        [[:one {:type :string}] [:seq {:type :any}] [:map {:type :map}] [:seq {:type :seq}]
         [:map {:type :seq :indexed-lookup? true}] [:map {:type :union :parts {:map {:type :map}}}]
-        [:var {:type :string}]])
-  ;=> [true true true true true true true]
+        [:var {:type :string}] [:or {:type :map}] [:not {:type :seq}] [:case {:type :string}]])
+  ;=> [true true true true true true true true true true]
 
   ;; and what it refuses
   (map (fn [[t info]] (boolean (accepts? info t)))
@@ -355,21 +366,24 @@
   ;=> [false false false false]
   )
 
-(defn- var-schema
-  "{sym schema} for the variable a core pattern binds, or {}. A :repeat binds
-   a run of elements, so its variable gets a seq of `schema`. Skips :filter
-   and :first: a schema that declares keys refuses them."
+(defn- mark-var
+  "Core pattern `ptn` with the symbol of the variable it binds marked with
+   `schema`, as ::schema metadata. A :repeat binds a run of elements, so its
+   symbol gets a seq of `schema`. Skips :filter and :first: a schema that
+   declares keys refuses them."
   [ptn schema]
-  (case (second ptn)
-    :var {(nth ptn 2) schema}
-    :repeat (if-let [sym (second (drop-while #(not= :as %) (drop 3 ptn)))]
-              {sym [schema]}
-              {})
-    {}))
+  (let [v (vec ptn)
+        [i s] (case (second ptn)
+                :var    [2 schema]
+                :repeat [(some #(when (= :as (v %)) (inc %)) (range 3 (count v))) [schema]]
+                nil)]
+    (if (symbol? (get v i))
+      (with-meta (apply list (update v i vary-meta assoc ::schema s)) (meta ptn))
+      ptn)))
 
 ^:rct/test
 (comment
-  (map #(var-schema % :s)
+  (map #(var-schemas (mark-var % :s))
        '[(? :var x (? :any)) (? :repeat (? :any) :min 0 :as xs) (? :repeat (? :any) :min 0) (? :map)])
   ;=> '[{x :s} {xs [:s]} {} {}]
   )
@@ -390,21 +404,21 @@
 
 (defn ^:no-doc check-pattern!
   "Validate pattern against schema. Throws on violation.
-   Returns [ptn var-schemas], var-schemas being {sym schema}: the schema of
-   the value each variable binds. In ptn, a seq pattern with a variable-length
-   element against a positional schema trims its value before matching, as
-   only then is an element's position known. From that element on, each
-   element meets the union of the positions it may hold.
+   Returns the pattern, the symbol of each variable marked with the schema of
+   the value it binds (see `mark-var`). In it, a seq pattern with a
+   variable-length element against a positional schema trims its value
+   before matching, as only then is an element's position known. From that
+   element on, each element meets the union of the positions it may hold.
    core-pattern? checks if x is a (? :type ...) pattern."
   [ptn schema core-pattern?]
   (if-not (and schema (core-pattern? ptn))
-    [ptn {}]
+    ptn
     (let [ptn-type (second ptn)
           info (get-schema-info schema)
           check (fn [x s]
                   (if (and s (core-pattern? x))
                     (check-pattern! x s core-pattern?)
-                    [x {}]))]
+                    x))]
       (when-not (accepts? info ptn-type)
         (throw (ex-info (str "Schema violation: pattern " ptn-type " vs schema " (:type info)
                              (case [ptn-type (:type info)]
@@ -431,7 +445,7 @@
                                            {:key k ::undeclared true})
                                   (ex-info (str "Invalid key " (pr-str k) ": " (pr-str why)) {:key k :error why}))))
                        ;; On a :seq schema with :ilookup, a key looks up an element
-                       [[k {}] (check child (when child-schema (child-schema (if (= :seq type) 0 k))))]))
+                       [k (check child (when child-schema (child-schema (if (= :seq type) 0 k))))]))
                     (partition 2 (drop 2 ptn)))
               :seq
               (into []
@@ -445,20 +459,27 @@
                     (drop 2 ptn))
               ;; Other pattern types
               (mapv #(check % schema) (drop 2 ptn)))
-            checked-ptn (with-meta (apply list '? ptn-type (map first checked)) (meta ptn))]
-        [(if var-len
-           (list '? :-> (list '? :update #(filter-by-schema % schema)) checked-ptn)
-           checked-ptn)
-         (apply merge (var-schema ptn schema) (map second checked))]))))
+            checked-ptn (mark-var (with-meta (apply list '? ptn-type checked) (meta ptn)) schema)]
+        (if var-len
+          (list '? :-> (list '? :update #(filter-by-schema % schema)) checked-ptn)
+          checked-ptn)))))
 
 ^:rct/test
 (comment
   ;; without a schema, the pattern as is
-  (check-pattern! '(? :any) nil seq?) ;=> ['(? :any) {}]
+  (check-pattern! '(? :any) nil seq?) ;=> '(? :any)
 
-  ;; the schema of each variable
-  (check-pattern! '(? :map :a (? :var x (? :any))) {:a :number} seq?)
+  ;; each variable marked with the schema of its value
+  (let [ptn (check-pattern! '(? :map :a (? :var x (? :any))) {:a :number} seq?)]
+    [ptn (var-schemas (flatten ptn))])
   ;=> ['(? :map :a (? :var x (? :any))) '{x :number}]
+
+  ;; :or, :not and :case on any schema, their children against the same schema
+  (var-schemas (flatten (check-pattern! '(? :or (? :map :a (? :var x (? :any))) (? :not (? :map :b (? :any))))
+                                        {:a :number :b :string} seq?)))
+  ;=> '{x :number}
+  (check-pattern! '(? :or (? :map :a (? :any)) (? :map :z (? :any))) {:a :number} seq?)
+  ;throws=>> {:error/message "Key :z not in schema"}
 
   ;; refuses an undeclared key, and a pattern of a kind the schema does not accept
   (check-pattern! '(? :map :b (? :any)) {:a :number} seq?)
@@ -473,21 +494,21 @@
   ;throws=>> {:error/message "Schema violation: pattern :map vs schema :unknown (no schema rule knows it: for Malli, require sg.flybot.pullable.malli and pass m/schema)"}
 
   ;; each element against the schema at its position, none past the end
-  (second (check-pattern! '(? :seq (? :one (? :var x (? :any))) (? :term)) [:tuple :number] seq?))
+  (var-schemas (flatten (check-pattern! '(? :seq (? :one (? :var x (? :any))) (? :term)) [:tuple :number] seq?)))
   ;=> '{x :number}
   (check-pattern! '(? :seq (? :one (? :any)) (? :one (? :any)) (? :term)) [:tuple :number] seq?)
   ;throws=>> {:error/message "Position 1 not in schema"}
 
   ;; after a variable-length element, the value is trimmed before it matches,
   ;; and each element meets the union of the positions it may hold
-  (let [[ptn var-schemas] (check-pattern! '(? :seq (? :one (? :var x (? :any)))
-                                                 (? :repeat (? :any) :min 0 :as mid)
-                                                 (? :one (? :var y (? :any)))
-                                                 (? :term))
-                                           [:tuple {:a :number} {:b :number} {:c :number}]
-                                           seq?)
+  (let [ptn (check-pattern! '(? :seq (? :one (? :var x (? :any)))
+                                  (? :repeat (? :any) :min 0 :as mid)
+                                  (? :one (? :var y (? :any)))
+                                  (? :term))
+                            [:tuple {:a :number} {:b :number} {:c :number}]
+                            seq?)
         trim (-> ptn (nth 2) (nth 2))]
-    [(second ptn) (trim [{:a 1 :z 0} {:b 1 :z 0}]) var-schemas])
+    [(second ptn) (trim [{:a 1 :z 0} {:b 1 :z 0}]) (var-schemas (flatten ptn))])
   ;=>
   [:-> [{:a 1} {:b 1}]
    '{x {:a :number} mid [[:or {:b :number} {:c :number}]] y [:or {:b :number} {:c :number}]}]

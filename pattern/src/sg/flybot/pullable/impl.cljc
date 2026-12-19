@@ -1837,7 +1837,7 @@
 
 (defn- check-pattern!
   "Validate pattern against schema. Throws on violation.
-   Returns [ptn var-schemas], see schema/check-pattern!."
+   Returns the pattern, see schema/check-pattern!."
   [ptn s]
   (schema/check-pattern! ptn s core-pattern?))
 
@@ -1885,8 +1885,8 @@
 (defn- wrap-with-schema-filter
   "Wrap matcher to record the var schemas and, when `trim?`, filter :val and
    the vars by schema structure."
-  [matcher s var-schemas trim?]
-  (schema/wrap-with-schema-filter matcher s var-schemas trim? failure?))
+  [matcher s trim?]
+  (schema/wrap-with-schema-filter matcher s trim? failure?))
 
 (defn compile-pattern
   "Compile a pattern through two phases:
@@ -1954,14 +1954,14 @@
                                  (rewrite-pattern rules)  ; custom rules first
                                  (rewrite-pattern default-rewrite-rules))  ; then defaults
                        :else (rewrite-pattern ptn default-rewrite-rules))
-           [checked var-schemas] (check-pattern! rewritten schema)]
+           checked (check-pattern! rewritten schema)]
        (binding [*resolve-sym* (or resolve *resolve-sym*)
                  *eval-form* (or eval-fn *eval-form*)
                  *lookup* (or lookup *lookup*)
                  *opaque* (or opaque *opaque*)
                  *passthrough* (not (false? passthrough))]
          (cond-> (core->matcher checked)
-           schema (wrap-with-schema-filter schema var-schemas (not (false? trim))))))
+           schema (wrap-with-schema-filter schema (not (false? trim))))))
      (catch #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) e
        (constantly (fail (ex-message e)
                          (if (::schema/undeclared (ex-data e)) :schema :pattern)
@@ -1995,6 +1995,26 @@
   (map #(:matcher-type ((compile-pattern % {:schema {:name :string}}) (vmr {})))
        ['{:age ?a} '[?n] '{:name #{"A"}}])
   ;=> [:schema :pattern :pattern]
+
+  ;; a variable is trimmed by the schema of the place that bound it
+  (let [m (compile-pattern '(? :or {:member {:u ?u}} {:admin {:u ?u}})
+                           {:schema {:member {:u {:name :string}}
+                                     :admin  {:u {:name :string :secret :string}}}})]
+    (map #(:vars (m (vmr {% {:u {:name "ann" :secret "pw"}}}))) [:member :admin]))
+  ;=> '[{u {:name "ann"}} {u {:name "ann" :secret "pw"}}]
+
+  ;; when one match binds a name at two places, the first one sets its schema
+  (let [v {:name "ann" :secret "pw"}
+        a {:name :string}
+        b {:name :string :secret :string}]
+    (map #(:vars ((compile-pattern '[?x ?x] {:schema %}) (vmr [v v])))
+         [[:tuple a b] [:tuple b a]]))
+  ;=> '[{x {:name "ann"}} {x {:name "ann" :secret "pw"}}]
+
+  ;; :not under a schema; a key the schema does not declare stays refused in an alternative
+  [(:val ((compile-pattern '{:a (? :not (? :val 1))} {:schema {:a :number}}) (vmr {:a 2 :z 0})))
+   (:matcher-type ((compile-pattern '(? :or {:a ?x} {:z ?x}) {:schema {:a :number}}) (vmr {:a 1})))]
+  ;=> [{:a 2} :schema]
 
   ;; a lookup on an ILookup that is not a map runs once, even when :or tries it again
   (let [n (atom 0)

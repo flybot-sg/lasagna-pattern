@@ -229,7 +229,7 @@ A schema no rule knows refuses map and seq patterns, and a variable under it bin
 
 `[:map-of K V]` checks keys against `K` the same way. Give `:ilookup` a schema form, not an `m/schema`, so the schema serializes.
 
-A schema also trims what a match returns. It keeps only the keys and elements the schema declares, in `$` and in every variable. A union such as `[:or ...]` keeps a key that one of its alternatives declares. `:any`, `:map` and `:seq` keep a value whole, and a collection where the schema declares a leaf is dropped. A failed match holds no data: its `:value` is nil.
+A schema also trims what a match returns. It keeps only the keys and elements the schema declares, in `$` and in every variable. Each variable is trimmed by the schema of the place that bound it, so under `(? :or ...)` by the alternative that matched. A union such as `[:or ...]` keeps a key that one of its alternatives declares. `:any`, `:map` and `:seq` keep a value whole, and a collection where the schema declares a leaf is dropped. A failed match holds no data: its `:value` is nil.
 
 ```clojure
 ((match-fn {:user ?u} [$ ?u] {:schema {:user {:name :string}}})
