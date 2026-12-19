@@ -566,6 +566,17 @@
   (execute test-no-detect-api-fn '{:broken ?x})
   ;=>> {'x {:error {:type :forbidden}}}
 
+  ;; vector-leaf error path is detected; remaining vars survive
+  (def test-vec-error-api-fn
+    (fn [_ctx]
+      {:data {:ok {:n 1}
+              :denied {:error {:type :forbidden :message "NA"}}}
+       :errors {:detect :error :codes {:forbidden 403}}}))
+
+  (let [r (execute test-vec-error-api-fn '{:ok {:n ?n} :denied [?items*]})]
+    [(get r 'n) (contains? r 'items) (::detected-errors (meta r))])
+  ;=>> [1 false [{:code :forbidden :reason "NA" :path [:denied]}]]
+
   ;; --- writes: a [query value] key ---
 
   ;; create succeeds through guarded collection
@@ -616,6 +627,17 @@
 
   (:errors (execute test-crashing-api-fn '{:x ?x}))
   ;=>> [{:code :execution-error :reason "Service unavailable"}]
+
+  ;; collection throws on read → :execution-error (exception propagates)
+  (def throwing-read-coll
+    (reify
+      clojure.lang.ILookup
+      (valAt [_ _] (throw (ex-info "DB connection lost" {})))
+      (valAt [_ _ _] (throw (ex-info "DB connection lost" {})))))
+
+  (:errors (execute (fn [_ctx] {:data {:broken {:items throwing-read-coll}}})
+                    '{:broken {:items {{:id 1} ?x}}}))
+  ;=>> [{:code :execution-error :reason "DB connection lost"}]
 
   ;; --- :ex->error hook ---
 
