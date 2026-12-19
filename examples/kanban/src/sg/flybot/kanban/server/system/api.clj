@@ -68,6 +68,18 @@
 
 (defn- error [type message] {:error {:type type :message message}})
 
+(defn- error-of
+  "The `:error` of `m` when it is its only key, as `error` and collection
+   write it. A connector status holds `:error` next to other keys."
+  [m]
+  (when (= 1 (count m)) (:error m)))
+
+^:rct/test
+(comment
+  (error-of {:error {:type :forbidden :message "x"}}) ;=> {:type :forbidden :message "x"}
+  (error-of {:running? false :ready? false :error {:step :start :message "x"}}) ;=> nil
+  )
+
 (defn- admin? [conn user-id project-id]
   (= :admin (get (db/memberships @conn user-id) project-id)))
 
@@ -276,7 +288,7 @@
                                           (System/currentTimeMillis)))))
 
 (def ^:private errors
-  {:detect :error
+  {:detect error-of
    :codes  {:forbidden 403 :not-found 404 :invalid-mutation 422}})
 
 (def schema

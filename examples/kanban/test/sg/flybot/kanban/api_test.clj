@@ -248,7 +248,11 @@
         (testing "a connector that fails to start is kept, its status saying why"
           (is (= {:running? false :ready? false :error {:step :start :message "cannot start"}}
                  (update (:connector/status r) :error dissoc :at)))
-          (is (= 1 (count (db/connectors @conn pid))))))
+          (is (= 1 (count (db/connectors @conn pid)))))
+        (testing "a read of the project's connectors returns it, its status as data"
+          (is (= {:step :start :message "cannot start"}
+                 (-> (as "ann" {:member {:connectors {{:project/id pid} '?cs}}})
+                     (get 'cs) first :connector/status :error (dissoc :at))))))
       (finally
         (connector/stop-all! reg)
         (db/release-conn! conn db-cfg)))))
