@@ -185,10 +185,34 @@
 ;; A matcher is a function that takes a mr and returns a mr,
 ;; or a MatchFailure if not matching.
 
+(def ^:private ^:dynamic *opaque*
+  "(fn [v]) set by the :opaque option of compile-pattern."
+  nil)
+
+(def ^:private zipper-matcher-types
+  "The types of the sub-matchers whose :val is a zipper, not a value."
+  #{:subseq :collect})
+
 (defn matcher
-  "Create a matcher function with metadata tracking its type"
+  "Create a matcher function with metadata tracking its type. Made while
+   `*opaque*` is bound, a matcher of a value accepts a value `*opaque*`
+   flags as it is: it binds nothing to it and looks nothing up under it."
   [mt f & {:as other}]
-  (with-meta f (merge other {::matcher-type mt})))
+  (let [opaque (when-not (zipper-matcher-types mt) *opaque*)]
+    (with-meta (if opaque
+                 (fn [mr] (if (opaque (:val mr)) mr (f mr)))
+                 f)
+      (merge other {::matcher-type mt}))))
+
+^:rct/test
+(comment
+  ;; made while *opaque* is bound, accepts a value it flags as it is
+  (map (binding [*opaque* #{:e}] (mvar 'a (mval 1))) [(vmr :e) (vmr 1) (vmr 2)])
+  ;=>> [{:val :e :vars {}} {:vars {'a 1}} failure?]
+
+  ;; a sub-matcher does not check its zipper, a vector here
+  ((binding [*opaque* vector?] (mseq [(mzone (mval 1)) mterm])) (vmr '(1))) ;=>> {:val '(1)}
+  )
 
 (defn matcher-type
   "Get the matcher type from a matcher's metadata"
@@ -279,9 +303,13 @@
 
 (def ^:private ^:dynamic *lookup*
   "(fn [ilookup k]) a map matcher calls to look up a key in an ILookup that
-   is not a map, set by the :lookup option of compile-pattern. A lookup that
-   returns (reduced v) gives v without matching the key's pattern."
+   is not a map, set by the :lookup option of compile-pattern."
   get)
+
+(def ^:private ^:dynamic *passthrough*
+  "False, set by `:passthrough false` in compile-pattern, makes a map
+   matcher hold only the keys it matched in a map too."
+  true)
 
 (defn- lookup-once
   "`(get m k)` in a map. In any other ILookup `(lookup m k)`, run once across
@@ -380,12 +408,13 @@
 (defn mmap
   "A matcher that matches on `matcher-map`, a map of keys to matchers.
    Supports maps and ILookup implementations (for lazy data sources).
-   For maps: preserves unmatched keys in :val (passthrough semantics).
+   For maps: preserves unmatched keys in :val (passthrough semantics),
+   unless made with `*passthrough*` false.
    For ILookup: returns only matched keys (can't enumerate all keys), each
-   looked up with `*lookup*` as it was when the matcher was made. A lookup
-   that returns (reduced v) puts v at its key and binds nothing under it."
+   looked up with `*lookup*` as it was when the matcher was made."
   [matcher-map]
-  (let [lookup *lookup*]
+  (let [lookup       *lookup*
+        passthrough? *passthrough*]
     (matcher :map
              (fn [mr]
                (let [m (:val mr)
@@ -395,8 +424,7 @@
                    (fail (str "expected map, got " (pr-str (type m))) :map m)
                    (reduce
                     (fn [mr' [k mch]]
-                      (let [v      (lookup-once lookup m k)
-                            result (if (reduced? v) (vmr @v) (mch (vmr v)))]
+                      (let [result (mch (vmr (lookup-once lookup m k)))]
                         (if (failure? result)
                           (reduced (nest-failure result k))
                           (-> mr'
@@ -404,13 +432,16 @@
                               (merge-vars result)))))
                     ;; For maps: preserve unmatched keys (passthrough)
                     ;; For ILookup: start with empty map (can't enumerate)
-                    (if is-map? mr (assoc mr :val {}))
+                    (if (and is-map? passthrough?) mr (assoc mr :val {}))
                     matcher-map)))))))
 
 ^:rct/test
 (comment
   ;; on a map, keeps the keys it does not match
   ((mmap {:a (mvar 'a (mval 4))}) (vmr {:a 4 :b 0})) ;=>> {:val {:a 4 :b 0} :vars {'a 4}}
+
+  ;; made with *passthrough* false, holds only the keys it matched on a map too
+  (:val ((binding [*passthrough* false] (mmap {:a wildcard})) (vmr {:a 4 :b 0}))) ;=> {:a 4}
 
   ;; on an ILookup, holds only the keys it matched
   (:val ((mmap {:a wildcard})
@@ -1021,7 +1052,16 @@
 
 (defmatcher :any "(? :any)"
   mterm  ;; no args expected
-  (vars-> [] wildcard))
+  (vars-> [] (matcher :wildcard identity)))
+
+^:rct/test
+(comment
+  ;; made under :opaque, it checks the value it meets
+  (let [seen (atom [])]
+    ((compile-pattern '{:a ?_} {:opaque #(do (swap! seen conj %) nil)}) (vmr {:a 1}))
+    @seen)
+  ;=> [{:a 1} 1]
+  )
 
 (defmatcher :map "(? :map <key> <pattern>...)"
   ;; Collect key-pattern pairs as flat variadic args
@@ -1862,8 +1902,11 @@
      :resolve - custom symbol resolver (fn [sym] -> var-or-value)
      :eval-fn - custom form evaluator (fn [form] -> value)
      :lookup  - (fn [ilookup k]) to look up a key in an ILookup that is not
-                a map, `get` by default. (reduced v) gives v without
-                matching the key's pattern
+                a map, `get` by default
+     :opaque  - (fn [v]); the matcher accepts a value (opaque v) flags as
+                it is, binds nothing to it and looks nothing up under it
+     :passthrough - false makes a map pattern's matched value hold only the
+                    keys it matched, in a map too
    The :resolve and :eval-fn options enable:
    - Sandboxed evaluation for security (e.g., using SCI)
    - CLJS compatibility (provide SCI's resolve/eval)
@@ -1903,7 +1946,7 @@
                       {:resolve sci/resolve :eval-fn sci/eval})"
   ([ptn]
    (compile-pattern ptn nil))
-  ([ptn {:keys [rules only schema trim resolve eval-fn lookup]}]
+  ([ptn {:keys [rules only schema trim resolve eval-fn lookup opaque passthrough]}]
    (try
      (let [rewritten (cond
                        only (rewrite-pattern ptn only)
@@ -1914,7 +1957,9 @@
            [checked var-schemas] (check-pattern! rewritten schema)]
        (binding [*resolve-sym* (or resolve *resolve-sym*)
                  *eval-form* (or eval-fn *eval-form*)
-                 *lookup* (or lookup *lookup*)]
+                 *lookup* (or lookup *lookup*)
+                 *opaque* (or opaque *opaque*)
+                 *passthrough* (not (false? passthrough))]
          (cond-> (core->matcher checked)
            schema (wrap-with-schema-filter schema var-schemas (not (false? trim))))))
      (catch #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) e
@@ -1965,12 +2010,13 @@
     (:vars ((compile-pattern '{:a {:b ?x}} {:lookup (fn [_ k] [:via k])}) (vmr {:a src}))))
   ;=> '{x [:via :b]}
 
-  ;; a lookup that returns (reduced v) gives v without matching the key's pattern
-  (let [src (reify clojure.lang.ILookup (valAt [_ _] nil) (valAt [_ _ _] nil))]
-    ((juxt :val :vars)
-     ((compile-pattern '{:a {:b (?x :when number?)}} {:lookup (fn [_ _] (reduced :e))})
-      (vmr {:a src}))))
-  ;=> [{:a {:b :e}} {}]
+  ;; :opaque accepts a value it flags as it is, here a sequence element
+  ((juxt :val :vars) ((compile-pattern '[{:a {:b ?x}} {:a ?y}] {:opaque :error})
+                      (vmr [{:error 1} {:a 2}])))
+  ;=> [[{:error 1} {:a 2}] '{y 2}]
+
+  ;; :passthrough false holds only the keys a map pattern matched
+  (:val ((compile-pattern '{:a ?a} {:passthrough false}) (vmr {:a 1 :b 2}))) ;=> {:a 1}
   )
 
 (defn restrict-vars
@@ -2103,8 +2149,11 @@
      :resolve - custom symbol resolver (fn [sym] -> value)
      :eval-fn - custom form evaluator (fn [form] -> value)
      :lookup  - (fn [ilookup k]) to look up a key in an ILookup that is not
-                a map, `get` by default. (reduced v) gives v without
-                matching the key's pattern
+                a map, `get` by default
+     :opaque  - (fn [v]); the matcher accepts a value (opaque v) flags as
+                it is, binds nothing to it and looks nothing up under it
+     :passthrough - false makes a map pattern's matched value hold only the
+                    keys it matched, in a map too
 
    Special binding: $ is bound to the matched/transformed value.
 

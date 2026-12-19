@@ -257,7 +257,9 @@ A schema also trims what a match returns. It keeps only the keys and elements th
 | `:only` | Replace all default rules with these |
 | `:resolve` | Custom symbol resolver `(fn [sym])` |
 | `:eval-fn` | Custom form evaluator `(fn [form])` |
-| `:lookup` | `(fn [ilookup k])` to look up a key in an `ILookup` that is not a map, `get` by default. Inside `:or` and `:case`, it runs once per key across the alternatives. A lookup that returns `(reduced v)` gives `v` without matching the key's pattern |
+| `:lookup` | `(fn [ilookup k])` to look up a key in an `ILookup` that is not a map, `get` by default. Inside `:or` and `:case`, it runs once per key across the alternatives |
+| `:opaque` | `(fn [v])`. The matcher accepts a value `(opaque v)` flags as it is, binds nothing to it and looks nothing up under it, wherever it sits: under a key, in a sequence, under `:or` |
+| `:passthrough` | `false` makes a map pattern's matched value hold only the keys it matched. By default, on a map, it also holds the keys the pattern does not name |
 | `:trim` | `false` keeps the matched value and the variables whole under a `:schema`. `sg.flybot.pullable.impl/restrict-vars` trims the variables later, for instance after looking for errors in them |
 
 ### Untrusted patterns (`sg.flybot.pullable.sandbox`)

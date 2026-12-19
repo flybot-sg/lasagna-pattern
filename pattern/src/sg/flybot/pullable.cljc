@@ -106,6 +106,10 @@
      :eval-fn - custom form evaluator (fn [form] -> value)
      :lookup  - (fn [ilookup k]) to look up a key in an ILookup that is not
                 a map, `get` by default
+     :opaque  - (fn [v]); the matcher accepts a value (opaque v) flags as
+                it is, binds nothing to it and looks nothing up under it
+     :passthrough - false makes a map pattern's matched value hold only the
+                    keys it matched, in a map too
 
    Special binding: $ is bound to the matched/transformed value.
 

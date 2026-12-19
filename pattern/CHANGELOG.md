@@ -10,7 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `sg.flybot.pullable.sandbox`: compile options for untrusted patterns (whitelisted predicates, no code evaluation, nesting limit), moved from `remote` so other components can share it - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
-- `:lookup` compile option: `(fn [ilookup k])` a map pattern calls to look up a key in an `ILookup` that is not a map, `get` by default. Inside `:or` and `:case`, a lookup runs once per key across the alternatives. A lookup that returns `(reduced v)` gives `v` without matching the key's pattern - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- `:lookup` compile option: `(fn [ilookup k])` a map pattern calls to look up a key in an `ILookup` that is not a map, `get` by default. Inside `:or` and `:case`, a lookup runs once per key across the alternatives - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- `:opaque` compile option: `(fn [v])`. The matcher accepts a value it flags as it is, binds nothing to it and looks nothing up under it, under a key, in a sequence or under `:or` alike - [#73](https://github.com/flybot-sg/lasagna-pattern/issues/73).
+- `:passthrough` compile option: `false` makes a map pattern's matched value hold only the keys it matched, on a map too - [#73](https://github.com/flybot-sg/lasagna-pattern/issues/73).
 - `:trim` compile option: `false` keeps the matched value and the variables whole under a `:schema`, and `restrict-vars` trims the variables later - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 
 ### Changed
