@@ -225,6 +225,8 @@ Same as [pattern](../pattern) DSL, sent over the wire:
 
 A write is a lookup key `[query value]`, the arguments of [collection](../collection)'s `mutate!`: a nil query creates, a nil value deletes, two maps update. The value pattern reads the result back. One request can hold reads and writes on several paths. Any other key is a read, so a literal in a read is a condition, as in `match-fn`.
 
+Writes in one request run in no fixed order, because a map pattern holds its keys in a hash map. Send writes that depend on each other, such as a create and then an update of the same item, in separate requests.
+
 The schema checks writes as it checks reads, when the key schema declares them with `lookup-key-schema`:
 
 ```clojure
