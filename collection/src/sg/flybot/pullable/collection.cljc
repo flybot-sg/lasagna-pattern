@@ -641,6 +641,11 @@
   (def custom-coll (collection custom-src {:id-key :uid}))
   (create! custom-src {:name "Alice"})
   (:name (get custom-coll {:uid 1})) ;=> "Alice"
+
+  ;; Query by wrong key throws (not indexed)
+  (ex-message
+   (try (get custom-coll {:id 1})
+        (catch Exception e e))) ;=> "No index for query"
   )
 
 ;;=============================================================================
