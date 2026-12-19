@@ -24,8 +24,8 @@
           (db/set-member! conn pid "ann" :admin)
           (db/set-member! conn pid "bob" :admin)
           (let [start (promise)
-                a     (future @start (as "ann" {:member {:members {{:project/id pid :user/id "bob"} {:member/role :editor}}}}))
-                b     (future @start (as "bob" {:member {:members {{:project/id pid :user/id "ann"} {:member/role :editor}}}}))]
+                a     (future @start (as "ann" {:member {:members {[{:project/id pid :user/id "bob"} {:member/role :editor}] '?_}}}))
+                b     (future @start (as "bob" {:member {:members {[{:project/id pid :user/id "ann"} {:member/role :editor}] '?_}}}))]
             (deliver start true)
             @a @b
             (is (= 1 (count (admins pid))) "one demotion wins, the other is refused"))))
@@ -100,8 +100,8 @@
                                                                     :card/lane lane :card/rank "V"}
                                                              archived? (assoc :card/archived? true))
                                                  nil)))
-            set-lanes! (fn [ls] (as "ann" {:member {:projects {{:project/id pid}
-                                                          {:project/lanes (mapv (fn [[id n]] {:lane/id id :lane/name n}) ls)}}}}))]
+            set-lanes! (fn [ls] (as "ann" {:member {:projects {[{:project/id pid}
+                                                           {:project/lanes (mapv (fn [[id n]] {:lane/id id :lane/name n}) ls)}] '?_}}}))]
         (card "c1" :doing)
         (card "c2" :doing)
         (card "c3" :review true)
@@ -145,17 +145,17 @@
         (db/set-member! conn pid "bob" :editor)
         (is (= [:quiet] (get (as "bob" '{:member {:connectors/systems ?ss}}) 'ss)))
         (testing "only admins"
-          (is (= :forbidden (code (as "bob" {:member {:connectors {nil {:project/id pid :connector/system :quiet
-                                                                         :connector/config {:repo "o/r"}}}}}))))
+          (is (= :forbidden (code (as "bob" {:member {:connectors {[nil {:project/id pid :connector/system :quiet
+                                                                          :connector/config {:repo "o/r"}}] '?_}}}))))
           (is (nil? (list "bob"))))
         (testing "a system the server cannot run, or a config it refuses: nothing added"
-          (is (= :invalid-mutation (code (as "ann" {:member {:connectors {nil {:project/id pid :connector/system :jira
-                                                                                :connector/config {}}}}}))))
-          (is (= :invalid-mutation (code (as "ann" {:member {:connectors {nil {:project/id pid :connector/system :quiet
-                                                                                :connector/config {}}}}}))))
+          (is (= :invalid-mutation (code (as "ann" {:member {:connectors {[nil {:project/id pid :connector/system :jira
+                                                                                 :connector/config {}}] '?_}}}))))
+          (is (= :invalid-mutation (code (as "ann" {:member {:connectors {[nil {:project/id pid :connector/system :quiet
+                                                                                 :connector/config {}}] '?_}}}))))
           (is (= [] (list "ann"))))
-        (let [added (get (as "ann" {:member {:connectors {nil {:project/id pid :connector/system :quiet
-                                                                :connector/config {:repo "o/r"}}}}}) 'connectors)
+        (let [added (get (as "ann" {:member {:connectors {[nil {:project/id pid :connector/system :quiet
+                                                                 :connector/config {:repo "o/r"}}] '?c}}}) 'c)
               cid   (:connector/id added)]
           (testing "added, running, and listed with its status"
             (is (string? cid))
@@ -164,49 +164,49 @@
             (is (= [{:repo "o/r"}] (mapv :connector/config (list "ann")))))
           (testing "a config change runs it again with it; an invalid one changes nothing"
             (let [before (connector/running reg cid)]
-              (is (= :invalid-mutation (code (as "ann" {:member {:connectors {{:connector/id cid} {:connector/config {}}}}}))))
+              (is (= :invalid-mutation (code (as "ann" {:member {:connectors {[{:connector/id cid} {:connector/config {}}] '?_}}}))))
               (is (identical? before (connector/running reg cid)))
-              (as "ann" {:member {:connectors {{:connector/id cid} {:connector/config {:repo "o/s"}}}}})
+              (as "ann" {:member {:connectors {[{:connector/id cid} {:connector/config {:repo "o/s"}}] '?_}}})
               (is (= {:repo "o/s"} (:config (connector/running reg cid))))
               (is (not (identical? before (connector/running reg cid))))))
           (testing "new lane ids run it again, with them; a rename does not"
             (let [n (count @made)]
-              (as "ann" {:member {:projects {{:project/id pid} {:project/name "Q"}}}})
-              (as "ann" {:member {:projects {{:project/id pid}
-                                             {:project/lanes [{:lane/id :todo :lane/name "Next"} {:lane/id :doing :lane/name "Doing"}
-                                                              {:lane/id :done :lane/name "Done"}]}}}})
+              (as "ann" {:member {:projects {[{:project/id pid} {:project/name "Q"}] '?_}}})
+              (as "ann" {:member {:projects {[{:project/id pid}
+                                              {:project/lanes [{:lane/id :todo :lane/name "Next"} {:lane/id :doing :lane/name "Doing"}
+                                                               {:lane/id :done :lane/name "Done"}]}] '?_}}})
               (is (eventually #(= (inc n) (count @made))) "in the background")
               (is (= [:todo :doing :done] (peek @made)))
               (testing "reordered, the first lane kept: not again"
-                (as "ann" {:member {:projects {{:project/id pid}
-                                               {:project/lanes [{:lane/id :todo :lane/name "Next"} {:lane/id :done :lane/name "Done"}
-                                                                {:lane/id :doing :lane/name "Doing"}]}}}})
+                (as "ann" {:member {:projects {[{:project/id pid}
+                                                {:project/lanes [{:lane/id :todo :lane/name "Next"} {:lane/id :done :lane/name "Done"}
+                                                                 {:lane/id :doing :lane/name "Doing"}]}] '?_}}})
                 (Thread/sleep 200)
                 (is (= (inc n) (count @made))))
               (testing "a new first lane: again"
-                (as "ann" {:member {:projects {{:project/id pid}
-                                               {:project/lanes [{:lane/id :doing :lane/name "Doing"} {:lane/id :todo :lane/name "Next"}
-                                                                {:lane/id :done :lane/name "Done"}]}}}})
+                (as "ann" {:member {:projects {[{:project/id pid}
+                                                {:project/lanes [{:lane/id :doing :lane/name "Doing"} {:lane/id :todo :lane/name "Next"}
+                                                                 {:lane/id :done :lane/name "Done"}]}] '?_}}})
                 (is (eventually #(= (+ 2 n) (count @made))))
                 (is (= [:doing :todo :done] (peek @made))))))
           (testing "a second connector to the same repo is refused"
-            (is (= :invalid-mutation (code (as "ann" {:member {:connectors {nil {:project/id pid :connector/system :quiet
-                                                                                  :connector/config {:repo "O/S"}}}}}))))
+            (is (= :invalid-mutation (code (as "ann" {:member {:connectors {[nil {:project/id pid :connector/system :quiet
+                                                                                   :connector/config {:repo "O/S"}}] '?_}}}))))
             (is (= 1 (count (list "ann")))))
           (testing "an editor cannot change or remove it"
-            (is (= :forbidden (code (as "bob" {:member {:connectors {{:connector/id cid} nil}}}))))
+            (is (= :forbidden (code (as "bob" {:member {:connectors {[{:connector/id cid} nil] '?_}}}))))
             (is (connector/running reg cid)))
           (testing "removed: stopped, and its card stays"
             (d/transact conn (db/card-tx "ann" nil {:card/id "c1" :card/project pid :card/title "T"
                                                     :card/lane :todo :card/rank "V"} nil))
             (db/save-link! conn cid {:link/ref "o/s#1" :link/card "c1" :link/synced {:card/title "T"}})
-            (is (true? (get (as "ann" {:member {:connectors {{:connector/id cid} nil}}}) 'connectors)))
+            (is (true? (get (as "ann" {:member {:connectors {[{:connector/id cid} nil] '?c}}}) 'c)))
             (is (nil? (connector/running reg cid)))
             (is (= [] (list "ann")))
             (is (= [] (db/links @conn cid)))
             (is (= "T" (:card/title (db/card @conn "c1")))))
           (testing "an unknown one"
-            (is (= :not-found (code (as "ann" {:member {:connectors {{:connector/id cid} nil}}})))))))
+            (is (= :not-found (code (as "ann" {:member {:connectors {[{:connector/id cid} nil] '?_}}})))))))
       (finally
         (connector/stop-all! reg)
         (db/release-conn! conn db-cfg)))))
@@ -243,8 +243,8 @@
     (try
       (db/upsert-user! conn {:user/id "ann" :user/email "ann@x.test" :user/name "Ann"})
       (let [pid (:project/id (db/create-project! conn "ann" {:project/name "P"}))
-            r   (get (as "ann" {:member {:connectors {nil {:project/id pid :connector/system :broken
-                                                           :connector/config {}}}}}) 'connectors)]
+            r   (get (as "ann" {:member {:connectors {[nil {:project/id pid :connector/system :broken
+                                                            :connector/config {}}] '?c}}}) 'c)]
         (testing "a connector that fails to start is kept, its status saying why"
           (is (= {:running? false :ready? false :error {:step :start :message "cannot start"}}
                  (update (:connector/status r) :error dissoc :at)))
