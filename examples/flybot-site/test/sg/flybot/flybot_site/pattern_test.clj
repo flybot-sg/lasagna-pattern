@@ -140,7 +140,7 @@
       (is (= [1 "Alice"] result)))))
 
 ;;=============================================================================
-;; Schema Violation Tests (non-union schemas)
+;; Shape Mismatch Tests (non-union schemas)
 ;;=============================================================================
 
 (deftest schema-violation-test
@@ -149,14 +149,14 @@
                                                 {:schema sg.flybot.flybot-site.server.system.api/post-schema}))
           result (f {})]
       (is (p/failure? result))
-      (is (= :schema (:matcher-type result)))))
+      (is (= :pattern (:matcher-type result)))))
 
   (testing "Seq pattern for map field returns MatchFailure"
     (let [f (eval '(sg.flybot.pullable/match-fn [{:post/title ?t}] ?t
                                                 {:schema sg.flybot.flybot-site.server.system.api/post-schema}))
           result (f {})]
       (is (p/failure? result))
-      (is (= :schema (:matcher-type result))))))
+      (is (= :pattern (:matcher-type result))))))
 
 ;;=============================================================================
 ;; RCT Integration

@@ -45,9 +45,9 @@
   "Human-readable messages for error codes."
   {:forbidden "You don't have permission to do that."
    :not-found "The requested item was not found."
-   :invalid-mutation "Invalid operation."
    :already-granted "Role is already assigned."
-   :schema-violation "Invalid data format."
+   :invalid-pattern "Invalid data format."
+   :schema-violation "You don't have permission to do that."
    :network "Unable to connect. Please check your connection."
    :unknown "An unexpected error occurred."})
 
@@ -115,8 +115,9 @@
   (:retryable? (classify-error "Failed to fetch"))
   ;=> true
 
-  (:retryable? (classify-error "Something weird")))
-  ;=> false)
+  (:retryable? (classify-error "Something weird"))
+  ;=> false
+  )
 
 ;;=============================================================================
 ;; Selectors
@@ -164,8 +165,9 @@
   (filtered-posts {:posts [{:post/id 1 :post/author {:user/slug "bob"}}
                            {:post/id 2 :post/author {:user/slug "jane"}}]
                    :author-filter {:slug "bob"}
-                   :tag-filter nil}))
-  ;=> [{:post/id 1 :post/author {:user/slug "bob"}}])
+                   :tag-filter nil})
+  ;=> [{:post/id 1 :post/author {:user/slug "bob"}}]
+  )
 
 (defn hero-post
   "Get the featured post from filtered posts (for page mode hero display)."
@@ -311,8 +313,9 @@
 
 ^:rct/test
 (comment
-  (select-keys (set-loading initial-state) [:loading? :error]))
-  ;=> {:loading? true :error nil})
+  (select-keys (set-loading initial-state) [:loading? :error])
+  ;=> {:loading? true :error nil}
+  )
 
 (defn set-error [db error]
   (assoc db :loading? false :error (classify-error error)))
@@ -323,8 +326,9 @@
     [(:loading? db) (:retryable? (:error db))])
   ;=> [false false]
 
-  (:retryable? (:error (set-error initial-state "Failed to fetch"))))
-  ;=> true)
+  (:retryable? (:error (set-error initial-state "Failed to fetch")))
+  ;=> true
+  )
 
 (defn clear-error [db]
   (assoc db :error nil))
@@ -345,8 +349,9 @@
 
   ;; guest (no user in response)
   (let [db (init-fetched (assoc initial-state :loading? true) {'posts [{:post/id 1}]})]
-    [(:loading? db) (:user db)]))
-  ;=> [false nil])
+    [(:loading? db) (:user db)])
+  ;=> [false nil]
+  )
 
 ;; --- Post Detail ---
 
@@ -378,8 +383,9 @@
 
   ;; preserves history when same ID
   (let [db (select-post-start (assoc initial-state :selected-id 42 :history [:old]) 42)]
-    (:history db)))
-  ;=> [:old])
+    (:history db))
+  ;=> [:old]
+  )
 
 (defn post-detail-fetched [db result]
   (-> db
@@ -393,8 +399,9 @@
 
 ^:rct/test
 (comment
-  (get-in (update-form initial-state :title "Hello") [:form :title]))
-  ;=> "Hello")
+  (get-in (update-form initial-state :title "Hello") [:form :title])
+  ;=> "Hello"
+  )
 
 (defn toggle-form-page [db page]
   (update-in db [:form :pages] #(let [ps (or % #{})]
@@ -405,8 +412,9 @@
 
 ^:rct/test
 (comment
-  (:form (clear-form (assoc initial-state :form {:title "X" :content "Y" :tags "z" :pages #{"Home"} :featured? true}))))
-  ;=> {:title "" :content "" :tags "" :pages #{} :featured? false})
+  (:form (clear-form (assoc initial-state :form {:title "X" :content "Y" :tags "z" :pages #{"Home"} :featured? true})))
+  ;=> {:title "" :content "" :tags "" :pages #{} :featured? false}
+  )
 
 ;; --- Mutation Responses ---
 
@@ -448,8 +456,9 @@
   ;; post-deleted removes from list
   (let [db (post-deleted {:posts [{:post/id 1} {:post/id 2}] :loading? true :view :detail}
                          1)]
-    [(count (:posts db)) (:post/id (first (:posts db))) (:view db)]))
-  ;=> [1 2 :list])
+    [(count (:posts db)) (:post/id (first (:posts db))) (:view db)])
+  ;=> [1 2 :list]
+  )
 
 ;; --- Edit ---
 
@@ -499,8 +508,9 @@
     [(:view db) (:tag-filter db)])
   ;=> [:list "clojure"]
 
-  (:mobile-nav-open? (filter-by-tag {:mobile-nav-open? true} "Home")))
-  ;=> false)
+  (:mobile-nav-open? (filter-by-tag {:mobile-nav-open? true} "Home"))
+  ;=> false
+  )
 
 (defn filter-by-author [db author]
   (assoc db :view :list :author-filter author :tag-filter nil))
@@ -508,8 +518,9 @@
 ^:rct/test
 (comment
   (let [db (filter-by-author {:tag-filter "clojure"} {:slug "bob" :name "Bob"})]
-    [(:author-filter db) (:tag-filter db)]))
-  ;=> [{:slug "bob" :name "Bob"} nil])
+    [(:author-filter db) (:tag-filter db)])
+  ;=> [{:slug "bob" :name "Bob"} nil]
+  )
 
 ;; --- History ---
 
@@ -527,8 +538,9 @@
 ^:rct/test
 (comment
   (let [db (view-profile-start (assoc initial-state :profile-data {:x 1} :admin-users [:u]))]
-    [(:view db) (:profile-data db) (:admin-users db)]))
-  ;=> [:profile nil nil])
+    [(:view db) (:profile-data db) (:admin-users db)])
+  ;=> [:profile nil nil]
+  )
 
 (defn profile-fetched [db result]
   (-> db
@@ -547,13 +559,15 @@
 ^:rct/test
 (comment
   (let [db (add-toast {:toasts [] :toast-counter 0} :success "Saved")]
-    [(count (:toasts db)) (:id (first (:toasts db))) (:toast-counter db)]))
-  ;=> [1 1 1])
+    [(count (:toasts db)) (:id (first (:toasts db))) (:toast-counter db)])
+  ;=> [1 1 1]
+  )
 
 (defn remove-toast [db id]
   (update db :toasts (fn [ts] (filterv #(not= (:id %) id) ts))))
 
 ^:rct/test
 (comment
-  (mapv :id (:toasts (remove-toast {:toasts [{:id 1} {:id 2} {:id 3}]} 2))))
-  ;=> [1 3])
+  (mapv :id (:toasts (remove-toast {:toasts [{:id 1} {:id 2} {:id 3}]} 2)))
+  ;=> [1 3]
+  )

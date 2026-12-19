@@ -32,6 +32,14 @@
                                 (dispatch! {:db #(db/filter-by-tag % tag) :history :push}))})}
          tag])])))
 
+^:rct/test
+(comment
+  (tag-list []) ;=> nil
+  (tag-list [] identity) ;=> nil
+  (first (tag-list ["a" "b"])) ;=> :div.tags
+  (first (tag-list ["a" "b"] identity)) ;=> :div.tags
+  )
+
 (defn- content-preview [content n]
   (let [body (-> (or content "") db/strip-frontmatter markdown/markdown->text)]
     (if (> (count body) n)
@@ -86,7 +94,7 @@
   "Select appropriate icon based on error type."
   [error-type]
   (case error-type
-    :forbidden (lock-icon)
+    (:forbidden :schema-violation) (lock-icon)
     :not-found (x-circle-icon)
     (warning-icon)))
 
@@ -96,16 +104,15 @@
   (let [{:keys [type retryable?]} error]
     (cond
       retryable? "alert-warning"
-      (= type :forbidden) "alert-danger"
-      (= type :not-found) "alert-warning"
-      (#{:invalid-mutation :schema-violation} type) "alert-warning"
+      (#{:forbidden :schema-violation} type) "alert-danger"
+      (#{:not-found :invalid-pattern} type) "alert-warning"
       :else "alert-danger")))
 
 (defn error-banner
   "Display an error banner with appropriate styling based on error type.
 
    Error types:
-   - :forbidden  -> danger (red) with lock icon
+   - :forbidden, :schema-violation -> danger (red) with lock icon
    - :not-found  -> warning (yellow) with X icon
    - :network, :execution-error -> warning with retry button
    - other       -> danger (red) with warning icon"
@@ -122,6 +129,24 @@
      [:button.alert-dismiss {:on {:click #(dispatch! {:db db/clear-error})}
                              :title "Dismiss"}
       "\u00d7"]]))
+
+^:rct/test
+(comment
+  ;; error-banner renders when error present
+  (first (error-banner {:error {:message "Test" :retryable? true :type :network}} identity))
+  ;=> :div.alert-box
+
+  ;; error-banner returns nil when no error
+  (error-banner {:error nil} identity) ;=> nil
+
+  ;; error-banner shows danger style for forbidden
+  (second (error-banner {:error {:message "Forbidden" :retryable? false :type :forbidden}} identity))
+  ;=> {:class "alert-danger"}
+
+  ;; error-banner shows warning style for retryable
+  (second (error-banner {:error {:message "Network error" :retryable? true :type :network}} identity))
+  ;=> {:class "alert-warning"}
+  )
 
 ;;=============================================================================
 ;; Markdown Editor
@@ -347,6 +372,15 @@
    (when version
      [:div.footer-version (str "v" version)])])
 
+^:rct/test
+(comment
+  ;; site-footer with version
+  (first (site-footer "0.1.10")) ;=> :footer.site-footer
+
+  ;; site-footer without version
+  (first (site-footer nil)) ;=> :footer.site-footer
+  )
+
 (defn- author-link
   "Clickable author name that links to /author/:slug."
   [author dispatch!]
@@ -425,6 +459,17 @@
        (when content
          [:div.post-content (markdown/render-markdown content)])])))
 
+^:rct/test
+(comment
+  ;; post-card normal mode
+  (first (post-card {:post {:post/id 1 :post/title "Test" :post/author {:user/name "Me"} :post/content "Hello"} :dispatch! identity :db {}}))
+  ;=> :div.post-card
+
+  ;; post-card page mode
+  (first (post-card {:post {:post/id 1 :post/title "Test" :post/content "Hello"} :dispatch! identity :db {} :page-mode? true}))
+  ;=> :div.page-card
+  )
+
 (defn slide-card
   "Compact card for slideshow display."
   [post dispatch!]
@@ -434,6 +479,13 @@
      [:h4 title]
      [:div.slide-preview (content-preview content 100)]
      [:div.slide-meta "By " (author-link author dispatch!) " \u2022 " (format-date created-at)]]))
+
+^:rct/test
+(comment
+  ;; slide-card renders compact card
+  (first (slide-card {:post/id 1 :post/title "Test" :post/content "Hello" :post/author {:user/name "Me"}} identity))
+  ;=> :div.slide-card
+  )
 
 (defn slideshow
   "Horizontal slideshow of posts with navigation."
@@ -458,6 +510,16 @@
      [:div.slideshow-track
       (for [post posts]
         (slide-card post dispatch!))]]))
+
+^:rct/test
+(comment
+  ;; slideshow renders container
+  (first (slideshow [{:post/id 1 :post/title "Test"}] identity))
+  ;=> :div.slideshow-container
+
+  ;; slideshow returns nil for empty posts
+  (slideshow [] identity) ;=> nil
+  )
 
 (defalias post-list-view [{::keys [db dispatch!]}]
   (let [{:keys [loading? tag-filter author-filter]} db
@@ -837,36 +899,8 @@
    (toast-container (:toasts db))
    (confirm-dialog db dispatch!)])
 
-;;=============================================================================
-;; Tests
-;;=============================================================================
-
 ^:rct/test
 (comment
-  ;; post-card normal mode
-  (first (post-card {:post {:post/id 1 :post/title "Test" :post/author {:user/name "Me"} :post/content "Hello"} :dispatch! identity :db {}})) ;=> :div.post-card
-  ;; post-card page mode
-  (first (post-card {:post {:post/id 1 :post/title "Test" :post/content "Hello"} :dispatch! identity :db {} :page-mode? true})) ;=> :div.page-card
-  (tag-list []) ;=> nil
-  (tag-list [] identity) ;=> nil
-  (first (tag-list ["a" "b"])) ;=> :div.tags
-  (first (tag-list ["a" "b"] identity)) ;=> :div.tags
-  (first (app-view {::db {:view :list :posts [] :loading? false :user nil :version "0.1.10"} ::dispatch! identity})) ;=> :div.app-container
-  ;; site-footer with version
-  (first (site-footer "0.1.10")) ;=> :footer.site-footer
-  ;; site-footer without version
-  (first (site-footer nil)) ;=> :footer.site-footer
-  ;; error-banner renders when error present
-  (first (error-banner {:error {:message "Test" :retryable? true :type :network}} identity)) ;=> :div.alert-box
-  ;; error-banner returns nil when no error
-  (error-banner {:error nil} identity) ;=> nil
-  ;; error-banner shows danger style for forbidden
-  (second (error-banner {:error {:message "Forbidden" :retryable? false :type :forbidden}} identity)) ;=> {:class "alert-danger"}
-  ;; error-banner shows warning style for retryable
-  (second (error-banner {:error {:message "Network error" :retryable? true :type :network}} identity)) ;=> {:class "alert-warning"}
-  ;; slide-card renders compact card
-  (first (slide-card {:post/id 1 :post/title "Test" :post/content "Hello" :post/author {:user/name "Me"}} identity)) ;=> :div.slide-card
-  ;; slideshow renders container
-  (first (slideshow [{:post/id 1 :post/title "Test"}] identity)) ;=> :div.slideshow-container
-  ;; slideshow returns nil for empty posts
-  (slideshow [] identity)) ;=> nil
+  (first (app-view {::db {:view :list :posts [] :loading? false :user nil :version "0.1.10"} ::dispatch! identity}))
+  ;=> :div.app-container
+  )
