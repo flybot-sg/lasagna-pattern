@@ -6,7 +6,6 @@
    [clojure.walk]
    [sg.flybot.pullable.impl :as pattern]
    [sg.flybot.pullable.sandbox :as sandbox]
-   [sg.flybot.pullable.util :refer [variable?]]
    [sg.flybot.pullable.collection :as coll]
    [sg.flybot.pullable.remote.format :as format]
    #?(:clj [clojure.java.io :as io]))
@@ -282,97 +281,91 @@
   "Build detect function from :detect config.
    Keyword → (fn [v] (get v kw)), function → wrapped with error context, nil → nil.
    User-provided functions are wrapped so exceptions surface with a descriptive message.
+   The detect function calls :detect on a map only, never on a collection
+   object.
 
    Contract: detect-fn must return nil (no error) or a map with :type and
    optional :message. Non-map truthy returns (e.g. strings, keywords) will
    cause downstream errors in path-walking and error classification."
   [detect]
   (when detect
-    (if (keyword? detect)
-      #(get % detect)
-      (fn [v]
-        (try
-          (detect v)
-          (catch #?(:clj Exception :cljs js/Error) e
-            (throw (ex-info (str "Error detection function failed: "
-                                 #?(:clj (.getMessage e) :cljs (.-message e)))
-                            {:detect detect}
-                            e))))))))
-
-(defn- path-prefix?
-  "True if `prefix` is a prefix of `path` (inclusive).
-   An empty prefix [] matches any path.
-   Equal paths match (e.g. [:a] is a prefix of [:a])."
-  [prefix path]
-  (let [pc (count prefix)
-        pathc (count path)]
-    (and (<= pc pathc)
-         (or (zero? pc)
-             (= prefix (subvec (vec path) 0 pc))))))
-
-(defn- var-binding-sym
-  "For a pattern variable symbol, return the matcher's binding symbol
-   (same rule `pattern/matching-var-rewrite` uses), or nil for wildcards
-   (`?_`, `?_?`, `?_*`, ...) and the bare `?` core-form marker.
-   Delegates quantifier parsing to `pattern/parse-matching-var`."
-  [s]
-  (if-let [{:keys [sym]} (pattern/parse-matching-var s)]
-    ;; Quantified: :sym is `?x` with ? prefix, or nil for ?_* etc.
-    (when sym (symbol (subs (name sym) 1)))
-    ;; Plain ?x or ?_ (parse-matching-var returns nil for unquantified)
-    (let [nm (name s)]
-      (when (and (> (count nm) 1) (not= "?_" nm))
-        (symbol (subs nm 1))))))
-
-(defn- pattern-paths
-  "Walk pattern, return {path #{sym}}: each path it reaches, with the
-   variables bound there. A path ends at any value that is not a non-empty
-   map. Vector/sequence elements share the enclosing map path so that
-   error detection covers the whole sub-pattern; individual element
-   positions are not distinguished."
-  [pattern]
-  (letfn [(bound-sym [x]
-            (cond
-              (variable? x) x
-              (and (seq? x) (variable? (first x))) (first x)))
-          (walk [acc p prefix]
-            (cond
-              (and (map? p) (seq p))
-              (reduce-kv (fn [a k v] (walk a v (conj prefix k))) acc p)
-
-              (vector? p)
-              (reduce (fn [a v] (walk a v prefix)) (update acc prefix (fnil into #{}) nil) p)
-
-              :else
-              (update acc prefix (fnil into #{}) (some-> (bound-sym p) var-binding-sym vector))))]
-    (walk {} pattern [])))
+    (let [detect-fn (if (keyword? detect)
+                      #(get % detect)
+                      (fn [v]
+                        (try
+                          (detect v)
+                          (catch #?(:clj Exception :cljs js/Error) e
+                            (throw (ex-info (str "Error detection function failed: "
+                                                 #?(:clj (.getMessage e) :cljs (.-message e)))
+                                            {:detect detect}
+                                            e))))))]
+      (fn [v] (when (map? v) (detect-fn v))))))
 
 ^:rct/test
 (comment
-  (pattern-paths '{:a (?x :when string?) :b {:c ?_} :d "literal" :e {}})
-  ;=> '{[:a] #{x} [:b :c] #{} [:d] #{} [:e] #{}}
+  ;; calls :detect on a map, never on a collection object
+  (map (make-detect-fn :error) [{:error {:type :forbidden}} (coll/lookup {:error {:type :forbidden}})])
+  ;=> [{:type :forbidden} nil]
+  )
 
-  ;; quantifier suffixes are stripped to match matcher binding names
-  (pattern-paths '{:a ?x?}) ;=> '{[:a] #{x}}
+(defn- recording
+  "(fn [v]) that returns what `detect-fn` returns for `v`, and adds each
+   [v error] it flags to the volatile `met`, once per value."
+  [detect-fn met]
+  (fn [v]
+    (when-let [err (detect-fn v)]
+      (when-not (some #(identical? v (first %)) @met)
+        (vswap! met conj [v err]))
+      err)))
 
-  ;; vector elements share the enclosing map path
-  (pattern-paths '{:items [?first ?rest*]})
-  ;=> '{[:items] #{first rest}}
+^:rct/test
+(comment
+  ;; records a flagged value once, and nothing it does not flag
+  (let [met (volatile! [])
+        f   (recording (make-detect-fn :error) met)
+        e   {:error {:type :t}}]
+    [(f e) (f e) (f {:a 1}) @met])
+  ;=> [{:type :t} {:type :t} nil [[{:error {:type :t}} {:type :t}]]]
+  )
 
-  ;; path-prefix?: empty prefix matches any path
-  (path-prefix? [] [:a]) ;=> true
+(defn- errors-in
+  "{path error} for each value of `met`, [value error] pairs, that `x` holds
+   at a path of map keys and sequence positions, found by identity. Walks
+   only maps and sequential collections, and not into a value of `met`."
+  [met x]
+  (when (seq met)
+    (letfn [(walk [acc x path]
+              (if-let [[_ err] (some #(when (identical? x (first %)) %) met)]
+                (assoc acc path err)
+                (cond
+                  (map? x)        (reduce (fn [a [k v]] (walk a v (conj path k))) acc x)
+                  (sequential? x) (reduce (fn [a [i v]] (walk a v (conj path i))) acc (map-indexed vector x))
+                  :else           acc)))]
+      (walk {} x []))))
 
-  ;; path-prefix?: equal paths match
-  (path-prefix? [:a] [:a]) ;=> true
+^:rct/test
+(comment
+  ;; at map keys and sequence positions, not an equal value
+  (let [e {:error {:type :t}}]
+    (errors-in [[e {:type :t}]] {:a [{:b 1} e] :c {:d e} :f (into {} e)}))
+  ;=> {[:a 1] {:type :t} [:c :d] {:type :t}}
 
-  ;; path-prefix?: longer prefix doesn't match shorter path
-  (path-prefix? [:a :b] [:a]) ;=> false
+  ;; not into a value of met
+  (let [e {:error {:type :t}} outer {:error {:type :o} :in e}]
+    (errors-in [[outer {:type :o}] [e {:type :t}]] {:a outer}))
+  ;=> {[:a] {:type :o}}
+
+  ;; not into a collection object
+  (let [e {:error {:type :t}}]
+    (errors-in [[e {:type :t}]] {:a (coll/lookup {:b e})}))
+  ;=> {}
+
+  ;; nothing met
+  (errors-in [] {:a 1}) ;=> nil
   )
 
 (defn- error-map->errors
-  "Convert error-map {path error-data} into wire-format error vectors.
-   Error paths are always pattern-derived, so no filtering is needed —
-   all errors are relevant by construction."
+  "Convert error-map {path error-data} into wire-format errors."
   [error-map]
   (when (seq error-map)
     (mapv (fn [[path err]]
@@ -381,246 +374,30 @@
               (seq path) (assoc :path path)))
           error-map)))
 
-(defn- detect-path-error
-  "Walk path checking for errors at each step via detect-fn.
-   Only checks standard maps (via `map?` guard) — pure ILookup implementations
-   pass through unchecked because `map?` returns false for reified ILookup,
-   and calling detect-fn on them could trigger side effects or lazy evaluation.
-   Returns [value nil] on success, [nil err-map] with :path on error."
-  [data path detect-fn]
-  (loop [m data, [k & ks] path, traversed []]
-    (if-not k
-      [m nil]
-      (if-let [err (when (and detect-fn (map? m)) (detect-fn m))]
-        [nil (assoc err :path traversed)]
-        (recur (get m k) ks (conj traversed k))))))
-
-^:rct/test
-(comment
-  (def err-detect #(get % :error))
-
-  (detect-path-error {:a {:b 42}} [:a :b] err-detect)
-  ;=> [42 nil]
-
-  (detect-path-error {:a {:error {:type :forbidden}} :b 1} [:a :b] err-detect)
-  ;=> [nil {:type :forbidden :path [:a]}]
-
-  ;; Walks through ILookup
-  (let [stub (reify clojure.lang.ILookup
-               (valAt [_ k] (case k :resource {:error {:type :forbidden}} nil))
-               (valAt [this k _] (.valAt this k)))]
-    (detect-path-error {:role stub} [:role :resource :name] err-detect))
-  ;=> [nil {:type :forbidden :path [:role :resource]}]
-  )
-
-(defn- trim-pattern
-  "Remove pattern keys at or under paths in `error-paths`. Descends into
-   sub-patterns only when the current path is a prefix of some error path.
-   Returns trimmed pattern, or nil if all keys were removed."
-  ([pattern error-paths]
-   (trim-pattern pattern error-paths []))
-  ([pattern error-paths current-path]
-   (when (and (map? pattern)
-              (not (contains? error-paths current-path)))
-     (let [trimmed (reduce-kv
-                    (fn [acc k v]
-                      (let [child-path (conj current-path k)]
-                        (cond
-                          (contains? error-paths child-path)
-                          acc
-                          (and (map? v)
-                               (some #(path-prefix? child-path %) error-paths))
-                          (let [v' (trim-pattern v error-paths child-path)]
-                            (if (seq v') (assoc acc k v') acc))
-                          :else
-                          (assoc acc k v))))
-                    {}
-                    pattern)]
-       (when (seq trimmed) trimmed)))))
-
-(defn- detect-read-errors
-  "Pre-match error detection: walk `data` along each path through
-   plain maps only. Stops at any non-map value — ILookup implementations
-   are not probed, matching the contract that `{:error ...}` must live in
-   plain data (errors returned from ILookup.valAt are invisible here).
-
-   Checks detect-fn at every map encountered, including the leaf, so both
-   intermediate role-gate errors and leaf errors surface. Returns
-   {err-path err-data} or nil."
-  [data paths detect-fn]
-  (when (and detect-fn (seq paths))
-    (let [errors
-          (reduce
-           (fn [acc path]
-             (loop [m data, [k & ks] path, traversed []]
-               (let [err (when (map? m) (detect-fn m))]
-                 (cond
-                   (not (map? m)) acc
-                   err            (cond-> acc
-                                    (not (contains? acc traversed))
-                                    (assoc traversed err))
-                   (nil? k)       acc
-                   :else          (recur (get m k) ks (conj traversed k))))))
-           {}
-           paths)]
-      (when (seq errors) errors))))
-
-^:rct/test
-(comment
-  ;; trim-pattern — removes known error paths
-  (trim-pattern '{:a {:x ?x} :b {:y ?y}} #{[:b]})
-  ;=> '{:a {:x ?x}}
-
-  ;; trim-pattern — nested removal
-  (trim-pattern '{:section {:ok {:name ?n} :denied {:name ?d}}}
-                #{[:section :denied]})
-  ;=> '{:section {:ok {:name ?n}}}
-
-  ;; trim-pattern — all keys errored → nil
-  (trim-pattern '{:a {:x ?x} :b {:y ?y}} #{[:a] [:b]}) ;=> nil
-
-  ;; trim-pattern — sub-pattern entirely empty after trim → parent removed
-  (trim-pattern '{:section {:denied {:name ?d}}} #{[:section :denied]}) ;=> nil
-
-  ;; trim-pattern — root error path trims entire pattern
-  (trim-pattern '{:a ?x :b ?y} #{[]}) ;=> nil
-
-  ;; detect-read-errors — intermediate error at role gate
-  (detect-read-errors {:member {:error {:type :forbidden :message "No"}}}
-                      #{[:member :posts :x]}
-                      err-detect)
-  ;=> {[:member] {:type :forbidden :message "No"}}
-
-  ;; detect-read-errors: root-level error, found once for both paths
-  (detect-read-errors {:error {:type :forbidden :message "Unauth"}}
-                      #{[:a] [:b]}
-                      err-detect)
-  ;=> {[] {:type :forbidden :message "Unauth"}}
-
-  ;; detect-read-errors — stops at ILookup (does not probe)
-  (let [stub (reify clojure.lang.ILookup
-               (valAt [_ k] (case k :admin {:error {:type :forbidden}} nil))
-               (valAt [this k _] (.valAt this k)))]
-    (detect-read-errors {:section stub} #{[:section :admin :x]} err-detect))
-  ;=> nil
-
-  ;; detect-read-errors — no errors
-  (detect-read-errors {:a {:b 42}} #{[:a :b]} err-detect) ;=> nil
-
-  ;; detect-read-errors — nil detect-fn
-  (detect-read-errors {:a {:error {}}} #{[:a]} nil) ;=> nil
-  )
-
-(defn- detect-val-errors
-  "Walk each path of `paths`, {path #{sym}}, in `result`'s `:val`; for paths
-   `detect-fn` flags, record the error and drop the path's vars from `:vars`.
-   Returns {:kept-vars <matcher vars minus errored symbols>
-            :val-errs  <wire-format errors, deduped by path>}.
-   `paths` drives the error walk only: `kept-vars` is seeded from
-   the matcher's full `vars` so variables in vector/sequence patterns (which
-   share a single enclosing path) still surface in the response.
-   When `detect-fn` is nil or `paths` empty, returns {:kept-vars vars}."
-  [{:keys [val vars]} paths detect-fn]
-  (if (or (nil? detect-fn) (empty? paths))
-    {:kept-vars vars}
-    (let [{:keys [err-map errored]}
-          (reduce-kv
-           (fn [acc path syms]
-             (let [[v e] (detect-path-error val path detect-fn)
-                   err   (or e (when (map? v) (detect-fn v)))]
-               (if err
-                 (let [ep (or (:path err) path)]
-                   (-> acc
-                       (update :errored into syms)
-                       (cond-> (not (contains? (:err-map acc) ep))
-                         (assoc-in [:err-map ep] (dissoc err :path)))))
-                 acc)))
-           {:err-map {} :errored #{}}
-           paths)]
-      {:kept-vars (reduce dissoc vars errored)
-       :val-errs  (error-map->errors err-map)})))
-
-^:rct/test
-(comment
-  (def err-detect #(get % :error))
-
-  ;; partial: one path errored, one kept
-  (detect-val-errors {:val  {:pub  {:items [1 2 3]}
-                             :priv {:error {:type :forbidden :message "NA"}}}
-                      :vars '{all [1 2 3] secret nil}}
-                     '{[:pub :items] #{all} [:priv :items] #{secret}}
-                     err-detect)
-  ;=>
-  {:kept-vars '{all [1 2 3]}
-   :val-errs  [{:code :forbidden :reason "NA" :path [:priv]}]}
-
-  ;; leaf error: var binds directly to error map
-  (:kept-vars
-   (detect-val-errors {:val  {:a {:error {:type :forbidden :message "NA"}}}
-                       :vars '{x {:error {:type :forbidden :message "NA"}}}}
-                      '{[:a] #{x}}
-                      err-detect))
-  ;=> {}
-
-  ;; dedup: multiple vars under the same error path produce one error
-  (:val-errs
-   (detect-val-errors {:val  {:p {:error {:type :forbidden :message "denied"}}}
-                       :vars '{x nil y nil}}
-                      '{[:p :a] #{x} [:p :b] #{y}}
-                      err-detect))
-  ;=> [{:code :forbidden :reason "denied" :path [:p]}]
-
-  ;; no detect-fn: vars pass through
-  (detect-val-errors {:val {:a 1} :vars '{x 1}} '{[:a] #{x}} nil)
-  ;=> {:kept-vars '{x 1}}
-  )
-
-(defn- error-lookup
-  "`coll/lookup-key` that returns a value detect-fn flags as (reduced v), so
-   the matcher does not match the key's pattern against the error."
-  [detect-fn]
-  (if detect-fn
-    (fn [m k]
-      (let [v (coll/lookup-key m k)]
-        (cond-> v (and (map? v) (detect-fn v)) reduced)))
-    coll/lookup-key))
-
 (defn- execute-read
   "Returns partial success when some variables resolve cleanly, or full
    failure when errors leave no variable."
   [api-fn ctx pattern opts]
   (let [{:keys [data schema errors]} (api-fn ctx)
-        detect-fn    (make-detect-fn (:detect errors))
-        data-err-map (when detect-fn (detect-read-errors data (keys (pattern-paths pattern)) detect-fn))
-        trimmed      (if (seq data-err-map)
-                       (trim-pattern pattern (set (keys data-err-map)))
-                       pattern)
-        data-errs    (vec (error-map->errors data-err-map))]
-    (-> (if-not trimmed
-          (failure data-errs)
-          (let [compiled (pattern/compile-pattern
-                          trimmed
-                          (cond-> (assoc (select-keys opts [:resolve :eval-fn]) :lookup (error-lookup detect-fn))
-                            (not (:resolve opts)) (assoc :resolve sandbox/safe-resolve)
-                            (not (:eval-fn opts)) (assoc :eval-fn sandbox/safe-eval)
-                            schema (assoc :schema schema :trim false)))
-                result   (compiled (pattern/vmr data))
-                {:keys [kept-vars val-errs]}
-                (detect-val-errors result (pattern-paths trimmed) detect-fn)
-                all-errs (into data-errs val-errs)]
-            (cond
-              (pattern/failure? result)
-              (let [perr (match-failure->error result)]
-                (failure
-                 (if (some #(path-prefix? (:path %) (:path perr)) all-errs)
-                   all-errs
-                   (conj all-errs perr))))
-              (and (seq all-errs) (empty? kept-vars))
-              (failure all-errs)
-              :else
-              (cond-> (success (:val result) kept-vars)
+        detect-fn (make-detect-fn (:detect errors))
+        met       (volatile! [])
+        compiled  (pattern/compile-pattern
+                   pattern
+                   (cond-> (assoc (select-keys opts [:resolve :eval-fn]) :lookup coll/lookup-key)
+                     (not (:resolve opts)) (assoc :resolve sandbox/safe-resolve)
+                     (not (:eval-fn opts)) (assoc :eval-fn sandbox/safe-eval)
+                     schema (assoc :schema schema :trim false)
+                     detect-fn (assoc :opaque (recording detect-fn met) :passthrough false)))
+        result    (compiled (pattern/vmr data))]
+    (-> (if (pattern/failure? result)
+          (failure (match-failure->error result))
+          (let [errs (error-map->errors (errors-in @met (:val result)))
+                vars (into {} (remove #(seq (errors-in @met (val %)))) (:vars result))]
+            (if (and (seq errs) (empty? vars))
+              (failure errs)
+              (cond-> (success (:val result) vars)
                 schema (pattern/restrict-vars result)
-                (seq all-errs) (vary-meta assoc ::detected-errors all-errs)))))
+                (seq errs) (vary-meta assoc ::detected-errors errs)))))
         (vary-meta assoc ::error-codes (:codes errors)))))
 
 (defn execute
@@ -706,6 +483,47 @@
     [(get r 'all) (::detected-errors (meta r))])
   ;=>> [vector? [{:code :forbidden :reason "Not authorized" :path [:private]}]]
 
+  ;; --- read: an error wherever the pattern meets it ---
+
+  (def denied {:error {:type :forbidden :message "No"}})
+  (defn detecting [data] (fn [_ctx] {:data data :errors {:detect :error :codes {:forbidden 403}}}))
+
+  ;; in a sequence, it fails its position only
+  (let [r (execute (detecting {:cols [denied {:a 1}]}) '{:cols [{:a {:b ?x}} {:a ?y}]})]
+    [r (::detected-errors (meta r))])
+  ;=> ['{y 1} [{:code :forbidden :reason "No" :path [:cols 0]}]]
+
+  ;; under :or, it fails the path of the alternative that meets it
+  (execute (detecting {:admin denied :member {:posts [1]}})
+           '(? :or {:admin {:posts ?all}} {:member {:posts ?all}}))
+  ;=> {:errors [{:code :forbidden :reason "No" :path [:admin]}]}
+
+  ;; in a variable's value that no matcher meets, it is data
+  (execute (detecting {:r {:a denied}}) '{:r (?v :when map?)})
+  ;=> {'v {:a {:error {:type :forbidden :message "No"}}}}
+
+  ;; in a variable's value that a matcher meets, it drops the variable
+  (execute (detecting {:r {:a denied}}) '{:r (? :var v {:a ?x})})
+  ;=> {:errors [{:code :forbidden :reason "No" :path [:r :a]}]}
+
+  ;; under a pattern nested past it, it fails its own path
+  (execute (detecting {:r {:a denied}}) '{:r {:a {:b {:c ?x}}}})
+  ;=> {:errors [{:code :forbidden :reason "No" :path [:r :a]}]}
+
+  ;; under a key the pattern does not name, it is not reported
+  (let [r (execute (detecting {:guest {:x 1} :member denied}) '{:guest ?g})]
+    [r (::detected-errors (meta r))])
+  ;=> ['{g {:x 1}} nil]
+
+  ;; from a collection, read or write, in a sequence or under :or
+  (let [c (coll/wrap-mutable (coll/lookup {{:id 1} denied}) (fn [_ _ _] denied))]
+    (map #(-> (execute (detecting {:cols [c] :r c :c c}) %) :errors first :path)
+         ['{:cols [{{:id 1} ?x}]}
+          '{:r (? :or {{:id 1} {:a {:b ?x}}} {{:id 1} ?x})}
+          '{:cols [{[{:id 1} nil] ?x}]}
+          '{:c (? :or {[{:id 1} nil] {:a ?a}} {:other ?o})}]))
+  ;=> [[:cols 0 {:id 1}] [:r {:id 1}] [:cols 0 [{:id 1} nil]] [:c [{:id 1} nil]]]
+
   ;; --- read: root-level error detection ---
 
   (def test-root-error-api-fn
@@ -769,6 +587,12 @@
     [r (::detected-errors (meta r))])
   ;=>> [{'u {:id 1}} [{:code :forbidden :path [:guarded :items [{:id 1} nil]]}]]
 
+  ;; and so does any other read-back
+  (let [guarded (coll/wrap-mutable (coll/collection (coll/atom-source)) (fn [_ _ _] denied))]
+    (map #(:errors (execute (detecting {:items guarded}) {:items {[{:id 1} {:name "B"}] %}}))
+         ['?_ '{:id (?i :when number?)} true '{:owner {:name ?o}}]))
+  ;=> (repeat 4 [{:code :forbidden :reason "No" :path [:items [{:id 1} {:name "B"}]]}])
+
   ;; write to a path the schema does not declare → :schema-violation
   (:errors (execute test-api-fn '{:missing {[nil {:id 1}] ?r}}))
   ;=>> [{:code :schema-violation}]
@@ -776,6 +600,13 @@
   ;; write through error map (role-gated) → :forbidden (detected before collection)
   (:errors (execute test-api-fn '{:private {:items {[nil {:name "X"}] ?r}}}))
   ;=>> [{:code :forbidden :reason "Not authorized" :path [:private]}]
+
+  ;; a write under an error does not run
+  (let [items (coll/collection (coll/atom-source))]
+    [(:errors (execute (detecting {:private (assoc denied :items items)})
+                       '{:private {:items {[nil {:name "X"}] ?r}}}))
+     (count items)])
+  ;=> [[{:code :forbidden :reason "No" :path [:private]}] 0]
 
   ;; --- exceptions ---
 

@@ -163,7 +163,7 @@ The `:errors` config tells the handler how to detect and translate these:
          :invalid   422}}
 ```
 
-Role-gate errors must be plain data in the tree, for example `{:error {:type :forbidden}}`, so the pre-match walk sees them before the pattern descends. An error returned from inside an `ILookup` is only seen by the post-match walk: it is reported when the match succeeds, but a pattern that nests past it far enough for the match to fail returns `:match-failure` (422) instead of the mapped code.
+With `:detect`, the matcher does not look inside an error, wherever the pattern meets it: under a key, in a sequence or under `:or`, in plain data or from a collection lookup. Each error the matcher meets fails its own path, map keys and sequence positions included, and a variable whose value holds one is dropped. A variable takes its value whole, so an error inside that value that no matcher meets is returned as data.
 
 A detected error fails its path only. When other paths succeed, the response holds their bindings and an `:errors` array for the failed paths. When every path fails, the response is a full error. A write is a path like the others: a refused write fails its path, and a write next to a failed path runs. A key that does not match or throws fails the whole request, see [Writes](docs/SPECIFICATION.md#writes).
 
