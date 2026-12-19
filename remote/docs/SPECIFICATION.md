@@ -18,6 +18,8 @@ Reference specification for the remote pull wire protocol. For usage and API doc
 
 Custom error codes from the `:errors` config (e.g., `:forbidden`, `:not-found`) are mapped to HTTP status via the `:codes` map in the api-fn response.
 
+[collection](../../collection) reports its own refusals as `{:error {:type .. :message ..}}`: an API that sets its own `:detect` must also recognize that shape.
+
 ## HTTP Status Codes
 
 | Status | Condition |

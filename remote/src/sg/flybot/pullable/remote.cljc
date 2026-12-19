@@ -63,7 +63,8 @@
    - :detect - keyword or fn to detect errors in the values a pattern reaches
    - :codes  - Map of error-type to HTTP status
 
-   Collections return errors as data: {:error {:type :forbidden :message \"...\"}}
+   collection reports its own refusals as {:error {:type .. :message ..}}:
+   an api-fn that sets its own :detect must also recognize that shape.
 
    Options:
    - :path      - Base path for API (default \"/api\")

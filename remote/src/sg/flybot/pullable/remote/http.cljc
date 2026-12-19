@@ -699,7 +699,8 @@
    - :detect - keyword or (fn [value] error-map-or-nil) to detect errors in the values a pattern reaches
    - :codes  - Map of error-type to HTTP status (merged with protocol defaults)
 
-   Collections return errors as data: {:error {:type :forbidden :message \"...\"}}
+   collection reports its own refusals as {:error {:type .. :message ..}}:
+   an api-fn that sets its own :detect must also recognize that shape.
 
    Options:
    - :path      - Base path (default \"/api\")
