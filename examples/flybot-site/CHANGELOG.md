@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The API schema declares `:user/roles`, which the owner's user list returns - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
+- The API and the UI use write keys. The API schema declares the writes of posts and `:users/roles`, so a write it refuses never runs, and the UI shows that refusal as a permission error - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 
 ### Fixed
 
