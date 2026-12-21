@@ -8,22 +8,19 @@ CRUD collection abstraction that wraps any data source in a uniform `ILookup + S
 
 ## Rationale
 
-Different data stores (databases, APIs, in-memory maps) have different interfaces, making it hard to write reusable data access code. This library provides a **uniform abstraction** so that:
+Databases, APIs and in-memory maps each have their own interface. A collection gives them one:
 
-- **`get` and `seq` just work** — Your collection implements `ILookup` and `Seqable`, so it behaves like a Clojure map to any consumer
-- **One DataSource, many access levels** — Implement your storage logic once, then compose behavior with wrappers (`read-only`, `wrap-mutable`, `validated`) instead of duplicating code per role
-- **Pattern compatible** — Works seamlessly with the pattern DSL's indexed lookup and the remote HTTP transport
-
-The key design insight is the **decorator pattern**: instead of writing separate DataSource implementations per access level, you write one and stack thin wrappers on top:
+- **`get` and `seq`**: a collection implements `ILookup` and `Seqable`, so any code that reads a map reads it.
+- **One DataSource, many access levels**: write the storage once, then stack wrappers (`read-only`, `wrap-mutable`, `validated`) for each role.
+- **Patterns**: a pattern reads a collection by key, as any `ILookup`.
 
 ```clojure
 (def posts (coll/collection (->MyDataSource conn) {:id-key :post/id}))
 
-;; Same DataSource, different access levels
 (def public     (coll/read-only posts))                           ; no writes
-(def restricted (coll/wrap-mutable posts ownership-check))        ; custom mutation logic
-(def checked    (coll-malli/validated restricted write-schemas))  ; Malli validation of input
-posts                                                             ; unrestricted
+(def restricted (coll/wrap-mutable posts ownership-check))        ; your write logic
+(def checked    (coll-malli/validated restricted write-schemas))  ; Malli checks each write
+posts                                                             ; no restriction
 ```
 
 ## Installation
@@ -36,7 +33,7 @@ posts                                                             ; unrestricted
 [sg.flybot/lasagna-collection "RELEASE"]
 ```
 
-The only hard dependency is `org.clojure/clojure`. Add `metosin/malli` to use [`validated`](#validated). The core namespace runs on [ClojureCLR](https://github.com/clojure/clojure-clr); `validated` and `sample` need Malli, which has no CLR port.
+The only required dependency is `org.clojure/clojure`. Add `metosin/malli` to use [`validated`](#validated) and [`write-key-schema`](#write-key-schema). The core namespace runs on [ClojureCLR](https://github.com/clojure/clojure-clr). Malli has no CLR port, so `validated`, `write-key-schema` and `sample` do not.
 
 ## Quick Start
 
@@ -48,14 +45,14 @@ The only hard dependency is `org.clojure/clojure`. Add `metosin/malli` to use [`
 (def src (coll/atom-source))
 (def items (coll/collection src))
 
-;; Standard Clojure verbs
-(seq items)                    ; list all
-(get items {:id 1})            ; fetch by query
+;; Clojure's own functions read it
+(seq items)          ;=> nil
+(get items {:id 1})  ;=> nil
 
-;; CRUD via mutate!
-(coll/mutate! items nil {:name "Alice"})      ; CREATE (nil query)
-(coll/mutate! items {:id 1} {:name "Bob"})    ; UPDATE (query + value)
-(coll/mutate! items {:id 1} nil)              ; DELETE (query + nil)
+;; mutate! writes
+(coll/mutate! items nil {:name "Alice"})    ;=> {:name "Alice", :id 1}, create
+(coll/mutate! items {:id 1} {:name "Bob"})  ;=> {:name "Bob", :id 1}, update
+(coll/mutate! items {:id 1} nil)            ;=> true, delete
 ```
 
 ### With initial data
@@ -72,54 +69,29 @@ The only hard dependency is `org.clojure/clojure`. Add `metosin/malli` to use [`
 
 ### Custom DataSource (e.g., Datahike)
 
-Implement the `DataSource` protocol for your storage layer — that's all it takes:
+Implement the `DataSource` protocol for your storage:
 
 ```clojure
 (defrecord MyDataSource [conn]
   coll/DataSource
-  (fetch [_ query] ...)         ; query is always a map, e.g. {:post/id 3}
-  (list-all [_] ...)            ; return seq of all items
-  (create! [_ data] ...)        ; return the created item (with generated ID)
-  (update! [_ query data] ...)  ; return updated item or nil
-  (delete! [_ query] ...))      ; return true/false
+  (fetch [_ query] ...)         ; query is a map, e.g. {:post/id 3}; the item or nil
+  (list-all [_] ...)            ; a seq of all items
+  (create! [_ data] ...)        ; the created item, with its generated id
+  (update! [_ query data] ...)  ; the updated item, or nil
+  (delete! [_ query] ...))      ; true when it deleted, else false
 
 (def posts (coll/collection (->MyDataSource conn)
                             {:id-key  :post/id
                              :indexes #{#{:post/id}}}))
 ```
 
-Then `get`, `seq`, and `mutate!` work immediately. See [examples/flybot-site/.../db/post.cljc](../examples/flybot-site/src/sg/flybot/flybot_site/server/system/db/post.cljc) for a complete Datahike implementation.
+`create!` and `update!` return the whole item, in the shape `fetch` returns: the client gets it back from a write. See [examples/flybot-site/.../db/post.cljc](../examples/flybot-site/src/sg/flybot/flybot_site/server/system/db/post.cljc) for a Datahike implementation.
 
-Create the DataSource and its collection once and close over them. Only wrappers that depend on per-request context, such as an ownership check for the current user, are built per request.
+Create the DataSource and its collection once. Build per request only the wrappers that need the request, such as an ownership check for the current user.
 
 ## Protocols
 
-### DataSource
-
-Backend storage protocol. Implement this for your storage layer.
-
-```clojure
-(defprotocol DataSource
-  (fetch [this query]    "Fetch item matching query. Returns item or nil.")
-  (list-all [this]       "List all items. Returns sequence.")
-  (create! [this data]   "Create new item. Returns created item.")
-  (update! [this q data] "Update item. Returns updated item or nil.")
-  (delete! [this query]  "Delete item. Returns true/false."))
-```
-
-`create!` and `update!` must return the complete entity, in the same shape as `fetch` and `list-all`: it is what the client gets back from a mutation.
-
-### Mutable
-
-Collection mutation protocol. Implemented by `Collection` type.
-
-```clojure
-(defprotocol Mutable
-  (mutate! [coll query value]
-    "CREATE: (mutate! coll nil data)
-     UPDATE: (mutate! coll query data)
-     DELETE: (mutate! coll query nil)"))
-```
+`DataSource` is [above](#custom-datasource-eg-datahike). `Mutable` has one method, `mutate!`, which the [Quick Start](#with-atom-source-in-memory) shows. `Collection` and `wrap-mutable` implement it.
 
 ### Wireable
 
@@ -133,24 +105,14 @@ Wire serialization protocol for Transit/EDN encoding. Converts custom types to p
 Collections serialize to vectors. Custom types implement their own conversion:
 
 ```clojure
-;; Non-enumerable lookup — can't list all, serialize as nil
+;; a lookup that cannot list its items serializes as nil
 (reify coll/Wireable
   (->wire [_] nil))
 ```
 
 ### TxSource
 
-Transactional data source protocol for atomic batch mutations (implemented by `atom-source`).
-
-```clojure
-(defprotocol TxSource
-  (snapshot [this]  "Get immutable snapshot of current state.")
-  (transact! [this mutations]
-    "Apply mutations atomically. Each mutation:
-     {:op :create|:update|:delete, :query map, :data map}"))
-```
-
-Example:
+`transact!` runs a batch of writes: all of them or none. It returns the snapshot after them. `snapshot` returns the current state. `atom-source` implements it.
 
 ```clojure
 (def src (coll/atom-source))
@@ -160,27 +122,51 @@ Example:
    {:op :create :data {:title "Post 2"}}
    {:op :update :query {:id 1} :data {:title "Updated"}}
    {:op :delete :query {:id 2}}])
-
-(count (coll/snapshot src))  ;=> 1
+;=> {1 {:title "Updated", :id 1}}
 ```
+
+## Errors
+
+A wrapper refuses a read or a write by returning an error value in place of the data. `error` makes one. `error?` checks for one. A plain `:error` key is data.
+
+```clojure
+(coll/error :forbidden "Not yours") ;=> {::coll/error {:type :forbidden :message "Not yours"}}
+```
+
+## Write keys
+
+A write key `[query value]` holds the arguments of `mutate!`. `lookup-key` runs it: `mutate!` on a `Mutable` collection, a `:forbidden` error on any other. It passes any other key to `get`, which only reads.
+
+```clojure
+(coll/lookup-key items [nil {:name "Alice"}])     ;=> {:name "Alice", :id 1}
+(coll/lookup-key items [{:id 1} {:name "Bob"}])   ;=> {:name "Bob", :id 1}
+(coll/lookup-key items {:id 1})                   ;=> {:name "Bob", :id 1}, as get
+(coll/lookup-key items [{:id 1} nil])             ;=> true
+
+(coll/lookup-key (coll/read-only items) [{:id 1} nil])
+;=> {::coll/error {:type :forbidden :message "Collection is read-only"}}
+```
+
+`write-key?` checks for a write key. `write-op` names its write: `:create`, `:update` or `:delete`.
 
 ## Wrappers
 
 ### read-only
 
-Disables mutations while keeping all read operations:
+Reads go to the inner collection. Writes are not possible:
 
 ```clojure
 (def public (coll/read-only posts))
 
-(seq public)                    ; works
-(get public {:post/id 1})       ; works
-(coll/mutate! public ...)       ; throws — Mutable not implemented
+(seq public)                ; reads posts
+(get public {:post/id 1})   ; reads posts
+(coll/mutate! public nil {:title "New"})
+;; throws: the wrapper does not implement Mutable
 ```
 
 ### wrap-mutable
 
-Custom mutation logic (e.g., authorization, field injection) while delegating reads to the inner collection:
+Each write calls your function with the inner collection, the query and the value. Reads go to the inner collection:
 
 ```clojure
 (def restricted
@@ -195,22 +181,22 @@ Custom mutation logic (e.g., authorization, field injection) while delegating re
         (some? query)
         (if (owns? current-user query)
           (coll/mutate! inner query value)
-          {:error {:type :forbidden}})))))
+          (coll/error :forbidden "Not yours"))))))
 
-(seq restricted)                                ; delegates to posts
-(get restricted {:post/id 1})                   ; delegates to posts
-(coll/mutate! restricted nil {:title "New"})    ; runs custom fn
+(seq restricted)                                ; reads posts
+(get restricted {:post/id 1})                   ; reads posts
+(coll/mutate! restricted nil {:title "New"})    ; calls the function
 ```
 
 ### validated
 
-Malli validation of mutation input before it reaches the inner collection. Requires `metosin/malli`. Takes a map of schemas; omitted keys are not checked:
+Malli checks each write before the inner collection gets it. Requires `metosin/malli`. The map of schemas is the write policy: it allows only the writes it names. Write it as a closed subset of the entity schema, not as the read schema.
 
-| Key | Checks | Applies to |
-|-----|--------|------------|
-| `:query` | the query | UPDATE, DELETE |
-| `:create` | the value | CREATE |
-| `:update` | the value | UPDATE |
+| Keys | Allows | Checks |
+|------|--------|--------|
+| `:create` | CREATE | the value |
+| `:query` and `:update` | UPDATE | the query and the value |
+| `:query` and `:delete true` | DELETE | the query |
 
 ```clojure
 (require '[sg.flybot.pullable.collection.malli :as coll-malli])
@@ -222,34 +208,44 @@ Malli validation of mutation input before it reaches the inner collection. Requi
      :update [:map {:closed true} [:title {:optional true} :string]
                                   [:content {:optional true} :string]]}))
 
-(coll/mutate! checked nil {:title "New" :content "..."})   ; passes through
-(coll/mutate! checked nil {:title "New"})                  ;=> {:error {:type :invalid-mutation :message "{:content [\"missing required key\"]}"}}
-(coll/mutate! checked {:post/id "1"} nil)                  ;=> {:error {:type :invalid-mutation ...}} — query checked first
+(coll/mutate! checked nil {:title "New" :content "..."})   ; calls restricted
+(coll/mutate! checked nil {:title "New"})                  ;=> (coll/error :invalid-mutation "[nil {:content [\"missing required key\"]}]")
+(coll/mutate! checked {:post/id "1"} {:title "x"})         ;=> (coll/error :invalid-mutation "[#:post{:id [\"should be an integer\"]}]")
+(coll/mutate! checked {:post/id 1} nil)                    ;=> (coll/error :invalid-mutation "delete is not allowed")
 ```
 
-Invalid input returns `{:error {:type :invalid-mutation :message <humanized>}}` and never reaches the inner collection. Wrap outermost so it sees the raw client input, before other wrappers inject server-side fields.
+On invalid input, `validated` returns `(coll/error :invalid-mutation <humanized>)` and does not call the inner collection. Put it outermost, so it checks the client's input before another wrapper adds server-side fields.
 
-The schemas are the write policy: usually a closed subset of the entity schema, not the read schema.
+### write-key-schema
 
-When serving over `remote`, map `:invalid-mutation` to a status in the `:codes` of the api-fn's `:errors` map, e.g. `{:errors {:detect :error :codes {:invalid-mutation 422}}}`. Unmapped codes fall back to 500.
+`write-key-schema` gives the same policy as a Malli key schema. `lookup-key-schema` adds a read key to it. In the `:ilookup` of a collection schema, it checks the reads and writes of a pattern before they run:
+
+```clojure
+[:vector {:ilookup (coll-malli/lookup-key-schema [:map [:post/id :int]] post-writes)}
+ Post]
+```
+
+`lookup-key-schema` does not take a write key as a read. So with a read key such as `:any`, it still refuses the writes the policy leaves out.
+
+`validated` checks a call to `mutate!`. `lookup-key-schema` checks a pattern.
 
 ### lookup
 
-Non-enumerable keyword-keyed resources where some fields are cheap and others require expensive computation:
+A map you can read but not list, where some fields are cheap and some cost a query:
 
 ```clojure
 (def info (coll/lookup {:id     42
                         :name   "Alice"
                         :stats  (delay (expensive-db-query conn 42))}))  ; lazy
 
-(:id info)          ;=> 42 (cheap, no delay)
-(:stats info)       ;=> runs expensive-db-query once (delay), caches result
-(coll/->wire info)  ;=> {:id 42 :name "Alice" :stats {...}}
+(:id info)          ;=> 42
+(:stats info)       ; runs expensive-db-query, once
+(coll/->wire info)  ;=> {:id 42, :name "Alice", :stats {...}}
 ```
 
-Delay values are dereferenced transparently on access. Shared between `ILookup` and `->wire` — a DB query runs at most once.
+`get` and `->wire` deref a delay. They share it, so the query runs at most once.
 
-**Note:** `lookup` only supports keyword keys. For map-keyed queries (e.g., `{:post/id 3}`) on a read-only, non-enumerable resource, `reify` `ILookup` and `Wireable` directly:
+`lookup` takes keys of any type, from a fixed map. To compute the value from the key, such as a post's history from `{:post/id 3}`, `reify` `ILookup` and `Wireable`:
 
 ```clojure
 (defn history-lookup [conn]
@@ -269,22 +265,29 @@ Delay values are dereferenced transparently on access. Shared between `ILookup` 
 ```clojure
 (coll/collection data-source
   {:id-key  :post/id                ; primary key field (default :id)
-   :indexes #{#{:post/id}           ; indexed field sets for queries
+   :indexes #{#{:post/id}           ; the key sets a query may use
               #{:post/author}}})    ; allows (get coll {:post/author "alice"})
 ```
 
-Queries must match a declared index or include the `id-key`, otherwise throws `"No index for query"`.
+`get` throws "No index for query" on a query that holds no index and no `id-key`.
 
 ## Public API
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `collection` | `[src]` or `[src opts]` | Create Collection wrapping a DataSource |
-| `atom-source` | `[]` or `[opts]` | Create atom-backed DataSource + TxSource |
-| `read-only` | `[coll]` | Wrap collection to disable mutations |
-| `wrap-mutable` | `[coll mutate-fn]` | Wrap collection with custom mutation logic |
-| `validated` | `[target schemas]` | Wrap collection with Malli validation of mutation input (`sg.flybot.pullable.collection.malli`) |
-| `lookup` | `[field-map]` | Create ILookup + Wireable from keyword→value map |
+| `collection` | `[src]` or `[src opts]` | A Collection over a DataSource |
+| `atom-source` | `[]` or `[opts]` | An atom-backed DataSource and TxSource |
+| `read-only` | `[coll]` | `coll` without writes |
+| `wrap-mutable` | `[coll mutate-fn]` | `coll` with `mutate-fn` for writes |
+| `validated` | `[target schemas]` | `target` with a Malli check on each write (`sg.flybot.pullable.collection.malli`) |
+| `write-key-schema` | `[schemas]` | Malli key schema of the writes `schemas` allow (`sg.flybot.pullable.collection.malli`) |
+| `lookup-key-schema` | `[read-key schemas]` | Malli key schema of the keys `lookup-key` takes: a read by `read-key`, or a write `schemas` allows (`sg.flybot.pullable.collection.malli`) |
+| `lookup-key` | `[coll k]` | `mutate!` for a write key, `get` for any other key |
+| `write-key?` | `[k]` | True for a write key `[query value]` |
+| `write-op` | `[query value]` | `:create`, `:update`, `:delete`, or nil for nil nil |
+| `error` | `[type message]` | Error value a wrapper returns to refuse a read or a write |
+| `error?` | `[v]` | True for an `error` value |
+| `lookup` | `[field-map]` | An ILookup and Wireable over a map, which derefs delays |
 | `mutate!` | `[coll query value]` | Protocol: create/update/delete |
 | `->wire` | `[x]` | Protocol: convert to serializable data |
 | `transact!` | `[src mutations]` | Protocol: atomic batch mutations |
@@ -294,16 +297,16 @@ Queries must match a declared index or include the `id-key`, otherwise throws `"
 
 ```clojure
 {:id-key  :id       ; primary key field (default :id)
- :initial [...]     ; initial data as vector or {id -> item} map
+ :initial [...]}    ; initial data as a vector or an {id item} map
 ```
 
 ## Development
 
-All commands are run from the **repository root** (see [root README](../README.md) for full task list):
+Run from the repository root:
 
 ```bash
 bb rct collection     # Run RCT tests only
-bb test collection    # Run full Kaocha test suite (RCT + integration)
+bb test collection    # Run the full Kaocha suite (RCT and integration)
 bb dev collection     # Start REPL
 bb cljr-test collection   # Run the RCT suite on ClojureCLR (needs cljr)
 ```

@@ -1,46 +1,53 @@
 (ns sg.flybot.pullable.collection.malli-rct-test
   "RCT blocks that need Malli. Outside src so rct-clr skips them."
   (:require [sg.flybot.pullable.collection :as coll]
-            [sg.flybot.pullable.collection.malli :refer [validated]]
+            [sg.flybot.pullable.collection.malli :refer [lookup-key-schema validated write-key-schema]]
+            [malli.core :as m]
             [sg.flybot.pullable.sample :refer [generate]]))
 
 ^:rct/test
 (comment
   (def v-coll (coll/collection (coll/atom-source) {:indexes #{#{:id}}}))
-  (def v (validated v-coll
-                    {:query  [:map {:closed true} [:id :int]]
-                     :create [:map {:closed true} [:name :string]]
-                     :update [:map {:closed true} [:name {:optional true} :string]]}))
+  (def writes {:query  [:map {:closed true} [:id :int]]
+               :create [:map {:closed true} [:name :string]]
+               :update [:map {:closed true} [:name {:optional true} :string]]
+               :delete true})
+  (def v (validated v-coll writes))
 
-  (:name (coll/mutate! v nil {:name "Alice"})) ;=> "Alice"
-  (:type (:error (coll/mutate! v nil {}))) ;=> :invalid-mutation
-  (:type (:error (coll/mutate! v nil {:name "Bob" :admin? true})))
-  ;=> :invalid-mutation
+  ;; an allowed write reaches the collection, a refused one never does
+  [(:name (coll/mutate! v nil {:name "Alice"}))
+   (::coll/error (coll/mutate! v nil {:name "Bob" :admin? true}))
+   (count v)]
+  ;=>
+  ["Alice"
+   {:type :invalid-mutation :message "[nil {:admin? [\"disallowed key\"]}]"}
+   1]
 
-  ;; rejected input never reaches the inner collection
-  (count v) ;=> 1
+  ;; a write `schemas` has no schema for is refused
+  (-> (validated v-coll (dissoc writes :update))
+      (coll/mutate! {:id 1} {:name "x"})
+      ::coll/error
+      :message)
+  ;=> "update is not allowed"
 
-  (:message (:error (coll/mutate! v {:id 1} {:name 42})))
-  ;=> "{:name [\"should be a string\"]}"
-  (:name (coll/mutate! v {:id 1} {:name "Alice2"})) ;=> "Alice2"
+  ;; write-key-schema: one branch per allowed write, a delete only with :delete
+  (map (partial m/validate (write-key-schema (dissoc writes :delete)))
+       [[nil {:name "A"}] [{:id 1} nil] [{:id 1} {:name "A"}]])
+  ;=> [true false true]
 
-  ;; the query is checked before the value
-  (:message (:error (coll/mutate! v {:id "1"} {:name 42})))
-  ;=> "{:id [\"should be an integer\"]}"
+  ;; an update without :query allows no write
+  (write-key-schema {:update [:map]})
+  ;throws=>> {:error/message #"No write allowed"}
 
-  ;; delete checks only the query
-  (:type (:error (coll/mutate! v {:bogus 1} nil))) ;=> :invalid-mutation
-  (coll/mutate! v {:id 1} nil) ;=> true
-  (count v) ;=> 0
+  ;; each branch holds the shape of its write as :key-shape
+  (map (fn [[op _ s]] [op (m/form (:key-shape (m/properties s)))])
+       (m/children (write-key-schema {:query :map :create :map :delete true})))
+  ;=> [[:create [:tuple :nil :map]] [:delete [:tuple :map :nil]]]
 
-  (def v-update-only (validated v-coll {:update [:map {:closed true}]}))
-  (:name (coll/mutate! v-update-only nil {:anything 1 :name "raw"}))
-  ;=> "raw"
-  (:type (:error (coll/mutate! v-update-only {:id 2} {:name "x"})))
-  ;=> :invalid-mutation
-
-  (:name (coll/mutate! (validated v-coll {}) nil {:name "anything"}))
-  ;=> "anything"
+  ;; a read key, an allowed write, a write the policy leaves out
+  (map (partial m/validate (lookup-key-schema :any {:create :map}))
+       [{:id 1} [nil {:name "A"}] [{:id 1} nil]])
+  ;=> [true true false]
   )
 
 ^:rct/test
