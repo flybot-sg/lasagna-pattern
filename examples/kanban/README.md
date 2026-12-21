@@ -115,16 +115,16 @@ A member can be added once they have logged in, and a project always keeps at le
 
 ```clojure
 '{:member {:me ?me}}                                                   ; identity, memberships
-{:member {:projects {nil {:project/name "X"}}}}                        ; create a project
-{:member {:projects {{:project/id id} {:project/name n :project/lanes [...]}}}} ; rename, change lanes (admin)
+{:member {:projects {[nil {:project/name "X"}] '?p}}}                   ; create a project
+{:member {:projects {[{:project/id id} {:project/name n :project/lanes [...]}] '?p}}} ; rename, change lanes (admin)
 '{:member {:members {{:project/id id} ?ms}}}                           ; members
-{:member {:members {nil {:project/id id :user/email e :member/role :editor}}}} ; add (admin)
-{:member {:members {{:project/id id :user/id u} nil}}}                 ; remove (admin)
+{:member {:members {[nil {:project/id id :user/email e :member/role :editor}] '?_}}} ; add (admin)
+{:member {:members {[{:project/id id :user/id u} nil] '?_}}}           ; remove (admin)
 '{:member {:connectors {{:project/id id} ?cs}}}                         ; connectors, with status (admin)
-{:member {:connectors {nil {:project/id id :connector/system :github
-                            :connector/config {:repo "o/r"}}}}}         ; add (admin)
-{:member {:connectors {{:connector/id c} {:connector/config {...}}}}}  ; change config (admin)
-{:member {:connectors {{:connector/id c} nil}}}                         ; remove, cards stay (admin)
+{:member {:connectors {[nil {:project/id id :connector/system :github
+                             :connector/config {:repo "o/r"}}] '?c}}}   ; add (admin)
+{:member {:connectors {[{:connector/id c} {:connector/config {...}}] '?c}}} ; change config (admin)
+{:member {:connectors {[{:connector/id c} nil] '?_}}}                   ; remove, cards stay (admin)
 '{:member {:connectors/systems ?ss}}                                     ; kinds the server runs
 '{:member {:cards/history {{:card/id id} ?events}}}                     ; a card's moves
 '{:member {:projects/flow {{:project/id id :days 30 :offset 480} ?f}}}  ; cards per lane per day

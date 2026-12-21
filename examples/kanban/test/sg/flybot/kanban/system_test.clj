@@ -61,32 +61,32 @@
             (is (= [:admin] (vals (:memberships (get r 'me))))))
           (is (= ["Demo"] (mapv :project/name (get (second (pull base '{:member {:projects ?ps}})) 'ps)))))
         (testing "create a project, add a member"
-          (let [[status r] (pull base {:member {:projects {nil {:project/name "Infra"}}}})
-                pid        (:project/id (get r 'projects))]
+          (let [[status r] (pull base {:member {:projects {[nil {:project/name "Infra"}] '?p}}})
+                pid        (:project/id (get r 'p))]
             (is (= 200 status))
             (is (string? pid))
-            (is (= 200 (first (pull base {:member {:members {nil {:project/id pid :user/email "bob@x.test"
-                                                                  :member/role :viewer}}}}))))
+            (is (= 200 (first (pull base {:member {:members {[nil {:project/id pid :user/email "bob@x.test"
+                                                                   :member/role :viewer}] '?_}}}))))
             (is (= {"bob" :viewer "dev-ann" :admin}
                    (into {} (map (juxt :user/id :member/role))
                          (get (second (pull base {:member {:members {{:project/id pid} '?ms}}})) 'ms))))
             (testing "refused"
-              (is (= 404 (first (pull base {:member {:members {nil {:project/id pid :user/email "nobody@x.test"
-                                                                    :member/role :viewer}}}}))))
-              (is (= 422 (first (pull base {:member {:members {{:project/id pid :user/id "dev-ann"} nil}}}))))
-              (is (= 422 (first (pull base {:member {:projects {{:project/id pid} {:project/lanes []}}}}))))
+              (is (= 404 (first (pull base {:member {:members {[nil {:project/id pid :user/email "nobody@x.test"
+                                                                     :member/role :viewer}] '?_}}}))))
+              (is (= 422 (first (pull base {:member {:members {[{:project/id pid :user/id "dev-ann"} nil] '?_}}}))))
+              (is (= 422 (first (pull base {:member {:projects {[{:project/id pid} {:project/lanes []}] '?_}}}))))
               (testing "leaving no admin, through either branch"
-                (is (= 422 (first (pull base {:member {:members {nil {:project/id pid :user/email "ann@x.test"
-                                                                      :member/role :viewer}}}}))))
-                (is (= 422 (first (pull base {:member {:members {{:project/id pid :user/id "dev-ann"}
-                                                                 {:member/role :editor}}}})))))
+                (is (= 422 (first (pull base {:member {:members {[nil {:project/id pid :user/email "ann@x.test"
+                                                                       :member/role :viewer}] '?_}}}))))
+                (is (= 422 (first (pull base {:member {:members {[{:project/id pid :user/id "dev-ann"}
+                                                                  {:member/role :editor}] '?_}}})))))
               (testing "a role for someone who is not a member"
-                (is (= 404 (first (pull base {:member {:members {{:project/id pid :user/id "someone"}
-                                                                 {:member/role :editor}}}}))))
+                (is (= 404 (first (pull base {:member {:members {[{:project/id pid :user/id "someone"}
+                                                                  {:member/role :editor}] '?_}}}))))
                 (is (empty? (db/memberships @conn "someone")) "nothing written")))
             (testing "with another admin, an admin may step down"
-              (is (= 200 (first (pull base {:member {:members {{:project/id pid :user/id "bob"} {:member/role :admin}}}}))))
-              (is (= 200 (first (pull base {:member {:members {{:project/id pid :user/id "dev-ann"} {:member/role :editor}}}})))))))
+              (is (= 200 (first (pull base {:member {:members {[{:project/id pid :user/id "bob"} {:member/role :admin}] '?_}}}))))
+              (is (= 200 (first (pull base {:member {:members {[{:project/id pid :user/id "dev-ann"} {:member/role :editor}] '?_}}})))))))
         (testing "users are not listed"
           (let [[status body] (pull base '{:member {:users ?us}})]
             (is (= [403 :schema-violation] [status (:code (first (:errors body)))]))))))))
