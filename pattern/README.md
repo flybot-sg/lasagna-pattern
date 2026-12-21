@@ -4,18 +4,18 @@
 
 Part of the [Lasagna Pattern](https://github.com/flybot-sg/lasagna-pattern) toolbox.
 
-Core pattern DSL for declarative matching and transformation of Clojure data structures. Pure data matching — no I/O, no storage, no HTTP.
+A pattern language to match and transform Clojure data. It only reads: no I/O, no storage, no HTTP.
 
 ## Rationale
 
-Extracting data from nested structures typically requires manual traversal code that's tedious to write and hard to maintain. This library provides a **pattern language** where you describe *what* you want, not *how* to get it:
+A pattern describes *what* you want from nested data, not *how* to walk it:
 
-- **Declarative** — Patterns mirror the shape of your data
-- **Variable binding** — Extract values into named bindings
-- **Constraints** — Filter matches with predicates and defaults
-- **Lazy compatible** — Works with any `ILookup` implementation (databases, APIs, collections)
-- **Schema validation** — Optional compile-time validation with Malli
-- **Cross-platform** — `.cljc` throughout, runs on CLJ, CLJS and [ClojureCLR](https://github.com/clojure/clojure-clr)
+- **Declarative**: a pattern has the shape of the data.
+- **Variables**: a match binds values to names.
+- **Constraints**: predicates and defaults filter a match.
+- **Lazy data**: a map pattern works on any `ILookup`, such as a database or a collection.
+- **Schema**: an optional schema, Malli or built-in, checks the pattern at compile time and trims the result.
+- **Cross-platform**: `.cljc` throughout, on CLJ, CLJS and [ClojureCLR](https://github.com/clojure/clojure-clr).
 
 ## Installation
 
@@ -27,112 +27,108 @@ Extracting data from nested structures typically requires manual traversal code 
 [sg.flybot/lasagna-pattern "RELEASE"]
 ```
 
-Only hard dependency is `org.clojure/clojure`. Optional deps: `org.babashka/sci` (sandboxed eval, required for CLJS), `metosin/malli` (schema validation). Neither exists on ClojureCLR, which falls back to `resolve`/`eval` and the built-in schema rules.
+The only required dependency is `org.clojure/clojure`. Optional: `org.babashka/sci` (sandboxed eval, required on CLJS) and `metosin/malli` (schemas). ClojureCLR has neither: it uses `resolve`/`eval` and the built-in schema rules.
 
 ## Usage
+
+`match-fn` and `rule` are macros: they quote their pattern, so write it without a quote.
 
 ### Basic matching
 
 ```clojure
 (require '[sg.flybot.pullable :refer [match-fn rule apply-rules failure?]])
 
-;; Create a matcher — returns bindings on match
-(def m (match-fn '{:name ?n :age ?a} {:name ?n :age ?a}))
-(m {:name "Alice" :age 30})
+;; the body sees the bindings
+((match-fn {:name ?n :age ?a} {:name ?n :age ?a}) {:name "Alice" :age 30})
 ;=> {:name "Alice", :age 30}
 
-;; Just extract a value
-((match-fn '{:name ?n} ?n) {:name "Alice"})
+((match-fn {:name ?n} ?n) {:name "Alice"})
 ;=> "Alice"
 
-;; Use $ to access the matched value
-((match-fn '{:a ?x} (assoc $ :sum ?x)) {:a 1 :b 2})
-;=> {:a 1 :b 2 :sum 1}
+;; $ is the matched value
+((match-fn {:a ?x} (assoc $ :sum ?x)) {:a 1 :b 2})
+;=> {:a 1, :b 2, :sum 1}
 ```
 
 ### Constraints
 
 ```clojure
-;; :when — predicate constraint
-(def adult (match-fn '{:age (?a :when #(>= % 18))} ?a))
+;; :when checks a predicate
+(def adult (match-fn {:age (?a :when #(>= % 18))} ?a))
 (adult {:age 25})  ;=> 25
 (adult {:age 10})  ;=> MatchFailure
 
-;; :default — fallback value
-((match-fn '{:name (?n :default "Anonymous")} ?n) {})
+;; :default replaces nil
+((match-fn {:name (?n :default "Anonymous")} ?n) {})
 ;=> "Anonymous"
+
+;; options run in the order written
+((match-fn {:a (?x :default 5 :when number?)} ?x) {})  ;=> 5
+((match-fn {:a (?x :when number? :default 5)} ?x) {})  ;=> MatchFailure
 ```
 
-### Map value patterns
+### Map values
 
 ```clojure
-;; Literal values — exact equality check
-((match-fn '{:type :user} $) {:type :user :name "Alice"})
-;=> {:type :user :name "Alice"}
+;; a literal checks equality
+((match-fn {:type :user} $) {:type :user :name "Alice"})
+;=> {:type :user, :name "Alice"}
 
-;; Functions — predicate check
-((match-fn '{:age even?} $) {:age 30})   ;=> {:age 30}
-((match-fn '{:age even?} $) {:age 31})   ;=> MatchFailure
+;; a predicate goes in :when
+((match-fn {:age (?a :when even?)} ?a) {:age 30})  ;=> 30
 
-;; Sets — membership check
-((match-fn '{:status #{:active :pending}} $) {:status :active})
-;=> {:status :active}
-
-;; Regex — string pattern match
-((match-fn '{:phone #"(\d{3})-(\d{4})"} $) {:phone "555-1234"})
-;=> {:phone "555-1234"}
+;; (? :regex re) matches a string and gives its groups
+((match-fn {:phone (? :regex #"(\d{3})-(\d{4})")} $) {:phone "555-1234"})
+;=> {:phone ["555-1234" "555" "1234"]}
 ```
+
+A set is not a pattern: `{:status #{:active}}` fails with "Sets are not supported as patterns".
 
 ### Sequence patterns
 
 ```clojure
-;; Fixed-length destructure
-((match-fn '[?a ?b] [?a ?b]) [1 2])
+((match-fn [?a ?b] [?a ?b]) [1 2])
 ;=> [1 2]
 
-;; Head + rest (zero or more)
-((match-fn '[?first ?rest*] {:first ?first :rest ?rest}) [1 2 3 4])
+;; head and rest, zero or more
+((match-fn [?first ?rest*] {:first ?first :rest ?rest}) [1 2 3 4])
 ;=> {:first 1, :rest (2 3 4)}
 
-;; One or more — fails on empty
-((match-fn '[?items+] ?items) [1 2 3])  ;=> (1 2 3)
-((match-fn '[?items+] ?items) [])       ;=> MatchFailure
+;; one or more
+((match-fn [?items+] ?items) [1 2 3])  ;=> (1 2 3)
+((match-fn [?items+] ?items) [])       ;=> MatchFailure
 
-;; Optional element — nil when absent
-((match-fn '[?a ?b?] [?a ?b]) [1])    ;=> [1 nil]
-((match-fn '[?a ?b?] [?a ?b]) [1 2])  ;=> [1 2]
+;; optional element, nil when absent
+((match-fn [?a ?b?] [?a ?b]) [1])    ;=> [1 nil]
 
-;; Wildcard — skip without binding
-((match-fn '[?_ ?second] ?second) [1 2])  ;=> 2
+;; ?_ matches without binding
+((match-fn [?_ ?second] ?second) [1 2])  ;=> 2
 
-;; Unification — same var must match equal values
-((match-fn '[?x ?x] ?x) [1 1])  ;=> 1
-((match-fn '[?x ?x] ?x) [1 2])  ;=> MatchFailure
+;; the same variable must bind equal values
+((match-fn [?x ?x] ?x) [1 1])  ;=> 1
+((match-fn [?x ?x] ?x) [1 2])  ;=> MatchFailure
 ```
 
 ### Transformation rules
 
 ```clojure
-;; Pattern → template transformation
-(def double-to-add (rule '(* 2 ?x) '(+ ?x ?x)))
+(def double-to-add (rule (* 2 ?x) (+ ?x ?x)))
 (double-to-add '(* 2 5))  ;=> (+ 5 5)
-(double-to-add '(* 3 5))  ;=> nil (no match)
+(double-to-add '(* 3 5))  ;=> nil
 
-;; Apply rules recursively (bottom-up)
-(def simplify-add-0 (rule '(+ 0 ?x) ?x))
+;; apply-rules rewrites bottom-up
+(def simplify-add-0 (rule (+ 0 ?x) ?x))
 (apply-rules [double-to-add simplify-add-0] '(+ 0 (* 2 y)))
 ;=> (+ y y)
 ```
 
-### Failure handling
+### Failures
 
 ```clojure
-(let [result ((match-fn '{:x ?x} ?x) "not a map")]
+(let [result ((match-fn {:x ?x} ?x) "not a map")]
   (when (failure? result)
-    {:reason (:reason result)
-     :path   (:path result)
-     :value  (:value result)}))
-;=> {:reason "expected map", :path [], :value "not a map"}
+    (select-keys result [:reason :path :value])))
+;=> {:reason "expected map, got java.lang.String", :path [], :value "not a map"}
 ```
 
 ## Pattern Syntax
@@ -144,90 +140,80 @@ Only hard dependency is `org.clojure/clojure`. Optional deps: `org.babashka/sci`
 | `?x` | Bind value to `x` |
 | `?_` | Wildcard (match anything, no binding) |
 | `?x?` | Optional (0-1 elements, sequences only) |
-| `?x*` | Zero or more (lazy) |
-| `?x+` | One or more (lazy) |
-| `?x*!` | Zero or more (greedy) |
-| `?x+!` | One or more (greedy) |
+| `?x*` | Zero or more, as few as possible |
+| `?x+` | One or more, as few as possible |
+| `?x*!` | Zero or more, as many as possible |
+| `?x+!` | One or more, as many as possible |
 
-### Extended variable options
+### Variable options
 
 | Pattern | Description |
 |---------|-------------|
-| `(?x :when pred)` | Constrained match |
-| `(?x :default val)` | Default on failure |
-| `(?x :when pred :default val)` | Both chained (default first, then predicate) |
-| `(?x* :take N)` | Take up to N elements. Pair with `?_*` for rest. |
+| `(?x :when pred)` | Match only when `(pred x)` |
+| `(?x :default val)` | Replace nil with `val` |
+| `(?x* :take N)` | Take up to N elements. Pair with `?_*` for the rest |
 | `(?_ :skip N)` | Skip exactly N elements |
+
+Options run in the order written. An unknown option fails the pattern.
 
 ### Structural patterns
 
 | Pattern | Description |
 |---------|-------------|
-| `{}` | Map pattern (maps + ILookup) |
-| `[]` | Sequence pattern (any seqable) |
-| `{{:id 1} ?result}` | Indexed lookup (ILookup) |
-| `$` | Matched value (in `match-fn` body) |
-
-### Map value shortcuts
-
-| Value in pattern | Behavior |
-|---------|-------------|
-| `?x` | Variable binding |
-| `:keyword` / `42` / `"str"` | Exact equality check |
-| `even?` (function) | Predicate — `(even? val)` |
-| `#{:a :b}` (set) | Membership — `(contains? #{:a :b} val)` |
-| `#"regex"` | Regex match on string values |
+| `{}` | Map pattern, on a map or any `ILookup` |
+| `[]` | Sequence pattern, on any seqable |
+| `{{:id 1} ?result}` | Lookup by a key that is not a keyword |
+| `$` | The matched value, in a `match-fn` body |
 
 ## Map Matching
 
-Map patterns work with both standard Clojure maps and any `ILookup` implementation:
-
 ```clojure
-;; Standard map — preserves unmatched keys
-((match-fn '{:a ?x} $) {:a 1 :b 2 :c 3})
-;=> {:a 1 :b 2 :c 3}  ; :b and :c preserved
+;; on a map, $ holds the keys the pattern does not name
+((match-fn {:a ?x} $) {:a 1 :b 2 :c 3})
+;=> {:a 1, :b 2, :c 3}
 
-;; ILookup — only returns matched keys (can't enumerate)
-;; Used for lazy data sources (databases, collections)
+;; any value can be a key
+((match-fn {{:id 1} ?user} ?user) {{:id 1} :u})  ;=> :u
+((match-fn {[0 1] ?cell} ?cell) {[0 1] :c})      ;=> :c
 
-;; Indexed lookup with non-keyword keys
-{{:id 1} ?user}      ; lookup by map query
-{[0 1] ?cell}        ; lookup by vector key
+;; a key may not hold a variable
+((match-fn {{:id ?id} ?user} ?user) {})
+;=> MatchFailure, "Key {:id ?id} holds a variable"
 ```
+
+On an `ILookup` that is not a map, `$` holds only the keys the pattern names, since the matcher cannot list the others.
 
 ## Schema Validation
 
 Optional compile-time validation using `:schema` option:
 
 ```clojure
-;; With Malli schemas (require sg.flybot.pullable.malli first)
+;; require sg.flybot.pullable.malli before you pass a Malli schema
 (require '[sg.flybot.pullable.malli])
 (require '[malli.core :as m])
 
-((match-fn '{:name ?n} ?n {:schema (m/schema [:map [:name :string]])})
+((match-fn {:name ?n} ?n {:schema (m/schema [:map [:name :string]])})
  {:name "alice"})
 ;=> "alice"
 
-;; Indexed lookup requires :ilookup annotation
+;; a map pattern on a vector needs :ilookup
 (def api-schema
   (m/schema [:map [:users [:vector {:ilookup true}
                            [:map [:id :int] [:name :string]]]]]))
+'{:users ?all}             ; valid with or without :ilookup
+'{:users {{:id 1} ?user}}  ; valid only with :ilookup
 
-;; Now both patterns are valid:
-'{:users ?all}              ; LIST — always valid
-'{:users {{:id 1} ?user}}   ; GET — requires :ilookup true
-
-;; A key schema instead of true also checks each key
-(m/schema [:map [:users [:vector {:ilookup [:map {:closed true} [:id :int]]}
-                         [:map [:id :int] [:name :string]]]]])
-'{:users {{:id "1"} ?user}}  ; :schema failure — :id should be an integer
+;; a key schema in place of true checks each key
+(def strict-schema
+  (m/schema [:map [:users [:vector {:ilookup [:map {:closed true} [:id :int]]}
+                           [:map [:id :int] [:name :string]]]]]))
+'{:users {{:id "1"} ?user}}   ; fails as :pattern: "should be an integer"
+'{:users {{:name "A"} ?user}} ; fails as :schema: Key {:name "A"} not in schema
 ```
 
-A schema no rule knows refuses map and seq patterns, and a variable under it binds nil in place of a collection. Require `sg.flybot.pullable.malli` before you pass a Malli schema, and give each Malli form as an `m/schema`: inside a plain map, a raw form such as `[:vector X]` is a schema no rule knows.
+`[:map-of K V]` checks keys against `K` the same way. Give each other Malli form as an `m/schema`. A raw form such as `[:vector X]` inside a plain map is a schema no rule knows: it refuses map and seq patterns.
 
-`[:map-of K V]` checks keys against `K` the same way. Give `:ilookup` a schema form, not an `m/schema`, so the schema serializes.
-
-A schema also trims what a match returns. It keeps only the keys and elements the schema declares, in `$` and in every variable. A union such as `[:or ...]` keeps a key that one of its alternatives declares. `:any`, `:map` and `:seq` keep a value whole, and a collection where the schema declares a leaf is dropped. A failed match holds no data: its `:value` is nil.
+A schema also trims the result. `$` and each variable keep only what the schema declares. A variable is trimmed by the schema of the place that bound it: under `(? :or ...)`, by the alternative that matched. A union such as `[:or ...]` keeps a key one of its alternatives declares. `:any`, `:map` and `:seq` keep a value whole. A collection where the schema declares a leaf is dropped. A failure's `:value` is nil.
 
 ```clojure
 ((match-fn {:user ?u} [$ ?u] {:schema {:user {:name :string}}})
@@ -241,24 +227,25 @@ A schema also trims what a match returns. It keeps only the keys and elements th
 
 | Function | Kind | Signature | Description |
 |----------|------|-----------|-------------|
-| `match-fn` | Macro | `[pattern body]` or `[pattern body opts]` | Create matcher function with variable bindings |
-| `rule` | Macro | `[pattern template]` | Create pattern → template transformation |
-| `apply-rules` | Fn | `[rules data]` | Apply rules recursively (bottom-up postwalk) |
+| `match-fn` | Macro | `[pattern body]` or `[pattern body opts]` | A function that matches data and returns `body` with the bindings |
+| `rule` | Macro | `[pattern template]` | A function that rewrites what matches `pattern` into `template`, else nil |
+| `apply-rules` | Fn | `[rules data]` | Apply rules to every form of `data`, bottom-up |
 | `failure?` | Fn | `[x]` | Predicate for MatchFailure records |
 
 ### Options (`match-fn` / `compile-pattern`)
 
 | Option | Description |
 |--------|-------------|
-| `:schema` | Malli or built-in schema for compile-time validation |
-| `:rules` | Custom rewrite rules (prepended to defaults) |
+| `:schema` | Malli or built-in schema: checks the pattern at compile time and trims the result |
+| `:rules` | Custom rewrite rules, run before the default ones |
 | `:only` | Replace all default rules with these |
 | `:resolve` | Custom symbol resolver `(fn [sym])` |
 | `:eval-fn` | Custom form evaluator `(fn [form])` |
+| `:opaque` | `(fn [v])`. A match does not look into a value it flags. Each variable under one binds an `Unknown`, and the result's `:opaque` maps the path of each such value to it. A test of one, a second binding of a variable bound to an `Unknown`, or `:not` of a match that met one fails with matcher type `:opaque`. `:or` takes any match over that failure |
 
 ### Untrusted patterns (`sg.flybot.pullable.sandbox`)
 
-A pattern from an untrusted source, such as a client, must not resolve arbitrary symbols or evaluate code. Merge `sandbox/opts` into the compile options: `:when` predicates are limited to `safe-predicates` (type and value checks) and `fn` forms are refused. `check-depth!` rejects patterns nested deeper than 100 levels.
+Compile a pattern from an untrusted source, such as a client, with `sandbox/opts` merged into the options. Then `:when` takes only `safe-predicates` (type and value checks), and a `fn` form fails. `check-depth!` throws on a pattern nested deeper than 100 levels.
 
 | Var | Description |
 |-----|-------------|
@@ -284,4 +271,4 @@ bb dev pattern     # Start REPL
 bb cljr-test pattern   # Run every suite on ClojureCLR (needs cljr)
 ```
 
-See `docs/internals.md` for core forms, extension handlers, symbol resolution, and gotchas, and `docs/performance-analysis.md` for complexity characteristics.
+See `docs/internals.md` for core forms, extension handlers, symbol resolution, and gotchas, and `docs/performance-analysis.md` for compile and match costs.

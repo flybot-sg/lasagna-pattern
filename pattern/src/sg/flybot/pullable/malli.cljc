@@ -7,12 +7,11 @@
    Usage:
      (require '[malli.core :as m])
      (require '[sg.flybot.pullable.malli])
-     (compile-pattern '{:name ?n} {:schema (m/schema [:map [:name :string]])})
-
-   {:ilookup key-form} and [:map-of key-schema _] check lookup keys."
+     (compile-pattern '{:name ?n} {:schema (m/schema [:map [:name :string]])})"
   (:require [sg.flybot.pullable.schema :as schema]
             #?(:cljs [malli.core :as m])
-            #?(:cljs [malli.error :as me])))
+            #?(:cljs [malli.error :as me])
+            #?(:cljs [malli.util :as mu])))
 
 (def ^:private type-mapping
   {:string :string, :int :number, :double :number, :number :number
@@ -31,15 +30,42 @@
   "Sequence schemas whose children are elements of the same seq."
   #{:cat :catn :alt :altn :* :+ :? :repeat})
 
+(defn- fitting-errors
+  "The `errors` of each branch of `schema`, at path depth `d`, that fits key
+   `k`, in order. A branch fits `k` when its :key-shape, if it has one,
+   accepts `k`, and no error is about `k` itself."
+  [m-type m-get fits? schema errors d k]
+  (if (#{:or :orn} (m-type schema))
+    (mapcat (fn [[bk es]] (fitting-errors m-type m-get fits? (m-get schema bk nil) es (inc d) k))
+            (group-by #(get (:path %) d) errors))
+    (when (and (fits? schema k) (not-any? (comp empty? :in) errors))
+      [errors])))
+
+(defn- extra-key? [error] (= :malli.core/extra-key (:type error)))
+
 (defn- key-error-fn
-  "(fn [k]) -> why `k` fails `key-schema`, or nil."
-  [m-explainer humanize key-schema]
-  (let [explain (delay (m-explainer key-schema))]
-    (fn [k] (some-> (@explain k) humanize))))
+  "The :key-error of `key-schema`, (fn [k]) ->
+   - nil when `k` passes `key-schema`;
+   - {::schema/undeclared why} when no branch fits `k` with every map key
+     declared, `why` naming the map keys it does not declare, or nil;
+   - else the humanized errors of the branch that fits `k`."
+  [m-explainer humanize m-type m-get m-properties key-schema]
+  (let [explain (delay (m-explainer key-schema))
+        shape-explainer (memoize m-explainer)
+        fits? (fn [schema k]
+                (let [shape (some-> schema m-properties :key-shape)]
+                  (or (nil? shape) (nil? ((shape-explainer shape) k)))))
+        why (fn [explanation es] (humanize (assoc explanation :errors es)))]
+    (fn [k]
+      (when-let [{:keys [schema errors] :as explanation} (@explain k)]
+        (let [fitting (fitting-errors m-type m-get fits? schema errors 0 k)]
+          (if-let [es (first (remove #(some extra-key? %) fitting))]
+            (why explanation es)
+            {::schema/undeclared (some->> (first fitting) (filter extra-key?) (why explanation))}))))))
 
 (defn- make-malli-rule
   "Create a schema rule for Malli schemas."
-  [m-schema? m-type m-children m-entries m-properties m-explainer humanize m-deref-all]
+  [m-schema? m-type m-children m-entries m-properties m-explainer humanize m-deref-all m-get]
   (letfn [(alternatives [s] (if-let [es (m-entries s)] (map second es) (m-children s)))
           (elements [s] (let [s (m-deref-all s)]
                           (if (regex-types (m-type s)) (mapcat elements (alternatives s)) [s])))]
@@ -62,11 +88,11 @@
                        :child-schema (when (seq cs) (constantly (first cs)))
                        :indexed-lookup? ilookup}
                 (and ilookup (not (true? ilookup)))
-                (assoc :key-error (key-error-fn m-explainer humanize ilookup))))
+                (assoc :key-error (key-error-fn m-explainer humanize m-type m-get m-properties ilookup))))
             :map-of (let [[k v] (m-children s)]
                       {:type :map
                        :child-schema (constantly v)
-                       :key-error (key-error-fn m-explainer humanize k)})
+                       :key-error (key-error-fn m-explainer humanize m-type m-get m-properties k)})
             :maybe (when-let [inner (first (m-children s))] (malli-rule inner))
             (:or :orn :multi) (schema/union-info (alternatives s))
             ;; A child that declares no keys or elements, such as [:fn ...], adds none
@@ -97,7 +123,8 @@
            @(requiring-resolve 'malli.core/properties)
            @(requiring-resolve 'malli.core/explainer)
            @(requiring-resolve 'malli.error/humanize)
-           @(requiring-resolve 'malli.core/deref-all)))
+           @(requiring-resolve 'malli.core/deref-all)
+           @(requiring-resolve 'malli.util/get)))
          ;; Extend Wireable for serialization if collection is available
          (when (try (require 'sg.flybot.pullable.collection) true (catch Exception _ false))
            (let [wireable-protocol @(requiring-resolve 'sg.flybot.pullable.collection/Wireable)]
@@ -111,4 +138,4 @@
 #?(:cljs
    (schema/register-schema-rule!
     (make-malli-rule m/schema? m/type m/children m/entries m/properties
-                     m/explainer me/humanize m/deref-all)))
+                     m/explainer me/humanize m/deref-all mu/get)))
