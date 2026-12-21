@@ -39,23 +39,22 @@
 
 (defn- make-data
   "Build the data map for api-fn.
-   Includes collections, schema as pull-able data, and reset as a Mutable."
+   Includes collections, schema as pull-able data, and reset as a Mutable:
+   a write on :seed rebuilds the sources."
   [system-atom sources schema sample]
   (let [colls {:users  (coll/collection (:users sources))
                :posts  (coll/collection (:posts sources))
                :config (:config data/default-data)}]
     (assoc colls
            :schema {:schema schema :sample sample}
-           :seed  (reify
-                    coll/Mutable
-                    (mutate! [_ _query _value]
-                      (let [new-srcs (make-sources data/default-data)]
-                        (swap! system-atom assoc
-                               :sources new-srcs
-                               :data (make-data system-atom new-srcs schema sample))
-                        true))
-                    coll/Wireable
-                    (->wire [_] nil)))))
+           :seed  (coll/wrap-mutable
+                   (coll/lookup {})
+                   (fn [_ _query _value]
+                     (let [new-srcs (make-sources data/default-data)]
+                       (swap! system-atom assoc
+                              :sources new-srcs
+                              :data (make-data system-atom new-srcs schema sample))
+                       true))))))
 
 ;;=============================================================================
 ;; Handlers

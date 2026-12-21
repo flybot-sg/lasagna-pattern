@@ -1,5 +1,6 @@
 (ns sg.flybot.playground.common.data
-  "Sample data and schema shared between sandbox and remote modes.")
+  "Sample data and schema shared between sandbox and remote modes."
+  (:require [sg.flybot.pullable.collection.malli :as coll-malli]))
 
 (def default-data
   {:users [{:id 1 :name "Alice" :email "alice@example.com" :role :admin}
@@ -11,19 +12,39 @@
    :config {:version "1.0.0"
             :features {:dark-mode true :notifications false}}})
 
+(def ^:private by-id [:map [:id :int]])
+
+(def ^:private user-writes
+  {:query  by-id
+   :create [:map {:closed true} [:name :string] [:email :string] [:role :keyword]]
+   :update [:map {:closed true}
+            [:name {:optional true} :string]
+            [:email {:optional true} :string]
+            [:role {:optional true} :keyword]]
+   :delete true})
+
+(def ^:private post-writes
+  {:query  by-id
+   :create [:map {:closed true} [:title :string] [:author :string] [:tags {:optional true} [:vector :string]]]
+   :update [:map {:closed true}
+            [:title {:optional true} :string]
+            [:author {:optional true} :string]
+            [:tags {:optional true} [:vector :string]]]
+   :delete true})
+
 (def default-schema
   "Malli hiccup form. Server wraps in m/schema, sandbox uses raw."
   [:map {:version "1.0.0"
          :doc "Sample API for Lasagna Pattern Playground"}
    [:users {:doc "User accounts"}
-    [:vector {:ilookup true}
+    [:vector {:ilookup (coll-malli/lookup-key-schema by-id user-writes)}
      [:map
       [:id {:doc "Unique identifier" :example 1} :int]
       [:name {:doc "Display name" :example "Alice"} :string]
       [:email {:doc "Email address" :example "alice@example.com"} :string]
       [:role {:doc "User role" :example :admin} :keyword]]]]
    [:posts {:doc "Blog posts"}
-    [:vector {:ilookup true}
+    [:vector {:ilookup (coll-malli/lookup-key-schema by-id post-writes)}
      [:map
       [:id {:doc "Post identifier" :example 1} :int]
       [:title {:doc "Post title" :example "Hello World"} :string]
