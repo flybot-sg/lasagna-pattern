@@ -2,8 +2,10 @@
   "Tests for HTTP transport implementation"
   (:require
    [clojure.test :refer [deftest is testing]]
+   [malli.core :as m]
    [ring.adapter.jetty :as jetty]
    [sg.flybot.pullable.collection :as coll]
+   [sg.flybot.pullable.malli]
    [sg.flybot.pullable.remote :as remote]
    [sg.flybot.pullable.remote.client :as client]
    [sg.flybot.pullable.remote.format :as format]
@@ -39,8 +41,8 @@
 
 ;; Single api-fn exercises: reads, mutations, error detection, schema.
 ;; - :public     → read-only collection
-;; - :guarded    → wrap-mutable with ownership check (update returns :error)
-;; - :private    → role-gated error branch (like with-role returning {:error ...})
+;; - :guarded    → wrap-mutable with ownership check (update returns an error)
+;; - :private    → role-gated error branch (like with-role returning an error)
 ;; - :restricted → has schema (only :name key declared)
 
 (def test-api
@@ -49,17 +51,16 @@
         guarded (coll/wrap-mutable items
                                    (fn [coll query value]
                                      (if (some? query)
-                                       {:error {:type :forbidden :message "Not yours"}}
+                                       (coll/error :forbidden "Not yours")
                                        (coll/mutate! coll query value))))]
     (fn [_req]
       {:data   {:public     {:items (coll/read-only items)}
                 :guarded    {:items guarded}
-                :private    {:error {:type :forbidden :message "Not authorized"}}
+                :private    (coll/error :forbidden "Not authorized")
                 :restricted {:name "Alice" :secret "s3cret"}}
        :schema {:public :any :guarded :any :private :any
                 :restricted {:name :string}}
-       :errors {:detect :error
-                :codes  {:forbidden 403}}})))
+       :errors {:codes {:forbidden 403}}})))
 
 (def test-handler (http/make-handler test-api))
 
@@ -96,7 +97,14 @@
     (let [resp (test-handler {:request-method :get
                               :uri "/api/_schema"
                               :headers {"accept" "application/transit+json"}})]
-      (is (= 200 (:status resp))))))
+      (is (= 200 (:status resp)))))
+  (testing "a schema in the properties of another goes out as its form"
+    (let [handler (http/make-handler
+                   (constantly {:schema (m/schema [:vector {:ilookup (m/schema [:map [:id :int]])} :map])}))
+          resp    (handler {:request-method :get
+                            :uri "/api/_schema"
+                            :headers {"accept" "application/transit+json"}})]
+      (is (= [:vector {:ilookup [:map [:id :int]]} :map] (:schema (decode-body resp)))))))
 
 (deftest method-not-allowed-test
   (testing "GET /api returns 405"
@@ -148,9 +156,9 @@
 (deftest read-error-all-paths-error-403-test
   (testing "All paths with error returns HTTP 403 with all errors"
     (let [all-error-api (fn [_req]
-                          {:data   {:a {:error {:type :forbidden :message "No"}}
-                                    :b {:error {:type :forbidden :message "No"}}}
-                           :errors {:detect :error :codes {:forbidden 403}}})
+                          {:data   {:a (coll/error :forbidden "No")
+                                    :b (coll/error :forbidden "No")}
+                           :errors {:codes {:forbidden 403}}})
           handler (http/make-handler all-error-api)
           resp (handler (pull-request '{:a {:x ?x} :b {:y ?y}}))
           body (decode-body resp)]
@@ -162,8 +170,8 @@
   (testing "Nested error detected recursively returns 403"
     (let [api (fn [_req]
                 {:data   {:section {:ok {:name "Alice"}
-                                    :denied {:error {:type :forbidden :message "No"}}}}
-                 :errors {:detect :error :codes {:forbidden 403}}})
+                                    :denied (coll/error :forbidden "No")}}
+                 :errors {:codes {:forbidden 403}}})
           handler (http/make-handler api)
           resp (handler (pull-request '{:section {:denied {:name ?n}}}))]
       (is (= 403 (:status resp))))))
@@ -172,8 +180,8 @@
   (testing "Sibling of nested error returns 200 with vars and errors"
     (let [api (fn [_req]
                 {:data   {:section {:ok {:name "Alice"}
-                                    :denied {:error {:type :forbidden :message "No"}}}}
-                 :errors {:detect :error :codes {:forbidden 403}}})
+                                    :denied (coll/error :forbidden "No")}}
+                 :errors {:codes {:forbidden 403}}})
           handler (http/make-handler api)
           resp (handler (pull-request '{:section {:ok {:name ?n} :denied {:name ?d}}}))
           body (decode-body resp)]
@@ -184,10 +192,10 @@
       (is (= [:section :denied] (get-in body [:errors 0 :path]))))))
 
 (deftest read-role-denied-nested-pattern-403-test
-  (testing "Role-gate {:error ...} in plain data with pattern nesting past it returns 403 at the role path"
+  (testing "Role-gate error in plain data with pattern nesting past it returns 403 at the role path"
     (let [api (fn [_req]
-                {:data   {:member {:error {:type :forbidden :message "Role :member required"}}}
-                 :errors {:detect :error :codes {:forbidden 403}}})
+                {:data   {:member (coll/error :forbidden "Role :member required")}
+                 :errors {:codes {:forbidden 403}}})
           handler (http/make-handler api)
           resp (handler (pull-request '{:member {:posts/history {{:post/id 1} ?versions}}}))
           body (decode-body resp)]
@@ -197,8 +205,8 @@
 
   (testing "Deeper nesting past the role key still returns 403 at the role path"
     (let [api (fn [_req]
-                {:data   {:section {:admin {:error {:type :forbidden :message "No"}}}}
-                 :errors {:detect :error :codes {:forbidden 403}}})
+                {:data   {:section {:admin (coll/error :forbidden "No")}}
+                 :errors {:codes {:forbidden 403}}})
           handler (http/make-handler api)
           resp (handler (pull-request '{:section {:admin {:items {:all ?all}}}}))
           body (decode-body resp)]
@@ -208,8 +216,8 @@
   (testing "Partial success: sibling role succeeds, denied role reported exactly once"
     (let [api (fn [_req]
                 {:data   {:guest  {:posts [{:post/id 1 :post/title "Hello"}]}
-                          :member {:error {:type :forbidden :message "Role :member required"}}}
-                 :errors {:detect :error :codes {:forbidden 403}}})
+                          :member (coll/error :forbidden "Role :member required")}
+                 :errors {:codes {:forbidden 403}}})
           handler (http/make-handler api)
           resp (handler (pull-request
                          '{:guest {:posts ?p}
@@ -234,11 +242,14 @@
       (is (= [{:id 1 :name "Alice"}]
              (get (decode-body (handler (pull-request '{:items ?all}))) 'all))))
     (testing "A write returns only the declared keys of the entity"
-      (is (= {:name "Carol"}
-             (-> (handler (pull-request '{:items {nil {:name "Carol" :age 40}}}))
-                 decode-body
-                 (get 'items)
-                 (dissoc :id)))))))
+      (let [handler (http/make-handler (fn [_req]
+                                         {:data   {:items items}
+                                          :schema {:items [:map-of :any {:id :number :name :string}]}}))]
+        (is (= {:name "Carol"}
+               (-> (handler (pull-request '{:items {[nil {:name "Carol" :age 40}] ?c}}))
+                   decode-body
+                   (get 'c)
+                   (dissoc :id))))))))
 
 (deftest read-failure-without-errors-config-422-test
   (testing "Read failure without :errors config returns 422 (generic match-failure)"
@@ -251,37 +262,32 @@
 
 (deftest mutation-success-200-test
   (testing "Successful mutation returns 200 with created entity"
-    (let [resp (test-handler (pull-request '{:guarded {:items {nil {:name "Carol"}}}}))
+    (let [resp (test-handler (pull-request '{:guarded {:items {[nil {:name "Carol"}] ?c}}}))
           body (decode-body resp)]
       (is (= 200 (:status resp)))
-      (is (= "Carol" (:name (get body 'items))) "Created entity returned"))))
+      (is (= "Carol" (:name (get body 'c))) "Created entity returned"))))
 
 (deftest mutation-error-detected-403-test
-  (testing "Mutation error from wrap-mutable detected via :detect returns 403"
-    (let [resp (test-handler (pull-request '{:guarded {:items {{:id 1} {:name "Bob"}}}}))
+  (testing "Mutation error from wrap-mutable returns 403"
+    (let [resp (test-handler (pull-request '{:guarded {:items {[{:id 1} {:name "Bob"}] ?r}}}))
           body (decode-body resp)]
       (is (= 403 (:status resp)))
       (is (= :forbidden (get-in body [:errors 0 :code]))))))
 
 (deftest mutation-role-gated-forbidden-test
   (testing "Mutation through role-gated error map returns 403 (forbidden detected before collection)"
-    (let [resp (test-handler (pull-request '{:private {:items {nil {:name "X"}}}}))]
+    (let [resp (test-handler (pull-request '{:private {:items {[nil {:name "X"}] ?r}}}))]
       (is (= 403 (:status resp))))))
 
 ;;--- exceptions ---
 
 (deftest mutation-exception-500-test
   (testing "Exception during mutation returns 500"
-    (let [throwing-coll (reify
-                          clojure.lang.ILookup
-                          (valAt [_ _] nil)
-                          (valAt [_ _ nf] nf)
-                          coll/Mutable
-                          (mutate! [_ _ _]
-                            (throw (ex-info "DB connection lost" {}))))
+    (let [throwing-coll (coll/wrap-mutable (coll/collection (coll/atom-source))
+                                           (fn [_ _ _] (throw (ex-info "DB connection lost" {}))))
           api (fn [_req] {:data {:items throwing-coll}})
           handler (http/make-handler api)
-          resp (handler (pull-request '{:items {nil {:name "X"}}}))]
+          resp (handler (pull-request '{:items {[nil {:name "X"}] ?r}}))]
       (is (= 500 (:status resp))))))
 
 (deftest read-exception-500-test
@@ -295,7 +301,7 @@
   (testing "Exception from api-fn on mutation returns 500"
     (let [api (fn [_req] (throw (ex-info "Service unavailable" {})))
           handler (http/make-handler api)
-          resp (handler (pull-request '{:x {nil {:a 1}}}))]
+          resp (handler (pull-request '{:x {[nil {:a 1}] ?r}}))]
       (is (= 500 (:status resp))))))
 
 ;;--- ILookup error detection ---
@@ -304,9 +310,8 @@
   (testing "Error inside ILookup detected, sibling succeeds → 200 partial"
     (let [api (fn [_req]
                 {:data   {:ok  (coll/lookup {:name (delay "Alice")})
-                          :err (coll/lookup {:name (delay {:error {:type    :forbidden
-                                                                   :message "No access"}})})}
-                 :errors {:detect :error :codes {:forbidden 403}}})
+                          :err (coll/lookup {:name (delay (coll/error :forbidden "No access"))})}
+                 :errors {:codes {:forbidden 403}}})
           handler (http/make-handler api)
           resp (handler (pull-request '{:ok {:name ?n} :err {:name ?e}}))
           body (decode-body resp)]
@@ -319,9 +324,9 @@
   (testing "All ILookup paths error → 403"
     (let [api (fn [_req]
                 {:data   (coll/lookup
-                          {:a (delay {:error {:type :forbidden :message "No"}})
-                           :b (delay {:error {:type :forbidden :message "No"}})})
-                 :errors {:detect :error :codes {:forbidden 403}}})
+                          {:a (delay (coll/error :forbidden "No"))
+                           :b (delay (coll/error :forbidden "No"))})
+                 :errors {:codes {:forbidden 403}}})
           handler (http/make-handler api)
           resp (handler (pull-request '{:a ?x :b ?y}))]
       (is (= 403 (:status resp))))))
@@ -330,9 +335,8 @@
   (testing "Error at intermediate ILookup node → 403"
     (let [api (fn [_req]
                 {:data   {:role (coll/lookup
-                                 {:resource {:error {:type    :forbidden
-                                                     :message "No access"}}})}
-                 :errors {:detect :error :codes {:forbidden 403}}})
+                                 {:resource (coll/error :forbidden "No access")})}
+                 :errors {:codes {:forbidden 403}}})
           handler (http/make-handler api)
           resp (handler (pull-request '{:role {:resource {:name ?n}}}))]
       (is (= 403 (:status resp))))))

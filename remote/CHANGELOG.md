@@ -19,11 +19,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The pull API's formats now come from `remote.format`, and `Accept` q-values are honoured. Ties between equally weighted entries still go to the one listed first. A request body with an EDN or transit tag that has no handler is now a `:decode-error`, where transit used to pass it through.
 - The pattern sandbox now comes from `sg.flybot.pullable.sandbox` in `lasagna-pattern`; behaviour is unchanged, but its error messages say "sandboxed patterns" instead of "remote patterns". Needs the next `lasagna-pattern` release - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
+- Writes use write keys, the arguments of `mutate!` as a lookup key. The value pattern reads the result back, a request can hold reads and several writes, and the schema checks writes as it checks reads. The old form is now a read, and a write result is no longer bound to the collection's symbol - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+
+  | Before | After |
+  |---|---|
+  | `{:posts {nil v}}` | `{:posts {[nil v] ?p}}` |
+  | `{:posts {q v}}` | `{:posts {[q v] ?p}}` |
+  | `{:posts {q nil}}` | `{:posts {[q nil] ?_}}` |
+  | `(get r 'posts)` | `(get r 'p)` |
+
+- A pattern that does not compile or does not fit the schema is `:invalid-pattern` (422), not `:schema-violation` (403), e.g. a predicate the sandbox refuses, a seq pattern on a map, a key that holds a variable, or a lookup key with a wrong value such as `{:id "1"}` where the schema wants an int. A key the schema does not declare stays 403 - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- A request runs its writes, then matches its reads, so a read sees the writes. A write key is the only key of its map, in maps nested from the root, so the collection it writes is not read in the same request. Anywhere else, such as next to another key, under `:or` or in a sequence, the pattern is `:invalid-pattern` (422). A pattern that does not compile or that the schema refuses runs no write. Partial success covers writes: a write that is refused or throws, or whose read-back does not match or throws, fails its own path, a read that fails does not hide a write that ran, and a write that ran gives status 200 - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- A test of an error value, such as `{:role :admin}` where `:role` is an error, fails the reads with that error, as does a variable bound at an error and again elsewhere: the pattern cannot tell whether they hold. It failed with 422 `:match-failure`, the error map as its `:value` - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- A pattern that does not match and also meets an error returns 422 with the match failure only. It returned 403, with the error listed first - [#73](https://github.com/flybot-sg/lasagna-pattern/issues/73).
+- `:errors` takes no `:detect`. An error is the `coll/error` value of `lasagna-collection`, and a plain `:error` key is data. With `:detect :error`, a row's own `:error` field, such as a failed job's message, went to the client as an error, outside the schema. Return `(coll/error type message)` where `{:error {:type type :message message}}` was returned. `execute` puts the errors of a partial success under `:sg.flybot.pullable.remote/errors` in the metadata, not `:sg.flybot.pullable.remote.http/detected-errors` - [#72](https://github.com/flybot-sg/lasagna-pattern/issues/72).
+
+### Removed
+
+- `:value` in a wire error. Without a `:schema` it held the data where the match failed: a collection there made the response fail to encode (500), and a large one went whole into the error - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- `parse-mutation`, and the `:invalid-collection` error (404). A write on data that is not a `Mutable` collection, a plain map included, is `:forbidden` - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 
 ### Fixed
 
+- A `Wireable` in what `->wire` returns, such as a `lookup` inside a `lookup` or a Malli schema in the properties of another, is converted. The response failed to encode (500) - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- The `Wireable` check of a response walked the supers of every value's class since 0.1.6, about 37 µs for a two-key result, most of a plain read. It now walks them once per class.
 - With a `:schema`, a read such as `'{:user ?u}`, a write result and a match error returned data the schema does not declare. `remote` now drops it from reads and writes, and a match error holds no matched data. Needs the next `lasagna-pattern` release - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
 - A `:data` fn that throws no longer gives the client an empty tree, which wiped its replica and had its offline changes refused: the tree is unavailable, as `sync` now handles it. `start` takes `:on-error` to report the exception - [#51](https://github.com/flybot-sg/lasagna-pattern/issues/51).
+- A read of an error with `?_` or `{}`, e.g. `{:private ?_}`, returned 200: error detection walked only the paths of bound variables. It now returns the error - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- With a `:schema`, a refused read returned 200 and an empty map: the schema trimmed the `{:error ...}` value away before it was detected - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- An `{:error ...}` value from a collection lookup was matched against the pattern under its key. A nested pattern such as `{{:id 1} {:author {:name ?n}}}` returned 422 `:match-failure`, and the reads next to it were lost. The error now fails only its path, whatever the pattern under it - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- Error detection followed only the pattern's map keys. An error in a sequence element or under a form such as `(? :or ...)` was lost: `{:cols [{:a {:b ?x}} {:a ?y}]}` with an error as the first element returned 422, and `(? :or {:admin {:posts ?all}} ...)` with an error at `:admin` returned 200 `{all nil}`. The matcher now does not look inside an error. Each error it meets fails its own path, sequence positions included, and `:or` takes an alternative that meets one only when no other matches - [#73](https://github.com/flybot-sg/lasagna-pattern/issues/73).
 
 ## [0.1.8] - 2026-09-25
 

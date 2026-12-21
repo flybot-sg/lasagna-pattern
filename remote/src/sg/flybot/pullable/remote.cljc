@@ -59,11 +59,9 @@
    Arguments:
    - api-fn: Function (ring-request) → {:data lazy-map, :schema schema-map, :errors errors-config}
 
-   The api-fn returns :errors config for error handling:
-   - :detect - keyword or fn to detect errors in mutation results
+   A `coll/error` value the pattern meets fails its path. The api-fn
+   returns :errors config to map the :type of that error to a status:
    - :codes  - Map of error-type to HTTP status
-
-   Collections return errors as data: {:error {:type :forbidden :message \"...\"}}
 
    Options:
    - :path      - Base path for API (default \"/api\")
@@ -80,8 +78,7 @@
        (fn [req]
          {:data (build-api (:session req))
           :schema my-schema
-          :errors {:detect :error
-                   :codes {:forbidden 403}}})))
+          :errors {:codes {:forbidden 403}}})))
    ```"
   http/make-handler)
 
@@ -111,13 +108,6 @@
          (pull-handler request)
          (next-handler request))))))
 
-(def parse-mutation
-  "Detect if pattern is a mutation. Returns {:path :query :value} or nil.
-
-   Mutations use nil (create) or map (update/delete) as query keys.
-   Read patterns (keyword query keys or ?-variable values) return nil."
-  http/parse-mutation)
-
 (def execute
   "Execute a pull pattern directly (no HTTP). Used by in-process callers
    like browser sandboxes that share the same execution engine as the server.
@@ -132,7 +122,8 @@
                                ; {:code _ :reason _}; default
                                ; `default-ex->error`; must not throw
 
-   Returns vars map on success, {:errors [...]} on failure.
+   Returns vars map on success, {:errors [...]} on failure. On a partial
+   success, the vars map holds the errors in its metadata, under ::errors.
 
    ```clojure
    (def api-fn
@@ -161,7 +152,6 @@
 (comment
   make-handler ;=>> fn?
   wrap-api ;=>> fn?
-  parse-mutation ;=>> fn?
   execute ;=>> fn?
   default-ex->error ;=>> fn?
   encode ;=>> fn?
