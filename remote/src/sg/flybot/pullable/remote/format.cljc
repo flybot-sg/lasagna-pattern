@@ -73,7 +73,7 @@
 ;; Handlers
 ;;=============================================================================
 
-(defn plain?
+(defn- plain?
   "Whether `v` is data every format writes as it is (collections are
    checked element by element)."
   [v]
@@ -88,7 +88,7 @@
 (defn- by-type [handlers]
   (into {} (map (fn [[tag h]] [(:type h) (assoc h :tag tag)])) handlers))
 
-(defn tagged
+(defn ^:no-doc tagged
   "`x` with every value that has a handler replaced by a tagged literal of
    its tag and `:write` form. With `strict?`, a value that is neither plain
    nor handled throws."
@@ -116,25 +116,25 @@
 ;; Text and bytes
 ;;=============================================================================
 
-(defn utf8-bytes
+(defn ^:no-doc utf8-bytes
   "`s` as UTF-8 bytes."
   [s]
   #?(:clj  (.getBytes ^String s "UTF-8")
      :cljs (.encode (js/TextEncoder.) s)))
 
-(defn utf8-string
+(defn ^:no-doc utf8-string
   "UTF-8 `bs` as a string; malformed input is replaced, not refused."
   [bs]
   #?(:clj  (String. ^bytes bs "UTF-8")
      :cljs (.decode (js/TextDecoder.) bs)))
 
-(defn encode-bytes
+(defn ^:no-doc encode-bytes
   "`v` encoded with `f`, as bytes whatever the format."
   [f v]
   (let [data (encode f v)]
     (if (binary? f) data (utf8-bytes data))))
 
-(defn decode-bytes
+(defn ^:no-doc decode-bytes
   "The value bytes `bs` hold, encoded with `f`."
   [f bs]
   (decode f (if (binary? f) bs (utf8-string bs))))

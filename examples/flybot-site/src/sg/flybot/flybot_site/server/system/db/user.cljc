@@ -88,16 +88,6 @@
             :where [?e :user/id ?id]]
           @conn user-id))))
 
-(defn get-user-by-slug
-  "Get user by slug. Returns nil if not found."
-  [conn slug]
-  (when slug
-    (normalize-user
-     (d/q '[:find (pull ?e [*]) .
-            :in $ ?slug
-            :where [?e :user/slug ?slug]]
-          @conn slug))))
-
 (defn get-user-by-name
   "Get user by exact name match. Returns nil if not found."
   [conn user-name]

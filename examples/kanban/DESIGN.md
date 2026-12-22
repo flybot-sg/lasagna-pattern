@@ -2,8 +2,6 @@
 
 A kanban board for tracking the plan and progress of many projects. It is the example app for [`sync`](../../sync) and the sync side of [`remote`](../../remote), in the same way that [flybot-site](../flybot-site) is the example for the pull API. Several people work on the same boards at once, cards change often, and each person may see a different set of projects. Live updates, offline edits and structural authorization are all needed here.
 
-**Status:** phases 1-5 are built: the board, offline edits, progress, the connector framework and the GitHub connector, with project settings for admins. See the [README](./README.md).
-
 ## 1. Goals and non-goals
 
 Goals:
@@ -230,7 +228,7 @@ Deleting a connector deletes its connector entity and its links, and the cards s
 
 ## 10. Server
 
-The system is built with fun-map, as in flybot-site. Proposed namespaces, under `sg.flybot.kanban`:
+The system is built with fun-map, as in flybot-site. Namespaces, under `sg.flybot.kanban`:
 
 ```
 server/system.clj          fun-map system: db, sync server, http, connectors
@@ -267,15 +265,7 @@ The sync registry uses `lww/replica` with layout §5 and actor `"server"`, plus 
 - **Revoking a membership needs a resync.** Until the user reconnects or is resynced, a client keeps what it already holds.
 - **Rank keys grow** when cards are inserted at the same spot again and again. A rebalancing pass in the pull API can rewrite them if that ever matters.
 
-## 13. Rollout
-
-1. **Board.** Schema, collections, auth, the pull API for projects and members, the sync server over SSE, and the Replicant board with drag and drop. Dev mode auto-logs in, as in flybot-site.
-2. **Offline.** The local-storage store, restore, the pending markers and the offline indicator.
-3. **Progress.** Card history and per-project flow from Datahike history.
-4. **Connector framework.** The in-process transport, the connector client, link bookkeeping and reconcile, tested against a fake connector.
-5. **GitHub.** App auth, webhooks, the label mapping and import.
-
-## 14. Open questions
+## 13. Open questions
 
 - Should the in-process transport move into `remote` as `remote.sync.local` once the connector works?
 - Should one connector client serve every project with a GitHub connector, or should there be one client per connector? The design above uses one per connector, which keeps each tree and actor small.

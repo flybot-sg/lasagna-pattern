@@ -187,7 +187,6 @@
 
 (def ->PostsDataSource post/->PostsDataSource)
 (def posts post/posts)
-(def post-history post/post-history)
 (def post-history-lookup post/post-history-lookup)
 
 ;;=============================================================================
@@ -223,7 +222,6 @@
 
   (create-user! conn #:user{:id "u1" :email "a@b.com" :name "Alice" :picture ""})
   (:user/slug (get-user conn "u1")) ;=> "alice"
-  (:user/name (user/get-user-by-slug conn "alice")) ;=> "Alice"
   (:user/id (get-user-by-name conn "Alice")) ;=> "u1"
 
   ;; Duplicate name gets suffixed slug

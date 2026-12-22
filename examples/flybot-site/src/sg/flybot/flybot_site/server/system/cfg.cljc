@@ -164,9 +164,6 @@
 (def validator
   (comp m/validator schema-of))
 
-(def explainer
-  (comp m/explainer schema-of))
-
 (defn validate-cfg
   "Validates the given config.
    If validation passes, returns the config.

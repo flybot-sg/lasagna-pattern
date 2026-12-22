@@ -49,7 +49,7 @@
        ScheduledExecutorService ThreadFactory TimeUnit Flow$Subscriber Flow$Subscription]
       [java.util.function BiConsumer])))
 
-(def default-heartbeat-ms
+(def ^:private default-heartbeat-ms
   "How often the server writes a comment on an idle stream, so that a gone
    client is noticed and proxies keep the stream open."
   15000)
@@ -58,7 +58,7 @@
 ;; Events
 ;;=============================================================================
 
-(defn event
+(defn- event
   "`text` as one event, named `ev` when given: a `data:` line per line of
    it. Throws for a text with a carriage return, which an event cannot
    carry; the text formats escape them."
@@ -70,7 +70,7 @@
         (apply str (map #(str "data: " % "\n") (str/split text #"\n" -1)))
         "\n")))
 
-(defn read-line*
+(defn- read-line*
   "Feed one line of an event stream, without its end of line. Returns
    `[state ev]`: `ev` is the event the line ends, `{:event name :data
    text}` (`name` is \"message\" when the event has none), or nil. `state`
@@ -145,7 +145,7 @@
      (some-> (:query-string request) ring-codec/form-decode (as-> p (when (map? p) (get p k))))))
 
 #?(:clj
-   (defn offered-tokens
+   (defn- offered-tokens
      "The format tokens a stream's `format` parameter offers, in order: it
       may be repeated, and lists them with commas. A `+` sent unencoded
       (`?format=transit+json`) arrives as a space, read back as `+`."
@@ -230,7 +230,7 @@
                           same for its stream and its POSTs
       - `:max-size`     — bytes a POST may have (default
                           `chunk/default-max-size`); over it, 413
-      - `:heartbeat-ms` — default `default-heartbeat-ms`"
+      - `:heartbeat-ms` — default 15000"
      ([hub] (handler hub {}))
      ([hub {:keys [client-id max-size heartbeat-ms]
             :or   {client-id    remote-sync/default-client-id
