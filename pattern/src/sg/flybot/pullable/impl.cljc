@@ -1422,7 +1422,7 @@
   [zmr]
   (let [t (get-in zmr [:vars 'type])
         spec (get-spec t)
-        result ((:parse spec) zmr)]
+        result ((mzsubseq [(:parse spec) mterm] nil) zmr)]
     (if (failure? result)
       (throw (ex-info (str "Invalid arguments for (? " t " ...)\n"
                            "  Expected: " (:args spec) "\n"
@@ -1436,6 +1436,9 @@
 (comment
   ;; arguments the spec does not parse
   (core->matcher '(? :val)) ;throws=>> {:error/data {:matcher-type :val :expected "(? :val <value>)"}}
+
+  ;; an argument the spec leaves
+  (core->matcher '(? :val 1 2)) ;throws=>> {:error/data {:matcher-type :val}}
   )
 
 (def core-rule
