@@ -143,7 +143,8 @@
 (defn error?
   "True when `v` is an `error` value."
   [v]
-  (and (map? v) (contains? v ::error)))
+  ;; a sorted map compares its keys, and may throw on ::error
+  (and (map? v) (not (sorted? v)) (contains? v ::error)))
 
 ^:rct/test
 (comment
@@ -151,8 +152,8 @@
   (error :forbidden "No") ;=> {::error {:type :forbidden :message "No"}}
 
   ;; a plain :error key is data
-  (map error? [(error :forbidden "No") {:error {:type :forbidden}} nil])
-  ;=> [true false false]
+  (map error? [(error :forbidden "No") {:error {:type :forbidden}} (sorted-map "a" 1) nil])
+  ;=> [true false false false]
   )
 
 ;;=============================================================================
@@ -228,32 +229,35 @@
 ;; Collection Type
 ;;=============================================================================
 
+(defn- refuse-query
+  "Throws for a query of the client that no collection answers. The ex-data
+   is an `error`."
+  [message data]
+  (throw (ex-info message (merge (error :invalid-query message) data))))
+
 (defn- lookup-by-query
   "Core lookup logic shared by CLJ and CLJS implementations."
   [data-source id-key indexes query not-found]
   (cond
     (not (map? query))
-    not-found
+    (refuse-query "A query is a map" {:query query})
 
     (empty? query)
-    (throw (ex-info "Empty query not allowed" {:query query}))
+    (refuse-query "Empty query not allowed" {:query query})
 
-    (contains? query id-key)
-    (or (fetch data-source query) not-found)
-
-    (some #(= (set (keys query)) %) indexes)
+    (or (contains? query id-key) (some #(= (set (keys query)) %) indexes))
     (or (fetch data-source query) not-found)
 
     :else
-    (throw (ex-info "No index for query"
-                    {:query query :available-indexes indexes}))))
+    (refuse-query "No index for query" {:query query :available-indexes indexes})))
 
 ^:rct/test
 (comment
   (def empty-coll (collection (atom-source)))
 
-  ;; a key that is not a map finds nothing, a write key included
-  (get empty-coll [nil {:name "Dan"}]) ;=> nil
+  ;; a key that is not a map, a write key included: get only reads
+  (get empty-coll [nil {:name "Dan"}])
+  ;throws=>> {:error/message "A query is a map"}
 
   ;; Empty query validation
   (get empty-coll {})
@@ -699,7 +703,7 @@
   "Find first item in db matching query. Looks up by id-key first if present."
   [db id-key query]
   (when (empty? query)
-    (throw (ex-info "Empty query not allowed" {:query query})))
+    (refuse-query "Empty query not allowed" {:query query}))
   (if-let [id (get query id-key)]
     (get db id)
     (first (filter #(matches-query? % query) (vals db)))))

@@ -138,6 +138,8 @@ A wrapper refuses a read or a write by returning an error value in place of the 
 A write key `[query value]` holds the arguments of `mutate!`. `lookup-key` runs it: `mutate!` on a `Mutable` collection, a `:not-found` error on nil, a `:forbidden` error on any other. It passes any other key to `get`, which only reads.
 
 ```clojure
+(def items (coll/collection (coll/atom-source)))
+
 (coll/lookup-key items [nil {:name "Alice"}])     ;=> {:name "Alice", :id 1}
 (coll/lookup-key items [{:id 1} {:name "Bob"}])   ;=> {:name "Bob", :id 1}
 (coll/lookup-key items {:id 1})                   ;=> {:name "Bob", :id 1}, as get
@@ -275,7 +277,7 @@ A map you can read but not list, where some fields are cheap and some cost a que
               #{:post/author}}})    ; allows (get coll {:post/author "alice"})
 ```
 
-`get` throws "No index for query" on a query that holds no index and no `id-key`.
+`get` throws on a key that is not a map, and on a query that holds no index and no `id-key`.
 
 ## Public API
 

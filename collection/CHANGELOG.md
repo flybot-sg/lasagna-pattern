@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `wrap-mutable` refuses a `mutate!` with a nil query and a nil value before its function runs, as a collection does - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - `validated` returns `(error :invalid-mutation message)`, not `{:error {:type :invalid-mutation :message message}}` - [#72](https://github.com/flybot-sg/lasagna-pattern/issues/72).
 - `->wire` of `read-only` and `wrap-mutable` returns the wrapped value: call `realize` for Clojure data. Over plain data, such as `(read-only {:a 1})`, `->wire` threw - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- `get` with a key that is not a map throws "A query is a map". It returned nil, so a mistyped query or write looked like a missing item - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- The exception of a query a collection cannot answer, such as "No index for query", holds an `:invalid-query` `error` in its `ex-data` - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 
 ## [0.1.5] - 2026-09-25
 
