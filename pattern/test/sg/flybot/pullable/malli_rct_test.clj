@@ -134,12 +134,32 @@
         [[:ref ::a] ::a [:merge ::a [:map [:b :int]]]])
   ;=> [{:a 1} {:a 1} {:a 1 :b 2}]
 
-  ;; :or, :orn and :multi keep the keys one alternative declares
+  ;; :or and :orn keep the keys one alternative declares
   (mapv #(:val ((compile-pattern '{} {:schema (m/schema %)}) (vmr {:a 1 :b 2 :z 0})))
         [[:or [:map [:a :int]] [:map [:b :int]]]
-         [:orn [:x [:map [:a :int]]] [:y [:map [:b :int]]]]
-         [:multi {:dispatch :a} [1 [:map [:a :int]]] [2 [:map [:b :int]]]]])
-  ;=> [{:a 1 :b 2} {:a 1 :b 2} {:a 1 :b 2}]
+         [:orn [:x [:map [:a :int]]] [:y [:map [:b :int]]]]])
+  ;=> [{:a 1 :b 2} {:a 1 :b 2}]
+
+  ;; :multi keeps the keys the branch of the value declares, under a key, in
+  ;; `$` and in a variable: the default branch when none has its tag, and no
+  ;; key when there is no default or :dispatch throws
+  (def item [:multi {:dispatch :type}
+             [:pub [:map [:n :int]]]
+             [:priv [:map [:n :int] [:pw :string]]]])
+  (defn read-item [schema type]
+    (mapv #(:vars ((compile-pattern % {:schema (m/schema schema)}) (vmr {:type type :n 1 :pw "s"})))
+          '[{:n ?n :pw ?pw} ?item]))
+  (mapv #(read-item item %) [:pub :priv :other])
+  ;=>
+  '[[{n 1 pw nil} {item {:n 1}}]
+    [{n 1 pw "s"} {item {:n 1 :pw "s"}}]
+    [{n nil pw nil} {item {}}]]
+  (mapv #(read-item % :other) [(conj item [::m/default [:map [:n :int]]])
+                               (assoc-in item [1 :dispatch] (comp inc :type))])
+  ;=> '[[{n 1 pw nil} {item {:n 1}}] [{n nil pw nil} {item {}}]]
+
+  ;; a union that holds a :multi trims by its branch too
+  (read-item [:or :string item] :pub) ;=> '[{n 1 pw nil} {item {:n 1}}]
 
   ;; :and trims to the children that declare keys
   (:val ((compile-pattern '{} {:schema (m/schema [:and [:map [:a :int]] [:fn map?]])})

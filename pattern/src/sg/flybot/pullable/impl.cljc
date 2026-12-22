@@ -2004,8 +2004,8 @@
 (defn- check-pattern!
   "Validate pattern against schema. Throws on violation.
    Returns the pattern, see schema/check-pattern!."
-  [ptn s]
-  (schema/check-pattern! ptn s core-pattern?))
+  [ptn s opaque]
+  (schema/check-pattern! ptn s core-pattern? (or opaque (constantly false))))
 
 ;;-----------------------------------------------------------------------------
 ;; Pattern Compilation (Phase 2)
@@ -2116,7 +2116,7 @@
                                  (rewrite-pattern rules)  ; custom rules first
                                  (rewrite-pattern default-rewrite-rules))  ; then defaults
                        :else (rewrite-pattern ptn default-rewrite-rules))
-           checked (check-pattern! rewritten schema)]
+           checked (check-pattern! rewritten schema opaque)]
        (binding [*resolve-sym* (or resolve *resolve-sym*)
                  *eval-form* (or eval-fn *eval-form*)
                  *opaque* (or opaque *opaque*)]
@@ -2178,6 +2178,10 @@
   (let [r ((compile-pattern '[{:a {:b ?x}} {:a ?y}] {:opaque :error}) (vmr [{:error 1} {:a 2}]))]
     [(:val r) (update (:vars r) 'x unknown?) (:opaque r)])
   ;=> [[{:error 1} {:a 2}] '{x true y 2} {[0] {:error 1}}]
+
+  ;; also when the schema trims the value before the match
+  (:opaque ((compile-pattern '[?x ?more*] {:schema [:tuple :number :string] :opaque :error}) (vmr [1 {:error 1}])))
+  ;=> {[1] {:error 1}}
   )
 
 (defn compile-failure

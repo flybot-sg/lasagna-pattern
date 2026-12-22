@@ -213,7 +213,7 @@ Optional compile-time validation using `:schema` option:
 
 `[:map-of K V]` checks keys against `K` the same way. Give each other Malli form as an `m/schema`. A raw form such as `[:vector X]` inside a plain map is a schema no rule knows: it refuses map and seq patterns.
 
-A schema also trims the result. `$` and each variable keep only what the schema declares. A variable is trimmed by the schema of the place that bound it: under `(? :or ...)`, by the alternative that matched. A union such as `[:or ...]` keeps a key one of its alternatives declares. `:any`, `:map` and `:seq` keep a value whole. A collection where the schema declares a leaf is dropped. A failure's `:value` is nil.
+A schema also trims the result. `$` and each variable keep only what the schema declares. A variable is trimmed by the schema of the place that bound it: under `(? :or ...)`, by the alternative that matched. A union such as `[:or ...]` keeps a key one of its alternatives declares. A Malli `[:multi ...]` keeps the keys its branch for the value declares, and no key when no branch has the value's tag. A pattern may name a key of any branch: `?pw` is nil on a value whose branch does not declare `:pw`. A collection with `:ilookup` inside such a value is the exception: a pattern that names its key, such as `{:comments ?cs}`, reads the fields any branch declares for it. Give it the same fields in every branch. `:any`, `:map` and `:seq` keep a value whole. A collection where the schema declares a leaf is dropped. A failure's `:value` is nil.
 
 ```clojure
 ((match-fn {:user ?u} [$ ?u] {:schema {:user {:name :string}}})

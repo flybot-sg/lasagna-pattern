@@ -47,10 +47,15 @@
 
 (defn- make-malli-rule
   "Create a schema rule for Malli schemas."
-  [m-schema? m-type m-children m-entries m-properties m-explainer humanize m-deref-all]
+  [m-schema? m-type m-children m-entries m-properties m-explainer humanize m-deref-all m-eval m-options]
   (letfn [(alternatives [s] (if-let [es (m-entries s)] (map second es) (m-children s)))
           (elements [s] (let [s (m-deref-all s)]
-                          (if (regex-types (m-type s)) (mapcat elements (alternatives s)) [s])))]
+                          (if (regex-types (m-type s)) (mapcat elements (alternatives s)) [s])))
+          (picker [s] (let [branches (into {} (map (juxt first second)) (m-entries s))
+                            dispatch (m-eval (:dispatch (m-properties s)) (m-options s))]
+                        (fn [v]
+                          (try (get branches (dispatch v) (:malli.core/default branches))
+                               (catch #?(:cljs :default :default Exception) _ nil)))))]
     (fn malli-rule [s]
       (when (m-schema? s)
         (let [s (m-deref-all s)
@@ -75,7 +80,8 @@
                        :child-schema (constantly v)
                        :key-error (key-error-fn m-explainer humanize k)})
             :maybe (when-let [inner (first (m-children s))] (malli-rule inner))
-            (:or :orn :multi) (schema/union-info (alternatives s))
+            (:or :orn) (schema/union-info (alternatives s))
+            :multi (schema/tagged-info s (alternatives s) (picker s))
             ;; A child that declares no keys or elements, such as [:fn ...], adds none
             :and (let [cs (remove #(= :any (schema/infer-schema-type %)) (m-children s))
                        declaring (filter #(some (schema/get-schema-info %) [:valid-keys :child-schema :key-error]) cs)]
@@ -100,10 +106,12 @@
          @(requiring-resolve 'malli.core/properties)
          @(requiring-resolve 'malli.core/explainer)
          @(requiring-resolve 'malli.error/humanize)
-         @(requiring-resolve 'malli.core/deref-all))))))
+         @(requiring-resolve 'malli.core/deref-all)
+         @(requiring-resolve 'malli.core/eval)
+         @(requiring-resolve 'malli.core/options))))))
 
 ;; CLJS: malli required at compile time via ns :require
 #?(:cljs
    (schema/register-schema-rule!
     (make-malli-rule m/schema? m/type m/children m/entries m/properties
-                     m/explainer me/humanize m/deref-all)))
+                     m/explainer me/humanize m/deref-all m/eval m/options)))

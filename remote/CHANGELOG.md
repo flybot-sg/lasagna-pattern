@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Under a Malli `:multi` schema, a client could read or test a field that only another branch declares. It reads as nil - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- An error in a `[:tuple ...]` read as nil when the pattern had a variable-length element, such as `[?a ?r*]`. The response reports it - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A predicate that throws on a value is a 422 `:match-failure`, and a request with no pattern or a literal one a 422 `:invalid-pattern`. A predicate or a literal pattern gave 500, with the message of the exception - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A nil or false param replaces its `$param`. The symbol stayed in the pattern, so `[$query $value]` with a nil value was not a delete - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A `$param` with no value in `:params` is `:invalid-pattern` (422), and nothing runs. The symbol stayed in the pattern, so a write stored it as data and a read found nothing - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).

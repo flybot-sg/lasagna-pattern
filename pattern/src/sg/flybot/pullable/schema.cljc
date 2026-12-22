@@ -18,7 +18,7 @@
 (defn register-schema-rule!
   "Register a rule for schema type inference.
    Rule: (schema) -> {:type t, :child-schema fn, :valid-keys set, :key-error fn,
-                      :positional? bool} | nil
+                      :positional? bool, :resolve fn} | nil
    `:type` :map, :seq or :any. Any other type is a leaf, which holds no keys
    or elements.
    `:key-error` (fn [k]) -> nil when `k` is valid. {::undeclared why} when
@@ -26,6 +26,8 @@
    Else why `k` is invalid.
    `:positional?` true when `:child-schema` takes an element's position, as in
    a tuple. `:child-schema` then returns nil past the last position.
+   `:resolve` (fn [value]) -> the info that describes `value`, for a union
+   that tells its alternatives apart, see `tagged-info`.
    Return nil if rule doesn't apply. Rules tried in reverse order."
   [rule]
   (swap! schema-rules conj rule))
@@ -43,6 +45,12 @@
   ;; a schema no rule knows
   (get-schema-info 42) ;=> {:type :unknown}
   )
+
+(defn- info-of
+  "The info `schema` gives for `value`."
+  [schema value]
+  (let [{:keys [resolve] :as info} (get-schema-info schema)]
+    (if resolve (resolve value) info)))
 
 (defn ^:no-doc infer-schema-type
   "Infer the type keyword from a schema value."
@@ -158,18 +166,26 @@
   ;=> [{:type :string} {:type :leaf}]
   )
 
-(defn ^:no-doc union-info
-  "Info for a value one of `schemas` describes. Alternatives of one kind
-   merge; alternatives of several kinds stay apart under :parts, by kind."
-  [schemas]
-  (let [infos (mapcat #(let [info (get-schema-info %)]
-                         (if (= :union (:type info)) (vals (:parts info)) [info]))
-                      schemas)
+(defn- union-of-infos
+  "One info for alternatives. Those of one kind merge; those of several kinds
+   stay apart under :parts, by kind."
+  [infos]
+  (let [infos (mapcat #(if (= :union (:type %)) (vals (:parts %)) [%]) infos)
         parts (into {} (map (fn [[k infos]] [k (merge-infos infos)])) (group-by kind infos))]
     (cond
       (some #(= :any (:type %)) infos) {:type :any}
       (= 1 (count parts)) (val (first parts))
       :else {:type :union :parts parts})))
+
+(defn ^:no-doc union-info
+  "Info for a value one of `schemas` describes, see `union-of-infos`."
+  [schemas]
+  (let [infos (map get-schema-info schemas)]
+    (cond-> (union-of-infos infos)
+      (some :resolve infos)
+      (assoc :resolve (fn [v]
+                        (let [infos (map #(info-of % v) schemas)]
+                          (assoc (union-of-infos infos) :branches (into {} (map :branches) infos))))))))
 
 ^:rct/test
 (comment
@@ -182,6 +198,25 @@
 
   ;; an :any alternative accepts everything
   (union-info [:any {:a :number}]) ;=> {:type :any}
+  )
+
+(defn ^:no-doc tagged-info
+  "Info for union `schema` of `schemas`, where `(pick value)` gives the one
+   that describes `value`, or nil. A trimmed map holds the one picked for it
+   as metadata: `pick` may read a key that the trim drops."
+  [schema schemas pick]
+  (assoc (union-info schemas)
+         :resolve (fn [v]
+                    (if-let [s (or (get-in (meta v) [::branches schema]) (pick v))]
+                      (update (info-of s v) :branches assoc schema s)
+                      {:type :map :valid-keys #{}}))))
+
+^:rct/test
+(comment
+  ;; a pattern may name a key of any alternative, a value has those of its own
+  (let [{:keys [valid-keys resolve]} (tagged-info :s [{:a :any} {:b :any}] #(when (:a %) {:a :any}))]
+    [valid-keys (map (comp :valid-keys resolve) [{:a 1} {} (with-meta {} {::branches {:s {:b :any}}})])])
+  ;=> [#{:a :b} [#{:a} #{} #{:b}]]
   )
 
 (defn- narrow
@@ -212,38 +247,54 @@
 ;; Schema Filtering
 ;;=============================================================================
 
+(defn- lookup-only?
+  "Whether `v` gives values by key and does not list its keys."
+  [v]
+  (and #?(:cljs (satisfies? ILookup v) :default (instance? clojure.lang.ILookup v))
+       (not (seqable? v))))
+
 (defn ^:no-doc filter-by-schema
   "Trim `value` to what `schema` declares: a map to its declared keys, a seq
    or set element by element, each under its own schema. A map under a seq
    schema with :ilookup holds elements by lookup key. Drops a collection
    `schema` declares no map or seq for. `:any`, and a map or seq schema that
-   declares no keys or elements, keep it whole."
-  [value schema]
-  (if-not (coll? value)
-    value
-    (let [{:keys [type valid-keys key-error child-schema indexed-lookup?] :as info}
-          (narrow (get-schema-info schema) (if (map? value) :map :seq))]
-      (cond
-        (= type :any) value
+   declares no keys or elements, keep it whole. A trim before a match takes
+   `opaque`: it keeps a value `(opaque v)` flags, and reads the declared keys
+   of an ILookup into a map."
+  ([value schema] (filter-by-schema value schema nil))
+  ([value schema opaque]
+   (let [lookup? (and opaque (lookup-only? value))]
+     (if (or (not (or lookup? (coll? value)))
+             (and opaque (opaque value)))
+       value
+       (let [resolved (info-of schema value)
+             {:keys [type valid-keys key-error child-schema indexed-lookup?] :as info}
+             (narrow resolved (if (or lookup? (map? value)) :map :seq))
+             value (if (and lookup? (= :map type) valid-keys)
+                     (into {} (keep #(let [v (get value % ::none)] (when (not= ::none v) [% v]))) valid-keys)
+                     value)]
+         (cond
+           (or (= type :any) (and (lookup-only? value) (#{:map :seq} type))) value
 
-        (and (map? value) (or (= type :map) indexed-lookup?))
-        (if (or valid-keys key-error child-schema)
-          (reduce-kv (fn [acc k v]
-                       (cond-> acc
-                         (not (key-problem info k))
-                         (assoc k (cond-> v child-schema
-                                          (filter-by-schema (child-schema (if (= :seq type) 0 k)))))))
-                     {} value)
-          value)
+           (and (map? value) (or (= type :map) indexed-lookup?))
+           (cond-> (if (or valid-keys key-error child-schema)
+                     (reduce-kv (fn [acc k v]
+                                  (cond-> acc
+                                    (not (key-problem info k))
+                                    (assoc k (cond-> v child-schema
+                                                     (filter-by-schema (child-schema (if (= :seq type) 0 k)) opaque)))))
+                                {} value)
+                     value)
+             (seq (:branches resolved)) (vary-meta assoc ::branches (:branches resolved)))
 
-        (and (or (sequential? value) (set? value)) (= type :seq))
-        (if child-schema
-          (let [trim (fn [i v] (some->> (child-schema i) (filter-by-schema v)))]
-            (cond
-              (vector? value) (into [] (map-indexed trim) value)
-              (set? value) (into #{} (map #(trim 0 %)) value)
-              :else (map-indexed trim value)))
-          value)))))
+           (and (or (sequential? value) (set? value)) (= type :seq))
+           (if child-schema
+             (let [trim (fn [i v] (when-let [s (child-schema i)] (filter-by-schema v s opaque)))]
+               (cond
+                 (vector? value) (into [] (map-indexed trim) value)
+                 (set? value) (into #{} (map #(trim 0 %)) value)
+                 :else (map-indexed trim value)))
+             value)))))))
 
 ^:rct/test
 (comment
@@ -268,6 +319,16 @@
 
   ;; a union trims by the alternatives of the value's kind
   (filter-by-schema {:a 1 :z 0} [:or :string {:a :number}]) ;=> {:a 1}
+
+  ;; before a match, it keeps an opaque value and reads the keys of an ILookup
+  (filter-by-schema {:a :e :b {:c 1} :z :e} {:a {:c :any} :b :number} #{:e {:c 1}}) ;=> {:a :e :b {:c 1}}
+  (let [m {:a 1 :z 0}
+        lookup (reify clojure.lang.ILookup
+                 (valAt [_ k] (get m k))
+                 (valAt [_ k nf] (get m k nf)))]
+    [(filter-by-schema lookup {:a :number :b :number} #{})
+     (map #(identical? lookup (filter-by-schema lookup % #{})) [:map :any :string])])
+  ;=> [{:a 1} [true true false]]
   )
 
 (defn ^:no-doc filter-vars-by-schema
@@ -420,68 +481,73 @@
 (defn ^:no-doc check-pattern!
   "Validate pattern against schema. Throws on violation.
    Returns the pattern, the symbol of each variable marked with the schema of
-   the value it binds (see `mark-var`). In it, a seq pattern with a
-   variable-length element against a positional schema trims its value
-   before matching, as only then is an element's position known. From that
-   element on, each element meets the union of the positions it may hold.
-   core-pattern? checks if x is a (? :type ...) pattern."
-  [ptn schema core-pattern?]
-  (if-not (and schema (core-pattern? ptn))
-    ptn
-    (let [ptn-type (second ptn)
-          info (get-schema-info schema)
-          check (fn [x s]
-                  (if (and s (core-pattern? x))
-                    (check-pattern! x s core-pattern?)
-                    x))]
-      (when-not (accepts? info ptn-type)
-        (throw (ex-info (str "Schema violation: pattern " ptn-type " vs schema " (:type info)
-                             (case [ptn-type (:type info)]
-                               [:map :seq] " (add :ilookup to schema for indexed lookup)"
-                               ([:map :unknown] [:seq :unknown])
-                               " (no schema rule knows it: for Malli, require sg.flybot.pullable.malli and pass m/schema)"
-                               nil))
-                        {:pattern-type ptn-type :schema-type (:type info) :schema schema})))
-      ;; a keyword reads a key of a map this schema does not declare
-      (when (and (= :sub ptn-type) (not= :any (:type info)) (not (fn? (last ptn))))
-        (throw (ex-info (str "(? :sub " (pr-str (last ptn)) ") needs a function under a schema")
-                        {:value (last ptn) :schema schema})))
-      (let [{:keys [type child-schema positional?] :as narrowed} (narrow info ptn-type)
-            var-len (when (and positional? (= :seq ptn-type))
-                      (first-var-length ptn core-pattern?))
-            tail (when var-len
-                   (union-of (take-while some? (map child-schema (iterate inc var-len)))))
-            checked
-            (case ptn-type
-              :map
-              (into []
-                    (mapcat
-                     (fn [[k child]]
-                       (when-let [why (key-problem narrowed k)]
-                         (throw (if-let [[_ detail] (when (map? why) (find why ::undeclared))]
-                                  (ex-info (cond-> (str "Key " (pr-str k) " not in schema")
-                                             detail (str ": " (pr-str detail)))
-                                           {:key k ::undeclared true})
-                                  (ex-info (str "Invalid key " (pr-str k) ": " (pr-str why)) {:key k :error why}))))
-                       ;; On a :seq schema with :ilookup, a key looks up an element
-                       [k (check child (when child-schema (child-schema (if (= :seq type) 0 k))))]))
-                    (partition 2 (drop 2 ptn)))
-              :seq
-              (into []
-                    (map-indexed
-                     (fn [i child]
-                       (let [s (if (and var-len (>= i var-len)) tail (when child-schema (child-schema i)))]
-                         (when (and child-schema (nil? s) (core-pattern? child) (= :one (second child)))
-                           (throw (ex-info (str "Position " i " not in schema")
-                                           {:position i :schema schema ::undeclared true})))
-                         (check child s))))
-                    (drop 2 ptn))
-              ;; Other pattern types
-              (mapv #(check % schema) (drop 2 ptn)))
-            checked-ptn (mark-var (with-meta (apply list '? ptn-type checked) (meta ptn)) schema)]
-        (if var-len
-          (list '? :-> (list '? :update #(filter-by-schema % schema)) checked-ptn)
-          checked-ptn)))))
+   the value it binds (see `mark-var`). In it, two patterns trim their value
+   before matching, as only the data tells which schema applies:
+   - a seq pattern with a variable-length element against a positional
+     schema. From that element on, each element meets the union of the
+     positions it may hold.
+   - a map or seq pattern against a union that picks its alternative.
+   core-pattern? checks if x is a (? :type ...) pattern, and opaque flags the
+   values that trim keeps."
+  ([ptn schema core-pattern?]
+   (check-pattern! ptn schema core-pattern? (constantly false)))
+  ([ptn schema core-pattern? opaque]
+   (if-not (and schema (core-pattern? ptn))
+     ptn
+     (let [ptn-type (second ptn)
+           info (get-schema-info schema)
+           check (fn [x s]
+                   (if (and s (core-pattern? x))
+                     (check-pattern! x s core-pattern? opaque)
+                     x))]
+       (when-not (accepts? info ptn-type)
+         (throw (ex-info (str "Schema violation: pattern " ptn-type " vs schema " (:type info)
+                              (case [ptn-type (:type info)]
+                                [:map :seq] " (add :ilookup to schema for indexed lookup)"
+                                ([:map :unknown] [:seq :unknown])
+                                " (no schema rule knows it: for Malli, require sg.flybot.pullable.malli and pass m/schema)"
+                                nil))
+                         {:pattern-type ptn-type :schema-type (:type info) :schema schema})))
+       ;; a keyword reads a key of a map this schema does not declare
+       (when (and (= :sub ptn-type) (not= :any (:type info)) (not (fn? (last ptn))))
+         (throw (ex-info (str "(? :sub " (pr-str (last ptn)) ") needs a function under a schema")
+                         {:value (last ptn) :schema schema})))
+       (let [{:keys [type child-schema positional?] :as narrowed} (narrow info ptn-type)
+             var-len (when (and positional? (= :seq ptn-type))
+                       (first-var-length ptn core-pattern?))
+             tail (when var-len
+                    (union-of (take-while some? (map child-schema (iterate inc var-len)))))
+             checked
+             (case ptn-type
+               :map
+               (into []
+                     (mapcat
+                      (fn [[k child]]
+                        (when-let [why (key-problem narrowed k)]
+                          (throw (if-let [[_ detail] (when (map? why) (find why ::undeclared))]
+                                   (ex-info (cond-> (str "Key " (pr-str k) " not in schema")
+                                              detail (str ": " (pr-str detail)))
+                                            {:key k ::undeclared true})
+                                   (ex-info (str "Invalid key " (pr-str k) ": " (pr-str why)) {:key k :error why}))))
+                        ;; On a :seq schema with :ilookup, a key looks up an element
+                        [k (check child (when child-schema (child-schema (if (= :seq type) 0 k))))]))
+                     (partition 2 (drop 2 ptn)))
+               :seq
+               (into []
+                     (map-indexed
+                      (fn [i child]
+                        (let [s (if (and var-len (>= i var-len)) tail (when child-schema (child-schema i)))]
+                          (when (and child-schema (nil? s) (core-pattern? child) (= :one (second child)))
+                            (throw (ex-info (str "Position " i " not in schema")
+                                            {:position i :schema schema ::undeclared true})))
+                          (check child s))))
+                     (drop 2 ptn))
+               ;; Other pattern types
+               (mapv #(check % schema) (drop 2 ptn)))
+             checked-ptn (mark-var (with-meta (apply list '? ptn-type checked) (meta ptn)) schema)]
+         (if (or var-len (and (:resolve info) (#{:map :seq} ptn-type)))
+           (list '? :-> (list '? :update #(filter-by-schema % schema opaque)) checked-ptn)
+           checked-ptn))))))
 
 ^:rct/test
 (comment

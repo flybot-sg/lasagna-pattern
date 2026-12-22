@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - With a `:schema`, `(? :sub :secret)` read a key the schema does not declare, from a map under a leaf or under a union with a leaf such as `[:or :string {:name :string}]`. `(? :sub f)` now needs a function there, else the pattern fails as `:pattern` - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - With a `:schema`, a variable bound at two places, such as `{:a ?x :b ?x}`, compares what the schema declares at both. A difference in a field the schema does not declare failed the match, so a client could test that field - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- With a Malli `:multi` schema, a value kept the keys that any branch declares, and a pattern could read or test them. It now has the keys of its own branch, or of `:malli.core/default`, and none when no branch has its tag - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- With `:opaque`, a flagged value in a `[:tuple ...]` matched with a variable-length element, such as `[?a ?r*]`, was dropped without a trace. The result's `:opaque` holds it - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A predicate that throws, such as `(?n :when pos?)` on a string, fails the match with the reason `Predicate threw`, and `:or` takes its next alternative. The exception went to the caller - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A literal or nil given as the whole pattern fails with matcher type `:pattern`. Calling the result threw - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - The `:reason` of a `:regex` failure no longer holds the string - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
