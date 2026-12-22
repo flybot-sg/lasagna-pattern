@@ -1,7 +1,7 @@
 (ns sg.flybot.pullable.collection.malli-rct-test
   "RCT blocks that need Malli. Outside src so rct-clr skips them."
   (:require [sg.flybot.pullable.collection :as coll]
-            [sg.flybot.pullable.collection.malli :refer [lookup-key-schema validated write-key-schema]]
+            [sg.flybot.pullable.collection.malli :refer [lookup-key-schema validated wire-form]]
             [malli.core :as m]
             [sg.flybot.pullable.sample :refer [generate]]))
 
@@ -28,26 +28,29 @@
       (coll/mutate! {:id 1} {:name "x"})
       ::coll/error
       :message)
-  ;=> "update is not allowed"
+  ;=> "[\"not allowed\"]"
 
-  ;; write-key-schema: one branch per allowed write, a delete only with :delete
-  (map (partial m/validate (write-key-schema (dissoc writes :delete)))
+  ;; one branch per allowed write, a delete only with :delete
+  (map (partial m/validate (lookup-key-schema :map (dissoc writes :delete)))
        [[nil {:name "A"}] [{:id 1} nil] [{:id 1} {:name "A"}]])
   ;=> [true false true]
 
   ;; an update without :query allows no write
-  (write-key-schema {:update [:map]})
+  (lookup-key-schema :map {:update [:map]})
   ;throws=>> {:error/message #"No write allowed"}
-
-  ;; each branch holds the shape of its write as :key-shape
-  (map (fn [[op _ s]] [op (m/form (:key-shape (m/properties s)))])
-       (m/children (write-key-schema {:query :map :create :map :delete true})))
-  ;=> [[:create [:tuple :nil :map]] [:delete [:tuple :map :nil]]]
 
   ;; a read key, an allowed write, a write the policy leaves out
   (map (partial m/validate (lookup-key-schema :any {:create :map}))
        [{:id 1} [nil {:name "A"}] [{:id 1} nil]])
   ;=> [true true false]
+
+  ;; wire-form: a function, a regex, a schema in the properties of another
+  (wire-form [:map {:in (m/schema :int)} [:a [:fn {:error/message "odd"} odd?]] [:b [:re #"a+"]]])
+  ;=> '[:map {:in :int} [:a [:fn {:error/message "odd"} fn]] [:b [:re "a+"]]]
+
+  ;; an :orn for a :multi whose :dispatch is a function only
+  (map wire-form [[:multi {:dispatch map? :doc "d"} [true :map]] [:multi {:dispatch :type} [:a :map]]])
+  ;=> [[:orn {:doc "d"} [true :map]] [:multi {:dispatch :type} [:a :map]]]
   )
 
 ^:rct/test

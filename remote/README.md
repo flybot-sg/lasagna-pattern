@@ -32,6 +32,7 @@ A client sends a [pattern](../pattern) over HTTP. The server matches it against 
 ```clojure
 (require '[sg.flybot.pullable.remote :as remote]
          '[sg.flybot.pullable.malli] ; lets :schema take Malli schemas
+         '[sg.flybot.pullable.collection.malli :as coll-malli]
          '[malli.core :as m])
 
 ;; api-fn: a Ring request to {:data :schema :errors :sample}
@@ -39,8 +40,8 @@ A client sends a [pattern](../pattern) over HTTP. The server matches it against 
   {:data   {:posts posts-collection
             :users users-collection}
    :schema (m/schema [:map
-                      [:posts [:vector {:ilookup true} Post]]
-                      [:users [:vector {:ilookup true} User]]])
+                      [:posts [:vector {:ilookup (coll-malli/lookup-key-schema [:map [:id :int]] {:create CreatePost})} Post]]
+                      [:users [:vector {:ilookup true} User]]])  ; reads only
    :errors {:codes {:forbidden 403}}})
 
 ;; Create Ring handler
@@ -223,7 +224,7 @@ The schema checks writes as it checks reads, when the key schema declares them w
          Post]]
 ```
 
-Remote checks every key before a write runs, so a request the schema refuses writes nothing. `{:ilookup true}` and `{:ilookup :any}` accept every key, so they refuse no write.
+Remote checks every key before a write runs, so a request the schema refuses writes nothing. `{:ilookup true}` takes any map as key, so it refuses every write. `{:ilookup :any}` takes any key, a write included.
 
 ## Security
 

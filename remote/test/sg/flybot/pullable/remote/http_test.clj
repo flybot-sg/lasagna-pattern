@@ -5,6 +5,7 @@
    [malli.core :as m]
    [ring.adapter.jetty :as jetty]
    [sg.flybot.pullable.collection :as coll]
+   [sg.flybot.pullable.collection.malli :as coll-malli]
    [sg.flybot.pullable.malli]
    [sg.flybot.pullable.remote :as remote]
    [sg.flybot.pullable.remote.client :as client]
@@ -250,6 +251,53 @@
                    decode-body
                    (get 'c)
                    (dissoc :id))))))))
+
+(deftest write-schema-apart-from-read-schema-test
+  (let [users  (coll/collection (coll/atom-source {:initial [{:id 1 :name "Ann" :email "ann@x" :password "old"}]}))
+        key    [:map {:closed true} [:id :int]]
+        writes {:query  key
+                :update [:map {:closed true} [:name {:optional true} :string] [:password {:optional true} :string]]}
+        schema (fn [entity] [:map [:users [:vector {:ilookup (coll-malli/lookup-key-schema key writes)} entity]]])
+        api    (constantly
+                {:data   {:member {:users users} :admin {:users users}}
+                 :schema {:member (m/schema (schema [:map [:id :int] [:name :string]]))
+                          :admin  (m/schema (schema [:map [:id :int] [:name :string] [:email :string]]))}})
+        pull   (partial remote/execute api)]
+    (testing "A field the writes declare and the entity does not is stored, and never read back"
+      (is (= '{u {:id 1 :name "Ann"}} (pull '{:member {:users {[{:id 1} {:password "new"}] ?u}}})))
+      (is (= "new" (:password (get users {:id 1})))))
+    (testing "A read-back or a read that names it is refused, and the write does not run"
+      (is (= [:schema-violation :schema-violation]
+             (map #(-> (pull %) :errors first :code)
+                  '[{:member {:users {[{:id 1} {:password "x"}] {:password ?p}}}}
+                    {:member {:users {{:id 1} {:password ?p}}}}])))
+      (is (= "new" (:password (get users {:id 1})))))
+    (testing "A field the entity declares and the writes do not is read-only"
+      (is (= '{e "ann@x"} (pull '{:admin {:users {{:id 1} {:email ?e}}}})))
+      (is (= :schema-violation
+             (-> (pull '{:admin {:users {[{:id 1} {:email "x"}] ?_}}}) :errors first :code))))
+    (testing "Each role reads its own fields of the same entity"
+      (is (= '{m [{:id 1 :name "Ann"}] a [{:id 1 :name "Ann" :email "ann@x"}]}
+             (pull '{:member {:users ?m} :admin {:users ?a}}))))))
+
+(deftest ilookup-true-takes-reads-only-test
+  (let [items (coll/collection (coll/atom-source {:initial [{:id 1}]}))
+        pull  (fn [ilookup ptn]
+                (remote/execute (constantly {:data   {:items items}
+                                             :schema (m/schema [:map [:items [:vector {:ilookup ilookup} [:map [:id :int]]]]])})
+                                ptn))]
+    (is (= '{i {:id 1}} (pull true '{:items {{:id 1} ?i}})))
+    (is (= [:schema-violation] (map :code (:errors (pull true '{:items {[{:id 1} nil] ?_}})))))
+    (is (= 1 (count items)))
+    (testing ":any takes any key, a write included"
+      (is (= '{ok true} (pull :any '{:items {[{:id 1} nil] ?ok}}))))))
+
+(deftest served-key-schema-compiles-test
+  (testing "A client compiles the key schema a server serves"
+    (let [handler (http/make-handler
+                   (constantly {:schema (m/schema [:map-of (coll-malli/lookup-key-schema :map {:create :map}) :any])}))
+          served  (:schema (decode-body (handler {:request-method :get :uri "/api/_schema" :headers {}})))]
+      (is (= [true false] (map #(m/validate served {% 1}) [[nil {:a 1}] 5]))))))
 
 (deftest read-failure-without-errors-config-422-test
   (testing "Read failure without :errors config returns 422 (generic match-failure)"

@@ -89,29 +89,24 @@
   (:reason ((compile-pattern '{:history {{:id 1} {:bogus ?x}}} {:schema by-id}) (vmr {})))
   ;=> "Key :bogus not in schema"
 
-  ;; A union key schema reports why the branch that takes the key refuses it
-  (def unioned (m/schema [:map [:xs [:vector {:ilookup [:or [:map {:closed true} [:id :int]]
-                                                        [:tuple {:key-shape [:tuple :nil :map]}
-                                                         :nil [:map [:title :string]]]]}
+  ;; a key schema by form: a wrong value is :pattern, an undeclared map key or
+  ;; a form with no branch is :schema
+  (def by-form (m/schema [:map [:xs [:vector {:ilookup [:multi {:dispatch map?}
+                                                        [true [:map {:closed true} [:id :int]]]]}
                                      :any]]]))
-  (map #(:reason ((compile-pattern {:xs {% '?x}} {:schema unioned}) (vmr {})))
-       [{:id "1"} [nil {:title 42}]])
+  (map #((juxt :matcher-type :reason) ((compile-pattern {:xs {% '?x}} {:schema by-form}) (vmr {})))
+       [{:id "1"} {:id 1 :v 2} [1]])
   ;=>
-  ["Invalid key {:id \"1\"}: {:id [\"should be an integer\"]}"
-   "Invalid key [nil {:title 42}]: [nil {:title [\"should be a string\"]}]"]
+  [[:pattern "Invalid key {:id \"1\"}: {:id [\"should be an integer\"]}"]
+   [:schema "Key {:id 1, :v 2} not in schema: {:v [\"disallowed key\"]}"]
+   [:schema "Key [1] not in schema"]]
 
-  ;; a branch that declares every map key of the key goes before one that
-  ;; does not
-  (:reason ((compile-pattern '{:xs {{:b "x"} ?v}}
-                             {:schema (m/schema [:map [:xs [:vector {:ilookup [:or [:map {:closed true} [:a :int]]
-                                                                                    [:map {:closed true} [:b :int]]]}
-                                                            :any]]])})
-            (vmr {})))
-  ;=> "Invalid key {:b \"x\"}: {:b [\"should be an integer\"]}"
-
-  ;; a key no branch takes is :schema, here one its :key-shape refuses
-  (:matcher-type ((compile-pattern '{:xs {[{:id 1} {:title "T"}] ?x}} {:schema unioned}) (vmr {})))
-  ;=> :schema
+  ;; :ilookup true takes a map
+  (map #(:matcher-type ((compile-pattern {:users {% '?u}}
+                                         {:schema (m/schema [:map [:users [:vector {:ilookup true} :any]]])})
+                        (vmr {:users {}})))
+       [{:id 1} [nil {:id 1}]])
+  ;=> [nil :schema]
 
   ;; Results are trimmed: a map of elements by lookup key and an element from
   ;; an indexed lookup, each value of a :map-of, each element of a :set

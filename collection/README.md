@@ -33,7 +33,7 @@ posts                                                             ; no restricti
 [sg.flybot/lasagna-collection "RELEASE"]
 ```
 
-The only required dependency is `org.clojure/clojure`. Add `metosin/malli` to use [`validated`](#validated) and [`write-key-schema`](#write-key-schema). The core namespace runs on [ClojureCLR](https://github.com/clojure/clojure-clr). Malli has no CLR port, so `validated`, `write-key-schema` and `sample` do not.
+The only required dependency is `org.clojure/clojure`. Add `metosin/malli` to use [`validated`](#validated) and [`lookup-key-schema`](#lookup-key-schema). The core namespace runs on [ClojureCLR](https://github.com/clojure/clojure-clr). Malli has no CLR port, so `validated`, `lookup-key-schema` and `sample` do not.
 
 ## Quick Start
 
@@ -211,23 +211,29 @@ Malli checks each write before the inner collection gets it. Requires `metosin/m
 (coll/mutate! checked nil {:title "New" :content "..."})   ; calls restricted
 (coll/mutate! checked nil {:title "New"})                  ;=> (coll/error :invalid-mutation "[nil {:content [\"missing required key\"]}]")
 (coll/mutate! checked {:post/id "1"} {:title "x"})         ;=> (coll/error :invalid-mutation "[#:post{:id [\"should be an integer\"]}]")
-(coll/mutate! checked {:post/id 1} nil)                    ;=> (coll/error :invalid-mutation "delete is not allowed")
+(coll/mutate! checked {:post/id 1} nil)                    ;=> (coll/error :invalid-mutation "[\"not allowed\"]")
 ```
 
 On invalid input, `validated` returns `(coll/error :invalid-mutation <humanized>)` and does not call the inner collection. Put it outermost, so it checks the client's input before another wrapper adds server-side fields.
 
-### write-key-schema
+### lookup-key-schema
 
-`write-key-schema` gives the same policy as a Malli key schema. `lookup-key-schema` adds a read key to it. In the `:ilookup` of a collection schema, it checks the reads and writes of a pattern before they run:
+`lookup-key-schema` gives a read key and the same policy as one Malli key schema. In the `:ilookup` of a collection schema, it checks the reads and writes of a pattern before they run:
 
 ```clojure
 [:vector {:ilookup (coll-malli/lookup-key-schema [:map [:post/id :int]] post-writes)}
  Post]
 ```
 
-`lookup-key-schema` does not take a write key as a read. So with a read key such as `:any`, it still refuses the writes the policy leaves out.
+It is a `:multi` with a branch per operation: `:read`, `:create`, `:update` and `:delete`. So with a read key such as `:any`, it still refuses the writes the policy leaves out.
+
+The policy and `Post` are separate. A field only the policy declares, such as a password, is written and never read back. A field only `Post` declares is read-only.
 
 `validated` checks a call to `mutate!`. `lookup-key-schema` checks a pattern.
+
+### wire-form
+
+`wire-form` turns a Malli schema into data that a client can compile. On CLJ, a loaded `collection.malli` also makes each Malli schema `Wireable`, so `remote` can serve it. On CLJS, call `wire-form`.
 
 ### lookup
 
@@ -280,7 +286,6 @@ A map you can read but not list, where some fields are cheap and some cost a que
 | `read-only` | `[coll]` | `coll` without writes |
 | `wrap-mutable` | `[coll mutate-fn]` | `coll` with `mutate-fn` for writes |
 | `validated` | `[target schemas]` | `target` with a Malli check on each write (`sg.flybot.pullable.collection.malli`) |
-| `write-key-schema` | `[schemas]` | Malli key schema of the writes `schemas` allow (`sg.flybot.pullable.collection.malli`) |
 | `lookup-key-schema` | `[read-key schemas]` | Malli key schema of the keys `lookup-key` takes: a read by `read-key`, or a write `schemas` allows (`sg.flybot.pullable.collection.malli`) |
 | `lookup-key` | `[coll k]` | `mutate!` for a write key, `get` for any other key |
 | `write-key?` | `[k]` | True for a write key `[query value]` |

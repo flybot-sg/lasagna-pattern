@@ -70,7 +70,7 @@ Malli properties, such as `:doc`, go to the client with the schema. Remote reads
    :posts (m/schema [:vector {:ilookup true :doc "Blog posts"} post-schema])})
 ```
 
-`:ilookup` on a `:vector` or `:sequential` allows a lookup by key, such as `{{:id 1} ?post}`. Without it, such a pattern fails to compile. With a key schema in place of `true`, e.g. `{:ilookup [:map {:closed true} [:id :int]]}`, `{{:id "1"} ?post}` fails with `:invalid-pattern`, and `{{:slug "a"} ?post}` with `:schema-violation`. `[:map-of <key-schema> <value-schema>]` does the same.
+`:ilookup` on a `:vector` or `:sequential` allows a lookup by key, such as `{{:id 1} ?post}`. Without it, such a pattern fails to compile. `true` takes any map as key, so a write under it is `:schema-violation`. With a key schema in place of `true`, e.g. `{:ilookup [:map {:closed true} [:id :int]]}`, `{{:id "1"} ?post}` fails with `:invalid-pattern`, and `{{:slug "a"} ?post}` with `:schema-violation`. `[:map-of <key-schema> <value-schema>]` does the same.
 
 The root schema can be a plain map, as above, so middleware can `assoc` keys to it. Give each value as an `m/schema`. No rule knows a raw form such as `[:vector post-schema]`, so a pattern under it fails or binds nil. Metadata on the root map does not reach the client.
 

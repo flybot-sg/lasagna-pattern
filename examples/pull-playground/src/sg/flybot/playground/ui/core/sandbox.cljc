@@ -8,6 +8,7 @@
    Schema and reset are pull-able data in the store, not special endpoints."
   (:require [sg.flybot.playground.common.data :as data]
             [sg.flybot.pullable.collection :as coll]
+            [sg.flybot.pullable.collection.malli :as coll-malli]
             [sg.flybot.pullable.remote :as remote]
             [sg.flybot.pullable.malli]
             [malli.core :as m]
@@ -71,7 +72,7 @@
    :posts   (coll/collection (:posts sources))
    :config  (:config data/default-data)
    :admin   (coll/error :forbidden "Admin only")
-   :schema {:schema data/default-schema :sample data/default-data}
+   :schema {:schema (coll-malli/wire-form data/default-schema) :sample data/default-data}
    :seed  (coll/wrap-mutable
            (coll/lookup {})
            (fn [_ _query _value]
