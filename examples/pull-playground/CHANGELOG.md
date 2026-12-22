@@ -13,6 +13,8 @@ Releases before 0.3.0 predate this file.
 
 - The examples and the syntax reference use write keys: Create, Update, Create + read, Read and write one key, Write next to an error, Two writes and Delete. The data panel refreshes after a sandbox write - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - The result panel shows the variables and every error: a partial success shows both, a failure lists all its errors. The sandbox has the "Partial success" and "Fallback past an error" examples - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- The sandbox has examples of `(? :or ...)`, `(? :var ...)`, `(? :not ...)` and `(? :case ...)`, and the syntax reference lists them - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
+- The syntax reference is below the results. The example list scrolls by itself, next to the data and the pattern - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
 
 ### Fixed
 

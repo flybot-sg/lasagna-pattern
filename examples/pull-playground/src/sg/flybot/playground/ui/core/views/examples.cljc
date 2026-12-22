@@ -58,6 +58,23 @@
     :description "?second? binds only when a second tag exists (post 3 has one tag)"
     :pattern "{:posts {{:id 3} {:tags [?first ?second?]}}}"}
 
+   ;; --- Core forms: (? :type ...), a plain value or a pattern in each place ---
+   {:name "One of (:or)"
+    :description "Match only if the role is one of these values. With {:id 2}, a :user, it fails"
+    :pattern "{:users {{:id 1} {:name ?name :role (? :or :admin :owner)}}}"}
+
+   {:name "Bind one of (:var + :or)"
+    :description "Same test, and ?role binds the value that matched"
+    :pattern "{:users {{:id 1} {:name ?name :role (? :var ?role (? :or :admin :owner))}}}"}
+
+   {:name "Anything but (:not)"
+    :description "Match only if the author is not Alice. With {:id 1}, a post by Alice, it fails"
+    :pattern "{:posts {{:id 2} {:title ?title :author (? :not \"Alice\")}}}"}
+
+   {:name "Which case (:case)"
+    :description "?access binds the name of the first case that matches: :limited for a :user"
+    :pattern "{:users {{:id 2} {:name ?name :role (? :case ?access :full :admin :limited :user)}}}"}
+
    ;; --- Composition: combine features ---
    {:name "Cross-collection"
     :description "Query users and posts in a single pattern"
@@ -197,6 +214,10 @@
    {:syntax "[]" :description "Sequence pattern"}
    {:syntax ":when" :description "Predicate constraint"}
    {:syntax ":default" :description "Fallback value"}
+   {:syntax "(? :or a b)" :description "First that matches"}
+   {:syntax "(? :not a)" :description "Anything but a"}
+   {:syntax "(? :case ?k :k1 a)" :description "Name of the case"}
+   {:syntax "(? :var ?x a)" :description "Match a, bind to x"}
    {:syntax "{[nil data] ?e}" :description "Create entity"}
    {:syntax "{[{:id 1} data] ?e}" :description "Update entity"}
    {:syntax "{[{:id 1} nil] ?ok}" :description "Delete entity"}])
