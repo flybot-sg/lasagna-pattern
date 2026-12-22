@@ -41,7 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 - `:value` in a wire error. Without a `:schema` it held the data where the match failed: a collection there made the response fail to encode (500), and a large one went whole into the error - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
-- `parse-mutation`, and the `:invalid-collection` error (404). A write on data that is not a `Mutable` collection, a plain map included, is `:forbidden`, and a write where there is no data is `:not-found` - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- `parse-mutation`, and the `:invalid-collection` error (404). A write on data that is not a `Mutable` collection, a plain map included, is `:forbidden`, and a write where there is no data, or on an item that does not exist, is `:not-found` - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 
 ### Fixed
 

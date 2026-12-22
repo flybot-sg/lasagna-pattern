@@ -68,7 +68,9 @@
     "Perform mutation based on query and value:
      - (mutate! coll nil data) -> CREATE
      - (mutate! coll query data) -> UPDATE
-     - (mutate! coll query nil) -> DELETE"))
+     - (mutate! coll query nil) -> DELETE
+     An update returns nil, and a delete false, only when no item matched:
+     `lookup-key` then answers :not-found."))
 
 (defprotocol Wireable
   "A value that turns into Clojure data to go over the wire. `realize`
@@ -199,13 +201,15 @@
 
 (defn lookup-key
   "Look up `k` in `coll`. When `k` is a write key, run it with `mutate!`.
-   Return a :not-found `error` when `coll` is nil, and a :forbidden one when
-   it is not Mutable. `get` only reads."
+   Return a :not-found `error` when `coll` is nil or no item matches the query
+   of the write, and a :forbidden one when `coll` is not Mutable. `get` only
+   reads."
   [coll k]
   (cond
     (not (write-key? k)) (get coll k)
     (nil? coll) (error :not-found "No collection to write to")
-    (satisfies? Mutable coll) (apply mutate! coll k)
+    (satisfies? Mutable coll) (or (apply mutate! coll k)
+                                  (when (first k) (error :not-found "No item for query")))
     :else (error :forbidden "Collection is read-only")))
 
 ^:rct/test
@@ -220,6 +224,10 @@
 
   ;; a write key on nil
   (::error (lookup-key nil [nil {:name "Eve"}])) ;=>> {:type :not-found}
+
+  ;; an update or a delete of no item; a create that returns nil did write
+  (map #(:type (::error (lookup-key wk [{:id 99} %]))) [{:name "Eve"} nil]) ;=> [:not-found :not-found]
+  (lookup-key (wrap-mutable wk (constantly nil)) [nil {:name "Eve"}]) ;=> nil
 
   ;; any other key goes to get
   (lookup-key wk {:id 1}) ;=>> {:name "Carol"}

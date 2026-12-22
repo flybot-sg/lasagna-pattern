@@ -15,7 +15,7 @@ The wire protocol of the remote pull API. For usage, see the [README](../README.
 | `:match-failure` | 422 | Pattern failed to match data |
 | `:invalid-query` | 422 | A key the collection cannot answer, such as a query with no index |
 | `:invalid-mutation` | 422 | `validated` refuses the write |
-| `:not-found` | 404 | Resource/endpoint not found |
+| `:not-found` | 404 | No such endpoint, or a write on a collection or an item that does not exist |
 | `:method-not-allowed` | 405 | Wrong HTTP method |
 | `:execution-error` | 500 | Server error during pattern execution |
 | `:encode-error` | 500, or 200 when a write ran | Response cannot be encoded in the negotiated format |
@@ -46,7 +46,7 @@ A write key is the only key of its map, in maps nested from the root, so a reque
 
 Remote compiles every part of the pattern first: when one does not compile or the schema refuses it, no write runs. It then runs the writes, and then matches the reads, so a read sees the writes.
 
-A write fails its own path when it is refused or throws, or when the path to it or its read-back throws, or its read-back does not match the result. Data that is not a `Mutable` collection, a plain map included, refuses every write with `:forbidden`. A path that holds nothing refuses it with `:not-found`. When a write ran, the response is a partial success, even with no variable.
+A write fails its own path when it is refused or throws, or when the path to it or its read-back throws, or its read-back does not match the result. Data that is not a `Mutable` collection, a plain map included, refuses every write with `:forbidden`. A path that holds nothing refuses it with `:not-found`, and so does an update or a delete that matches no item. When a write ran, the response is a partial success, even with no variable.
 
 Writes in one request run in no fixed order. Send writes that depend on each other, such as a create and then an update of the same item, in separate requests.
 
