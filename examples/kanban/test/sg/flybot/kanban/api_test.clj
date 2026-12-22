@@ -8,7 +8,8 @@
    [sg.flybot.kanban.server.system.api :as api]
    [sg.flybot.kanban.server.system.db :as db]
    [sg.flybot.kanban.server.system.sync :as ksync]
-   [sg.flybot.pullable.remote :as remote]))
+   [sg.flybot.pullable.remote :as remote]
+   [sg.flybot.pullable.remote.http :as http]))
 
 (def ^:private db-cfg {:store {:backend :mem :id "api-test"} :schema-flexibility :write :keep-history? true})
 
@@ -19,6 +20,10 @@
       (is (= [{:code :forbidden :reason "Log in first" :path [:member]}]
              (:errors (remote/execute api-fn '{:member {:me ?me}} {:context {::oie/identity {}}}))))
       (finally (db/release-conn! conn db-cfg)))))
+
+(deftest schema-endpoint-test
+  (let [handler (http/make-handler (fn [_] {:schema api/schema}))]
+    (is (= 200 (:status (handler {:request-method :get :uri "/api/_schema"}))))))
 
 (deftest admins-demoting-each-other-test
   (let [conn   (db/create-conn! db-cfg)

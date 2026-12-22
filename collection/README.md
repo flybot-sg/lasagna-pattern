@@ -135,7 +135,7 @@ A wrapper refuses a read or a write by returning an error value in place of the 
 
 ## Write keys
 
-A write key `[query value]` holds the arguments of `mutate!`. `lookup-key` runs it: `mutate!` on a `Mutable` collection, a `:forbidden` error on any other. It passes any other key to `get`, which only reads.
+A write key `[query value]` holds the arguments of `mutate!`. `lookup-key` runs it: `mutate!` on a `Mutable` collection, a `:not-found` error on nil, a `:forbidden` error on any other. It passes any other key to `get`, which only reads.
 
 ```clojure
 (coll/lookup-key items [nil {:name "Alice"}])     ;=> {:name "Alice", :id 1}

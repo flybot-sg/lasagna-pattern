@@ -8,7 +8,8 @@
      (require '[malli.core :as m])
      (require '[sg.flybot.pullable.malli])
      (compile-pattern '{:name ?n} {:schema (m/schema [:map [:name :string]])})"
-  (:require [sg.flybot.pullable.schema :as schema]
+  (:require [clojure.walk :as walk]
+            [sg.flybot.pullable.schema :as schema]
             #?(:cljs [malli.core :as m])
             #?(:cljs [malli.error :as me])
             #?(:cljs [malli.util :as mu])))
@@ -106,6 +107,22 @@
               {:type :seq :child-schema (constantly (schema/union-of (distinct (elements s))))}
               {:type (get type-mapping t :unknown)})))))))
 
+(defn- wire-form
+  "Schema `form` as data: `fn` for each function, and the source string of
+   each regex, which :re takes too."
+  [form]
+  (walk/prewalk #(cond
+                   (fn? %) 'fn
+                   (instance? #?(:cljs js/RegExp :default (class #"")) %) #?(:cljs (.-source %) :default (str %))
+                   :else %)
+                form))
+
+^:rct/test
+(comment
+  (wire-form [:map [:a [:fn {:error/message "odd"} odd?]] [:b [:re #"a+"]]])
+  ;=> '[:map [:a [:fn {:error/message "odd"} fn]] [:b [:re "a+"]]]
+  )
+
 ;; CLJ: runtime detection (optional dependency)
 #?(:clj
    (let [malli-available? (try (require 'malli.core) true (catch Exception _ false))]
@@ -130,7 +147,7 @@
            (let [wireable-protocol @(requiring-resolve 'sg.flybot.pullable.collection/Wireable)]
              (extend schema-class
                wireable-protocol
-               {:->wire (fn [this] (m-form this))})))))))
+               {:->wire (comp wire-form m-form)})))))))
 
 ;; CLJS: malli required at compile time via ns :require
 ;; Note: Wireable extension for CLJS should be done in the consuming project

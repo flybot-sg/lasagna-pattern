@@ -47,7 +47,7 @@
    :not-found "The requested item was not found."
    :already-granted "Role is already assigned."
    :invalid-pattern "Invalid data format."
-   :schema-violation "You don't have permission to do that."
+   :schema-violation "This action or field is not allowed."
    :network "Unable to connect. Please check your connection."
    :unknown "An unexpected error occurred."})
 

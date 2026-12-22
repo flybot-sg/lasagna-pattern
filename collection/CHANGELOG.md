@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Write keys: `lookup-key` runs a lookup key `[query value]` as `mutate!` on a `Mutable` collection and returns a `:forbidden` error on any other. Any other key goes to `get`, which only reads. `write-key?` tells a write key, and `write-op` names its write - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- Write keys: `lookup-key` runs a lookup key `[query value]` as `mutate!` on a `Mutable` collection, and returns a `:not-found` error on nil and a `:forbidden` error on any other. Any other key goes to `get`, which only reads. `write-key?` tells a write key, and `write-op` names its write - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - `write-key-schema` in `collection.malli`: the `validated` policy as a compiled Malli key schema, to check write keys in a pattern before they run. `lookup-key-schema` puts it next to a read key, and its read branch takes no key of the form of a write - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - `error` and `error?`: the error value a wrapper returns to refuse a read or a write - [#72](https://github.com/flybot-sg/lasagna-pattern/issues/72).
 - `realize`: converts each `Wireable` in a value with `->wire`, then each one in what `->wire` returns, until only Clojure data remains - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).

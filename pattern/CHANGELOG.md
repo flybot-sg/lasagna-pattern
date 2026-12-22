@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `->wire` of a Malli schema returns data only: the symbol `fn` for a function, and the source string for a regex. A schema that holds one failed to encode in transit - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A failure inside a sequence element holds its path, such as `[1 :a]` for `[?x {:a 2}]` on `[1 {:a 3}]`, and a binding conflict in a map holds its key. The path was nil - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A variable with an option no handler knows, such as `(?x :whne pos?)`, or with an option and no value, fails to compile with matcher type `:pattern`. The matcher dropped the option and bound any value - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - Under a `:schema`, `(? :or ...)`, `(? :not ...)` and `(? :case ...)` compile. They failed with "Schema violation: pattern :or vs schema :map". Each variable is trimmed by the schema of the place that bound it, so under `:or` by the alternative that matched - [#76](https://github.com/flybot-sg/lasagna-pattern/issues/76).

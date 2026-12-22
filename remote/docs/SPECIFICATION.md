@@ -43,7 +43,7 @@ A write key is the only key of its map, in maps nested from the root, so a reque
 
 Remote compiles every part of the pattern first: when one does not compile or the schema refuses it, no write runs. It then runs the writes, and then matches the reads, so a read sees the writes.
 
-A write fails its own path when it is refused or throws, or when its read-back does not match the result or throws. Data that is not a `Mutable` collection, a plain map included, refuses every write with `:forbidden`. When a write ran, the response is a partial success, even with no variable.
+A write fails its own path when it is refused or throws, or when its read-back does not match the result or throws. Data that is not a `Mutable` collection, a plain map included, refuses every write with `:forbidden`. A path that holds nothing refuses it with `:not-found`. When a write ran, the response is a partial success, even with no variable.
 
 Writes in one request run in no fixed order. Send writes that depend on each other, such as a create and then an update of the same item, in separate requests.
 
@@ -59,7 +59,7 @@ Writes in one request run in no fixed order. Send writes that depend on each oth
 
 ## Schema
 
-`GET /_schema` returns `{:schema s}` with the api-fn's `:schema`, and `:sample` when the api-fn gives one. It answers 404 when there is no schema.
+`GET /_schema` returns `{:schema s}` with the api-fn's `:schema` as data (a function in it, such as a `:fn` check, is the symbol `fn`), and `:sample` when the api-fn gives one. It answers 404 when there is no schema.
 
 Malli properties, such as `:doc`, go to the client with the schema. Remote reads only `:ilookup`. Add any other property your clients need.
 

@@ -197,18 +197,15 @@
     (error (or type :unknown) (or message "Unknown error") (not-empty path))))
 
 (defn- match-failure->error
-  "Convert pattern MatchFailure to response error. A test of a coll/error
-   value gives that error."
-  [{:keys [reason matcher-type path value]}]
-  (if (= :opaque matcher-type)
-    (refusal->error value path)
-    (error (case matcher-type
-             :schema  :schema-violation
-             :pattern :invalid-pattern
-             :bind    :binding-conflict
-             :match-failure)
-           reason
-           (not-empty path))))
+  "Convert pattern MatchFailure to response error."
+  [{:keys [reason matcher-type path]}]
+  (error (case matcher-type
+           :schema  :schema-violation
+           :pattern :invalid-pattern
+           :bind    :binding-conflict
+           :match-failure)
+         reason
+         (not-empty path)))
 
 ;;=============================================================================
 ;; Ring Handler Implementation
@@ -260,11 +257,25 @@
   )
 
 (defn- without-writes
-  "`pattern` without the write keys of its maps nested from the root."
+  "`pattern` without the write keys of its maps nested from the root, nor
+   the maps that hold only writes."
   [pattern]
   (if (map? pattern)
-    (into {} (keep (fn [[k v]] (when-not (coll/write-key? k) [k (without-writes v)]))) pattern)
+    (into {}
+          (keep (fn [[k v]]
+                  (when-not (coll/write-key? k)
+                    (let [reads (without-writes v)]
+                      (when (or (= {} v) (not= {} reads))
+                        [k reads])))))
+          pattern)
     pattern))
+
+^:rct/test
+(comment
+  ;; a map of writes only goes, at any depth; an empty map of the client stays
+  (without-writes '{:a {:b {[nil {:x 1}] ?r}} :c {:d {[nil {:x 1}] ?s} :e ?e} :f {}})
+  ;=> {:c {:e ?e} :f {}}
+  )
 
 (defn- read-backs
   "[path read-back] of each write key in maps nested from the root of
@@ -305,6 +316,15 @@
   ;=> {:resolve :r :eval-fn :e}
   )
 
+(defn- add-failure
+  "`acc` with match failure `f`: the coll/error value a test met goes to the
+   opaque values of the result, which hold one per path, and any other
+   failure to the errors."
+  [acc {:keys [matcher-type path value] :as f}]
+  (if (= :opaque matcher-type)
+    (assoc-in acc [:result :opaque (vec path)] value)
+    (update acc :errs conj (match-failure->error f))))
+
 (defn- add-match
   "`acc` with the variables `matcher` binds in `data`, realized and merged
    into its result. A throw, a failure, or a binding conflict at `path` goes
@@ -314,20 +334,22 @@
                    (catch #?(:clj Exception :cljs :default) e [nil e]))]
     (cond
       e (update acc :errs conj (cond-> (ex->error e) (seq path) (assoc :path path)))
-      (pattern/failure? m) (update acc :errs conj (match-failure->error m))
+      (pattern/failure? m) (add-failure acc m)
       :else (let [r (pattern/merge-vars (:result acc) (update m :vars coll/realize))]
               (if (pattern/failure? r)
-                (update acc :errs conj (match-failure->error (assoc r :path path)))
+                (add-failure acc (assoc r :path path))
                 (-> acc (assoc :result r) (update :matches conj m)))))))
 
 (defn- run-write
   "`acc` once the write key at `path` in `data` ran and `read-back`, its
    compiled read-back, matched what it returned. A write under a coll/error
-   value does not run. The reads report that error."
+   value does not run: that value goes to the opaque values of the result."
   [acc data path read-back ex->error]
-  (let [target (reduce (fn [v k] (if (coll/error? v) (reduced v) (get v k))) data (pop path))]
+  (let [[target at] (reduce (fn [[v at] k] (if (coll/error? v) (reduced [v at]) [(get v k) (conj at k)]))
+                            [data []]
+                            (pop path))]
     (if (coll/error? target)
-      acc
+      (assoc-in acc [:result :opaque at] target)
       (let [[v e] (try [(coll/lookup-key target (peek path))]
                        (catch #?(:clj Exception :cljs :default) e [nil e]))]
         (cond
@@ -434,12 +456,16 @@
            '{:items {[nil {:name "X"}] ?r}})
   ;=> {:errors [{:code :forbidden :reason "No" :path [:items [nil {:name "X"}]]}]}
 
-  ;; a write under an error does not run, and the error is reported once
+  ;; a write under an error does not run, and reports the error
   (let [items (coll/collection (coll/atom-source))]
     [(:errors (execute (serving {:private (assoc denied :items items)})
                        '{:private {:items {[nil {:name "X"}] ?r}}}))
      (count items)])
   ;=> [[{:code :forbidden :reason "No" :path [:private]}] 0]
+
+  ;; a write and a test under the same error report it once
+  (execute (serving {:private denied}) '{:private {:items {[nil {:name "X"}] ?r} :role :admin}})
+  ;=> {:errors [{:code :forbidden :reason "No" :path [:private]}]}
 
   ;; a write that throws fails its path only
   (let [boom (coll/wrap-mutable (coll/collection (coll/atom-source)) (fn [_ _ _] (throw (ex-info "disk full" {}))))

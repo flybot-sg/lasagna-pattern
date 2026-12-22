@@ -198,10 +198,12 @@
 
 (defn lookup-key
   "Look up `k` in `coll`. When `k` is a write key, run it with `mutate!`.
-   Return a :forbidden `error` when `coll` is not Mutable. `get` only reads."
+   Return a :not-found `error` when `coll` is nil, and a :forbidden one when
+   it is not Mutable. `get` only reads."
   [coll k]
   (cond
     (not (write-key? k)) (get coll k)
+    (nil? coll) (error :not-found "No collection to write to")
     (satisfies? Mutable coll) (apply mutate! coll k)
     :else (error :forbidden "Collection is read-only")))
 
@@ -213,7 +215,10 @@
   (lookup-key wk [nil {:name "Carol"}]) ;=>> {:id 1 :name "Carol"}
 
   ;; a write key on what is not Mutable returns an error
-  (error? (lookup-key (read-only wk) [nil {:name "Eve"}])) ;=> true
+  (::error (lookup-key (read-only wk) [nil {:name "Eve"}])) ;=>> {:type :forbidden}
+
+  ;; a write key on nil
+  (::error (lookup-key nil [nil {:name "Eve"}])) ;=>> {:type :not-found}
 
   ;; any other key goes to get
   (lookup-key wk {:id 1}) ;=>> {:name "Carol"}
