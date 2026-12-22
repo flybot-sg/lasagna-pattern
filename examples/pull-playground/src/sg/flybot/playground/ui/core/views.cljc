@@ -259,7 +259,6 @@
      (for [[idx example] (map-indexed vector (examples/examples-for-mode mode))]
        [:li {:replicant/key idx
              :class (when (= idx selected-example) "active")
-             :title (:description example)
              :on {:click #(dispatch!
                            {:db (fn [db]
                                   (-> db
@@ -267,7 +266,9 @@
                                              :selected-example idx
                                              :active-tab :pattern)
                                       db/clear-result))})}}
-        (:name example)])]]])
+        (:name example)
+        [:span.info-hint {:data-tooltip (:description example)
+                          :on {:click #(.stopPropagation %)}} "i"]])]]])
 
 ;;=============================================================================
 ;; Footer

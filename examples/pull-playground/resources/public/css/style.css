@@ -466,6 +466,9 @@ body {
 }
 
 .example-list li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
   padding: 0.5rem 0.75rem;
   border-radius: var(--radius-md);
   cursor: pointer;
@@ -554,6 +557,26 @@ body {
   letter-spacing: normal;
   white-space: normal;
   z-index: 100;
+}
+
+.example-list li.active .info-hint {
+  border-color: white;
+  color: white;
+}
+
+/* fixed, so the scrolling list does not clip it */
+@supports (position-area: left) {
+  .example-list li:hover { anchor-name: --example; }
+
+  .example-list .info-hint:hover::after {
+    position: fixed;
+    position-anchor: --example;
+    position-area: left;
+    position-try-fallbacks: bottom, top;
+    top: auto;
+    left: auto;
+    margin: 0.25rem;
+  }
 }
 
 [data-theme="dark"] .info-hint:hover::after {

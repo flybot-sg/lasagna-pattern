@@ -15,6 +15,7 @@ Releases before 0.3.0 predate this file.
 - The result panel shows the variables and every error: a partial success shows both, a failure lists all its errors. The sandbox has the "Partial success" and "Fallback past an error" examples - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - The sandbox has examples of `(? :or ...)`, `(? :var ...)`, `(? :not ...)`, `(? :case ...)`, `:when` on `?x*`, and `:skip` with `:take`. The syntax reference lists these forms and options - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
 - The syntax reference is below the results. The example list scrolls by itself, next to the data and the pattern - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
+- Each example has an info circle that shows its description on hover. The description was the browser tooltip of the row - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
 
 ### Fixed
 
