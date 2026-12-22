@@ -9,15 +9,18 @@ The wire protocol of the remote pull API. For usage, see the [README](../README.
 | `:invalid-request` | 400 | Malformed request structure |
 | `:decode-error` | 400 | Failed to decode request body |
 | `:schema-violation` | 403 | Pattern asks for a key or position the schema does not declare, or uses a lookup key of a form its key schema does not take |
-| `:invalid-pattern` | 422 | Pattern does not compile or does not fit the schema, e.g. a lookup key with a wrong value |
+| `:forbidden` | 403 | A collection refuses the read or the write, e.g. a write on a read-only one |
+| `:invalid-pattern` | 422 | Pattern does not compile, does not fit the schema, e.g. a lookup key with a wrong value, or is nested deeper than 100 levels |
 | `:binding-conflict` | 422 | Same variable bound to different values |
 | `:match-failure` | 422 | Pattern failed to match data |
+| `:invalid-query` | 422 | A key the collection cannot answer, such as a query with no index |
+| `:invalid-mutation` | 422 | `validated` refuses the write |
 | `:not-found` | 404 | Resource/endpoint not found |
 | `:method-not-allowed` | 405 | Wrong HTTP method |
 | `:execution-error` | 500 | Server error during pattern execution |
-| `:encode-error` | 500 | Response cannot be encoded in the negotiated format |
+| `:encode-error` | 500, or 200 when a write ran | Response cannot be encoded in the negotiated format |
 
-A success, partial success included, is 200. A full error takes the status of its first error's code. The `:codes` map of the api-fn's `:errors` gives the status of a [collection](../../collection/README.md#errors) error's `:type`, such as `:forbidden`. A code with no status gives 500.
+A success, partial success included, is 200. A full error takes the status of its first error's code. The `:codes` map of the api-fn's `:errors` gives the status of a [collection](../../collection/README.md#errors) error's `:type` that is not in the table. A code with no status gives 500.
 
 ## Partial success
 
@@ -39,11 +42,11 @@ A write is a lookup key `[query value]`, each part a map or nil. The value patte
 {:posts {[nil {:post/title "Hi"}] {:post/id ?id}}}
 ```
 
-A write key is the only key of its map, in maps nested from the root, so a request does not read the collection it writes. It may read any other key: `{:posts {[nil {:post/title "Hi"}] {:post/id ?id}} :config ?c}`. A write key anywhere else, such as next to another key, under `:or` or in a sequence, makes the pattern `:invalid-pattern` (422).
+A write key is the only key of its map, in maps nested from the root, so a request does not read the collection it writes. It may read any other key: `{:posts {[nil {:post/title "Hi"}] {:post/id ?id}} :config ?c}`. A write key anywhere else, such as next to another key, under `:or` or in a sequence, makes the pattern `:invalid-pattern` (422). So does one under a schema that picks its branch from the value, such as a Malli `:multi`: remote does not check a write against that branch.
 
 Remote compiles every part of the pattern first: when one does not compile or the schema refuses it, no write runs. It then runs the writes, and then matches the reads, so a read sees the writes.
 
-A write fails its own path when it is refused or throws, or when its read-back does not match the result or throws. Data that is not a `Mutable` collection, a plain map included, refuses every write with `:forbidden`. A path that holds nothing refuses it with `:not-found`. When a write ran, the response is a partial success, even with no variable.
+A write fails its own path when it is refused or throws, or when the path to it or its read-back throws, or its read-back does not match the result. Data that is not a `Mutable` collection, a plain map included, refuses every write with `:forbidden`. A path that holds nothing refuses it with `:not-found`. When a write ran, the response is a partial success, even with no variable.
 
 Writes in one request run in no fixed order. Send writes that depend on each other, such as a create and then an update of the same item, in separate requests.
 
@@ -112,4 +115,4 @@ params      = "{" (keyword literal)* "}"
 name        = symbol-chars
 ```
 
-A key holds no variable, but may hold a `param`. A `param` with no value in `params` is `:invalid-pattern`. `?_` matches without binding. `core-form` is one of the core forms in [pattern internals](../../pattern/docs/internals.md#core-forms), such as `(? :or ...)`. The sandbox limits a `:when` predicate to `safe-predicates`.
+A key holds no variable, but may hold a `param`. A `param` with no value in `params` is `:invalid-pattern`. In place of a pattern, its value is compared as a whole: one that looks like a pattern, such as `?x` or `{}`, does not work as one, and it does not match a `Collection`. In a key, an option or an argument such as `:min $n`, it is used as is. `?_` matches without binding. `core-form` is one of the core forms in [pattern internals](../../pattern/docs/internals.md#core-forms), such as `(? :or ...)`. The sandbox limits a `:when` predicate to `safe-predicates`.

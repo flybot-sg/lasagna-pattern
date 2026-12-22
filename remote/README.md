@@ -12,7 +12,7 @@ A client sends a [pattern](../pattern) over HTTP. The server matches it against 
 
 - **No query language**: a pattern is EDN, like your Clojure code.
 - **Reads and writes**: one pattern syntax for both.
-- **Server side**: before the match, remote substitutes `$params`, sandboxes the pattern and checks it against the schema. After it, remote runs the writes and trims the result to the schema. A failed path gives a partial success.
+- **Server side**: remote replaces the `$params`, sandboxes the pattern and checks it against the schema. Then it runs the writes, matches the reads and trims the result to the schema. A failed path gives a partial success.
 - **Client included**: one function connects and queries (JVM only).
 
 ## Installation
@@ -160,7 +160,7 @@ The function passed to `make-handler`/`wrap-api` receives a Ring request and ret
 
 A collection refuses a read or a write by returning an [error value](../collection/README.md#errors), `(coll/error :forbidden "...")`. Put one in `:data` to refuse a path, for example for a role the request lacks.
 
-The `:codes` of the `:errors` config map an error `:type` to an HTTP status, e.g. `{:codes {:forbidden 403}}`. See [Error Codes](docs/SPECIFICATION.md#error-codes) for the status of each response.
+The `:codes` of the `:errors` config map an error `:type` of your own to an HTTP status, e.g. `{:codes {:rate-limited 429}}`. See [Error Codes](docs/SPECIFICATION.md#error-codes) for the status of each response.
 
 The matcher does not look inside an error, in plain data or from a lookup. Each error it meets fails its own path, and a [partial success](docs/SPECIFICATION.md#partial-success) reports it:
 
@@ -176,7 +176,7 @@ The matcher does not look inside an error, in plain data or from a lookup. Each 
 - `POST /api` - Execute pull pattern
 - `GET /api/_schema` - Schema introspection
 
-**Content negotiation** picks one of the [wire formats](#wire-formats) by `Content-Type` and `Accept`. The handler ranks `Accept` by q, then by order. A request that names none of its formats gets the first one. To speak others, such as CBOR, or to use `:handlers`, give `make-handler` or `wrap-api` its `:formats`. A response its format cannot encode gets 500 with an `:encode-error`.
+**Content negotiation** picks one of the [wire formats](#wire-formats) by `Content-Type` and `Accept`. The handler ranks `Accept` by q, then by order. A request that names none of its formats gets the first one. To speak others, such as CBOR, or to use `:handlers`, give `make-handler` or `wrap-api` its `:formats`. A response its format cannot encode gets an `:encode-error`: 500, or 200 when a write ran.
 
 **Request format:**
 ```clojure

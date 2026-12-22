@@ -6,6 +6,7 @@
    [clojure.walk :as walk]
    [sg.flybot.pullable.impl :as pattern]
    [sg.flybot.pullable.sandbox :as sandbox]
+   [sg.flybot.pullable.schema :as schema]
    [sg.flybot.pullable.collection :as coll]
    [sg.flybot.pullable.remote.format :as format]
    #?(:clj [clojure.java.io :as io]))
@@ -91,16 +92,21 @@
 ;;=============================================================================
 
 (defn- resolve-params
-  "`pattern` with each $-prefixed symbol `params` names replaced by its value."
+  "`pattern` with each $-prefixed symbol `params` names replaced by its value,
+   as (? :val value) where `pattern` takes a pattern: a param is compared, and
+   never works as a pattern itself."
   [pattern params]
-  (walk/postwalk-replace (into {} (map (fn [[k v]] [(symbol (str "$" (name k))) v])) params)
-                         pattern))
+  (let [params (into {} (map (fn [[k v]] [(symbol (str "$" (name k))) v])) params)
+        marks  (into {} (map (fn [k] [k (gensym "param")])) (keys params))]
+    (walk/postwalk-replace (into params (map (fn [[k mark]] [mark (list '? :val (params k))])) marks)
+                           (pattern/rewrite-pattern pattern [marks]))))
 
 ^:rct/test
 (comment
-  ;; in keys and values, a nil or false value too
-  (resolve-params '{:a {[$q $v] ?r} :b $b} {:q {:id 1} :v nil :b false})
-  ;=> '{:a {[{:id 1} nil] ?r} :b false}
+  ;; as is in a key, an option and a predicate, a nil value too, and else as a value to compare
+  (resolve-params '{:a {[$q $v] ?r} :b (?x :default $q) :c $p :d [$v] :e (? :pred $f)}
+                  '{:q {:id 1} :v nil :p (? :any) :f odd?})
+  ;=> '{:a {[{:id 1} nil] ?r} :b (?x :default {:id 1}) :c (? :val (? :any)) :d [(? :val nil)] :e (? :pred odd?)}
   )
 
 (defn- missing-param
@@ -129,19 +135,31 @@
 (defn- failure [err]
   {:errors (if (sequential? err) err [err])})
 
+(defn- refusal->error
+  "Wire error of `v`, a coll/error value at `path`."
+  [v path]
+  (let [{:keys [type message]} (::coll/error v)]
+    (error (or type :unknown) (or message "Unknown error") (not-empty path))))
+
 (defn default-ex->error
-  "Exception → {:code :execution-error :reason <message>}.
+  "Exception → {:code :execution-error :reason <message>}, or the wire error
+   of its ex-data when that is a coll/error.
    Default for :ex->error; compose with it to log then delegate."
   ([e] (default-ex->error e nil))
   ([e _]
-   (error :execution-error
-          #?(:clj (.getMessage ^Exception e) :cljs (.-message e)))))
+   (if (coll/error? (ex-data e))
+     (refusal->error (ex-data e) nil)
+     (error :execution-error (ex-message e)))))
 
 ^:rct/test
 (comment
   ;; the message of the exception, as an :execution-error
   (default-ex->error (ex-info "boom" {}))
   ;=> {:code :execution-error :reason "boom"}
+
+  ;; a coll/error the exception carries
+  (default-ex->error (ex-info "No index" (coll/error :invalid-query "No index")))
+  ;=> {:code :invalid-query :reason "No index"}
   )
 
 (defn- success? [response]
@@ -153,7 +171,10 @@
    :decode-error       400
    :encode-error       500
    :schema-violation   403
+   :forbidden          403
    :invalid-pattern    422
+   :invalid-query      422
+   :invalid-mutation   422
    :binding-conflict   422
    :match-failure      422
    :not-found          404
@@ -178,13 +199,10 @@
   (response->http-status {:errors [{:code :custom}]} {:custom 418})
   ;=> 418
   (response->http-status {:errors [{:code :unknown}]} nil) ;=> 500
-  )
 
-(defn- refusal->error
-  "Wire error of `v`, a coll/error value at `path`."
-  [v path]
-  (let [{:keys [type message]} (::coll/error v)]
-    (error (or type :unknown) (or message "Unknown error") (not-empty path))))
+  ;; an error the library returns has a status
+  (map #(response->http-status {:errors [{:code %}]}) [:forbidden :invalid-mutation]) ;=> [403 422]
+  )
 
 (defn- match-failure->error
   "Convert pattern MatchFailure to response error."
@@ -213,14 +231,15 @@
 (defn- respond
   "The Ring response with `status` and `response` encoded in `fmt`. A
    response that does not encode (e.g. a value a strict format has no
-   handler for) becomes an `:encode-error`, 500."
+   handler for) becomes an `:encode-error`: 500, or 200 when a write ran."
   [status response fmt]
   (let [[status body]
         ;; recovered here: the client gets an error it can read, not a bare 500
         (try [status (format/encode-bytes fmt response)]
-             (catch #?(:clj Exception :cljs :default) e
-               [500 (format/encode-bytes fmt (failure (error :encode-error
-                                                             (str "Failed to encode the response: " (ex-message e)))))]))]
+             (catch #?(:clj Throwable :cljs :default) e
+               [(if (::wrote? (meta response)) 200 500)
+                (format/encode-bytes fmt (failure (error :encode-error
+                                                         (str "Failed to encode the response: " (ex-message e)))))]))]
     {:status  status
      :headers {"Content-Type" (format/media-type fmt)}
      :body    #?(:clj (ByteArrayInputStream. body) :cljs body)}))
@@ -288,6 +307,36 @@
   ;=> '{[:a [nil {:x 1}]] ?r [:b {:id 1} [{:id 1} nil]] ?d}
   )
 
+(defn- branch-by-value?
+  "True when a schema on `path` in `schema`, above the last key's value, picks
+   its branch from the value, as a Malli :multi does. The raw data of a write
+   is not checked against that branch, and its read-back holds no tag."
+  [schema path]
+  (loop [s schema, [k & ks] path]
+    (let [{:keys [resolve] :as info} (schema/get-schema-info s)
+          {:keys [child-schema]}     (schema/narrow info :map)]
+      (cond
+        resolve true
+        (and ks child-schema) (recur (child-schema k) ks)
+        :else false))))
+
+^:rct/test
+(comment
+  (require '[malli.core :as m] '[sg.flybot.pullable.malli])
+  ;; at the root, on the way, or in a union on the way; not below the write
+  (let [items  (fn [post] [:vector {:ilookup :any} post])
+        tagged [:multi {:dispatch :type} [:a [:map [:items (items :any)]]]]
+        path   [:org :items [nil {}]]]
+    (map (fn [[s path]] (branch-by-value? (m/schema s) path))
+         [[[:multi {:dispatch :type} [:a [:map [:org :any]]]] path]
+          [[:map [:org tagged]] path]
+          [[:map [:org [:or :string tagged]]] path]
+          [[:or :string [:map [:org tagged]]] path]
+          [[:map [:org [:map [:items (items tagged)]]]] path]
+          [:any path]]))
+  ;=> [true true true true false false]
+  )
+
 (defn- partial-errors
   "The :errors of `response`, a partial success."
   [response]
@@ -318,20 +367,27 @@
     (assoc-in acc [:result :opaque (vec path)] value)
     (update acc :errs conj (match-failure->error f))))
 
+(defn- attempt
+  "`f` of `acc`, or `acc` with an error at `path` when `f` throws: what ran
+   before stays in the response. On the JVM an Error counts too, such as a
+   failed :pre."
+  [acc path ex->error f]
+  (try (f acc)
+       (catch #?(:clj Throwable :cljs :default) e
+         (update acc :errs conj (cond-> (ex->error e) (seq path) (assoc :path path))))))
+
 (defn- add-match
   "`acc` with the variables `matcher` binds in `data`, realized and merged
-   into its result. A throw, a failure, or a binding conflict at `path` goes
-   to its errors."
-  [acc matcher data path ex->error]
-  (let [[m e] (try [(matcher (pattern/vmr data))]
-                   (catch #?(:clj Exception :cljs :default) e [nil e]))]
-    (cond
-      e (update acc :errs conj (cond-> (ex->error e) (seq path) (assoc :path path)))
-      (pattern/failure? m) (add-failure acc m)
-      :else (let [r (pattern/merge-vars (:result acc) (update m :vars coll/realize))]
-              (if (pattern/failure? r)
-                (add-failure acc (assoc r :path path))
-                (-> acc (assoc :result r) (update :matches conj m)))))))
+   into its result. A failure, or a binding conflict at `path`, goes to its
+   errors."
+  [acc matcher data path]
+  (let [m (matcher (pattern/vmr data))]
+    (if (pattern/failure? m)
+      (add-failure acc m)
+      (let [r (pattern/merge-vars (:result acc) (update m :vars coll/realize))]
+        (if (pattern/failure? r)
+          (add-failure acc (assoc r :path path))
+          (-> acc (assoc :result r) (update :matches conj m)))))))
 
 (defn- run-write
   "`acc` once the write key at `path` in `data` ran and `read-back`, its
@@ -343,29 +399,34 @@
                             (pop path))]
     (if (coll/error? target)
       (assoc-in acc [:result :opaque at] target)
-      (let [[v e] (try [(coll/lookup-key target (peek path))]
-                       (catch #?(:clj Exception :cljs :default) e [nil e]))]
-        (cond
-          e (update acc :errs conj (assoc (ex->error e) :path path))
-          (coll/error? v) (update acc :errs conj (refusal->error v path))
-          :else (-> acc
-                    (assoc :wrote? true)
-                    (add-match read-back (assoc-in {} path v) path ex->error)))))))
+      (let [v (coll/lookup-key target (peek path))]
+        (if (coll/error? v)
+          (update acc :errs conj (refusal->error v path))
+          (attempt (assoc acc :wrote? true) path ex->error
+                   #(add-match % read-back (assoc-in {} path v) path)))))))
 
 (defn- run-parts
   "Runs each of `writes`, then matches `reads` against `data`. Returns the
-   variables with the errors in their metadata. Returns a failure instead
-   when there are errors, but no variable bound and no write ran."
+   variables with the errors, and whether a write ran, in their metadata.
+   Returns a failure instead when there are errors, but no variable bound
+   and no write ran."
   [data writes reads ex->error]
-  (let [acc  (reduce (fn [acc [path read-back]] (run-write acc data path read-back ex->error))
-                     {:result (pattern/vmr nil) :errs [] :matches []}
+  (let [step (fn [acc path f] (attempt acc path ex->error f))
+        acc  (reduce (fn [acc [path read-back]] (step acc path #(run-write % data path read-back ex->error)))
+                     {:result (pattern/vmr nil) :errs [] :matches [] :vars {}}
                      writes)
-        {:keys [result errs wrote? matches]} (add-match acc reads data [] ex->error)
-        errs (into (mapv (fn [[path v]] (refusal->error v path)) (:opaque result)) errs)
-        vars (into {} (remove (comp pattern/unknown? val)) (:vars result))]
+        {:keys [result errs wrote? vars]}
+        (-> acc
+            (step [] #(add-match % reads data []))
+            (step [] (fn [{:keys [result matches] :as acc}]
+                       (assoc acc :vars (reduce pattern/restrict-vars
+                                                (into {} (remove (comp pattern/unknown? val)) (:vars result))
+                                                matches)))))
+        errs (into (mapv (fn [[path v]] (refusal->error v path)) (:opaque result)) errs)]
     (if (and (seq errs) (empty? vars) (not wrote?))
       (failure errs)
-      (cond-> (reduce pattern/restrict-vars vars matches)
+      (cond-> vars
+        wrote? (vary-meta assoc ::wrote? true)
         (seq errs) (vary-meta assoc :sg.flybot.pullable.remote/errors errs)))))
 
 (defn- execute-pattern
@@ -382,7 +443,9 @@
                 reads  (pattern/compile-pattern (without-writes pattern) copts)]
             (if-let [f (some pattern/compile-failure (cons reads (map peek writes)))]
               (failure (match-failure->error f))
-              (run-parts data writes reads ex->error))))
+              (if-let [path (when schema (some #(when (branch-by-value? schema %) %) (map first writes)))]
+                (failure (error :invalid-pattern "A write cannot go under a schema that picks its branch from the value" path))
+                (run-parts data writes reads ex->error)))))
         (vary-meta assoc ::error-codes (:codes errors)))))
 
 (defn execute
@@ -406,21 +469,24 @@
    (let [ctx       (or (:context opts) {})
          ex->error #((or (:ex->error opts) default-ex->error) % {:pattern pattern :context ctx})]
      (try
-       (let [resolved (resolve-params pattern (:params opts))
-             _        (sandbox/check-depth! resolved)]
+       ;; first, as each step after it recurs into the pattern
+       (if (some sandbox/too-deep? [pattern (:params opts)])
+         (failure (error :invalid-pattern "Pattern too deeply nested"))
          (if-let [param (missing-param pattern (:params opts))]
            (failure (error :invalid-pattern (str "No value for " param)))
-           (execute-pattern api-fn ctx resolved opts ex->error)))
-       (catch #?(:clj Exception :cljs js/Error) e
+           (execute-pattern api-fn ctx (resolve-params pattern (:params opts)) opts ex->error)))
+       (catch #?(:clj Throwable :cljs :default) e
          (failure (ex->error e)))))))
 
 ^:rct/test
 (comment
   ;; the sandbox refuses a predicate off its list, and a deep pattern
   (let [api (fn [_] {:data {:xs [1 2]}})]
-    [(-> (execute api '{:xs (?x :when slurp)}) :errors first :reason)
-     (-> (execute api (reduce (fn [p _] {:a p}) '?x (range 101))) :errors first :reason)])
-  ;=> ["Predicate not allowed in sandboxed patterns" "Pattern too deeply nested"]
+    (map #(-> (execute api %) :errors first)
+         ['{:xs (?x :when slurp)} (reduce (fn [p _] {:a p}) '?x (range 5000))]))
+  ;=>
+  [{:code :invalid-pattern :reason "Predicate not allowed in sandboxed patterns"}
+   {:code :invalid-pattern :reason "Pattern too deeply nested"}]
 
   (def denied (coll/error :forbidden "No"))
   (defn serving [data] (constantly {:data data}))
@@ -491,6 +557,19 @@
   ['{id 1} [{:code :execution-error :reason "down" :path [:w [nil {:a 1}]]}
             {:code :execution-error :reason "down"}]]
 
+  ;; as does a lazy value that throws once realized, or the path of a write
+  (let [boom  (coll/lookup {:x (delay (throw (ex-info "down" {})))})
+        r     (execute (serving {:items (coll/collection (coll/atom-source)) :posts (coll/collection (coll/atom-source)) :boom boom})
+                       '{:items {[nil {:name "X"}] {:id ?id}} :posts {{:slug "a"} {[nil {:n 1}] ?w}} :boom ?b})]
+    [r (map (juxt :reason :path) (partial-errors r))])
+  ;=> ['{id 1} [["No index for query" [:posts {:slug "a"} [nil {:n 1}]]] ["down" nil]]]
+
+  ;; and an Error, which is no Exception
+  (let [r (execute (serving {:items (coll/collection (coll/atom-source)) :me (coll/lookup {:x (delay (assert false "no"))})})
+                   '{:items {[nil {:name "X"}] {:id ?id}} :me ?me})]
+    [r (map :code (partial-errors r))])
+  ;=> ['{id 1} [:execution-error]]
+
   ;; a write key not alone in its map runs nothing
   (let [items (coll/collection (coll/atom-source {:initial [{:id 1}]}))]
     [(:errors (execute (serving {:items items}) '{:items {{:id 1} ?old [{:id 1} {:n 2}] ?new}}))
@@ -503,6 +582,14 @@
                        '{:items {[nil {:name "X"}] ?r} :other ?o}))
      (count items)])
   ;=>> [[{:code :schema-violation}] 0]
+
+  ;; as does a write under a schema that picks its branch from the value
+  (let [items (coll/collection (coll/atom-source))
+        org   [:multi {:dispatch :type} [:a [:map [:items [:vector {:ilookup :any} :any]]]] [:b [:map [:n :int]]]]]
+    [(:errors (execute (fn [_] {:data {:org {:type :b :items items}} :schema {:org (m/schema org)}})
+                       '{:org {:items {[nil {:name "X"}] ?r}}}))
+     (count items)])
+  ;=>> [[{:code :invalid-pattern :path [:org :items [nil {:name "X"}]]}] 0]
 
   ;; --- :ex->error hook ---
 
@@ -530,14 +617,26 @@
             :context   ring-request
             :ex->error ex->error}))
 
+(defn- named-params?
+  "Whether `params` is nil or a map of names to values."
+  [params]
+  (or (nil? params)
+      (and (map? params) (every? (some-fn ident? string?) (keys params)))))
+
+^:rct/test
+(comment
+  (map named-params? [nil {:a 1} {"a" 1} [:a 1] {1 2}]) ;=> [true true true false false]
+  )
+
 (defn- handle-pull [fs api-fn ring-request ex->error]
   (let [req-fmt (or (parse-content-type fs (get-in ring-request [:headers "content-type"]))
                     (first fs))
         res-fmt (negotiate-format fs (get-in ring-request [:headers "accept"]))
         body (read-body (:body ring-request))
         [req decode-ex] (when body
+                          ;; a body nested too deep overflows the stack
                           (try [(format/decode-bytes req-fmt body) nil]
-                               (catch #?(:clj Exception :cljs js/Error) e
+                               (catch #?(:clj Throwable :cljs :default) e
                                  [nil e])))
         response (cond
                    (nil? body)
@@ -547,11 +646,14 @@
                    (failure (error :decode-error
                                    (str "Failed to decode: " (ex-message decode-ex))))
 
-                   (and (map? req) (contains? req :pattern))
-                   (execute-pull api-fn ring-request req ex->error)
+                   (not (and (map? req) (contains? req :pattern)))
+                   (failure (error :invalid-request "Request must contain :pattern"))
+
+                   (not (named-params? (:params req)))
+                   (failure (error :invalid-request ":params must be a map of names to values"))
 
                    :else
-                   (failure (error :invalid-request "Request must contain :pattern")))
+                   (execute-pull api-fn ring-request req ex->error))
         error-codes (::error-codes (meta response))
         errs (partial-errors response)
         wire-response (cond-> response
@@ -647,6 +749,15 @@
     [(:status resp) (-> (decode (:body resp) :edn) :errors first :code)])
   ;=> [500 :encode-error]
 
+  ;; 200 when a write ran: a 500 would tell the client to send it again
+  (let [api     (fn [_] {:data {:items (coll/collection (coll/atom-source)) :at (java.time.LocalDate/of 2026 12 3)}})
+        handler (make-handler api {:formats [(format/edn)]})
+        resp    (handler {:request-method :post :uri "/api"
+                          :headers {"content-type" "application/edn"}
+                          :body (encode {:pattern '{:items {[nil {:name "X"}] {:id ?id}} :at ?at}} :edn)})]
+    [(:status resp) (-> (decode (:body resp) :edn) :errors first :code)])
+  ;=> [200 :encode-error]
+
   ;; :formats must have one
   (make-handler (fn [_] {}) {:formats []})
   ;throws=>> #:error{:message #"at least one format"}
@@ -659,12 +770,13 @@
               :body (encode {:pattern '{:x ?x}} :edn)}))
   ;throws=>> #:error{:message "hook bug"}
 
-  ;; malformed body is still :decode-error 400
-  (let [handler (make-handler test-crashing-api-fn {})
-        resp    (handler {:request-method :post :uri "/api"
-                          :headers {"content-type" "application/edn"
-                                    "accept"       "application/edn"}
-                          :body (.getBytes "{unbalanced")})]
-    [(:status resp) (-> (decode (:body resp) :edn) :errors first :code)])
-  ;=> [400 :decode-error]
+  ;; a malformed body, one nested too deep, and params that are no map
+  (let [handler (make-handler test-crashing-api-fn {})]
+    (for [body ["{unbalanced" (apply str (repeat 20000 "[")) "{:pattern {:a $a} :params [1]}"]
+          :let [resp (handler {:request-method :post :uri "/api"
+                               :headers {"content-type" "application/edn"
+                                         "accept"       "application/edn"}
+                               :body (.getBytes body)})]]
+      [(:status resp) (-> (decode (:body resp) :edn) :errors first :code)]))
+  ;=> [[400 :decode-error] [400 :decode-error] [400 :invalid-request]]
   )
