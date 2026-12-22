@@ -219,7 +219,7 @@
   ;=> [#{:a :b} [#{:a} #{} #{:b}]]
   )
 
-(defn- narrow
+(defn ^:no-doc narrow
   "The info of the part of union `info` that a pattern or value of `ptn-type`
    (:map or :seq) meets, or `info` when it is no union."
   [info ptn-type]
@@ -478,29 +478,61 @@
   ;=> [1 nil]
   )
 
+(defn- in-sequence?
+  "Whether core pattern `ptn` matches elements of a seq, and not one value."
+  [[_ ptn-type step]]
+  (if (= :-> ptn-type)
+    (and (seq? step) (in-sequence? step))
+    (contains? subseq-pattern-types ptn-type)))
+
+^:rct/test
+(comment
+  (map in-sequence? '[(? :one (? :any)) (? :any) (? :-> (? :one (? :any)) f) (? :->)]) ;=> [true false true false]
+  )
+
+(defn- whole-value-type
+  "How core pattern `ptn` meets a value: as its type, or as :map or :seq when
+   it compares the value with a map or another collection."
+  [[_ ptn-type arg]]
+  (cond
+    (not (and (= :val ptn-type) (coll? arg))) ptn-type
+    (map? arg) :map
+    :else :seq))
+
+^:rct/test
+(comment
+  (map whole-value-type '[(? :any) (? :val 1) (? :val {:a 1}) (? :val #{1})]) ;=> [:any :val :map :seq]
+  )
+
 (defn ^:no-doc check-pattern!
   "Validate pattern against schema. Throws on violation.
    Returns the pattern, the symbol of each variable marked with the schema of
-   the value it binds (see `mark-var`). In it, two patterns trim their value
-   before matching, as only the data tells which schema applies:
+   the value it binds (see `mark-var`). In it, these patterns trim their value
+   before matching, so they see only what the schema declares:
    - a seq pattern with a variable-length element against a positional
      schema. From that element on, each element meets the union of the
      positions it may hold.
    - a map or seq pattern against a union that picks its alternative.
+   - one that compares a collection or calls a function on its value, and a
+     chain. The steps of a chain do not trim again: each meets what the one
+     before returned.
    core-pattern? checks if x is a (? :type ...) pattern, and opaque flags the
    values that trim keeps."
   ([ptn schema core-pattern?]
    (check-pattern! ptn schema core-pattern? (constantly false)))
   ([ptn schema core-pattern? opaque]
+   (check-pattern! ptn schema core-pattern? opaque false))
+  ([ptn schema core-pattern? opaque trimmed?]
    (if-not (and schema (core-pattern? ptn))
      ptn
      (let [ptn-type (second ptn)
+           value-type (whole-value-type ptn)
            info (get-schema-info schema)
-           check (fn [x s]
+           check (fn [x s trimmed?]
                    (if (and s (core-pattern? x))
-                     (check-pattern! x s core-pattern? opaque)
+                     (check-pattern! x s core-pattern? opaque trimmed?)
                      x))]
-       (when-not (accepts? info ptn-type)
+       (when-not (accepts? info value-type)
          (throw (ex-info (str "Schema violation: pattern " ptn-type " vs schema " (:type info)
                               (case [ptn-type (:type info)]
                                 [:map :seq] " (add :ilookup to schema for indexed lookup)"
@@ -508,6 +540,10 @@
                                 " (no schema rule knows it: for Malli, require sg.flybot.pullable.malli and pass m/schema)"
                                 nil))
                          {:pattern-type ptn-type :schema-type (:type info) :schema schema})))
+       ;; its next steps meet a place in the seq, which no schema describes
+       (when (and (= :-> ptn-type) (in-sequence? ptn))
+         (throw (ex-info "Under a schema, a chain cannot start with a matcher of seq elements"
+                         {:value ptn :schema schema})))
        ;; a keyword reads a key of a map this schema does not declare
        (when (and (= :sub ptn-type) (not= :any (:type info)) (not (fn? (last ptn))))
          (throw (ex-info (str "(? :sub " (pr-str (last ptn)) ") needs a function under a schema")
@@ -515,6 +551,11 @@
        (let [{:keys [type child-schema positional?] :as narrowed} (narrow info ptn-type)
              var-len (when (and positional? (= :seq ptn-type))
                        (first-var-length ptn core-pattern?))
+             trim? (and (not trimmed?)
+                        (or var-len
+                            (and (:resolve info) (#{:map :seq} ptn-type))
+                            (and (not= :any (:type info))
+                                 (or (#{:pred :sub :update :->} ptn-type) (not= ptn-type value-type)))))
              tail (when var-len
                     (union-of (take-while some? (map child-schema (iterate inc var-len)))))
              checked
@@ -530,7 +571,7 @@
                                             {:key k ::undeclared true})
                                    (ex-info (str "Invalid key " (pr-str k) ": " (pr-str why)) {:key k :error why}))))
                         ;; On a :seq schema with :ilookup, a key looks up an element
-                        [k (check child (when child-schema (child-schema (if (= :seq type) 0 k))))]))
+                        [k (check child (when child-schema (child-schema (if (= :seq type) 0 k))) false)]))
                      (partition 2 (drop 2 ptn)))
                :seq
                (into []
@@ -540,12 +581,13 @@
                           (when (and child-schema (nil? s) (core-pattern? child) (= :one (second child)))
                             (throw (ex-info (str "Position " i " not in schema")
                                             {:position i :schema schema ::undeclared true})))
-                          (check child s))))
+                          (check child s false))))
                      (drop 2 ptn))
-               ;; Other pattern types
-               (mapv #(check % schema) (drop 2 ptn)))
+               :val (drop 2 ptn)
+               ;; Other pattern types meet the same value
+               (mapv #(check % schema (or trimmed? trim?)) (drop 2 ptn)))
              checked-ptn (mark-var (with-meta (apply list '? ptn-type checked) (meta ptn)) schema)]
-         (if (or var-len (and (:resolve info) (#{:map :seq} ptn-type)))
+         (if trim?
            (list '? :-> (list '? :update #(filter-by-schema % schema opaque)) checked-ptn)
            checked-ptn))))))
 
@@ -558,6 +600,22 @@
   (let [ptn (check-pattern! '(? :map :a (? :var x (? :any))) {:a :number} seq?)]
     [ptn (var-schemas (flatten ptn))])
   ;=> ['(? :map :a (? :var x (? :any))) '{x :number}]
+
+  ;; a test meets the declared keys only, and a chain trims once, at its start
+  (let [schema  [:or :string {:a :number}]
+        trimmed (fn [ptn] ((-> (check-pattern! ptn schema seq?) (nth 2) (nth 2)) {:a 1 :z 0}))]
+    [(map trimmed '[(? :val {:a 1 :z 0}) (? :pred f) (? :-> (? :any) (? :pred f))])
+     (nth (check-pattern! '(? :-> (? :any) (? :pred f)) schema seq?) 3)])
+  ;=> '[({:a 1} {:a 1} {:a 1}) (? :-> (? :any) (? :pred f))]
+
+  ;; refuses a chain of seq elements
+  (check-pattern! '(? :-> (? :one (? :any)) (? :pred f)) :number seq?)
+  ;throws=>> {:error/message "Under a schema, a chain cannot start with a matcher of seq elements"}
+
+  ;; a map or seq to compare fits a schema of its kind only
+  (map #(second (check-pattern! '(? :val {:a 1}) % seq?)) [{:a :number} :any]) ;=> [:-> :val]
+  (check-pattern! '(? :val {:a 1}) [:number] seq?)
+  ;throws=>> {:error/message #"Schema violation: pattern :val vs schema :seq.*"}
 
   ;; refuses an undeclared key, and a pattern of a kind the schema does not accept
   (check-pattern! '(? :map :b (? :any)) {:a :number} seq?)

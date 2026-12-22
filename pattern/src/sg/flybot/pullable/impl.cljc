@@ -208,7 +208,8 @@
    values."
   [result k]
   (cond-> result
-    (:opaque result) (update :opaque update-keys #(into [k] %))))
+    ;; not update-keys: MAGIC runs Clojure 1.10
+    (:opaque result) (update :opaque (fn [o] (into {} (map (fn [[p v]] [(into [k] p) v])) o)))))
 
 (defn- without-opaque
   "`mr` with no opaque values. Not dissoc: on a record field it returns a
@@ -1170,7 +1171,10 @@
    args - human-readable argument format string
    parse - matcher that validates and extracts arguments
    make - a (fn [vars] ...) that creates the matcher from parsed vars
-   opts - optional map with :subseq? true for subsequence matchers"
+   opts - optional map:
+     :subseq?      - true for subsequence matchers
+     :pattern-arg? - (fn [args i]), whether argument i is a pattern, and not
+                     data to keep as written; by default each one is"
   ([type args parse make]
    (swap! matcher-specs* assoc type
           {:args args
@@ -1185,11 +1189,13 @@
 
 (defmatcher :pred "(? :pred <fn>)"
   (mzone (mvar 'f wildcard))
-  (vars-> [f] (mpred (resolve-fn f))))
+  (vars-> [f] (mpred (resolve-fn f)))
+  {:pattern-arg? (constantly false)})
 
 (defmatcher :val "(? :val <value>)"
   (mzone (mvar 'val wildcard))
-  (vars-> [val] (mval val)))
+  (vars-> [val] (mval val))
+  {:pattern-arg? (constantly false)})
 
 (defmatcher :any "(? :any)"
   mterm  ;; no args expected
@@ -1202,6 +1208,12 @@
   ;=>> {:opaque {[] 1}}
   )
 
+(defn- check-data
+  "Throws when `x`, the data `what` names, holds a variable: it would not bind."
+  [what x]
+  (when (contains-variables? x)
+    (throw (ex-info (str what " " (pr-str x) " holds a variable") {:value x}))))
+
 (defmatcher :map "(? :map <key> <pattern>...)"
   ;; Collect key-pattern pairs as flat variadic args
   ;; Keys can be keywords (record access) or any value (indexed lookup)
@@ -1211,9 +1223,9 @@
                          (every? matcher-type (take-nth 2 (rest pairs))))
             (throw (ex-info "Invalid :map args: expected alternating keys and matchers"
                             {:pairs pairs})))
-          (when-let [k (some #(when (contains-variables? %) %) (take-nth 2 pairs))]
-            (throw (ex-info (str "Key " (pr-str k) " holds a variable") {:key k})))
-          (mmap (apply hash-map pairs))))
+          (run! #(check-data "Key" %) (take-nth 2 pairs))
+          (mmap (apply hash-map pairs)))
+  {:pattern-arg? (fn [_ i] (odd? i))})
 
 ^:rct/test
 (comment
@@ -1266,8 +1278,9 @@
                 max-len (:max kw-args)
                 sym (:as kw-args)
                 greedy? (contains? kw-args :greedy)]
+            (check-data ":as" sym)
             (mzrepeat child min-len {:max-len max-len :greedy? greedy? :sym sym})))
-  {:subseq? true})
+  {:subseq? true :pattern-arg? (fn [_ i] (zero? i))})
 
 (defmatcher :seq "(? :seq <matcher>...)"
   ;; Collect matchers as variadic args
@@ -1309,13 +1322,19 @@
             (throw (ex-info (str "Invalid :case arguments. Expected: "
                                  "(? :case [<sym>] <key> <matcher>...)")
                             {:items items})))
-          (mcase (vec items) sym)))
+          (run! #(check-data "Key" %) (take-nth 2 items))
+          (mcase (vec items) sym))
+  {:pattern-arg? (fn [args i] (= (symbol? (first args)) (even? i)))})
 
 ^:rct/test
 (comment
   ;; keys and patterns must alternate
   (core->matcher '(? :case :a (? :any) :b))
   ;throws=>> {:error/message "Invalid :case arguments. Expected: (? :case [<sym>] <key> <matcher>...)"}
+
+  ;; a key must not hold a variable
+  (core->matcher '(? :case [?k] (? :any)))
+  ;throws=>> {:error/message "Key [?k] holds a variable"}
   )
 
 (defmatcher :filter "(? :filter <pred> [<sym>])"
@@ -1323,21 +1342,22 @@
              (mzoption (mvar 'sym (mpred symbol?)))]
             nil)
   (vars-> [pred sym] (mzfilter pred {:sym sym}))
-  {:subseq? true})
+  {:subseq? true :pattern-arg? (fn [_ i] (pos? i))})
 
 (defmatcher :first "(? :first <pred> [<sym>])"
   (mzsubseq [(mzone (mvar 'pred (mpred ifn?)))
              (mzoption (mvar 'sym (mpred symbol?)))]
             nil)
   (vars-> [pred sym] (mzfirst pred {:sym sym}))
-  {:subseq? true})
+  {:subseq? true :pattern-arg? (fn [_ i] (pos? i))})
 
 (defmatcher :sub "(? :sub [<matcher>] <fn>)"
   (mzsubseq [(mzoption (mvar 'child (mpred matcher-type)))
              (mzone (mvar 'f (mpred ifn?)))]
             nil)
   (vars-> [child f]
-          (mchain [(or child wildcard) (msub f)])))
+          (mchain [(or child wildcard) (msub f)]))
+  {:pattern-arg? (fn [args i] (< i (dec (count args))))})
 
 ^:rct/test
 (comment
@@ -1351,7 +1371,8 @@
   (vars-> [f]
           (matcher :update
                    (fn [mr]
-                     (assoc mr :val (f (:val mr)))))))
+                     (assoc mr :val (f (:val mr))))))
+  {:pattern-arg? (constantly false)})
 
 (defmatcher :regex "(? :regex <pattern>)"
   (mzone (mvar 'pattern (mpred regex?)))
@@ -1365,7 +1386,8 @@
                            ;; re-matches returns: string (no groups), or vector [full-match & groups]
                            (assoc mr :val (if (string? result) [result] result))
                            (fail (str "regex " pattern " did not match") :regex v)))))
-                   ::tests? true)))
+                   ::tests? true))
+  {:pattern-arg? (constantly false)})
 
 ^:rct/test
 (comment
@@ -1447,22 +1469,54 @@
 ;; A rewrite rule is a function: pattern -> core-pattern | nil
 ;;-----------------------------------------------------------------------------
 
+(defn- walk-patterns
+  "`x` with `f` applied to each pattern it holds. Data stays as written: a map
+   key, an argument that is no :pattern-arg? of its form, the value of a
+   variable's option, and an fn form, which resolve-fn evaluates."
+  [f x]
+  (cond
+    (fn-form? x) x
+
+    ;; not update-vals: MAGIC runs Clojure 1.10
+    (and (map? x) (not (record? x)))
+    (reduce-kv (fn [m k v] (assoc m k (f v))) (empty x) x)
+
+    (and (seq? x) (= '? (first x)))
+    (let [args     (drop 2 x)
+          pattern? (:pattern-arg? (get @matcher-specs* (second x)) (constantly true))]
+      (apply list (concat (take 2 x)
+                          (map-indexed (fn [i arg] (if (pattern? args i) (f arg) arg)) args))))
+
+    (and (seq? x) (variable? (first x)))
+    (cons (f (first x)) (rest x))
+
+    :else (walk/walk f identity x)))
+
+^:rct/test
+(comment
+  ;; f gets the patterns, and not the data beside them
+  (map #(walk-patterns (constantly 'p) %)
+       '[{:a 1} [1 2] (? :or 1 2) (?x :default 1) (fn [x] x) (?)])
+  ;=> '[{:a p} [p p] (? :or p p) (p :default 1) (fn [x] x) (?)]
+
+  ;; each form says which of its arguments are patterns
+  (map #(walk-patterns (constantly 'p) %)
+       '[(? :val 1) (? :pred f) (? :regex r) (? :update f) (? :map :a 1 :b 2) (? :repeat 1 :min 2) (? :filter f x)
+         (? :first f x) (? :sub f) (? :sub 1 f) (? :case :a 1 :b 2) (? :case t :a 1 :b 2)])
+  ;=>
+  '[(? :val 1) (? :pred f) (? :regex r) (? :update f) (? :map :a p :b p) (? :repeat p :min 2) (? :filter f p)
+    (? :first f p) (? :sub f) (? :sub p f) (? :case :a p :b p) (? :case p :a p :b p)]
+  )
+
 (defn rewrite-pattern
-  "Rewrite syntax sugar to core patterns.
-   Uses postwalk to apply rules bottom-up (inner forms first).
-   Skips descending into fn forms (they're kept as-is for resolve-fn).
-   For maps, only walks values (keys are literal lookup keys).
+  "Rewrite syntax sugar to core patterns, inner patterns first, see
+   `walk-patterns`.
    Each rule is a fn: pattern -> core-pattern or nil"
   [ptn rules]
-  (let [apply-rules (fn [x] (or (some #(% x) rules) x))]
-    ((fn walk [x]
-       (cond
-         (fn-form? x) x
-         ;; not update-vals: MAGIC runs Clojure 1.10
-         (and (map? x) (not (record? x)))
-         (apply-rules (reduce-kv (fn [m k v] (assoc m k (walk v))) (empty x) x))
-         :else (apply-rules (walk/walk walk identity x))))
-     ptn)))
+  ((fn rewrite [x]
+     (let [x (walk-patterns rewrite x)]
+       (or (some #(% x) rules) x)))
+   ptn))
 
 ^:rct/test
 (comment
@@ -1657,13 +1711,12 @@
    - ?x+ -> (? :repeat (? :any) :min 1 :max nil :as x)
    - ?x* -> (? :repeat (? :any) :min 0 :max nil :as x)
    - ?x+!, ?x*! -> same with :greedy
-   Bare ? is not a matching var - it's the core pattern marker.
+   Throws for another symbol that starts with ?, such as ?x?*.
    Returns nil if not applicable."
   [x]
   (when (symbol? x)
     (let [nm (name x)]
-      (when (and (= \? (first nm))
-                 (> (count nm) 1))  ;; bare ? is not a matching var
+      (when (= \? (first nm))
         (if-let [{:keys [sym quantifier greedy?]} (parse-matching-var x)]
           ;; Quantified var: ?x?, ?x+, ?x*, etc.
           (let [var-sym (when sym (symbol (subs (name sym) 1)))
@@ -1684,10 +1737,11 @@
 
           ;; Simple var: ?x or ?_ (must not contain forbidden chars)
           (let [var-name (subs nm 1)]
-            (when-not (re-find forbidden-var-chars var-name)
-              (if (= "_" var-name)
-                '(? :any)
-                (list '? :var (symbol var-name) '(? :any))))))))))
+            (when (or (= "" var-name) (re-find forbidden-var-chars var-name))
+              (throw (ex-info (str x " is not a variable") {:symbol x})))
+            (if (= "_" var-name)
+              '(? :any)
+              (list '? :var (symbol var-name) '(? :any)))))))))
 
 ^:rct/test
 (comment
@@ -1703,8 +1757,12 @@
     (? :repeat (? :any) :min 0 :max nil :as x :greedy)
     (? :repeat (? :any) :min 0 :max nil)]
 
-  ;; nil without ?, for the bare ?, and for a name with a forbidden character
-  (map matching-var-rewrite '[x ? ?a!b]) ;=> [nil nil nil]
+  ;; nil without ?
+  (matching-var-rewrite 'x) ;=> nil
+
+  ;; a ? alone, and a name with a forbidden character
+  (matching-var-rewrite '?) ;throws=>> {:error/message "? is not a variable"}
+  (matching-var-rewrite '?a!b) ;throws=>> {:error/message "?a!b is not a variable"}
   )
 
 ;;-----------------------------------------------------------------------------
@@ -1736,6 +1794,7 @@
 ;; Built-in chain option: :default - provides default for nil values
 (register-var-option! :default
                       (fn [default-val]
+                        (check-data ":default" default-val)
                         (list '? :sub (fn [x] (if (nil? x) default-val x)))))
 
 ^:rct/test
@@ -1743,6 +1802,8 @@
   ;; :default replaces nil only
   (map (core->matcher ((@var-option-handlers :default) 42)) [(vmr nil) (vmr 5)])
   ;=>> [{:val 42} {:val 5}]
+
+  ((@var-option-handlers :default) '[?y]) ;throws=>> {:error/message ":default [?y] holds a variable"}
   )
 
 ;;-----------------------------------------------------------------------------
@@ -1808,13 +1869,15 @@
   (:wrap-var? (apply-structural-options {:inner '(? :any)} [[:take 2]])) ;=> false
   )
 
+(declare default-rewrite-rules)
+
 (defn- apply-chain-options
   "Apply chain options (like :when) that post-process the result."
   [base opt-pairs]
   (let [opt-patterns (for [[k v] opt-pairs
                            :let [handler (get @var-option-handlers k)]
                            :when handler]
-                       (handler v))]
+                       (rewrite-pattern (handler v) default-rewrite-rules))]
     (if (seq opt-patterns)
       (apply list '? :-> base opt-patterns)
       base)))
@@ -1822,6 +1885,11 @@
 ^:rct/test
 (comment
   (apply-chain-options '(? :any) [[:when 'odd?] [:take 3]]) ;=> '(? :-> (? :any) (? :pred odd?))
+
+  ;; the sugar a handler returns, rewritten
+  (with-redefs [var-option-handlers (atom {:matches identity})]
+    (apply-chain-options '(? :any) [[:matches '[?a]]]))
+  ;=> '(? :-> (? :any) (? :seq (? :one (? :var a (? :any))) (? :term)))
 
   ;; no chain option
   (apply-chain-options '(? :any) [[:take 3]]) ;=> '(? :any)
@@ -2013,20 +2081,13 @@
 
 (defn core->matcher
   "Compile a core pattern to a matcher.
-   Expects only (? :type ...) core patterns (use rewrite-pattern first for syntax sugar).
-   Uses postwalk to compile bottom-up, avoiding stack overflow on deep nesting."
+   Expects only (? :type ...) core patterns (use rewrite-pattern first for syntax sugar)."
   [ptn]
-  (walk/postwalk (fn [x]
-                   (cond
-                     ;; Already a matcher - return as-is
-                     (matcher-type x) x
-                     ;; Core pattern with compiled children - build matcher
-                     (core-pattern? x)
-                     (or (rule-of core-rule x)
-                         (throw (ex-info "Failed to compile core pattern" {:pattern x})))
-                     ;; Other values - keep as-is (literals, etc.)
-                     :else x))
-                 ptn))
+  (let [x (walk-patterns core->matcher ptn)]
+    (if (core-pattern? x)
+      (or (rule-of core-rule x)
+          (throw (ex-info "Failed to compile core pattern" {:pattern x})))
+      x)))
 
 ^:rct/test
 (comment
@@ -2133,6 +2194,12 @@
   ;; rewrites with the default rules, then compiles
   ((compile-pattern '{:user {:name ?n} :tags [?t ?more*]}) (vmr {:user {:name "A"} :tags [:a :b]}))
   ;=>> {:vars {'n "A" 't :a 'more [:b]}}
+
+  ;; data in a form stays as written: a default, a value and a :case key
+  (map (fn [[p v]] (:vars ((compile-pattern p) (vmr v))))
+       '[[{:a (?x :default [])} {}] [{:a (?x :default {:b #{1}})} {}]
+         [(? :var x (? :val {:b [1]})) {:b [1]}] [(? :case k {:b 1} (? :any)) 1]])
+  ;=> '[{x []} {x {:b #{1}}} {x {:b [1]}} {k {:b 1}}]
 
   ;; :rules run before the default rules
   ((compile-pattern '(not-nil ?n) {:rules [(fn [x] (when (and (seq? x) (= 'not-nil (first x)))

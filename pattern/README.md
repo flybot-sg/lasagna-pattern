@@ -245,7 +245,7 @@ A schema also trims the result. `$` and each variable keep only what the schema 
 
 ### Untrusted patterns (`sg.flybot.pullable.sandbox`)
 
-Compile a pattern from an untrusted source, such as a client, with `sandbox/opts` merged into the options. Then `:when` takes only `safe-predicates` (type and value checks), and a `fn` form fails. `check-depth!` throws on a pattern nested deeper than 100 levels.
+Compile a pattern from an untrusted source, such as a client, with `sandbox/opts` merged into the options. Then `:when` takes only `safe-predicates` (type and value checks), and a `fn` form fails. `check-depth!` throws on a pattern nested deeper than 100 levels, its keys included.
 
 | Var | Description |
 |-----|-------------|
@@ -253,6 +253,7 @@ Compile a pattern from an untrusted source, such as a client, with `sandbox/opts
 | `safe-predicates` | Whitelisted predicate symbols |
 | `resolver` | `[allowed]` → a `:resolve` fn for a custom whitelist |
 | `check-depth!` | `[pattern]` or `[pattern limit]`, throws when too deep |
+| `too-deep?` | Same arguments, returns a boolean |
 
 ### Extension
 

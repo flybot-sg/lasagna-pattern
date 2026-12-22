@@ -84,13 +84,16 @@
   "Default maximum nesting depth for `check-depth!`."
   100)
 
-(defn depth
-  "Nesting depth of a pattern."
-  [pattern]
-  (cond
-    (map? pattern)        (inc (reduce max 0 (map depth (vals pattern))))
-    (sequential? pattern) (inc (reduce max 0 (map depth pattern)))
-    :else                 0))
+(defn too-deep?
+  "Whether `pattern`, its map keys included, is nested deeper than `limit`
+   (default `max-depth`). Looks no deeper than `limit`."
+  ([pattern]
+   (too-deep? pattern max-depth))
+  ([pattern limit]
+   (and (coll? pattern)
+        (or (<= limit 0)
+            (boolean (some #(too-deep? % (dec limit))
+                           (if (map? pattern) (mapcat identity pattern) pattern)))))))
 
 (defn check-depth!
   "Throw when `pattern` is nested deeper than `limit` (default `max-depth`).
@@ -98,11 +101,9 @@
   ([pattern]
    (check-depth! pattern max-depth))
   ([pattern limit]
-   (let [d (depth pattern)]
-     (when (> d limit)
-       (throw (ex-info "Pattern too deeply nested"
-                       {:depth d :max-depth limit})))
-     pattern)))
+   (when (too-deep? pattern limit)
+     (throw (ex-info "Pattern too deeply nested" {:max-depth limit})))
+   pattern))
 
 ^:rct/test
 (comment
@@ -113,7 +114,9 @@
   ;; extend the whitelist
   (((resolver (assoc safe-predicates 'big? #(> % 100))) 'big?) 101) ;=> true
 
-  (depth '{:a {:b [?x]}}) ;=> 3
   (check-depth! '{:a ?a}) ;=> '{:a ?a}
-  (check-depth! '{:a {:b ?b}} 1) ;throws=>> #:error{:data {:depth 2 :max-depth 1}}
+  (check-depth! '{:a {:b ?b}} 1) ;throws=>> #:error{:data {:max-depth 1}}
+
+  ;; at the limit, over it, and over it in a key
+  (map #(too-deep? % 2) '[{:a [?x]} {:a [[?x]]} {[[1]] ?x}]) ;=> [false true true]
   )

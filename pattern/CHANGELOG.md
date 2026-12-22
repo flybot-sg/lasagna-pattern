@@ -52,6 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A schema violation message shows each type with one colon, such as `pattern :map vs schema :string`. It showed two - [#67](https://github.com/flybot-sg/lasagna-pattern/issues/67).
 - A type mismatch reason names `nil`, as in `expected map, got nil`. It ended on "got" with nothing after it - [#67](https://github.com/flybot-sg/lasagna-pattern/issues/67).
 - On ClojureScript, `[:= v]`, `[:map-of K V]`, `[:or ...]`, `[:optional s]` and `[:tuple ...]` schemas counted as `:any`. They now work as on the JVM - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
+- Data in a pattern stays as written: the value of a variable's option such as `:default`, `(? :val ...)`, a predicate and a `:case` key. `{:a (?x :default [])}` bound `x` to `(? :seq (? :term))`, and a `:case` key such as `{}` bound its symbol to a function. A rule of the `:rules` option no longer applies in an option's value - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- With a `:schema`, a test of a whole value, such as `(? :val {:a 1})` or `(? :pred empty?)`, sees only what the schema declares. Under a union with a leaf such as `[:or :string {:a :number}]`, it saw every key, so a client could test the others. A `(? :-> ...)` that starts with a matcher of seq elements, such as `(? :one ...)`, is refused there - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- A symbol that starts with `?` but is no variable, such as `?x!` or `?x?*`, fails to compile with matcher type `:pattern`, as does a `:default` or a `:case` key that holds a variable. Such a symbol matched as a plain value - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 
 ## [0.1.4] - 2026-09-25
 
