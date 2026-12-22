@@ -182,7 +182,8 @@
   "Merge the variables and opaque values of `other` into `mr`, enforcing
    unification. Returns MatchFailure if same variable has conflicting values."
   [mr other]
-  (let [r (reduce-kv -bind mr (:vars other))]
+  ;; a direct call of -bind: as a value, a protocol fn dispatches slower
+  (let [r (reduce-kv (fn [acc sym v] (-bind acc sym v)) mr (:vars other))]
     (if-let [o (when-not (failure? r) (:opaque other))]
       (update r :opaque merge o)
       r)))
@@ -200,12 +201,16 @@
   )
 
 (defn- nest-opaque
-  "`result` with `path` before the path of each of its opaque values."
-  [result path]
+  "`result` with key or index `k` before the path of each of its opaque
+   values."
+  [result k]
   (cond-> result
-    (:opaque result) (update :opaque update-keys #(into path %))))
+    (:opaque result) (update :opaque update-keys #(into [k] %))))
 
-(defn- without-opaque [mr]
+(defn- without-opaque
+  "`mr` with no opaque values. Not dissoc: on a record field it returns a
+   plain map."
+  [mr]
   (cond-> mr (:opaque mr) (assoc :opaque nil)))
 
 (defn- restore-opaque
@@ -219,7 +224,7 @@
 (defn- unknown-or
   "An Unknown of the first value in `opaque`, else `v`."
   [opaque v]
-  (if-let [[_ o] (first opaque)] (->Unknown o) v))
+  (if-let [e (first opaque)] (->Unknown (val e)) v))
 
 (defn- bind-or-unknown
   "`result`, of a match run without its opaque values, with `sym` bound to
@@ -503,7 +508,7 @@
                     (let [result (mch (vmr (get m k)))
                           merged (if (failure? result)
                                    result
-                                   (merge-vars (update mr' :val assoc k (:val result)) (nest-opaque result [k])))]
+                                   (merge-vars (update mr' :val assoc k (:val result)) (nest-opaque result k)))]
                       (if (failure? merged)
                         (reduced (nest-failure merged k))
                         merged)))
@@ -590,16 +595,16 @@
 
                  :else
                  (let [node (zip/node zip)
-                       i (count (zip/lefts zip))
-                       result (child (assoc zmr :val node :opaque nil))
+                       index #(count (zip/lefts zip))
+                       result (child (assoc (without-opaque zmr) :val node))
                        merged (if (failure? result)
                                 result
                                 (let [nv (:val result)
                                       z' (if (= node nv) zip (zip/replace zip nv))]
                                   (-> zmr
                                       (assoc :val (zip-advance z'))
-                                      (merge-vars (nest-opaque result [i])))))]
-                   (cond-> merged (failure? merged) (nest-failure i))))))
+                                      (merge-vars (cond-> result (:opaque result) (nest-opaque (index)))))))]
+                   (cond-> merged (failure? merged) (nest-failure (index)))))))
            ::under [child]))
 
 ^:rct/test
@@ -798,13 +803,13 @@
       ;; Try to match
       :else
       (let [node (zip/node z)
-            result (child (assoc zmr :val node :opaque nil))]
+            result (child (assoc (without-opaque zmr) :val node))]
         (if (failure? result)
           [items z opaques]
           (recur (zip-advance z)
                  (conj items (:val result))
                  (cond-> opaques
-                   (:opaque result) (assoc (count items) (:opaque (nest-opaque result [(count (zip/lefts z))]))))))))))
+                   (:opaque result) (assoc (count items) (:opaque (nest-opaque result (count (zip/lefts z))))))))))))
 
 ^:rct/test
 (comment
