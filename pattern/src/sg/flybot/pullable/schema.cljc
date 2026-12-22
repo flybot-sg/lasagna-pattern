@@ -423,6 +423,10 @@
                                " (no schema rule knows it: for Malli, require sg.flybot.pullable.malli and pass m/schema)"
                                nil))
                         {:pattern-type ptn-type :schema-type (:type info) :schema schema})))
+      ;; a keyword reads a key of a map this schema does not declare
+      (when (and (= :sub ptn-type) (not= :any (:type info)) (not (fn? (last ptn))))
+        (throw (ex-info (str "(? :sub " (pr-str (last ptn)) ") needs a function under a schema")
+                        {:value (last ptn) :schema schema})))
       (let [{:keys [type child-schema positional?] :as narrowed} (narrow info ptn-type)
             var-len (when (and positional? (= :seq ptn-type))
                       (first-var-length ptn core-pattern?))
@@ -475,6 +479,10 @@
   ;throws=>> {:error/message "Key :b not in schema"}
   (check-pattern! '(? :map :a (? :any)) :string seq?)
   ;throws=>> {:error/message "Schema violation: pattern :map vs schema :string"}
+
+  ;; refuses a :sub of a keyword, which reads a key no part of the union declares
+  (check-pattern! '(? :sub :secret) [:or :string {:name :string}] seq?)
+  ;throws=>> {:error/message "(? :sub :secret) needs a function under a schema"}
 
   ;; with a hint for a seq schema, and for a schema no rule knows
   (check-pattern! '(? :map :a (? :any)) [:number] seq?)

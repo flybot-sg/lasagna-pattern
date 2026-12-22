@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- With a `:schema`, `(? :sub :secret)` read a key the schema does not declare, from a map under a leaf or under a union with a leaf such as `[:or :string {:name :string}]`. `(? :sub f)` now needs a function there, else the pattern fails as `:pattern` - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- The `:reason` of a `:regex` failure no longer holds the string - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - `->wire` of a Malli schema returns data only: the symbol `fn` for a function, and the source string for a regex. A schema that holds one failed to encode in transit - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A failure inside a sequence element holds its path, such as `[1 :a]` for `[?x {:a 2}]` on `[1 {:a 3}]`, and a binding conflict in a map holds its key. The path was nil - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A variable with an option no handler knows, such as `(?x :whne pos?)`, or with an option and no value, fails to compile with matcher type `:pattern`. The matcher dropped the option and bound any value - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).

@@ -3,6 +3,7 @@
 
    Internal namespace - use sg.flybot.pullable.remote for public API."
   (:require
+   [clojure.walk :as walk]
    [sg.flybot.pullable.impl :as pattern]
    [sg.flybot.pullable.sandbox :as sandbox]
    [sg.flybot.pullable.collection :as coll]
@@ -89,43 +90,17 @@
 ;; Pattern Parameterization
 ;;=============================================================================
 
-(defn- param-rule
-  "Create a rule that substitutes a $-prefixed symbol with a value.
-   Follows rule protocol: returns value on match, nil otherwise."
-  [param-sym value]
-  (fn [data]
-    (when (= data param-sym)
-      value)))
-
-(defn- params->rules
-  "Convert params map to substitution rules.
-   {:id \"123\"} -> rule replacing '$id with \"123\""
-  [params]
-  (map (fn [[k v]]
-         (param-rule (symbol (str "$" (name k))) v))
-       params))
-
 (defn- resolve-params
-  "Apply parameter substitution to pattern using rule system."
+  "`pattern` with each $-prefixed symbol `params` names replaced by its value."
   [pattern params]
-  (if (seq params)
-    (pattern/apply-rules (params->rules params) pattern)
-    pattern))
+  (walk/postwalk-replace (into {} (map (fn [[k v]] [(symbol (str "$" (name k))) v])) params)
+                         pattern))
 
 ^:rct/test
 (comment
-  ;; param-rule: matches exact symbol
-  ((param-rule '$id "123") '$id) ;=> "123"
-  ;; param-rule: returns nil on no match
-  ((param-rule '$id "123") '$other) ;=> nil
-
-  ;; resolve-params: substitutes $-prefixed symbols
-  (resolve-params '{:user {:id $id :name ?name}} {:id "user-123"})
-  ;=> '{:user {:id "user-123" :name ?name}}
-
-  ;; resolve-params: empty params returns pattern unchanged
-  (resolve-params '{:user {:id $id}} {})
-  ;=> '{:user {:id $id}}
+  ;; in keys and values, a nil or false value too, not a symbol params lacks
+  (resolve-params '{:a {[$q $v] ?r} :b $b :c $c} {:q {:id 1} :v nil :b false})
+  ;=> '{:a {[{:id 1} nil] ?r} :b false :c $c}
   )
 
 ;;=============================================================================
@@ -244,7 +219,9 @@
      (map? p)  (or (when-not (and from-root? (= 1 (count p)))
                      (first (filter coll/write-key? (keys p))))
                    (some (fn [[k v]] (misplaced-write v (and from-root? (not (coll/write-key? k))))) p))
-     (coll? p) (some #(misplaced-write % false) p))))
+     (coll? p) (or (when (and (seq? p) (= '(? :map) (take 2 p)))
+                     (first (filter coll/write-key? (take-nth 2 (drop 2 p)))))
+                   (some #(misplaced-write % false) p)))))
 
 ^:rct/test
 (comment
@@ -252,8 +229,9 @@
   (map misplaced-write ['{:a {[nil {:x 1}] ?r} :b ?b}
                         '{:a {[nil {:x 1}] ?r :b ?b}}
                         '{:a (? :or {[nil {:x 1}] ?r})}
-                        '{:a {[nil {:x 1}] {[nil {:y 1}] ?r}}}])
-  ;=> [nil [nil {:x 1}] [nil {:x 1}] [nil {:y 1}]]
+                        '{:a {[nil {:x 1}] {[nil {:y 1}] ?r}}}
+                        '{:a (? :map [nil {:x 1}] ?r)}])
+  ;=> [nil [nil {:x 1}] [nil {:x 1}] [nil {:y 1}] [nil {:x 1}]]
   )
 
 (defn- without-writes

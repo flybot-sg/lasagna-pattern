@@ -1360,7 +1360,7 @@
                          (if-let [result (re-matches pattern v)]
                            ;; re-matches returns: string (no groups), or vector [full-match & groups]
                            (assoc mr :val (if (string? result) [result] result))
-                           (fail (str "regex " pattern " did not match: " (pr-str v)) :regex v)))))
+                           (fail (str "regex " pattern " did not match") :regex v)))))
                    ::tests? true)))
 
 ^:rct/test
@@ -1371,7 +1371,7 @@
 
   ;; fails on a string it does not match, and on a value that is not a string
   (map (core->matcher (list '? :regex #"a")) [(vmr "b") (vmr nil)])
-  ;=>> [failure? {:reason "expected string for regex match, got nil"}]
+  ;=>> [{:reason "regex a did not match"} {:reason "expected string for regex match, got nil"}]
   )
 
 (defn- get-spec

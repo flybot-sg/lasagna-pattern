@@ -167,7 +167,7 @@ The matcher does not look inside an error, in plain data or from a lookup. Each 
 - `:or` and `:case` try an alternative that meets an error last: `(? :or {:admin {:u ?u}} {:member {:u ?u}})` reads `:member` when `:admin` is an error.
 - Under `:not`, an error fails its path.
 - A test of an error, such as `{:role :admin}` where `:role` is an error, fails the reads with that error.
-- A variable binds its value whole, so an error inside that value comes back as data.
+- A variable binds its value whole, so an error inside that value is not in `:errors`. It comes back as data, or a schema trims it.
 
 ## Wire Protocol
 
