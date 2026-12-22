@@ -28,6 +28,8 @@ The parts of `pattern` below the [README](../README.md): the core forms patterns
 | `(? :repeat matcher :min N [:max N] [:as sym] [:greedy])` | Repeat with bounds |
 | `(? :term)` | Assert end of sequence |
 
+`:or`, `:not`, `:case` and `:var` take a plain value where they take a matcher: `(? :or "open" ?s)`, `(? :not nil)`. They refuse a plain symbol there. `:case` and `:var` take `?x` or `x` as `sym`. Write `(? :pred even?)` for a predicate and `(? :val x)` for a symbol.
+
 ## Extension handlers
 
 - `register-var-option!` takes a keyword and a handler `(fn [option-value] -> pattern)`. The handler gets the value as written, and may return sugar such as `{:a ?a}`. The returned pattern is chained after the base matcher and inside the variable binding, so the variable binds the chain's result rather than the raw value; this is how `:when` and `:default` are implemented. Example: `(register-var-option! :extract (fn [k] (list '? :sub k)))` enables `(?x :extract :name)`, binding `?x` to the `:name` of the matched value.

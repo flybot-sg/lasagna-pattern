@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `sg.flybot.pullable.sandbox`: compile options for untrusted patterns (whitelisted predicates, no code evaluation, nesting limit), moved from `remote` so other components can share it - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
 - `:opaque` compile option: `(fn [v])`. A match does not look into a value it flags, under a key or in a sequence alike. Each variable under one binds an `Unknown` (`unknown?`), and the result's `:opaque` maps the path of each such value to the value. A test of one, a second binding of a variable bound to an `Unknown`, or `:not` of a match that met one fails with matcher type `:opaque`: the match may pass or fail. `:or` takes any match over that failure - [#73](https://github.com/flybot-sg/lasagna-pattern/issues/73).
+- `(? :or ...)`, `(? :not ...)`, `(? :case ...)` and `(? :var ...)` take a plain value where they take a matcher, e.g. `(? :not "open")` for `(? :not (? :val "open"))`. `:case` and `:var` take `?x` as their symbol, e.g. `(? :case ?type :a 1)` - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
 - `compile-failure`: the failure of what `compile-pattern` returned for a pattern that does not compile or fit its schema, so a caller can refuse it before it runs anything - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 
 ### Changed

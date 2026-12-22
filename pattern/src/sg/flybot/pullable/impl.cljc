@@ -1660,6 +1660,56 @@
   [(list-rewrite '(? :any)) (list-rewrite '(?x :when odd?))] ;=> [nil nil]
   )
 
+(defn- bound-symbol
+  "The symbol x of `?x`, rewritten to a core pattern, or `form` as it is."
+  [form]
+  (let [sym (when (core-pattern? form) (nth form 2 nil))]
+    (if (= form (list '? :var sym '(? :any))) sym form)))
+
+(defn- wrap-literal
+  "`(? :val x)` for a plain value `x`. Keeps a pattern, a matcher, and a
+   symbol, which is more likely a predicate's name than a value."
+  [x]
+  (if (or (seq? x) (symbol? x) (fn? x)) x (list '? :val x)))
+
+(defn core-form-rewrite
+  "Rewrite the arguments of :or, :not, :case and :var: a plain value where
+   they take a pattern, and ?x where they take a symbol.
+   Returns nil if not applicable."
+  [x]
+  (when (core-pattern? x)
+    (let [[_ t & args] x
+          [a & more]   args
+          named?       (symbol? (bound-symbol a))
+          new-args     (case t
+                         (:or :not) (map wrap-literal args)
+                         :var       (cons (bound-symbol a) (map wrap-literal more))
+                         :case      (concat (when named? [(bound-symbol a)])
+                                            (mapcat (fn [[k & m]] (cons k (map wrap-literal m)))
+                                                    (partition-all 2 (if named? more args))))
+                         args)]
+      (when (not= args new-args)
+        (list* '? t new-args)))))
+
+^:rct/test
+(comment
+  ;; a plain value where the form takes a pattern, a pattern and a symbol as they are
+  (map core-form-rewrite ['(? :or 1 nil (? :any) even?) '(? :not "a") '(? :var x 1)])
+  ;=> '[(? :or (? :val 1) (? :val nil) (? :any) even?) (? :not (? :val "a")) (? :var x (? :val 1))]
+
+  ;; ?x where it takes a symbol
+  (map #(core-form-rewrite (rewrite-pattern % [matching-var-rewrite]))
+       '[(? :var ?x (? :any)) (? :case ?t :a 1 :b (? :any))])
+  ;=> '[(? :var x (? :any)) (? :case t :a (? :val 1) :b (? :any))]
+
+  ;; :case without a symbol, and one that lacks a pattern, which fails to compile
+  (map core-form-rewrite '[(? :case :a 1) (? :case t :a 1 :b)])
+  ;=> '[(? :case :a (? :val 1)) (? :case t :a (? :val 1) :b)]
+
+  ;; nil when there is nothing to rewrite, and for another form
+  (map core-form-rewrite '[(? :or (? :any)) (? :any) (? :val 1) [1]]) ;=> [nil nil nil nil]
+  )
+
 (defn set-rewrite
   "Throws an error for set patterns - sets are not supported as patterns.
    Sets in schemas represent enums, but pattern syntax doesn't support them."
@@ -2106,6 +2156,7 @@
    map-rewrite
    vector-rewrite
    list-rewrite
+   core-form-rewrite
    set-rewrite])
 
 (defn- wrap-with-schema-filter
