@@ -58,6 +58,14 @@
     :description "?second? binds only when a second tag exists (post 3 has one tag)"
     :pattern "{:posts {{:id 3} {:tags [?first ?second?]}}}"}
 
+   {:name "Test each element"
+    :description "Every tag must pass :when. With keyword?, it fails"
+    :pattern "{:posts {{:id 1} {:tags [(?tags* :when string?)]}}}"}
+
+   {:name "Skip and take"
+    :description "Skip one tag, take up to one. ?_* matches the tags left"
+    :pattern "{:posts {{:id 1} {:tags [(?_ :skip 1) (?page* :take 1) ?_*]}}}"}
+
    ;; --- Core forms: (? :type ...), a plain value or a pattern in each place ---
    {:name "One of (:or)"
     :description "Match only if the role is one of these values. With {:id 2}, a :user, it fails"
@@ -214,6 +222,8 @@
    {:syntax "[]" :description "Sequence pattern"}
    {:syntax ":when" :description "Predicate constraint"}
    {:syntax ":default" :description "Fallback value"}
+   {:syntax "(?x* :take n)" :description "Up to n elements"}
+   {:syntax "(?_ :skip n)" :description "Skip n elements"}
    {:syntax "(? :or a b)" :description "First that matches"}
    {:syntax "(? :not a)" :description "Anything but a"}
    {:syntax "(? :case ?k :k1 a)" :description "Name of the case"}
