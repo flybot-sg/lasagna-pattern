@@ -154,7 +154,7 @@ A set is not a pattern: `{:status #{:active}}` fails with "Sets are not supporte
 | `(?x* :take N)` | Take up to N elements. Pair with `?_*` for the rest |
 | `(?_ :skip N)` | Skip exactly N elements |
 
-Options run in the order written. An unknown option fails the pattern.
+Options run in the order written. On `?x*` and `?x+`, `:when` and `:default` apply to each element, and the first element that fails `:when` ends the run: `[(?x*! :when odd?) ?_*]` binds the odd elements at the start. An unknown option, or a value an option does not take, fails the pattern.
 
 ### Structural patterns
 

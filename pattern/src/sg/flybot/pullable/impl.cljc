@@ -294,6 +294,23 @@
   [x]
   (some-> x meta ::matcher-type))
 
+(defn- value-matcher?
+  "Whether `x` matches a value, not a part of a sequence as (? :one ...) does."
+  [x]
+  (boolean (when-let [t (matcher-type x)] (not (zipper-matcher-types t)))))
+
+(defn- value-fn?
+  "Whether `x` is a function to call on a value: no matcher, and no symbol,
+   which would look itself up."
+  [x]
+  (and (ifn? x) (not (symbol? x)) (not (matcher-type x))))
+
+^:rct/test
+(comment
+  (map value-matcher? [wildcard mterm inc]) ;=> [true false false]
+  (map value-fn? [inc :k 'inc wildcard]) ;=> [true true false false]
+  )
+
 (defn mpred
   "a matcher if `pred` on mr's `:val` success"
   [pred]
@@ -1222,7 +1239,13 @@
                          (every? matcher-type (take-nth 2 (rest pairs))))
             (throw (ex-info "Invalid :map args: expected alternating keys and matchers"
                             {:pairs pairs})))
-          (run! #(check-data "Key" %) (take-nth 2 pairs))
+          (doseq [[k v] (partition 2 pairs)]
+            (check-data "Key" k)
+            (when-not (value-matcher? v)
+              (throw (ex-info (str "Key " (pr-str k) " has a part of a sequence, such as ?x*. Put it in a sequence, as in [?x*]")
+                              {:key k}))))
+          (when-not (or (empty? pairs) (apply distinct? (take-nth 2 pairs)))
+            (throw (ex-info "A key of (? :map ...) is there twice" {:pairs pairs})))
           (mmap (apply hash-map pairs)))
   {:pattern-arg? (fn [_ i] (odd? i))})
 
@@ -1234,52 +1257,75 @@
   ;; a key must not hold a variable
   (core->matcher '(? :map [nil {:name ?n}] (? :any)))
   ;throws=>> {:error/message "Key holds a variable"}
+
+  ;; a key is there once, and its pattern matches a value
+  (core->matcher '(? :map :a (? :val 1) :a (? :val 2)))
+  ;throws=>> {:error/message "A key of (? :map ...) is there twice"}
+  (core->matcher '(? :map :a (? :repeat (? :any))))
+  ;throws=>> {:error/data {:key :a}}
   )
 
 (defmatcher :one "(? :one <matcher>)"
-  (mzone (mvar 'child (mpred matcher-type)))
+  (mzone (mvar 'child (mpred value-matcher?)))
   (vars-> [child] (mzone child))
   {:subseq? true})
 
 (defmatcher :optional "(? :optional <matcher>)"
-  (mzone (mvar 'child (mpred matcher-type)))
+  (mzone (mvar 'child (mpred value-matcher?)))
   (vars-> [child] (mzoption child))
   {:subseq? true})
 
-(defn- parse-keyword-args
-  "Parse keyword arguments from a flat sequence.
-   Returns map of keyword->value pairs.
-   Example: [:min 2 :max 4 :as x] -> {:min 2 :max 4 :as x}"
+(defn- repeat-options
+  "The options of :repeat in `args`, as a map. Throws on one it does not know,
+   one there twice, or a wrong value."
   [args]
-  (loop [args args
-         result {}]
-    (if (empty? args)
-      result
-      (let [[k v & rest] args]
-        (if (keyword? k)
-          (recur rest (assoc result k v))
-          result)))))
+  (let [{:keys [min max as] :as opts}
+        (loop [[k & more :as args] args
+               opts {}]
+          (cond
+            (empty? args) (merge {:min 0} opts)
+            (contains? opts k) (throw (ex-info (str ":repeat option " k " is there twice") {:option k}))
+            (= :greedy k) (recur more (assoc opts :greedy true))
+            (and (#{:min :max :as} k) (seq more)) (recur (rest more) (assoc opts k (first more)))
+            :else (throw (ex-info (str "Unknown :repeat option " (pr-str k) ", or one with no value") {:option k}))))]
+    (when-not (and (nat-int? min) (or (nil? max) (and (nat-int? max) (<= min max))))
+      (throw (ex-info (str ":repeat needs counts with :min <= :max, got " (pr-str min) " and " (pr-str max)) opts)))
+    (when-not (or (nil? as) (symbol? as))
+      (throw (ex-info (str ":as takes a symbol, got " (pr-str as)) opts)))
+    opts))
 
 ^:rct/test
 (comment
-  ;; stops at the first argument that is not a keyword
-  (map parse-keyword-args [[:min 2 :greedy] [:min 2 'x 3]]) ;=> [{:min 2 :greedy nil} {:min 2}]
+  ;; in any order
+  (repeat-options '[:greedy :as x :min 1 :max 2]) ;=> '{:min 1 :max 2 :as x :greedy true}
+
+  ;; an unknown option, one with no value, one there twice, and wrong values
+  (repeat-options [:mx 3]) ;throws=>> {:error/data {:option :mx}}
+  (repeat-options [:min]) ;throws=>> {:error/data {:option :min}}
+  (repeat-options [:min 1 :min 2]) ;throws=>> {:error/message ":repeat option :min is there twice"}
+  (repeat-options [:min "a"]) ;throws=>> {:error/data {:min "a"}}
+  (repeat-options [:min 3 :max 1]) ;throws=>> {:error/data {:min 3 :max 1}}
+  (repeat-options [:as "x"]) ;throws=>> {:error/data {:as "x"}}
   )
 
-(defmatcher :repeat "(? :repeat <matcher> :min <n> [:max <n>] [:as <sym>] [:greedy])"
+(defmatcher :repeat "(? :repeat <matcher> [:min <n>] [:max <n>] [:as <sym>] [:greedy])"
   ;; Collect matcher and all remaining args
-  (mzsubseq [(mzone (mvar 'child (mpred matcher-type)))
+  (mzsubseq [(mzone (mvar 'child (mpred value-matcher?)))
              (mzcollect (constantly true) 'rest 0)]
             nil)
   (vars-> [child rest]
-          (let [kw-args (parse-keyword-args rest)
-                min-len (or (:min kw-args) 0)
-                max-len (:max kw-args)
-                sym (:as kw-args)
-                greedy? (contains? kw-args :greedy)]
-            (check-data ":as" sym)
-            (mzrepeat child min-len {:max-len max-len :greedy? greedy? :sym sym})))
+          (when-let [syms (seq (::vars (meta child)))]
+            (throw (ex-info (str "A variable under :repeat binds nothing: " (pr-str syms) ". Bind the elements with :as")
+                            {:vars syms})))
+          (let [{:keys [min max as greedy]} (repeat-options rest)]
+            (check-data ":as" as)
+            (mzrepeat child min {:max-len max :greedy? greedy :sym as})))
   {:subseq? true :pattern-arg? (fn [_ i] (zero? i))})
+
+^:rct/test
+(comment
+  (core->matcher '(? :repeat (? :var x (? :any)))) ;throws=>> {:error/data {:vars '[x]}}
+  )
 
 (defmatcher :seq "(? :seq <matcher>...)"
   ;; Collect matchers as variadic args
@@ -1293,16 +1339,16 @@
 
 (defmatcher :var "(? :var <sym> <matcher>)"
   (mzsubseq [(mzone (mvar 'sym (mpred symbol?)))
-             (mzone (mvar 'child (mpred matcher-type)))]
+             (mzone (mvar 'child (mpred value-matcher?)))]
             nil)
   (vars-> [sym child] (mvar sym child)))
 
 (defmatcher :or "(? :or <matcher>...)"
-  (mzcollect matcher-type 'alternatives)
+  (mzcollect value-matcher? 'alternatives)
   (vars-> [alternatives] (mor alternatives)))
 
 (defmatcher :not "(? :not <matcher>)"
-  (mzone (mvar 'child (mpred matcher-type)))
+  (mzone (mvar 'child (mpred value-matcher?)))
   (vars-> [child] (mnot child)))
 
 (defmatcher :-> "(? :-> <matcher>...)"
@@ -1317,7 +1363,7 @@
   (vars-> [sym items]
           ;; Validate structure: even count, matchers at odd indices
           (when-not (and (even? (count items))
-                         (every? matcher-type (take-nth 2 (rest items))))
+                         (every? value-matcher? (take-nth 2 (rest items))))
             (throw (ex-info (str "Invalid :case arguments. Expected: "
                                  "(? :case [<sym>] <key> <matcher>...)")
                             {:items items})))
@@ -1337,22 +1383,22 @@
   )
 
 (defmatcher :filter "(? :filter <pred> [<sym>])"
-  (mzsubseq [(mzone (mvar 'pred (mpred ifn?)))
+  (mzsubseq [(mzone (mvar 'pred (mpred value-fn?)))
              (mzoption (mvar 'sym (mpred symbol?)))]
             nil)
   (vars-> [pred sym] (mzfilter pred {:sym sym}))
   {:subseq? true :pattern-arg? (fn [_ i] (pos? i))})
 
 (defmatcher :first "(? :first <pred> [<sym>])"
-  (mzsubseq [(mzone (mvar 'pred (mpred ifn?)))
+  (mzsubseq [(mzone (mvar 'pred (mpred value-fn?)))
              (mzoption (mvar 'sym (mpred symbol?)))]
             nil)
   (vars-> [pred sym] (mzfirst pred {:sym sym}))
   {:subseq? true :pattern-arg? (fn [_ i] (pos? i))})
 
 (defmatcher :sub "(? :sub [<matcher>] <fn>)"
-  (mzsubseq [(mzoption (mvar 'child (mpred matcher-type)))
-             (mzone (mvar 'f (mpred ifn?)))]
+  (mzsubseq [(mzoption (mvar 'child (mpred value-matcher?)))
+             (mzone (mvar 'f (mpred value-fn?)))]
             nil)
   (vars-> [child f]
           (mchain [(or child wildcard) (msub f)]))
@@ -1366,7 +1412,7 @@
   )
 
 (defmatcher :update "(? :update <fn>)"
-  (mzone (mvar 'f (mpred ifn?)))
+  (mzone (mvar 'f (mpred value-fn?)))
   (vars-> [f]
           (matcher :update
                    (fn [mr]
@@ -1621,46 +1667,24 @@
   (vector-rewrite (first {:a 1})) ;=> nil
   )
 
-(defn- extended-var-form?
-  "Check if x looks like an extended var form (?x :opt val ...).
-   The first element may already be rewritten by matching-var-rewrite."
-  [x]
-  (and (seq? x)
-       (let [fst (first x)]
-         (or ;; Original form: (?x :opt ...)
-          (variable? fst)
-          ;; After matching-var-rewrite: ((? :var ...) :opt ...)
-          (and (seq? fst) (= '? (first fst)) (= :var (second fst)))
-          ;; Rewritten wildcard: ((? :any) :skip ...)
-          (= fst '(? :any))
-          ;; Rewritten quantified var: ((? :repeat ...) :take ...)
-          (and (seq? fst) (= '? (first fst)) (= :repeat (second fst)))))))
-
-^:rct/test
-(comment
-  (map (comp boolean extended-var-form?)
-       '[(?x :when odd?) ((? :var x (? :any)) :when odd?) ((? :any) :skip 2)
-         ((? :repeat (? :any)) :take 2) (foo bar) ?x])
-  ;=> [true true true true false false]
-  )
-
 (defn list-rewrite
   "Rewrite list () to (? :seq ...) core pattern.
    Same as vector-rewrite but for lists.
-   Returns nil if not applicable, if it's a core pattern, or extended var form.
+   Returns nil if not applicable or if it's a core pattern. Throws on a list
+   that starts with ? and is no core pattern, such as (? or 1 2).
    Note: fn forms are already skipped by rewrite-pattern, so no check needed here."
   [x]
-  (when (and (seq? x)
-             (not (core-pattern? x))
-             (not (extended-var-form? x)))
+  (when (and (seq? x) (not (core-pattern? x)))
+    (when (= '? (first x))
+      (throw (ex-info (str "A core form starts with ? and a keyword, got " (pr-str x)) {:form x})))
     (apply list '? :seq (concat (map wrap-seq-element x) ['(? :term)]))))
 
 ^:rct/test
 (comment
   (list-rewrite '(1 2)) ;=> '(? :seq (? :one (? :val 1)) (? :one (? :val 2)) (? :term))
 
-  ;; nil for a core pattern and an extended var form
-  [(list-rewrite '(? :any)) (list-rewrite '(?x :when odd?))] ;=> [nil nil]
+  (list-rewrite '(? :any)) ;=> nil
+  (list-rewrite '(? or 1 2)) ;throws=>> {:error/data {:form '(? or 1 2)}}
   )
 
 (defn- bound-symbol
@@ -1677,7 +1701,8 @@
 
 (defn core-form-rewrite
   "Rewrite the arguments of :or, :not, :case and :var: a plain value where
-   they take a pattern, and ?x where they take a symbol.
+   they take a pattern, and ?x where they take a symbol. Wraps those of :seq
+   as a vector does.
    Returns nil if not applicable."
   [x]
   (when (core-pattern? x)
@@ -1685,6 +1710,7 @@
           [a & more]   args
           named?       (symbol? (bound-symbol a))
           new-args     (case t
+                         :seq       (map wrap-seq-element args)
                          (:or :not) (map wrap-literal args)
                          :var       (cons (bound-symbol a) (map wrap-literal more))
                          :case      (concat (when named? [(bound-symbol a)])
@@ -1704,6 +1730,8 @@
   (map #(core-form-rewrite (rewrite-pattern % [matching-var-rewrite]))
        '[(? :var ?x (? :any)) (? :case ?t :a 1 :b (? :any))])
   ;=> '[(? :var x (? :any)) (? :case t :a (? :val 1) :b (? :any))]
+
+  (core-form-rewrite '(? :seq (? :any) 1 (? :term))) ;=> '(? :seq (? :one (? :any)) (? :one (? :val 1)) (? :term))
 
   ;; :case without a symbol, and one that lacks a pattern, which fails to compile
   (map core-form-rewrite '[(? :case :a 1) (? :case t :a 1 :b)])
@@ -1755,6 +1783,13 @@
   (map parse-matching-var '[?x x* 1]) ;=> [nil nil nil]
   )
 
+(defn- repeat-pattern
+  "`inner` repeated `min-len` to `max-len` times, or without a limit when nil,
+   its elements bound to `sym` when there is one."
+  [inner min-len max-len sym greedy?]
+  (apply list '? :repeat inner :min min-len :max max-len
+         (concat (when sym [:as sym]) (when greedy? [:greedy]))))
+
 (defn matching-var-rewrite
   "Rewrite matching variables:
    - ?x -> (? :var x (? :any))
@@ -1780,12 +1815,7 @@
                 (list '? :optional inner))
 
               (:one-or-more :zero-or-more)
-              (let [min-len (if (= quantifier :one-or-more) 1 0)
-                    base (list '? :repeat inner :min min-len :max nil)]
-                (cond-> base
-                  var-sym (concat [:as var-sym])
-                  greedy? (concat [:greedy])
-                  true seq))))
+              (repeat-pattern inner (if (= quantifier :one-or-more) 1 0) nil var-sym greedy?)))
 
           ;; Simple var: ?x or ?_ (must not contain forbidden chars)
           (let [var-name (subs nm 1)]
@@ -1861,90 +1891,69 @@
 ;;-----------------------------------------------------------------------------
 ;; Structural Option Registry
 ;;-----------------------------------------------------------------------------
-;; Structural options modify the base pattern itself (vs chain options which
-;; post-process the result). Handler signature:
-;;   (fn [value context] -> pattern)
-;; Context map: {:inner pattern, :var-sym symbol, :min-len int, :greedy? bool}
+;; Structural options repeat the element (vs chain options, which test or change
+;; it). Handler signature: (fn [value context] -> pattern), with the context
+;; parse-var-context returns, its :inner after the chain options.
 
 (defonce structural-option-handlers* (atom {}))
 
 (defn register-structural-option!
-  "Register a structural option that modifies the base pattern.
-   Handler receives [value context] and returns the new pattern."
+  "Register a structural option. Handler receives [value context] and returns
+   the whole pattern."
   [k handler]
   (swap! structural-option-handlers* assoc k handler))
 
-;; :skip - consume exactly N elements (for wildcards)
+(defn- check-count
+  "`n`, the value of option `k`. Throws when it is no count."
+  [k n]
+  (if (nat-int? n)
+    n
+    (throw (ex-info (str k " takes a count, got " (pr-str n)) {:option k :value n}))))
+
+;; :skip - consume exactly N elements
 (register-structural-option! :skip
-                             (fn [n {:keys [inner]}]
-                               (list '? :repeat inner :min n :max n)))
+                             (fn [n {:keys [inner var-sym min-len optional?]}]
+                               (when (or var-sym min-len optional?)
+                                 (throw (ex-info ":skip binds nothing and takes exactly N elements, write (?_ :skip N)" {:option :skip})))
+                               (repeat-pattern inner (check-count :skip n) n nil false)))
 
 ;; :take - limit collection to N elements, implies greedy
-;; Returns pattern with :wrap-var? false since :as handles binding
 (register-structural-option! :take
-                             (fn [n {:keys [inner var-sym min-len]}]
-                               {:inner (cond-> (list '? :repeat inner :min (or min-len 0) :max n)
-                                         var-sym (concat [:as var-sym])
-                                         true (concat [:greedy])
-                                         true seq)
-                                :wrap-var? false}))
+                             (fn [n {:keys [inner var-sym min-len optional?]}]
+                               (when optional?
+                                 (throw (ex-info ":take does not go with ?x?, write (?x* :take N)" {:option :take})))
+                               (repeat-pattern inner (or min-len 0) (check-count :take n) var-sym true)))
 
 ^:rct/test
 (comment
   ((@structural-option-handlers* :take) 3 {:inner '(? :any) :var-sym 'x :min-len 1})
-  ;=> {:inner '(? :repeat (? :any) :min 1 :max 3 :as x :greedy) :wrap-var? false}
+  ;=> '(? :repeat (? :any) :min 1 :max 3 :as x :greedy)
 
-  ;; without a var or min-len
-  (:inner ((@structural-option-handlers* :take) 3 {:inner '(? :any)}))
-  ;=> '(? :repeat (? :any) :min 0 :max 3 :greedy)
-  )
-
-(defn- apply-structural-options
-  "Apply structural options that modify the base pattern.
-   Handler can return a pattern or a map with :inner and optional :wrap-var?"
-  [ctx opt-pairs]
-  (reduce (fn [ctx [k v]]
-            (if-let [handler (get @structural-option-handlers* k)]
-              (let [result (handler v ctx)]
-                (if (map? result)
-                  (merge ctx result)
-                  (assoc ctx :inner result)))
-              ctx))
-          ctx
-          opt-pairs))
-
-^:rct/test
-(comment
-  ;; a handler's pattern replaces :inner, its map merges in, other options are skipped
-  (apply-structural-options {:inner '(? :any) :var-sym 'x} [[:skip 2] [:when 'odd?]])
-  ;=> {:inner '(? :repeat (? :any) :min 2 :max 2) :var-sym 'x}
-  (:wrap-var? (apply-structural-options {:inner '(? :any)} [[:take 2]])) ;=> false
+  ;; what does not go with them
+  ((@structural-option-handlers* :take) "3" {:inner '(? :any)}) ;throws=>> {:error/data {:option :take :value "3"}}
+  ((@structural-option-handlers* :take) 3 {:optional? true}) ;throws=>> {:error/data {:option :take}}
+  ((@structural-option-handlers* :skip) 3 {:var-sym 'x}) ;throws=>> {:error/data {:option :skip}}
   )
 
 (declare default-rewrite-rules)
 
 (defn- apply-chain-options
-  "Apply chain options (like :when) that post-process the result."
+  "`base` followed by the pattern of each option, in order."
   [base opt-pairs]
-  (let [opt-patterns (for [[k v] opt-pairs
-                           :let [handler (get @var-option-handlers k)]
-                           :when handler]
-                       (rewrite-pattern (handler v) default-rewrite-rules))]
-    (if (seq opt-patterns)
-      (apply list '? :-> base opt-patterns)
-      base)))
+  (if (seq opt-pairs)
+    (apply list '? :-> base (map (fn [[k v]] (rewrite-pattern ((get @var-option-handlers k) v) default-rewrite-rules)) opt-pairs))
+    base))
 
 ^:rct/test
 (comment
-  (apply-chain-options '(? :any) [[:when 'odd?] [:take 3]]) ;=> '(? :-> (? :any) (? :pred odd?))
+  (apply-chain-options '(? :any) [[:when 'odd?]]) ;=> '(? :-> (? :any) (? :pred odd?))
 
   ;; the sugar a handler returns, rewritten
   (with-redefs [var-option-handlers (atom {:matches identity})]
     (apply-chain-options '(? :any) [[:matches '[?a]]]))
   ;=> '(? :-> (? :any) (? :seq (? :one (? :var a (? :any))) (? :term)))
 
-  ;; no chain option
-  (apply-chain-options '(? :any) [[:take 3]]) ;=> '(? :any)
+  (apply-chain-options '(? :any) nil) ;=> '(? :any)
   )
 
 (defn- structural-option? [k]
@@ -1979,102 +1988,73 @@
   )
 
 (defn- parse-var-context
-  "Parse a var symbol or already-rewritten pattern into context map.
-   Returns {:var-sym symbol, :inner pattern, :min-len int, :greedy? bool} or nil."
+  "What `fst`, a variable or the pattern it was rewritten to, matches:
+   {:var-sym symbol, :inner pattern}, with :optional? for ?x?, or :min-len,
+   :max-len and :greedy? for ?x* and ?x+. nil for anything else."
   [fst]
-  (cond
-    ;; Quantified var: ?x*, ?x+, ?x?, ?x*!, ?x+!
-    (and (variable? fst) (parse-matching-var fst))
-    (let [{:keys [sym quantifier greedy?]} (parse-matching-var fst)
-          var-sym (when sym (symbol (subs (name sym) 1)))]
-      (case quantifier
-        :zero-or-more {:var-sym var-sym :inner '(? :any) :min-len 0 :greedy? greedy?}
-        :one-or-more  {:var-sym var-sym :inner '(? :any) :min-len 1 :greedy? greedy?}
-        :optional     {:var-sym var-sym :inner '(? :any) :min-len 0 :max-len 1}
-        nil))
-
-    ;; Simple var: ?x, ?_ (bare ? is not a var - it's the core pattern marker)
-    (and (variable? fst)
-         (> (count (name fst)) 1)
-         (not (re-find forbidden-var-chars (subs (name fst) 1))))
-    (let [var-name (subs (name fst) 1)]
-      {:var-sym (when (not= "_" var-name) (symbol var-name))
-       :inner '(? :any)})
-
-    ;; Already-rewritten: (? :any), (? :var ...), (? :repeat ...)
-    (and (seq? fst) (= '? (first fst)))
-    (case (second fst)
-      :any    {:inner '(? :any)}
-      :var    (let [args (drop 2 fst)]
-                {:var-sym (first args) :inner (second args)})
-      :repeat (let [args (drop 2 fst)
-                    kw-args (parse-keyword-args (rest args))]
-                {:var-sym (get kw-args :as)
-                 :inner (first args)
-                 :min-len (get kw-args :min 0)
-                 :max-len (get kw-args :max)
-                 :greedy? (contains? kw-args :greedy)})
-      nil)
-
-    :else nil))
+  (let [ptn (or (when (not= '? fst) (matching-var-rewrite fst)) fst)]
+    (when (core-pattern? ptn)
+      (let [[_ t arg & more] ptn]
+        (case t
+          :any      {:inner ptn}
+          :var      {:var-sym arg :inner (first more)}
+          :optional (some-> (parse-var-context arg) (assoc :optional? true))
+          :repeat   (let [{:keys [min max as greedy]} (repeat-options more)]
+                      {:var-sym as :inner arg :min-len min :max-len max :greedy? greedy})
+          nil)))))
 
 ^:rct/test
 (comment
-  ;; a quantified var
-  (map parse-var-context '[?x* ?x+ ?x?])
+  ;; a variable, ?_ binding nothing
+  (map parse-var-context '[?x ?_ ?x? ?x+!])
   ;=>
-  '[{:var-sym x :inner (? :any) :min-len 0 :greedy? false}
-    {:var-sym x :inner (? :any) :min-len 1 :greedy? false}
-    {:var-sym x :inner (? :any) :min-len 0 :max-len 1}]
-
-  ;; a simple var, ?_ binding nothing
-  (map parse-var-context '[?x ?_]) ;=> '[{:var-sym x :inner (? :any)} {:var-sym nil :inner (? :any)}]
-
-  ;; a pattern an earlier rule rewrote
-  (map parse-var-context '[(? :any) (? :var x (? :val 1)) (? :repeat (? :any) :min 1 :as x :greedy)])
-  ;=>
-  '[{:inner (? :any)}
-    {:var-sym x :inner (? :val 1)}
+  '[{:var-sym x :inner (? :any)} {:inner (? :any)} {:var-sym x :inner (? :any) :optional? true}
     {:var-sym x :inner (? :any) :min-len 1 :max-len nil :greedy? true}]
 
+  ;; the pattern a rule rewrote it to
+  (parse-var-context '(? :var x (? :val 1))) ;=> '{:var-sym x :inner (? :val 1)}
+
   ;; nil for anything else
-  (map parse-var-context '[(? :map) ?a*b foo]) ;=> [nil nil nil]
+  (map parse-var-context '[(? :map) (? :optional (? :val 1)) foo]) ;=> [nil nil nil]
   )
 
 (defn extended-var-rewrite
   "Rewrite extended var forms (?var :opt val ...) to patterns.
-   Options are processed in two phases:
-   1. Structural options (:take, :skip) - modify the base pattern
-   2. Chain options (:when, :default) - post-process the result
+   Chain options (:when, :default) apply to the value, for ?x* and ?x+ to each
+   element. At most one structural option (:take, :skip) then repeats it.
    Throws on an unknown option or one with no value.
    Returns nil if not applicable."
   [form]
   (when (seq? form)
     (when-let [ctx (parse-var-context (first form))]
-      (let [opt-pairs (var-option-pairs (rest form))
-            struct-opts (filter (fn [[k _]] (structural-option? k)) opt-pairs)
-            chain-opts (filter (fn [[k _]] (chain-option? k)) opt-pairs)
-            ;; Apply structural options to build the inner pattern
-            {:keys [var-sym inner wrap-var?] :or {wrap-var? true}}
-            (apply-structural-options ctx struct-opts)
-            ;; Apply chain options
-            inner (apply-chain-options inner chain-opts)]
-        ;; Only wrap with (? :var ...) for simple vars, not repeat patterns
-        (if (and var-sym wrap-var?)
-          (list '? :var var-sym inner)
-          inner)))))
+      (let [{structural true chain false} (group-by (comp structural-option? first) (var-option-pairs (rest form)))
+            {:keys [var-sym inner optional? min-len max-len greedy?] :as ctx} (update ctx :inner apply-chain-options chain)
+            [[k v] & more] structural]
+        (when more
+          (throw (ex-info (str "Options " (pr-str (map first structural)) " do not go together") {:options structural})))
+        (cond
+          k       ((get @structural-option-handlers* k) v ctx)
+          min-len (repeat-pattern inner min-len max-len var-sym greedy?)
+          :else   (cond->> inner
+                    var-sym   (list '? :var var-sym)
+                    optional? (list '? :optional)))))))
 
 ^:rct/test
 (comment
   ;; a var with chain options
   (extended-var-rewrite '(?a :when odd?)) ;=> '(? :var a (? :-> (? :any) (? :pred odd?)))
 
-  ;; a structural option that binds through :as
-  (extended-var-rewrite '(?items* :take 3))
-  ;=> '(? :repeat (? :any) :min 0 :max 3 :as items :greedy)
+  ;; on ?x?, ?x* and with :take, they apply to each element
+  (map extended-var-rewrite '[(?a? :when odd?) (?a+ :when odd?) (?a* :when odd? :take 3)])
+  ;=>
+  '[(? :optional (? :var a (? :-> (? :any) (? :pred odd?))))
+    (? :repeat (? :-> (? :any) (? :pred odd?)) :min 1 :max nil :as a)
+    (? :repeat (? :-> (? :any) (? :pred odd?)) :min 0 :max 3 :as a :greedy)]
 
   ;; no var to bind
   (extended-var-rewrite '(?_ :skip 2)) ;=> '(? :repeat (? :any) :min 2 :max 2)
+
+  (extended-var-rewrite '(?_* :take 1 :take 2)) ;throws=>> {:error/data {:options [[:take 1] [:take 2]]}}
 
   ;; nil for what is not a var form
   (map extended-var-rewrite '[?x (foo bar)]) ;=> [nil nil]
@@ -2235,7 +2215,7 @@
                  *eval-form* (or eval-fn *eval-form*)
                  *opaque* (or opaque *opaque*)]
          (let [m (core->matcher checked)]
-           (when-not (matcher-type m)
+           (when-not (value-matcher? m)
              (throw (ex-info (str "Not a pattern: " (pr-str ptn)) {:pattern ptn})))
            (cond-> m schema (wrap-with-schema-filter schema)))))
      (catch #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) e
@@ -2434,9 +2414,9 @@
    Variable options:
      (?x :when pred)    - Constrained match
      (?x :default val)  - Default on failure
-     NOTE: :when on quantified vars (?x* :when pred) filters individual
-           elements during collection, not the final collected result.
-           To validate the collection, use body: (when (pred ?x) ?x)
+     NOTE: on ?x* and ?x+ they apply to each element, and the first one that
+           fails :when ends the run. To validate the collection, use body:
+           (when (pred ?x) ?x)
 
    Compile options (optional third argument):
      :rules   - custom rewrite rules (prepended to defaults)

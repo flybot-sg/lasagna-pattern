@@ -25,7 +25,7 @@ The parts of `pattern` below the [README](../README.md): the core forms patterns
 | `(? :first pred [sym])` | First matching element |
 | `(? :one matcher)` | One element, in sequence context |
 | `(? :optional matcher)` | Optional element, in sequence context |
-| `(? :repeat matcher :min N [:max N] [:as sym] [:greedy])` | Repeat with bounds |
+| `(? :repeat matcher [:min N] [:max N] [:as sym] [:greedy])` | Repeat with bounds |
 | `(? :term)` | Assert end of sequence |
 
 `:or`, `:not`, `:case` and `:var` take a plain value where they take a matcher: `(? :or "open" ?s)`, `(? :not nil)`. They refuse a plain symbol there. `:case` and `:var` take `?x` or `x` as `sym`. Write `(? :pred even?)` for a predicate and `(? :val x)` for a symbol.
@@ -50,4 +50,4 @@ Symbols inside `:when` predicates and function forms are resolved in this order:
 
 - **`(? :term)` in hand-written sequences.** Vector patterns append it automatically. A hand-written `(? :seq ...)` must end with it, or the matcher will not require the whole sequence to be consumed.
 - **`?rest*` returns a list.** Quantified bindings are lists, not vectors. Use `(vec ?rest)` in the body when a vector is needed.
-- **Only `(? :pred ...)` resolves symbols.** `(? :sub ...)`, `(? :update ...)`, `(? :filter ...)` and `(? :first ...)` accept any `ifn?`, and a symbol is `ifn?`. So `(? :sub clojure.string/upper-case)` in a quoted pattern applies the *symbol* as a lookup function and yields `nil` instead of resolving it. Pass a value that is already callable: a function object, or a keyword for field extraction. Under a `:schema` other than `:any`, `(? :sub ...)` takes only a function object, as a keyword would read a key the schema does not declare.
+- **Only `(? :pred ...)` resolves symbols.** `(? :sub ...)`, `(? :update ...)`, `(? :filter ...)` and `(? :first ...)` take a value that is already callable: a function object, or a keyword for field extraction. A symbol does not compile, so build the form with `(list '? :sub str/upper-case)`. Under a `:schema` other than `:any`, `(? :sub ...)` takes only a function object, as a keyword would read a key the schema does not declare.

@@ -38,7 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A core form with an argument it does not take, such as `(? :not :admin :owner)` or `(? :or ?x even?)`, fails as `:pattern`. It ignored that argument - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
+- A core form with an argument it does not take, such as `(? :not :admin :owner)`, `(? :or ?x even?)` or `(? :repeat (? :any) :mx 3)`, fails as `:pattern`. It ignored that argument - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
+- A pattern that lost a part of itself fails as `:pattern`: a key twice in `(? :map ...)`, a variable under `(? :repeat ...)`, `:take` with `:skip`, `:skip` on a variable that binds, a `:take` or `:skip` value that is no count, a symbol as the function of `(? :sub ...)`, `(? :update ...)`, `(? :filter ...)` or `(? :first ...)`, a list such as `(? or 1 2)`, and `?x*` or `?x?` outside a sequence - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
+- `:when` and `:default` on `?x*`, `?x+` and `?x?` apply to each element, e.g. `[(?x* :when odd?)]`. They dropped the quantifier, so the variable matched exactly one element - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
+- `(? :seq ...)` takes any pattern or plain value as an element, as a vector does. `(? :seq ?x)` bound an internal value - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
 - With a `:schema`, `(? :sub :secret)` read a key the schema does not declare, from a map under a leaf or under a union with a leaf such as `[:or :string {:name :string}]`. `(? :sub f)` now needs a function there, else the pattern fails as `:pattern` - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - With a `:schema`, a variable bound at two places, such as `{:a ?x :b ?x}`, compares what the schema declares at both. A difference in a field the schema does not declare failed the match, so a client could test that field - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - With a Malli `:multi` schema, a value kept the keys that any branch declares, and a pattern could read or test them. It now has the keys of its own branch, or of `:malli.core/default`, and none when no branch has its tag - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
