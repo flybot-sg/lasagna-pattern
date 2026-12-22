@@ -292,6 +292,12 @@
     (testing ":any takes any key, a write included"
       (is (= '{ok true} (pull :any '{:items {[{:id 1} nil] ?ok}}))))))
 
+(deftest missing-param-runs-nothing-test
+  (let [items (coll/collection (coll/atom-source {:initial [{:id 1}]}))]
+    (is (= {:errors [{:code :invalid-pattern :reason "No value for $name"}]}
+           (remote/execute (constantly {:data {:items items}}) '{:items {[nil {:name $name}] ?_}} {:params {:nam "A"}})))
+    (is (= 1 (count items)))))
+
 (deftest served-key-schema-compiles-test
   (testing "A client compiles the key schema a server serves"
     (let [handler (http/make-handler

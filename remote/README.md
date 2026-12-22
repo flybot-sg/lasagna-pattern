@@ -181,7 +181,7 @@ The matcher does not look inside an error, in plain data or from a lookup. Each 
 **Request format:**
 ```clojure
 {:pattern '{:posts ?all}
- :params {:user-id 123}}  ; optional, replaces $user-id in pattern
+ :params {:user-id 123}}  ; replaces $user-id in pattern, which fails without it
 ```
 
 **Response format:**

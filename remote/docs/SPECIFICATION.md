@@ -112,4 +112,4 @@ params      = "{" (keyword literal)* "}"
 name        = symbol-chars
 ```
 
-A key holds no variable, but may hold a `param`. `?_` matches without binding. `core-form` is one of the core forms in [pattern internals](../../pattern/docs/internals.md#core-forms), such as `(? :or ...)`. The sandbox limits a `:when` predicate to `safe-predicates`.
+A key holds no variable, but may hold a `param`. A `param` with no value in `params` is `:invalid-pattern`. `?_` matches without binding. `core-form` is one of the core forms in [pattern internals](../../pattern/docs/internals.md#core-forms), such as `(? :or ...)`. The sandbox limits a `:when` predicate to `safe-predicates`.

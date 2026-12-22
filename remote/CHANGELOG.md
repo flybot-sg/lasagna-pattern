@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A nil or false param replaces its `$param`. The symbol stayed in the pattern, so `[$query $value]` with a nil value was not a delete - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- A `$param` with no value in `:params` is `:invalid-pattern` (422), and nothing runs. The symbol stayed in the pattern, so a write stored it as data and a read found nothing - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A `Wireable` in what `->wire` returns, such as a `lookup` inside a `lookup` or a Malli schema in the properties of another, is converted. The response failed to encode (500) - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - The `Wireable` check of a response walked the supers of every value's class since 0.1.6, about 37 µs for a two-key result, most of a plain read. It now walks them once per class.
 - With a `:schema`, a read such as `'{:user ?u}`, a write result and a match error returned data the schema does not declare. `remote` now drops it from reads and writes, and a match error holds no matched data. Needs the next `lasagna-pattern` release - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).

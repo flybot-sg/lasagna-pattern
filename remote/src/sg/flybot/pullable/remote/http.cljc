@@ -98,9 +98,24 @@
 
 ^:rct/test
 (comment
-  ;; in keys and values, a nil or false value too, not a symbol params lacks
-  (resolve-params '{:a {[$q $v] ?r} :b $b :c $c} {:q {:id 1} :v nil :b false})
-  ;=> '{:a {[{:id 1} nil] ?r} :b false :c $c}
+  ;; in keys and values, a nil or false value too
+  (resolve-params '{:a {[$q $v] ?r} :b $b} {:q {:id 1} :v nil :b false})
+  ;=> '{:a {[{:id 1} nil] ?r} :b false}
+  )
+
+(defn- missing-param
+  "The first $-prefixed symbol of `pattern` that `params` does not name, or
+   nil."
+  [pattern params]
+  (let [named (into #{} (map #(str "$" (name %))) (keys params))]
+    (some #(when (and (symbol? %) (re-find #"^\$." (str %)) (not (named (str %)))) %)
+          (tree-seq coll? seq pattern))))
+
+^:rct/test
+(comment
+  ;; in a key, in a value; a nil param is named, and $ alone is no param
+  (map #(missing-param % {:v nil}) '[{:a {[$q $v] ?r}} {:a $b} {:a $v :b $}])
+  ;=> '[$q $b nil]
   )
 
 ;;=============================================================================
@@ -393,7 +408,9 @@
      (try
        (let [resolved (resolve-params pattern (:params opts))
              _        (sandbox/check-depth! resolved)]
-         (execute-pattern api-fn ctx resolved opts ex->error))
+         (if-let [param (missing-param pattern (:params opts))]
+           (failure (error :invalid-pattern (str "No value for " param)))
+           (execute-pattern api-fn ctx resolved opts ex->error)))
        (catch #?(:clj Exception :cljs js/Error) e
          (failure (ex->error e)))))))
 
