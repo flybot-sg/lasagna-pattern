@@ -288,6 +288,25 @@
   [syms]
   (into {} (keep #(when-let [s (::schema (meta %))] [% s])) syms))
 
+(defn ^:no-doc same-declared?
+  "Whether two bindings [sym value], each `sym` marked by `check-pattern!`,
+   hold the same value under the schemas of both."
+  [[sym-a a] [sym-b b]]
+  (let [schemas (keep (comp ::schema meta) [sym-a sym-b])
+        trim    #(reduce filter-by-schema % schemas)]
+    (boolean (and (seq schemas) (= (trim a) (trim b))))))
+
+^:rct/test
+(comment
+  ;; equal in what both schemas declare, not equal there, and no schema
+  (let [x (with-meta 'x {::schema {:n :number}})
+        y (with-meta 'x {::schema {:n :number :age :number}})]
+    [(same-declared? [x {:n 1 :pw 1}] [y {:n 1 :age 9 :pw 2}])
+     (same-declared? [x {:n 1}] [y {:n 2}])
+     (same-declared? '[x {:n 1}] '[x {:n 1 :pw 2}])])
+  ;=> [true false false]
+  )
+
 (defn ^:no-doc wrap-with-schema-filter
   "Wrap matcher to filter :val by schema, and each var by the schema
    `check-pattern!` marked its symbol with. Records those schemas as

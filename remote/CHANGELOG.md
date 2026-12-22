@@ -42,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A predicate that throws on a value is a 422 `:match-failure`, and a request with no pattern or a literal one a 422 `:invalid-pattern`. A predicate or a literal pattern gave 500, with the message of the exception - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A nil or false param replaces its `$param`. The symbol stayed in the pattern, so `[$query $value]` with a nil value was not a delete - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A `$param` with no value in `:params` is `:invalid-pattern` (422), and nothing runs. The symbol stayed in the pattern, so a write stored it as data and a read found nothing - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A `Wireable` in what `->wire` returns, such as a `lookup` inside a `lookup` or a Malli schema in the properties of another, is converted. The response failed to encode (500) - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).

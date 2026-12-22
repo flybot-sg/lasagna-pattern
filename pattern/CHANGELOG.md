@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - With a `:schema`, `(? :sub :secret)` read a key the schema does not declare, from a map under a leaf or under a union with a leaf such as `[:or :string {:name :string}]`. `(? :sub f)` now needs a function there, else the pattern fails as `:pattern` - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- With a `:schema`, a variable bound at two places, such as `{:a ?x :b ?x}`, compares what the schema declares at both. A difference in a field the schema does not declare failed the match, so a client could test that field - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- A predicate that throws, such as `(?n :when pos?)` on a string, fails the match with the reason `Predicate threw`, and `:or` takes its next alternative. The exception went to the caller - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- A literal or nil given as the whole pattern fails with matcher type `:pattern`. Calling the result threw - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - The `:reason` of a `:regex` failure no longer holds the string - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A failure inside a sequence element holds its path, such as `[1 :a]` for `[?x {:a 2}]` on `[1 {:a 3}]`, and a binding conflict in a map holds its key. The path was nil - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A variable with an option no handler knows, such as `(?x :whne pos?)`, or with an option and no value, fails to compile with matcher type `:pattern`. The matcher dropped the option and bound any value - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).

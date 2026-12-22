@@ -142,6 +142,9 @@
       this
       (or (unknown? (get vars sym)) (unknown? v))
       (opaque-failure (.-v ^Unknown (if (unknown? v) v (get vars sym))))
+      ;; the values differ only in what a schema does not declare
+      (schema/same-declared? (find vars sym) [sym v])
+      this
       ;; unification fails - conflicting values
       :else
       (fail (str "binding conflict for '" sym "'") :bind val))))
@@ -295,14 +298,15 @@
   [pred]
   (matcher :pred
            (fn [{:keys [val] :as mr}]
-             (if (pred val)
-               mr
-               (fail "Predicate fail" :val val)))
+             (try (if (pred val) mr (fail "Predicate fail" :val val))
+                  (catch #?(:cljs :default :default Exception) _
+                    (fail "Predicate threw" :val val))))
            ::tests? true))
 
 ^:rct/test
 (comment
-  (map (mpred even?) [(vmr 4) (vmr 3)]) ;=>> [{:val 4} {:reason "Predicate fail"}]
+  (map (mpred #(even? (count %))) [(vmr "ab") (vmr "a") (vmr :a)])
+  ;=>> [{:val "ab"} {:reason "Predicate fail"} {:reason "Predicate threw"}]
   )
 
 (defn mval
@@ -2116,8 +2120,10 @@
        (binding [*resolve-sym* (or resolve *resolve-sym*)
                  *eval-form* (or eval-fn *eval-form*)
                  *opaque* (or opaque *opaque*)]
-         (cond-> (core->matcher checked)
-           schema (wrap-with-schema-filter schema))))
+         (let [m (core->matcher checked)]
+           (when-not (matcher-type m)
+             (throw (ex-info (str "Not a pattern: " (pr-str ptn)) {:pattern ptn})))
+           (cond-> m schema (wrap-with-schema-filter schema)))))
      (catch #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) e
        (let [f (fail (ex-message e) (if (::schema/undeclared (ex-data e)) :schema :pattern) nil)]
          (with-meta (constantly f) {::compile-failure f}))))))
@@ -2149,6 +2155,16 @@
   (map #(:matcher-type ((compile-pattern % {:schema {:name :string}}) (vmr {})))
        ['{:age ?a} '[?n]])
   ;=> [:schema :pattern]
+
+  ;; a literal is no pattern on its own
+  (map #(:reason (compile-failure (compile-pattern %))) [nil "a"])
+  ;=> ["Not a pattern: nil" "Not a pattern: \"a\""]
+
+  ;; a variable bound twice: a difference in :pw, which no place declares, does
+  ;; not show, one in :n does
+  (let [m (compile-pattern '{:a ?x :b ?x} {:schema {:a {:n :number} :b {:n :number}}})]
+    (map #(:vars (m (vmr %))) [{:a {:n 1 :pw "s"} :b {:n 1 :pw "t"}} {:a {:n 1} :b {:n 2}}]))
+  ;=> '[{x {:n 1}} nil]
 
   ;; a variable is trimmed by the schema of the place that bound it
   (let [m (compile-pattern '(? :or {:member {:u ?u}} {:admin {:u ?u}})
