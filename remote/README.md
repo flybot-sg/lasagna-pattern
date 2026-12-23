@@ -41,8 +41,7 @@ A client sends a [pattern](../pattern) over HTTP. The server matches it against 
             :users users-collection}
    :schema (m/schema [:map
                       [:posts [:vector {:ilookup (coll-malli/key-schema {:read ById :create CreatePost})} Post]]
-                      [:users [:vector {:ilookup true} User]]])  ; reads only
-   :errors {:codes {:forbidden 403}}})
+                      [:users [:vector {:ilookup true} User]]])})  ; reads only
 
 ;; Create Ring handler
 (def handler (remote/make-handler my-api))

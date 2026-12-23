@@ -430,9 +430,7 @@
 (def ^:private error-config
   "Error handling config for remote layer.
    - :codes  - map error types to HTTP status codes"
-  {:codes {:forbidden 403
-           :not-found 404
-           :already-granted 422}})
+  {:codes {:already-granted 422}})
 
 (defn make-api
   "Create API function for wrap-api middleware.

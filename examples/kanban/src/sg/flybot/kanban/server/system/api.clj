@@ -277,9 +277,6 @@
                                           (max -840 (min 840 offset))
                                           (System/currentTimeMillis)))))
 
-(def ^:private errors
-  {:codes {:forbidden 403 :not-found 404 :invalid-mutation 422}})
-
 (def schema
   {:member (m/schema [:maybe [:map
                               [:me :map]
@@ -298,7 +295,7 @@
                                                :map]]]])})
 
 (defn make-api
-  "The `wrap-api` fn: request → `{:data :schema :errors}`. `connectors`: the
+  "The `wrap-api` fn: request → `{:data :schema}`. `connectors`: the
    connector registry (default: one that runs none)."
   [{:keys [conn sync] reg :connectors}]
   (let [lock (Object.)
@@ -318,5 +315,4 @@
                              :cards/history (card-history conn user-id)
                              :projects/flow (project-flow conn user-id)}
                             (coll/error :forbidden "Log in first"))}
-         :schema schema
-         :errors errors}))))
+         :schema schema}))))

@@ -60,8 +60,9 @@
    - api-fn: Function (ring-request) → {:data lazy-map, :schema schema-map, :errors errors-config}
 
    A `coll/error` value the pattern meets fails its path. The api-fn
-   returns :errors config to map the :type of that error to a status:
-   - :codes  - Map of error-type to HTTP status
+   returns :errors config to map an error :type of your own to a status:
+   - :codes  - Map of error-type to HTTP status (merged with the defaults,
+               such as :forbidden 403 and :not-found 404)
 
    Options:
    - :path      - Base path for API (default \"/api\")
@@ -78,7 +79,7 @@
        (fn [req]
          {:data (build-api (:session req))
           :schema my-schema
-          :errors {:codes {:forbidden 403}}})))
+          :errors {:codes {:rate-limited 429}}})))
    ```"
   ([api-fn] (http/make-handler api-fn))
   ([api-fn opts] (http/make-handler api-fn opts)))
