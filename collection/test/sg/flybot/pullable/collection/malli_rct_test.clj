@@ -31,7 +31,11 @@
 
   ;; no operation
   (key-schema {})
-  ;throws=>> {:error/message #"No operation allowed"}
+  ;throws=>> {:error/message #"Give one or more"}
+
+  ;; an unknown operation
+  (key-schema {:read by-id :delet by-id})
+  ;throws=>> {:error/message #"no other key"}
 
   ;; wire-form: a function, a regex, a schema in the properties of another
   (wire-form [:map {:in (m/schema :int)} [:a [:fn {:error/message "odd"} odd?]] [:b [:re #"a+"]]])

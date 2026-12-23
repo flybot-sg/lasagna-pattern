@@ -26,8 +26,8 @@
                    create (conj [:create [:tuple :nil create]])
                    update (conj [:update (into [:tuple] update)])
                    delete (conj [:delete [:tuple delete :nil]]))]
-    (when (empty? branches)
-      (throw (ex-info "No operation allowed: give :read, :create, :update or :delete"
+    (when (or (empty? branches) (seq (dissoc schemas :read :create :update :delete)))
+      (throw (ex-info "Give one or more of :read, :create, :update and :delete, and no other key"
                       {:schemas schemas})))
     (m/schema (into [:multi {:dispatch key-op :error/message "not allowed"}] branches))))
 
