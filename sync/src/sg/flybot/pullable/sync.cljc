@@ -479,7 +479,7 @@
    function. Where the source has nothing at `path` (a new entity or
    attribute), the deepest part of `path` it has, the entity or
    collection it goes in, must be shown; what may be created is then for
-   the accept function, e.g. through `validated` collections in the
+   the accept function, e.g. through `wrap-mutable` collections in the
    subscriber's tree."
   [shown source after path]
   (loop [n 1]

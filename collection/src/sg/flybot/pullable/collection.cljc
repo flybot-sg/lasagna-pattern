@@ -7,7 +7,6 @@
 
    - `read-only`     — disables mutations, delegates reads
    - `wrap-mutable`  — custom mutation logic (auth, ownership), delegates reads
-   - `validated`     — Malli validation of mutation input, in `collection.malli`
    - `lookup`        — non-enumerable keyword->value ILookup with lazy delay support
 
    ## Basic Usage

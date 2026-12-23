@@ -1,35 +1,16 @@
 (ns sg.flybot.pullable.collection.malli-rct-test
   "RCT blocks that need Malli. Outside src so rct-clr skips them."
-  (:require [sg.flybot.pullable.collection :as coll]
-            [sg.flybot.pullable.collection.malli :refer [lookup-key-schema validated wire-form]]
+  (:require [sg.flybot.pullable.collection.malli :refer [lookup-key-schema wire-form]]
             [malli.core :as m]
             [sg.flybot.pullable.sample :refer [generate]]))
 
 ^:rct/test
 (comment
-  (def v-coll (coll/collection (coll/atom-source) {:indexes #{#{:id}}}))
   (def by-id [:map {:closed true} [:id :int]])
   (def schemas {:read   by-id
                 :create [:map {:closed true} [:name :string]]
                 :update [by-id [:map {:closed true} [:name {:optional true} :string]]]
                 :delete by-id})
-  (def v (validated v-coll schemas))
-
-  ;; an allowed write reaches the collection, a refused one never does
-  [(:name (coll/mutate! v nil {:name "Alice"}))
-   (::coll/error (coll/mutate! v nil {:name "Bob" :admin? true}))
-   (count v)]
-  ;=>
-  ["Alice"
-   {:type :invalid-mutation :message "[nil {:admin? [\"disallowed key\"]}]"}
-   1]
-
-  ;; a write `schemas` has no schema for is refused
-  (-> (validated v-coll (dissoc schemas :update))
-      (coll/mutate! {:id 1} {:name "x"})
-      ::coll/error
-      :message)
-  ;=> "[\"not allowed\"]"
 
   ;; one branch per operation, and none for an operation left out
   (def ks [{:id 1} [nil {:name "A"}] [{:id 1} {:name "A"}] [{:id 1} nil]])
@@ -41,12 +22,15 @@
    [false false true false]
    [false false false true]]
 
+  ;; a value its schema refuses
+  (m/validate (lookup-key-schema schemas) [nil {:name "Bob" :admin? true}]) ;=> false
+
   ;; a read schema that takes any key takes no write
   (map (partial m/validate (lookup-key-schema {:read :any})) ks)
   ;=> [true false false false]
 
-  ;; no operation: a reads-only map leaves `validated` nothing to allow
-  (validated v-coll (select-keys schemas [:read]))
+  ;; no operation
+  (lookup-key-schema {})
   ;throws=>> {:error/message #"No operation allowed"}
 
   ;; wire-form: a function, a regex, a schema in the properties of another

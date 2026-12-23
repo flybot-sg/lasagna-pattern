@@ -1,9 +1,8 @@
 (ns ^:no-doc sg.flybot.pullable.collection.malli
-  "Malli schemas of lookup keys and writes, and Malli schemas as wire data.
+  "Malli schemas of lookup keys, and Malli schemas as wire data.
    Requires metosin/malli."
   (:require [clojure.walk :as walk]
             [malli.core :as m]
-            [malli.error :as me]
             [sg.flybot.pullable.collection :as coll]))
 
 (defn- key-op
@@ -31,19 +30,6 @@
       (throw (ex-info "No operation allowed: give :read, :create, :update or :delete"
                       {:schemas schemas})))
     (m/schema (into [:multi {:dispatch key-op :error/message "not allowed"}] branches))))
-
-(defn validated
-  "Wrap `target` to run only the writes `schemas` allows, as in
-   `lookup-key-schema`. Any other write returns
-   `(coll/error :invalid-mutation <humanized>)`. Reads are not checked. Wrap
-   outermost, so the check sees the raw client input."
-  [target schemas]
-  (let [explain (m/explainer (lookup-key-schema (dissoc schemas :read)))]
-    (coll/wrap-mutable target
-                       (fn [inner q value]
-                         (if-let [explanation (explain [q value])]
-                           (coll/error :invalid-mutation (pr-str (me/humanize explanation)))
-                           (coll/mutate! inner q value))))))
 
 (defn wire-form
   "`x`, a schema or data that holds schemas, as data a client can compile: an

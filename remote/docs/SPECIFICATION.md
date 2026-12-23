@@ -14,7 +14,7 @@ The wire protocol of the remote pull API. For usage, see the [README](../README.
 | `:binding-conflict` | 422 | Same variable bound to different values |
 | `:match-failure` | 422 | Pattern failed to match data |
 | `:invalid-query` | 422 | A key the collection cannot answer, such as a query with no index |
-| `:invalid-mutation` | 422 | `validated` refuses the write |
+| `:invalid-mutation` | 422 | A collection refuses the value of a write, with `(coll/error :invalid-mutation ...)` |
 | `:not-found` | 404 | No such endpoint, or a write on a collection or an item that does not exist |
 | `:method-not-allowed` | 405 | Wrong HTTP method |
 | `:execution-error` | 500 | Server error during pattern execution |
