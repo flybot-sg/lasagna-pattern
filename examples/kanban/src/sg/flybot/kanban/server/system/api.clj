@@ -51,20 +51,22 @@
                               [:lane/name [:string {:min 1 :max 40}]]]]
    [:fn {:error/message "lane ids must be distinct"} #(apply distinct? (map :lane/id %))]])
 
-(def ^:private project-writes
-  {:query  [:map {:closed true} [:project/id :string]]
-   :create [:map {:closed true} [:project/name [:string {:min 1 :max 100}]] [:project/lanes {:optional true} lanes-schema]]
-   :update [:map {:closed true} [:project/name {:optional true} [:string {:min 1 :max 100}]] [:project/lanes {:optional true} lanes-schema]]})
-
-(def ^:private project-key [:map [:project/id :string]])
+(def ^:private project-keys
+  (coll-malli/lookup-key-schema
+   {:read   [:map [:project/id :string]]
+    :create [:map {:closed true} [:project/name [:string {:min 1 :max 100}]] [:project/lanes {:optional true} lanes-schema]]
+    :update [[:map {:closed true} [:project/id :string]]
+             [:map {:closed true} [:project/name {:optional true} [:string {:min 1 :max 100}]] [:project/lanes {:optional true} lanes-schema]]]}))
 
 (def ^:private role-schema [:enum :viewer :editor :admin])
 
-(def ^:private member-writes
-  {:query  [:map {:closed true} [:project/id :string] [:user/id :string]]
-   :create [:map {:closed true} [:project/id :string] [:user/email :string] [:member/role role-schema]]
-   :update [:map {:closed true} [:member/role role-schema]]
-   :delete true})
+(def ^:private member-keys
+  (let [member [:map {:closed true} [:project/id :string] [:user/id :string]]]
+    (coll-malli/lookup-key-schema
+     {:read   [:map [:project/id :string]]
+      :create [:map {:closed true} [:project/id :string] [:user/email :string] [:member/role role-schema]]
+      :update [member [:map {:closed true} [:member/role role-schema]]]
+      :delete member})))
 
 (defn- admin? [conn user-id project-id]
   (= :admin (get (db/memberships @conn user-id) project-id)))
@@ -185,11 +187,13 @@
                (assoc (select-keys (db/get-user now target) [:user/id :user/name :user/email])
                       :member/role role))))))))
 
-(def ^:private connector-writes
-  {:query  [:map {:closed true} [:connector/id :string]]
-   :create [:map {:closed true} [:project/id :string] [:connector/system :keyword] [:connector/config :map]]
-   :update [:map {:closed true} [:connector/config :map]]
-   :delete true})
+(def ^:private connector-keys
+  (let [connector [:map {:closed true} [:connector/id :string]]]
+    (coll-malli/lookup-key-schema
+     {:read   :map
+      :create [:map {:closed true} [:project/id :string] [:connector/system :keyword] [:connector/config :map]]
+      :update [connector [:map {:closed true} [:connector/config :map]]]
+      :delete connector})))
 
 (defn- with-status [reg c]
   (assoc c :connector/status (connector/status reg (:connector/id c))))
@@ -279,11 +283,11 @@
 (def schema
   {:member (m/schema [:maybe [:map
                               [:me :map]
-                              [:projects [:vector {:ilookup (coll-malli/lookup-key-schema project-key project-writes)}
+                              [:projects [:vector {:ilookup project-keys}
                                           :map]]
-                              [:members [:map-of (coll-malli/lookup-key-schema project-key member-writes)
+                              [:members [:map-of member-keys
                                          [:or [:vector :map] :map]]]
-                              [:connectors [:map-of (coll-malli/lookup-key-schema :map connector-writes)
+                              [:connectors [:map-of connector-keys
                                             [:or [:vector :map] :map]]]
                               [:connectors/systems [:vector :keyword]]
                               [:cards/history [:map-of [:map [:card/id :string]] [:vector :map]]]

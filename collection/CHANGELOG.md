@@ -10,14 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Write keys: `lookup-key` runs a lookup key `[query value]` as `mutate!` on a `Mutable` collection, and returns a `:not-found` error on nil and a `:forbidden` error on any other. An update or a delete that matches no item is a `:not-found` error too. Any other key goes to `get`, which only reads. `write-key?` tells a write key, and `write-op` names its write - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
-- `lookup-key-schema` in `collection.malli`: the read keys and the `validated` policy as a Malli key schema, to check the keys of a pattern before a write runs. It is a `:multi` with a branch per operation - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- `lookup-key-schema` in `collection.malli`: a Malli schema of the keys of a pattern, from a map with a schema per operation, `:read`, `:create`, `:update` and `:delete`. It checks each key before a write runs. It is a `:multi` with a branch per operation - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - `wire-form` in `collection.malli`: a Malli schema as data a client can compile, on CLJ and CLJS. The namespace also makes Malli schemas `Wireable` on CLJ, which `sg.flybot.pullable.malli` did: require it to serve a Malli schema - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - `error` and `error?`: the error value a wrapper returns to refuse a read or a write - [#72](https://github.com/flybot-sg/lasagna-pattern/issues/72).
 - `realize`: converts each `Wireable` in a value with `->wire`, then each one in what `->wire` returns, until only Clojure data remains - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 
 ### Changed
 
-- `validated` allows only the writes its policy names: a create with `:create`, an update with `:query` and `:update`, a delete with `:query` and `:delete true`. Before, an omitted schema allowed any value, so an update policy also allowed deletes. Any other write returns `:invalid-mutation` with `["not allowed"]`, and the message of a refused write is the humanized `[query value]` pair - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- `validated` takes the map of `lookup-key-schema`: `:create` with the schema of the value, `:update` with the pair `[query value]`, and `:delete` with the schema of the query. `:query` is gone. It allows only the writes the map names. Before, an omitted schema allowed any value, so an update policy also allowed deletes. Any other write returns `:invalid-mutation` with `["not allowed"]`, and the message of a refused write is the humanized `[query value]` pair - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - `wrap-mutable` refuses a `mutate!` with a nil query and a nil value before its function runs, as a collection does - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - `validated` returns `(error :invalid-mutation message)`, not `{:error {:type :invalid-mutation :message message}}` - [#72](https://github.com/flybot-sg/lasagna-pattern/issues/72).
 - `->wire` of `read-only` and `wrap-mutable` returns the wrapped value: call `realize` for Clojure data. Over plain data, such as `(read-only {:a 1})`, `->wire` threw - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).

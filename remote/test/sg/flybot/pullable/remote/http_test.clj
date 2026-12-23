@@ -254,10 +254,10 @@
 
 (deftest write-schema-apart-from-read-schema-test
   (let [users  (coll/collection (coll/atom-source {:initial [{:id 1 :name "Ann" :email "ann@x" :password "old"}]}))
-        key    [:map {:closed true} [:id :int]]
-        writes {:query  key
-                :update [:map {:closed true} [:name {:optional true} :string] [:password {:optional true} :string]]}
-        schema (fn [entity] [:map [:users [:vector {:ilookup (coll-malli/lookup-key-schema key writes)} entity]]])
+        query  [:map {:closed true} [:id :int]]
+        value  [:map {:closed true} [:name {:optional true} :string] [:password {:optional true} :string]]
+        keys   (coll-malli/lookup-key-schema {:read query :update [query value]})
+        schema (fn [entity] [:map [:users [:vector {:ilookup keys} entity]]])
         api    (constantly
                 {:data   {:member {:users users} :admin {:users users}}
                  :schema {:member (m/schema (schema [:map [:id :int] [:name :string]]))
@@ -301,7 +301,7 @@
 (deftest served-key-schema-compiles-test
   (testing "A client compiles the key schema a server serves"
     (let [handler (http/make-handler
-                   (constantly {:schema (m/schema [:map-of (coll-malli/lookup-key-schema :map {:create :map}) :any])}))
+                   (constantly {:schema (m/schema [:map-of (coll-malli/lookup-key-schema {:read :map :create :map}) :any])}))
           served  (:schema (decode-body (handler {:request-method :get :uri "/api/_schema" :headers {}})))]
       (is (= [true false] (map #(m/validate served {% 1}) [[nil {:a 1}] 5]))))))
 

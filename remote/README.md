@@ -40,7 +40,7 @@ A client sends a [pattern](../pattern) over HTTP. The server matches it against 
   {:data   {:posts posts-collection
             :users users-collection}
    :schema (m/schema [:map
-                      [:posts [:vector {:ilookup (coll-malli/lookup-key-schema [:map [:id :int]] {:create CreatePost})} Post]]
+                      [:posts [:vector {:ilookup (coll-malli/lookup-key-schema {:read ById :create CreatePost})} Post]]
                       [:users [:vector {:ilookup true} User]]])  ; reads only
    :errors {:codes {:forbidden 403}}})
 
@@ -216,11 +216,13 @@ The schema checks writes as it checks reads, when the key schema declares them w
 ```clojure
 (require '[sg.flybot.pullable.collection.malli :as coll-malli])
 
-[:posts [:vector {:ilookup (coll-malli/lookup-key-schema [:map [:id :int]]
-                                                         {:query  [:map [:id :int]]
-                                                          :create CreatePost
-                                                          :update UpdatePost
-                                                          :delete true})}
+(def ById [:map {:closed true} [:id :int]])
+
+[:posts [:vector {:ilookup (coll-malli/lookup-key-schema
+                            {:read   ById                ; {:id 1}
+                             :create CreatePost          ; [nil {:title "New"}]
+                             :update [ById UpdatePost]   ; [{:id 1} {:title "Updated"}]
+                             :delete ById})}             ; [{:id 1} nil]
          Post]]
 ```
 

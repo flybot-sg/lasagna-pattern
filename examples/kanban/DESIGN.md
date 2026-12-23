@@ -98,7 +98,7 @@ Each connection's `:data` fn builds a tree from its request:
               :cards    (member-cards conn uid)}}))      ; read: cards of own projects
 ```
 
-- `member-cards` shows only cards whose project the user belongs to. Writing needs `:editor` or `:admin` on the card's project, and on its new project too when a card is moved between projects. Writes are checked with Malli through `collection.malli/validated`.
+- `member-cards` shows only cards whose project the user belongs to. Writing needs `:editor` or `:admin` on the card's project, and on its new project too when a card is moved between projects. The API schema checks the writes, with `collection.malli/lookup-key-schema`.
 - A viewer's write throws in the collection, the accept function rejects it, and the client rolls the change back. No separate permission code is needed in the sync layer.
 - Projects are read-only in the tree. They are created and configured through the pull API, which calls `server/notify!` with `[['?_ :projects {:project/id id}]]`.
 - When membership changes, the pull API calls `remote-sync/resync!` for that user's clients, so revoked projects are dropped from their replicas.

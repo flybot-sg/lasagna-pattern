@@ -19,7 +19,7 @@ Databases, APIs and in-memory maps each have their own interface. A collection g
 
 (def public     (coll/read-only posts))                           ; no writes
 (def restricted (coll/wrap-mutable posts ownership-check))        ; your write logic
-(def checked    (coll-malli/validated restricted write-schemas))  ; Malli checks each write
+(def checked    (coll-malli/validated restricted schemas))        ; Malli checks each write
 posts                                                             ; no restriction
 ```
 
@@ -192,23 +192,28 @@ Each write calls your function with the inner collection, the query and the valu
 
 ### validated
 
-Malli checks each write before the inner collection gets it. Requires `metosin/malli`. The map of schemas is the write policy: it allows only the writes it names. Write it as a closed subset of the entity schema, not as the read schema.
+Malli checks each write before the inner collection gets it. Requires `metosin/malli`. The map has one key per operation, and an operation it leaves out is refused:
 
-| Keys | Allows | Checks |
-|------|--------|--------|
-| `:create` | CREATE | the value |
-| `:query` and `:update` | UPDATE | the query and the value |
-| `:query` and `:delete true` | DELETE | the query |
+| Key | Takes | Allows |
+|-----|-------|--------|
+| `:create` | the schema of the value | `[nil value]` |
+| `:update` | `[query value]`, the schema of each | `[query value]` |
+| `:delete` | the schema of the query | `[query nil]` |
+
+Write the value schemas as closed subsets of the entity schema.
 
 ```clojure
 (require '[sg.flybot.pullable.collection.malli :as coll-malli])
 
+(def PostQuery  [:map {:closed true} [:post/id :int]])
+(def PostCreate [:map {:closed true} [:title :string] [:content :string]])
+(def PostUpdate [:map {:closed true} [:title {:optional true} :string]
+                                     [:content {:optional true} :string]])
+
 (def checked
   (coll-malli/validated restricted
-    {:query  [:map {:closed true} [:post/id :int]]
-     :create [:map {:closed true} [:title :string] [:content :string]]
-     :update [:map {:closed true} [:title {:optional true} :string]
-                                  [:content {:optional true} :string]]}))
+    {:create PostCreate
+     :update [PostQuery PostUpdate]}))
 
 (coll/mutate! checked nil {:title "New" :content "..."})   ; calls restricted
 (coll/mutate! checked nil {:title "New"})                  ;=> (coll/error :invalid-mutation "[nil {:content [\"missing required key\"]}]")
@@ -220,16 +225,31 @@ On invalid input, `validated` returns `(coll/error :invalid-mutation <humanized>
 
 ### lookup-key-schema
 
-`lookup-key-schema` gives a read key and the same policy as one Malli key schema. In the `:ilookup` of a collection schema, it checks the reads and writes of a pattern before they run:
+`lookup-key-schema` takes the same map, with one more key, `:read`, the schema of the query of a read. It returns the Malli schema of the keys that a pattern may use on the collection:
 
 ```clojure
-[:vector {:ilookup (coll-malli/lookup-key-schema [:map [:post/id :int]] post-writes)}
- Post]
+(def PostKey
+  (coll-malli/lookup-key-schema
+    {:read   PostQuery                ; {:post/id 1}
+     :create PostCreate               ; [nil {:title "New" :content "..."}]
+     :update [PostQuery PostUpdate]   ; [{:post/id 1} {:title "Updated"}]
+     :delete PostQuery}))             ; [{:post/id 1} nil]
+
+;; the schema has a branch per operation
+[:multi {:dispatch ...}
+ [:read   PostQuery]
+ [:create [:tuple :nil PostCreate]]
+ [:update [:tuple PostQuery PostUpdate]]
+ [:delete [:tuple PostQuery :nil]]]
 ```
 
-It is a `:multi` with a branch per operation: `:read`, `:create`, `:update` and `:delete`. So with a read key such as `:any`, it still refuses the writes the policy leaves out.
+`[:vector Post]` is the schema of a list of posts. Its `:ilookup` property adds the keys it also takes, so the reads and writes of a pattern are checked before they run:
 
-The policy and `Post` are separate. A field only the policy declares, such as a password, is written and never read back. A field only `Post` declares is read-only.
+```clojure
+[:vector {:ilookup PostKey} Post]
+```
+
+`PostKey` and `Post` are separate. A field only `PostKey` declares, such as a password, is written and never read back. A field only `Post` declares is read-only.
 
 `validated` checks a call to `mutate!`. `lookup-key-schema` checks a pattern.
 
@@ -288,7 +308,7 @@ A map you can read but not list, where some fields are cheap and some cost a que
 | `read-only` | `[coll]` | `coll` without writes |
 | `wrap-mutable` | `[coll mutate-fn]` | `coll` with `mutate-fn` for writes |
 | `validated` | `[target schemas]` | `target` with a Malli check on each write (`sg.flybot.pullable.collection.malli`) |
-| `lookup-key-schema` | `[read-key schemas]` | Malli key schema of the keys `lookup-key` takes: a read by `read-key`, or a write `schemas` allows (`sg.flybot.pullable.collection.malli`) |
+| `lookup-key-schema` | `[schemas]` | Malli schema of the keys `lookup-key` takes, from a schema per operation (`sg.flybot.pullable.collection.malli`) |
 | `lookup-key` | `[coll k]` | `mutate!` for a write key, `get` for any other key |
 | `write-key?` | `[k]` | True for a write key `[query value]` |
 | `write-op` | `[query value]` | `:create`, `:update`, `:delete`, or nil for nil nil |

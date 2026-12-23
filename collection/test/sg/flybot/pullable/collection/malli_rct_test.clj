@@ -8,11 +8,12 @@
 ^:rct/test
 (comment
   (def v-coll (coll/collection (coll/atom-source) {:indexes #{#{:id}}}))
-  (def writes {:query  [:map {:closed true} [:id :int]]
-               :create [:map {:closed true} [:name :string]]
-               :update [:map {:closed true} [:name {:optional true} :string]]
-               :delete true})
-  (def v (validated v-coll writes))
+  (def by-id [:map {:closed true} [:id :int]])
+  (def schemas {:read   by-id
+                :create [:map {:closed true} [:name :string]]
+                :update [by-id [:map {:closed true} [:name {:optional true} :string]]]
+                :delete by-id})
+  (def v (validated v-coll schemas))
 
   ;; an allowed write reaches the collection, a refused one never does
   [(:name (coll/mutate! v nil {:name "Alice"}))
@@ -24,25 +25,29 @@
    1]
 
   ;; a write `schemas` has no schema for is refused
-  (-> (validated v-coll (dissoc writes :update))
+  (-> (validated v-coll (dissoc schemas :update))
       (coll/mutate! {:id 1} {:name "x"})
       ::coll/error
       :message)
   ;=> "[\"not allowed\"]"
 
-  ;; one branch per allowed write, a delete only with :delete
-  (map (partial m/validate (lookup-key-schema :map (dissoc writes :delete)))
-       [[nil {:name "A"}] [{:id 1} nil] [{:id 1} {:name "A"}]])
-  ;=> [true false true]
+  ;; one branch per operation, and none for an operation left out
+  (def ks [{:id 1} [nil {:name "A"}] [{:id 1} {:name "A"}] [{:id 1} nil]])
+  (map (fn [op] (mapv (partial m/validate (lookup-key-schema (select-keys schemas [op]))) ks))
+       [:read :create :update :delete])
+  ;=>
+  [[true false false false]
+   [false true false false]
+   [false false true false]
+   [false false false true]]
 
-  ;; an update without :query allows no write
-  (lookup-key-schema :map {:update [:map]})
-  ;throws=>> {:error/message #"No write allowed"}
+  ;; a read schema that takes any key takes no write
+  (map (partial m/validate (lookup-key-schema {:read :any})) ks)
+  ;=> [true false false false]
 
-  ;; a read key, an allowed write, a write the policy leaves out
-  (map (partial m/validate (lookup-key-schema :any {:create :map}))
-       [{:id 1} [nil {:name "A"}] [{:id 1} nil]])
-  ;=> [true true false]
+  ;; no operation: a reads-only map leaves `validated` nothing to allow
+  (validated v-coll (select-keys schemas [:read]))
+  ;throws=>> {:error/message #"No operation allowed"}
 
   ;; wire-form: a function, a regex, a schema in the properties of another
   (wire-form [:map {:in (m/schema :int)} [:a [:fn {:error/message "odd"} odd?]] [:b [:re #"a+"]]])

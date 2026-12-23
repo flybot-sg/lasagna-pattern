@@ -121,18 +121,19 @@
   "Input schema for post CREATE: title and content required."
   (mu/required-keys post-update-input [:post/title :post/content]))
 
-(def ^:private post-writes
-  "Write policy for posts. Same for :member and :admin — the two differ in
-   *which* posts they may touch (ownership, enforced by member-posts), not
-   in which fields they may set."
-  {:query  post-key
-   :create post-create-input
-   :update post-update-input
-   :delete true})
+(def ^:private post-keys
+  "Keys a role may read and write posts with. Same for :member and :admin:
+   the two differ in *which* posts they may touch (ownership, enforced by
+   member-posts), not in which fields they may set."
+  (coll-malli/lookup-key-schema
+   {:read   post-key
+    :create post-create-input
+    :update [post-key post-update-input]
+    :delete post-key}))
 
 (def ^:private posts-schema
-  "Schema for posts a role reads by id and writes under `post-writes`."
-  (m/schema [:vector {:ilookup (coll-malli/lookup-key-schema post-key post-writes)} post-schema]))
+  "Schema for posts a role reads and writes with `post-keys`."
+  (m/schema [:vector {:ilookup post-keys} post-schema]))
 
 (def ^:private role-name-schema
   "The roles this API can grant. Anything else is a typo, not a role."
@@ -144,23 +145,16 @@
              [:user/id :string]
              [:role/name role-name-schema]]))
 
-(def ^:private role-query
-  "Query schema for revoking a role (DELETE on :users/roles)."
-  role-grant-input)
-
-(def ^:private role-writes
-  "Write policy for :users/roles: grant is CREATE, revoke is DELETE."
-  {:query  role-query
-   :create role-grant-input
-   :delete true})
+(def ^:private role-keys
+  "Keys of :users/roles: grant is CREATE, revoke is DELETE of the same map."
+  (coll-malli/lookup-key-schema
+   {:read   [:map {:closed true} [:user/id :string]]
+    :create role-grant-input
+    :delete role-grant-input}))
 
 (def ^:private role-schema
   "A role in :users/roles."
   [:map [:role/name :keyword]])
-
-(def ^:private role-lookup-key
-  "Read key for :users/roles."
-  (m/schema [:map {:closed true} [:user/id :string]]))
 
 (def ^:private history-schema
   "Schema for post history lookup."
@@ -203,7 +197,7 @@
                              [:posts posts-schema]]])
    :owner (m/schema [:maybe [:map
                              [:users [:vector user-schema]]
-                             [:users/roles [:map-of (coll-malli/lookup-key-schema role-lookup-key role-writes)
+                             [:users/roles [:map-of role-keys
                                             [:or [:vector role-schema] role-schema]]]]])})
 
 (def ^:private sample-data

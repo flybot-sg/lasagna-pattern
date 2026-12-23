@@ -11,37 +11,34 @@
   [k]
   (if (coll/write-key? k) (apply coll/write-op k) :read))
 
-(defn- key-schema
-  "Malli schema of lookup keys, with `branches`, [op schema] pairs, and one
-   for each write `writes` allows. Throws when it allows none."
-  [branches {:keys [query create update delete] :as writes}]
-  (let [allowed (cond-> []
-                  create             (conj [:create [:tuple :nil create]])
-                  (and query update) (conj [:update [:tuple query update]])
-                  (and query delete) (conj [:delete [:tuple query :nil]]))]
-    (when (empty? allowed)
-      (throw (ex-info "No write allowed: give :create, :query and :update, or :query and :delete true"
-                      {:writes writes})))
-    (m/schema (-> [:multi {:dispatch key-op :error/message "not allowed"}]
-                  (into branches)
-                  (into allowed)))))
-
 (defn lookup-key-schema
-  "Malli schema of the keys `coll/lookup-key` takes: a read key `read-key`
-   allows, or a write `writes` allows. `:create` allows a create. `:query`
-   with `:update` allows an update. `:query` with `:delete true` allows a
-   delete. Use it as the :ilookup of a collection schema, or as the key of a
-   :map-of."
-  [read-key writes]
-  (key-schema [[:read read-key]] writes))
+  "Malli schema of the keys `coll/lookup-key` takes. `schemas` has a key per
+   operation, and refuses an operation it leaves out:
+
+   - `:read`   schema of the query
+   - `:create` schema of the value
+   - `:update` [query value], a schema of each
+   - `:delete` schema of the query
+
+   Use it as the :ilookup of a collection schema, or as the key of a :map-of."
+  [{:keys [read create update delete] :as schemas}]
+  (let [branches (cond-> []
+                   read   (conj [:read read])
+                   create (conj [:create [:tuple :nil create]])
+                   update (conj [:update (into [:tuple] update)])
+                   delete (conj [:delete [:tuple delete :nil]]))]
+    (when (empty? branches)
+      (throw (ex-info "No operation allowed: give :read, :create, :update or :delete"
+                      {:schemas schemas})))
+    (m/schema (into [:multi {:dispatch key-op :error/message "not allowed"}] branches))))
 
 (defn validated
-  "Wrap `target` to run only the writes `writes` allows, as in
+  "Wrap `target` to run only the writes `schemas` allows, as in
    `lookup-key-schema`. Any other write returns
-   `(coll/error :invalid-mutation <humanized>)`. Wrap outermost, so the
-   check sees the raw client input."
-  [target writes]
-  (let [explain (m/explainer (key-schema [] writes))]
+   `(coll/error :invalid-mutation <humanized>)`. Reads are not checked. Wrap
+   outermost, so the check sees the raw client input."
+  [target schemas]
+  (let [explain (m/explainer (lookup-key-schema (dissoc schemas :read)))]
     (coll/wrap-mutable target
                        (fn [inner q value]
                          (if-let [explanation (explain [q value])]
