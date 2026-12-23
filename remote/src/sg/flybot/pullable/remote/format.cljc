@@ -69,6 +69,12 @@
   (let [mt (media-type f)]
     (subs mt (inc (str/index-of mt "/")))))
 
+^:rct/test
+(comment
+  (def fs (formats))
+  (map token fs) ;=> ["transit+json" "edn" "transit+msgpack"]
+  )
+
 ;;=============================================================================
 ;; Handlers
 ;;=============================================================================
@@ -106,11 +112,42 @@
                              {:type :no-handler :value-type (type-name v)})))))
        x))))
 
+^:rct/test
+(comment
+  ;; handlers: the same map for every format
+  (def at (java.time.Instant/ofEpochMilli 0))
+  (def handlers {'time/instant {:type  java.time.Instant
+                                :write str
+                                :read  #(java.time.Instant/parse %)}})
+  (def hfs (formats {:handlers handlers}))
+  (def timed {:at at :on {at #{at}}})
+  (map #(= timed (decode % (encode % timed))) hfs) ;=> [true true true]
+  (encode (edn {:handlers handlers}) {:at at})
+  ;=> "{:at #time/instant \"1970-01-01T00:00:00Z\"}"
+
+  ;; strict: a value with no handler throws where it is sent
+  (encode (transit-json) {:at at})
+  ;throws=>> #:error{:message "No handler for java.time.Instant"}
+  (defrecord R [a])
+  (encode (edn) {:r (->R 1)})
+  ;throws=>> #:error{:data {:type :no-handler}}
+  ;; not strict: encoding is left to the format
+  (decode (transit-json {:strict? false}) (encode (transit-json {:strict? false}) {:r (->R 1)}))
+  ;=> {:r {:a 1}}
+  )
+
 (defn- reader-of
   "The `:read` fn of `tag` (a symbol), throwing for an unknown one."
   [handlers tag]
   (or (get-in handlers [tag :read])
       (throw (ex-info (str "No handler for tag " tag) {:type :no-handler :tag tag}))))
+
+^:rct/test
+(comment
+  ;; and a tag with none where it is read, strict or not
+  (decode (first fs) (encode (first hfs) {:at at})) ;throws=>> some?
+  (decode (edn {:strict? false}) "#time/instant \"x\"") ;throws=>> some?
+  )
 
 ;;=============================================================================
 ;; Text and bytes
@@ -139,6 +176,16 @@
   [f bs]
   (decode f (if (binary? f) bs (utf8-string bs))))
 
+^:rct/test
+(comment
+  (def msg {:type :change :sub :mine :change-id #uuid "00000000-0000-0000-0000-000000000001"
+            :delta {[:posts {:post/id 1} :tags] {:set {:a {:add #{[[1 0] "x"]}}} :hlc [1 0] :actor "x"}}
+            :at #inst "2026-12-03T00:00:00Z"
+            :pattern '{:posts {{:post/id 1} (?p :when string?)}}})
+  (map #(= msg (decode-bytes % (encode-bytes % msg))) fs)
+  ;=> [true true true]
+  )
+
 ;;=============================================================================
 ;; EDN
 ;;=============================================================================
@@ -161,6 +208,13 @@
        (decode [_ text]
          #?(:clj  (edn/read-string {:readers readers :default default} text)
             :cljs (reader/read-string {:readers readers :default default} text)))))))
+
+^:rct/test
+(comment
+  ;; whatever *print-length* is
+  (binding [*print-length* 1] (= msg (decode (edn) (encode (edn) msg))))
+  ;=> true
+  )
 
 ;;=============================================================================
 ;; Transit
@@ -262,6 +316,23 @@
    (cond-> [(transit-json opts) (edn opts)]
      #?@(:clj [true (conj (transit-msgpack opts))]))))
 
+^:rct/test
+(comment
+  ;; every format: patterns, symbols, sets, maps as keys, uuids, insts
+  (map id fs) ;=> [:transit-json :edn :transit-msgpack]
+  (map binary? fs) ;=> [false false true]
+  (map #(= msg (decode % (encode % msg))) fs) ;=> [true true true]
+  ;; lists stay lists
+  (map #(list? (get-in (decode % (encode % msg)) [:pattern :posts {:post/id 1}])) fs)
+  ;=> [true true true]
+  (string? (encode (first fs) msg)) ;=> true
+  (bytes? (encode (last fs) msg)) ;=> true
+
+  ;; what does not decode throws
+  (decode (first fs) "{:a") ;throws=>> some?
+  (decode (edn) "{:a") ;throws=>> some?
+  )
+
 (defn- media-range
   "`\"application/edn;q=0.5\"` as `[\"application/edn\" 0.5]`."
   [s]
@@ -279,10 +350,21 @@
     (let [[mt] (media-range content-type)]
       (some #(when (= mt (media-type %)) %) fs))))
 
+^:rct/test
+(comment
+  (id (by-media-type fs "application/EDN; charset=utf-8")) ;=> :edn
+  (by-media-type fs "text/plain") ;=> nil
+  )
+
 (defn by-token
   "The format of `fs` whose `token` is `t`, or nil."
   [fs t]
   (some #(when (= t (token %)) %) fs))
+
+^:rct/test
+(comment
+  (id (by-token fs "transit+msgpack")) ;=> :transit-msgpack
+  )
 
 (defn- matches? [range f]
   (let [mt (media-type f)]
@@ -317,57 +399,11 @@
 
 ^:rct/test
 (comment
-  (def msg {:type :change :sub :mine :change-id #uuid "00000000-0000-0000-0000-000000000001"
-            :delta {[:posts {:post/id 1} :tags] {:set {:a {:add #{[[1 0] "x"]}}} :hlc [1 0] :actor "x"}}
-            :at #inst "2026-12-03T00:00:00Z"
-            :pattern '{:posts {{:post/id 1} (?p :when string?)}}})
-
-  ;; every format: patterns, symbols, sets, maps as keys, uuids, insts
-  (def fs (formats))
-  (map id fs) ;=> [:transit-json :edn :transit-msgpack]
-  (map token fs) ;=> ["transit+json" "edn" "transit+msgpack"]
-  (map binary? fs) ;=> [false false true]
-  (map #(= msg (decode % (encode % msg))) fs) ;=> [true true true]
-  ;; lists stay lists
-  (map #(list? (get-in (decode % (encode % msg)) [:pattern :posts {:post/id 1}])) fs) ;=> [true true true]
-  (string? (encode (first fs) msg)) ;=> true
-  (bytes? (encode (last fs) msg)) ;=> true
-  (map #(= msg (decode-bytes % (encode-bytes % msg))) fs) ;=> [true true true]
-  ;; whatever *print-length* is
-  (binding [*print-length* 1] (= msg (decode (edn) (encode (edn) msg)))) ;=> true
-
-  ;; handlers: the same map for every format
-  (def at (java.time.Instant/ofEpochMilli 0))
-  (def handlers {'time/instant {:type  java.time.Instant
-                                :write str
-                                :read  #(java.time.Instant/parse %)}})
-  (def hfs (formats {:handlers handlers}))
-  (def timed {:at at :on {at #{at}}})
-  (map #(= timed (decode % (encode % timed))) hfs) ;=> [true true true]
-  (encode (edn {:handlers handlers}) {:at at}) ;=> "{:at #time/instant \"1970-01-01T00:00:00Z\"}"
-
-  ;; strict: a value with no handler throws where it is sent
-  (encode (transit-json) {:at at}) ;throws=>> #:error{:message "No handler for java.time.Instant"}
-  (defrecord R [a])
-  (encode (edn) {:r (->R 1)}) ;throws=>> #:error{:data {:type :no-handler}}
-  ;; and a tag with none where it is read, strict or not
-  (decode (first fs) (encode (first hfs) {:at at})) ;throws=>> some?
-  (decode (edn {:strict? false}) "#time/instant \"x\"") ;throws=>> some?
-  ;; not strict: encoding is left to the format
-  (decode (transit-json {:strict? false}) (encode (transit-json {:strict? false}) {:r (->R 1)})) ;=> {:r {:a 1}}
-
-  ;; what does not decode throws
-  (decode (first fs) "{:a") ;throws=>> some?
-  (decode (edn) "{:a") ;throws=>> some?
-
-  ;; choosing one
-  (id (by-media-type fs "application/EDN; charset=utf-8")) ;=> :edn
-  (by-media-type fs "text/plain") ;=> nil
-  (id (by-token fs "transit+msgpack")) ;=> :transit-msgpack
   (id (negotiate fs nil)) ;=> :transit-json
   (id (negotiate fs "*/*")) ;=> :transit-json
   (id (negotiate fs "application/edn")) ;=> :edn
-  (id (negotiate fs "text/html, application/edn;q=0.5, application/transit+msgpack")) ;=> :transit-msgpack
+  (id (negotiate fs "text/html, application/edn;q=0.5, application/transit+msgpack"))
+  ;=> :transit-msgpack
   (id (negotiate fs "application/*;q=0.2, application/edn")) ;=> :edn
   (id (negotiate fs "application/transit+json;q=0, */*")) ;=> :edn
   (id (negotiate fs "application/edn, application/transit+json")) ;=> :edn

@@ -9,7 +9,7 @@
 
    Uses in-memory Datahike and local uploads for isolation."
   (:require
-   [clojure.test :refer [deftest is testing use-fixtures] :as t]
+   [clojure.test :refer [are deftest is testing use-fixtures]]
    [clojure.edn :as edn]
    [clojure.string :as str]
    [clj-http.client :as http]
@@ -325,15 +325,14 @@
     (testing "a malformed read key is a 422, not a 500 or a silent nil"
       (is (= [422 :invalid-pattern] (refused '{:guest {:posts {{:post/id "1"} ?p}}}))))))
 
-;;=============================================================================
-;; REPL helpers
-;;=============================================================================
-
-(comment
-  ;; Run tests from REPL
-  (t/run-tests 'sg.flybot.flybot-site.system-test)
-
-  ;; Run single test
-  (with-system #(system-startup-test))
-  (with-system #(posts-crud-test))
-  (with-system #(collection-based-api-test)))
+(deftest secure-cookie-test
+  (testing "the session cookie is secure in prod only"
+    (are [secure? mode] (= secure? (-> (system/make-system
+                                        (assoc test-config
+                                               :mode mode
+                                               :auth {:google-client-id "id" :google-client-secret "secret"}
+                                               :session {:secret "0123456789abcdef0123456789abcdef"}))
+                                       ::system/session-config :cookie-attrs :secure))
+      true  :prod
+      false :dev
+      false :dev-with-oauth2)))

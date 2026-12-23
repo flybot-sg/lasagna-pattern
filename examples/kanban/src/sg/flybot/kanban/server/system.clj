@@ -329,10 +329,3 @@
 (defn -main [& _]
   (start!)
   @(promise))
-
-(comment
-  (def sys (make-system {:mode :dev :server {:port 0} :init {:seed? true}
-                         :dev {:user {:id "dev-ann" :name "Ann" :email "ann@x.test"}}}))
-  (::http-server sys)
-  (count (db/projects @(:conn (::db sys))))
-  (halt! sys))

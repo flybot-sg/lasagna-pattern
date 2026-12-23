@@ -85,5 +85,6 @@
   ;=> {:post/title "Test"}
 
   ;; Content without frontmatter
-  (extract-frontmatter {:post/title "Test" :post/content "Hello world"}))
-  ;=> {:post/title "Test", :post/content "Hello world"})
+  (extract-frontmatter {:post/title "Test" :post/content "Hello world"})
+  ;=> {:post/title "Test", :post/content "Hello world"}
+  )

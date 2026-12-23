@@ -187,16 +187,6 @@
            (add-part state id (some-> i parse-long) (some-> n parse-long) piece max-size
                      (fn [parts _] (apply str parts)))))))))
 
-(defn whole
-  "One frame per message, text or bytes, of at most `:max-size` characters
-   or bytes (default `default-max-size`), for a transport with no frame
-   size limit."
-  ([] (whole {}))
-  ([{:keys [max-size] :or {max-size default-max-size}}]
-   (reify Framing
-     (frames [_ _ data] [data])
-     (reassemble [_ _ frame] (whole-frame frame max-size)))))
-
 ^:rct/test
 (comment
   (def f (chunked {:size 5}))
@@ -225,11 +215,6 @@
   (reassemble (chunked {:max-size 3}) nil "{:a 1}") ;=> [nil ::too-large]
   (reassemble f nil "\u001egarbage") ;=> [nil ::bad-chunk]
 
-  ;; whole: one frame, whatever its size, up to the limit
-  (frames (whole) 1 text) ;=> [text]
-  (reassemble (whole) nil text) ;=> [nil text]
-  (reassemble (whole {:max-size 3}) nil text) ;=> [nil ::too-large]
-
   ;; bytes: binary frames with a header, chunks when long
   (def bs (byte-array (range 100)))
   (def bf (chunked {:byte-size 40 :max-size 1000}))
@@ -245,4 +230,22 @@
   (reassemble bf nil (byte-array [7 1 2])) ;=> [nil ::bad-chunk]
   (reassemble bf nil (byte-array [1 1 2])) ;=> [nil ::bad-chunk]
   (reassemble bf nil (byte-array 0)) ;=> [nil ::bad-chunk]
+  )
+
+(defn whole
+  "One frame per message, text or bytes, of at most `:max-size` characters
+   or bytes (default `default-max-size`), for a transport with no frame
+   size limit."
+  ([] (whole {}))
+  ([{:keys [max-size] :or {max-size default-max-size}}]
+   (reify Framing
+     (frames [_ _ data] [data])
+     (reassemble [_ _ frame] (whole-frame frame max-size)))))
+
+^:rct/test
+(comment
+  ;; one frame, whatever its size, up to the limit
+  (frames (whole) 1 text) ;=> [text]
+  (reassemble (whole) nil text) ;=> [nil text]
+  (reassemble (whole {:max-size 3}) nil text) ;=> [nil ::too-large]
   )

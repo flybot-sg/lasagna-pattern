@@ -9,7 +9,7 @@
    - Invalid patterns fail at compile time
    - Patterns match expected data structures"
   (:require
-   [clojure.test :refer [deftest is testing]]
+   [clojure.test :refer [are deftest is testing]]
    [sg.flybot.pullable :as p]
    [sg.flybot.pullable.impl :as impl]
    [sg.flybot.flybot-site.server.system.api :as api]))
@@ -39,7 +39,7 @@
 
 (deftest schema-structure-test
   (testing "Root schema is a map with role keys"
-    (let [info (impl/get-schema-info api/schema)]
+    (let [info (p/get-schema-info api/schema)]
       (is (= :map (:type info)))
       (is (contains? (:valid-keys info) :guest))
       (is (contains? (:valid-keys info) :member))
@@ -47,21 +47,21 @@
       (is (contains? (:valid-keys info) :owner))))
 
   (testing ":guest schema contains :posts only"
-    (let [info (impl/get-schema-info (:guest api/schema))]
+    (let [info (p/get-schema-info (:guest api/schema))]
       (is (= :map (:type info)))
       (is (contains? (:valid-keys info) :posts))
       (is (not (contains? (:valid-keys info) :posts/history)))))
 
   (testing ":member schema contains :posts, :posts/history, and :me"
     ;; get-schema-info unwraps :maybe, returns :map info
-    (let [info (impl/get-schema-info (:member api/schema))]
+    (let [info (p/get-schema-info (:member api/schema))]
       (is (= :map (:type info)))
       (is (contains? (:valid-keys info) :posts))
       (is (contains? (:valid-keys info) :posts/history))
       (is (contains? (:valid-keys info) :me))))
 
   (testing "post-schema is a map with expected keys"
-    (let [info (impl/get-schema-info api/post-schema)]
+    (let [info (p/get-schema-info api/post-schema)]
       (is (= :map (:type info)))
       (is (= #{:post/id :post/title :post/content :post/author
                :post/tags :post/pages :post/created-at :post/updated-at :post/featured?}
@@ -72,31 +72,19 @@
 ;;=============================================================================
 
 (deftest valid-patterns-compile-test
-  (testing "LIST pattern compiles (nested under :guest)"
-    (is (fn? (impl/compile-pattern '{:guest {:posts ?posts}} {:schema api/schema}))))
-
-  (testing "Single post fields pattern compiles"
-    (is (fn? (impl/compile-pattern
-              '{:guest {:posts [{:post/id ?id :post/title ?title}]}}
-              {:schema api/schema}))))
-
-  (testing "Nested sequence pattern compiles"
-    (is (fn? (impl/compile-pattern
-              '{:guest {:posts [{:post/tags ?tags}]}}
-              {:schema api/schema}))))
-
-  (testing "Lookup pattern compiles (union map branch)"
-    (is (fn? (impl/compile-pattern
-              '{:guest {:posts {{:post/id 1} ?post}}}
-              {:schema api/schema})))))
+  (are [ptn] (nil? (impl/compile-failure (impl/compile-pattern ptn {:schema api/schema})))
+    '{:guest {:posts ?posts}}
+    '{:guest {:posts [{:post/id ?id :post/title ?title}]}}
+    '{:guest {:posts [{:post/tags ?tags}]}}
+    '{:guest {:posts {{:post/id 1} ?post}}}))
 
 (deftest invalid-pattern-detection-test
   (testing "A key the post schema does not declare is refused"
-    (let [matcher (impl/compile-pattern
-                   '{:guest {:posts [{:post/invalid-key ?x}]}}
-                   {:schema api/schema})]
+    (let [m (impl/compile-pattern
+             '{:guest {:posts [{:post/invalid-key ?x}]}}
+             {:schema api/schema})]
       (is (= {:matcher-type :schema :reason "Key :post/invalid-key not in schema"}
-             (select-keys (matcher (impl/vmr {:guest sample-api})) [:matcher-type :reason]))))))
+             (select-keys (m (impl/vmr {:guest sample-api})) [:matcher-type :reason]))))))
 
 ;;=============================================================================
 ;; Pattern Matching Tests (match-fn macro)
@@ -167,12 +155,8 @@
   (require '[sg.flybot.flybot-site.pattern-test :as pt] :reload)
 
   ;; Schema structure (role-as-top-level)
-  (impl/get-schema-info api/schema)
+  (p/get-schema-info api/schema)
   ;=>> {:type :map :valid-keys #{:admin :member :owner :guest} :child-schema fn?}
-
-  ;; Pattern compilation succeeds (nested under :guest)
-  (fn? (impl/compile-pattern '{:guest {:posts ?posts}} {:schema api/schema}))
-  ;=> true
 
   ;; match-fn works with schema (nested pattern)
   ((p/match-fn {:guest {:posts ?posts}} (count ?posts) {:schema api/schema})

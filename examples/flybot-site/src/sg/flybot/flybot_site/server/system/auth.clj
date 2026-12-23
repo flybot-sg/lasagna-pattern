@@ -64,6 +64,24 @@
         email
         (re-matches allowed-pattern email))))
 
+^:rct/test
+(comment
+  ;; email-allowed? returns false when no pattern (secure default)
+  (email-allowed? "anyone@example.com" nil) ;=> false
+
+  ;; email-allowed? returns true when email matches pattern
+  (email-allowed? "user@mycompany.com" #".*@mycompany\.com") ;=> true
+
+  ;; email-allowed? returns false when email doesn't match pattern
+  (email-allowed? "user@other.com" #".*@mycompany\.com") ;=> false
+
+  ;; email-allowed? returns false for nil email with pattern
+  (email-allowed? nil #".*@mycompany\.com") ;=> false
+
+  ;; email-allowed? returns false for nil email and nil pattern
+  (email-allowed? nil nil) ;=> false
+  )
+
 ;;=============================================================================
 ;; Role Initialization
 ;;=============================================================================
@@ -96,6 +114,39 @@
       ;; Returning user - use existing roles
       (do (mu/log ::existing-roles-loaded :user-id user-id :roles existing-roles)
           existing-roles))))
+
+^:rct/test
+(comment
+  (def conn (db/create-conn!))
+
+  ;; Create a regular user (not in owner-emails)
+  (db/create-user! conn #:user{:id "user-1" :email "user@example.com" :name "User" :picture ""})
+
+  ;; First login grants :member role
+  (#'initialize-roles! conn "user-1" "user@example.com" #{})
+  ;=> #{:member}
+
+  (db/get-user-roles conn "user-1") ;=> #{:member}
+
+  ;; Subsequent logins return existing roles
+  (#'initialize-roles! conn "user-1" "user@example.com" #{})
+  ;=> #{:member}
+
+  ;; Create an owner user
+  (db/create-user! conn #:user{:id "owner-1" :email "owner@example.com" :name "Owner" :picture ""})
+
+  ;; First login as owner grants all roles
+  (#'initialize-roles! conn "owner-1" "owner@example.com" #{"owner@example.com"})
+  ;=> #{:member :admin :owner}
+
+  (db/get-user-roles conn "owner-1") ;=> #{:member :admin :owner}
+
+  ;; Subsequent logins return existing roles
+  (#'initialize-roles! conn "owner-1" "owner@example.com" #{"owner@example.com"})
+  ;=> #{:member :admin :owner}
+
+  (db/release-conn! conn)
+  )
 
 ;;=============================================================================
 ;; OAuth2 Integration
@@ -135,193 +186,8 @@
            :user-picture picture
            :roles roles})))))
 
-(defn make-oauth2-profiles
-  "Build oie-compatible OAuth2 profiles for Google authentication.
-
-   Returns a profiles map for oie-oauth2/wrap-oauth2, or nil if credentials
-   are missing (disables OAuth in dev mode without credentials).
-
-   The profile uses decode-id-token to extract user info from Google's JWT
-   instead of making an HTTP call to the userinfo API. Google's id_token
-   :sub claim is the same value as the userinfo :id field."
-  [{:keys [client-id client-secret base-url client-root-path]
-    :or {client-root-path "/"}}
-   login-fn]
-  (when (and client-id client-secret base-url)
-    (let [redirect-uri (str base-url "/oauth2/google/callback")]
-      (mu/log ::oauth-configured :redirect-uri redirect-uri)
-      {:google
-       {:authorize-uri       "https://accounts.google.com/o/oauth2/v2/auth"
-        :access-token-uri    "https://oauth2.googleapis.com/token"
-        :client-id           client-id
-        :client-secret       client-secret
-        :scopes              ["openid" "email" "profile"]
-        :launch-uri          "/oauth2/google"
-        :redirect-uri        redirect-uri
-        :landing-uri         "/oauth2/google/success"
-        :fetch-profile-fn    (fn [tokens]
-                               (oie-oauth2/decode-id-token (:id-token tokens)))
-        :login-fn            login-fn
-        :success-redirect-uri client-root-path}})))
-
-;;=============================================================================
-;; Middleware
-;;=============================================================================
-
-(defn wrap-authenticate
-  "Wrap handler with oie authentication (session + anonymous fallback).
-   Always succeeds — guests get {} identity, logged-in users get real identity."
-  [handler]
-  (oie/wrap-authenticate handler
-                         [(oie-session-strategy/session-strategy)
-                          (anonymous-strategy)]))
-
-(defn wrap-oauth2
-  "Wrap handler with oie's OAuth2 middleware.
-   No-op if profiles is nil (OAuth disabled)."
-  [handler profiles]
-  (if profiles
-    (oie-oauth2/wrap-oauth2 handler profiles)
-    (do
-      (mu/log ::oauth-disabled :reason "missing credentials")
-      handler)))
-
-(defn wrap-logout-route
-  "Route /logout to oie's POST-only logout handler.
-   Returns 405 for non-POST requests (CSRF protection)."
-  [handler {:keys [redirect-uri] :or {redirect-uri "/"}}]
-  (let [logout-fn (oie-session/logout-handler {:redirect-uri redirect-uri})]
-    (fn [request]
-      (if (= "/logout" (:uri request))
-        (do (when (= :post (:request-method request))
-              (mu/log ::user-logout
-                      :name (:user-name (get-in request [:session oie-session/session-key]))))
-            (logout-fn request))
-        (handler request)))))
-
-;;=============================================================================
-;; Tests
-;;=============================================================================
-
 ^:rct/test
 (comment
-  ;; email-allowed? returns false when no pattern (secure default)
-  (email-allowed? "anyone@example.com" nil)
-  ;=> false
-
-  ;; email-allowed? returns true when email matches pattern
-  (email-allowed? "user@mycompany.com" #".*@mycompany\.com")
-  ;=> true
-
-  ;; email-allowed? returns false when email doesn't match pattern
-  (email-allowed? "user@other.com" #".*@mycompany\.com")
-  ;=> false
-
-  ;; email-allowed? returns false for nil email with pattern
-  (email-allowed? nil #".*@mycompany\.com")
-  ;=> false
-
-  ;; email-allowed? returns false for nil email and nil pattern
-  (email-allowed? nil nil)
-  ;=> false
-
-  ;; wrap-authenticate always succeeds (anonymous fallback)
-  (let [handler (wrap-authenticate (fn [req] {:identity (oie/get-identity req)}))
-        resp (handler {:session {}})]
-    (:identity resp))
-  ;=> {}
-
-  ;; wrap-authenticate returns real identity for logged-in user
-  (let [handler (wrap-authenticate (fn [req] {:identity (oie/get-identity req)}))
-        ident {:user-id "u1" :roles #{:member}}
-        resp (handler {:session {::oie-session/user ident}})]
-    (:identity resp))
-  ;=> {:user-id "u1" :roles #{:member}}
-
-  ;; wrap-logout-route returns 405 for GET (CSRF protection)
-  (let [handler (wrap-logout-route (fn [_] {:status 200}) {})
-        response (handler {:uri "/logout" :request-method :get})]
-    [(:status response) (get-in response [:headers "Allow"])])
-  ;=> [405 "POST"]
-
-  ;; wrap-logout-route clears session on POST
-  (let [handler (wrap-logout-route (fn [_] {:status 200}) {})
-        response (handler {:uri "/logout" :request-method :post
-                           :session {::oie-session/user {:user-name "Test"}}})]
-    [(:status response) (get-in response [:headers "Location"]) (:session response)])
-  ;=> [302 "/" nil]
-
-  ;; wrap-logout-route with custom redirect-uri
-  (let [handler (wrap-logout-route (fn [_] {:status 200}) {:redirect-uri "/home"})
-        response (handler {:uri "/logout" :request-method :post})]
-    (get-in response [:headers "Location"]))
-  ;=> "/home"
-
-  ;; wrap-logout-route passes through other requests
-  (let [handler (wrap-logout-route (fn [_] {:status 200 :body "ok"}) {})
-        response (handler {:uri "/api" :request-method :get})]
-    (:status response))
-  ;=> 200
-
-  ;; wrap-oauth2 passes through when profiles is nil
-  (let [handler (wrap-oauth2 identity nil)
-        result (handler {:uri "/test"})]
-    (:uri result))
-  ;=> "/test"
-
-  ;; make-oauth2-profiles returns nil without credentials
-  (make-oauth2-profiles {} (fn [_] nil))
-  ;=> nil
-
-  ;; make-oauth2-profiles builds profile with all required keys
-  (let [profiles (make-oauth2-profiles {:client-id "id"
-                                        :client-secret "secret"
-                                        :base-url "http://localhost:8080"}
-                                       (fn [_] {:user-id "1"}))]
-    [(some? (:google profiles))
-     (:launch-uri (:google profiles))
-     (:redirect-uri (:google profiles))
-     (:landing-uri (:google profiles))
-     (:success-redirect-uri (:google profiles))
-     (fn? (:fetch-profile-fn (:google profiles)))
-     (fn? (:login-fn (:google profiles)))])
-  ;=> [true "/oauth2/google" "http://localhost:8080/oauth2/google/callback" "/oauth2/google/success" "/" true true]
-  )
-
-^:rct/test
-(comment
-  ;; === Role initialization tests ===
-  (def conn (db/create-conn!))
-
-  ;; Create a regular user (not in owner-emails)
-  (db/create-user! conn #:user{:id "user-1" :email "user@example.com" :name "User" :picture ""})
-
-  ;; First login grants :member role
-  (#'initialize-roles! conn "user-1" "user@example.com" #{})
-  ;=> #{:member}
-
-  (db/get-user-roles conn "user-1") ;=> #{:member}
-
-  ;; Subsequent logins return existing roles
-  (#'initialize-roles! conn "user-1" "user@example.com" #{})
-  ;=> #{:member}
-
-  ;; Create an owner user
-  (db/create-user! conn #:user{:id "owner-1" :email "owner@example.com" :name "Owner" :picture ""})
-
-  ;; First login as owner grants all roles
-  (#'initialize-roles! conn "owner-1" "owner@example.com" #{"owner@example.com"})
-  ;=> #{:member :admin :owner}
-
-  (db/get-user-roles conn "owner-1") ;=> #{:member :admin :owner}
-
-  ;; Subsequent logins return existing roles
-  (#'initialize-roles! conn "owner-1" "owner@example.com" #{"owner@example.com"})
-  ;=> #{:member :admin :owner}
-
-  (db/release-conn! conn)
-
-  ;; === make-login-fn tests ===
   (def conn2 (db/create-conn!))
 
   ;; login-fn rejects disallowed email
@@ -355,4 +221,142 @@
     [(:user-id ident) (:roles ident)])
   ;=> ["u4" #{:member}]
 
-  (db/release-conn! conn2))
+  (db/release-conn! conn2)
+  )
+
+(defn make-oauth2-profiles
+  "Build oie-compatible OAuth2 profiles for Google authentication.
+
+   Returns a profiles map for oie-oauth2/wrap-oauth2, or nil if credentials
+   are missing (disables OAuth in dev mode without credentials).
+
+   The profile uses decode-id-token to extract user info from Google's JWT
+   instead of making an HTTP call to the userinfo API. Google's id_token
+   :sub claim is the same value as the userinfo :id field."
+  [{:keys [client-id client-secret base-url client-root-path]
+    :or {client-root-path "/"}}
+   login-fn]
+  (when (and client-id client-secret base-url)
+    (let [redirect-uri (str base-url "/oauth2/google/callback")]
+      (mu/log ::oauth-configured :redirect-uri redirect-uri)
+      {:google
+       {:authorize-uri       "https://accounts.google.com/o/oauth2/v2/auth"
+        :access-token-uri    "https://oauth2.googleapis.com/token"
+        :client-id           client-id
+        :client-secret       client-secret
+        :scopes              ["openid" "email" "profile"]
+        :launch-uri          "/oauth2/google"
+        :redirect-uri        redirect-uri
+        :landing-uri         "/oauth2/google/success"
+        :fetch-profile-fn    (fn [tokens]
+                               (oie-oauth2/decode-id-token (:id-token tokens)))
+        :login-fn            login-fn
+        :success-redirect-uri client-root-path}})))
+
+^:rct/test
+(comment
+  ;; make-oauth2-profiles returns nil without credentials
+  (make-oauth2-profiles {} (fn [_] nil)) ;=> nil
+
+  ;; make-oauth2-profiles builds profile with all required keys
+  (let [profiles (make-oauth2-profiles {:client-id "id"
+                                        :client-secret "secret"
+                                        :base-url "http://localhost:8080"}
+                                       (fn [_] {:user-id "1"}))]
+    [(some? (:google profiles))
+     (:launch-uri (:google profiles))
+     (:redirect-uri (:google profiles))
+     (:landing-uri (:google profiles))
+     (:success-redirect-uri (:google profiles))
+     (fn? (:fetch-profile-fn (:google profiles)))
+     (fn? (:login-fn (:google profiles)))])
+  ;=> [true "/oauth2/google" "http://localhost:8080/oauth2/google/callback" "/oauth2/google/success" "/" true true]
+  )
+
+;;=============================================================================
+;; Middleware
+;;=============================================================================
+
+(defn wrap-authenticate
+  "Wrap handler with oie authentication (session + anonymous fallback).
+   Always succeeds — guests get {} identity, logged-in users get real identity."
+  [handler]
+  (oie/wrap-authenticate handler
+                         [(oie-session-strategy/session-strategy)
+                          (anonymous-strategy)]))
+
+^:rct/test
+(comment
+  ;; wrap-authenticate always succeeds (anonymous fallback)
+  (let [handler (wrap-authenticate (fn [req] {:identity (oie/get-identity req)}))
+        resp (handler {:session {}})]
+    (:identity resp))
+  ;=> {}
+
+  ;; wrap-authenticate returns real identity for logged-in user
+  (let [handler (wrap-authenticate (fn [req] {:identity (oie/get-identity req)}))
+        ident {:user-id "u1" :roles #{:member}}
+        resp (handler {:session {::oie-session/user ident}})]
+    (:identity resp))
+  ;=> {:user-id "u1" :roles #{:member}}
+  )
+
+(defn wrap-oauth2
+  "Wrap handler with oie's OAuth2 middleware.
+   No-op if profiles is nil (OAuth disabled)."
+  [handler profiles]
+  (if profiles
+    (oie-oauth2/wrap-oauth2 handler profiles)
+    (do
+      (mu/log ::oauth-disabled :reason "missing credentials")
+      handler)))
+
+^:rct/test
+(comment
+  ;; wrap-oauth2 passes through when profiles is nil
+  (let [handler (wrap-oauth2 identity nil)
+        result (handler {:uri "/test"})]
+    (:uri result))
+  ;=> "/test"
+  )
+
+(defn wrap-logout-route
+  "Route /logout to oie's POST-only logout handler.
+   Returns 405 for non-POST requests (CSRF protection)."
+  [handler {:keys [redirect-uri] :or {redirect-uri "/"}}]
+  (let [logout-fn (oie-session/logout-handler {:redirect-uri redirect-uri})]
+    (fn [request]
+      (if (= "/logout" (:uri request))
+        (do (when (= :post (:request-method request))
+              (mu/log ::user-logout
+                      :name (:user-name (get-in request [:session oie-session/session-key]))))
+            (logout-fn request))
+        (handler request)))))
+
+^:rct/test
+(comment
+  ;; wrap-logout-route returns 405 for GET (CSRF protection)
+  (let [handler (wrap-logout-route (fn [_] {:status 200}) {})
+        response (handler {:uri "/logout" :request-method :get})]
+    [(:status response) (get-in response [:headers "Allow"])])
+  ;=> [405 "POST"]
+
+  ;; wrap-logout-route clears session on POST
+  (let [handler (wrap-logout-route (fn [_] {:status 200}) {})
+        response (handler {:uri "/logout" :request-method :post
+                           :session {::oie-session/user {:user-name "Test"}}})]
+    [(:status response) (get-in response [:headers "Location"]) (:session response)])
+  ;=> [302 "/" nil]
+
+  ;; wrap-logout-route with custom redirect-uri
+  (let [handler (wrap-logout-route (fn [_] {:status 200}) {:redirect-uri "/home"})
+        response (handler {:uri "/logout" :request-method :post})]
+    (get-in response [:headers "Location"]))
+  ;=> "/home"
+
+  ;; wrap-logout-route passes through other requests
+  (let [handler (wrap-logout-route (fn [_] {:status 200 :body "ok"}) {})
+        response (handler {:uri "/api" :request-method :get})]
+    (:status response))
+  ;=> 200
+  )

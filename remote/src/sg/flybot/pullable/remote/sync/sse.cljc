@@ -156,6 +156,14 @@
             (map #(str/replace (str/trim %) " " "+"))
             (remove str/blank?)))))
 
+^:rct/test
+(comment
+  ;; repeated, or with a + not encoded
+  (offered-tokens {:query-string "client=a&format=edn&format=xml,transit%2Bjson"}) ;=> ["edn" "xml" "transit+json"]
+  (offered-tokens {:query-string "client=a&format=transit+json"}) ;=> ["transit+json"]
+  (offered-tokens {:query-string "client=a"}) ;=> nil
+  )
+
 #?(:clj
    (defn- text-response [status body]
      {:status status :headers {"Content-Type" "text/plain"} :body body}))
@@ -300,10 +308,6 @@
   (:status (h (req :put))) ;=> 405
   (:status (h (req :get :q "&format=transit%2Bmsgpack"))) ;=> 406
   (:status (h (req :get :q "&format=xml,json"))) ;=> 406
-  ;; repeated, or with a + not encoded
-  (offered-tokens (req :get :q "&format=edn&format=xml,transit%2Bjson")) ;=> ["edn" "xml" "transit+json"]
-  (offered-tokens (req :get :q "&format=transit+json")) ;=> ["transit+json"]
-  (offered-tokens (req :get)) ;=> nil
 
   ;; an event stream, in the server's first text format
   (def res (h (req :get :q "&format=xml,transit%2Bjson,edn")))

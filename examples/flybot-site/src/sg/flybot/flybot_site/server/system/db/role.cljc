@@ -67,6 +67,35 @@
     (d/transact conn [[:db/retractEntity role-eid]])
     (mu/log ::role-revoked :user-id user-id :role role)))
 
+^:rct/test
+(comment
+  (require '[sg.flybot.flybot-site.server.system.db :as db]
+           '[sg.flybot.flybot-site.server.system.db.user :as user])
+
+  (def conn (db/create-conn!))
+  (db/create-user! conn #:user{:id "u1" :email "a@b.com" :name "A" :picture ""})
+
+  (get-user-roles conn "u1") ;=> #{}
+
+  (grant-role! conn "u1" :member)
+  (get-user-roles conn "u1") ;=> #{:member}
+
+  ;; Idempotent
+  (grant-role! conn "u1" :member)
+  (get-user-roles conn "u1") ;=> #{:member}
+
+  (grant-role! conn "u1" :admin)
+  (map :role/name (get-user-roles-detailed conn "u1")) ;=> [:member :admin]
+
+  (revoke-role! conn "u1" :admin)
+  (get-user-roles conn "u1") ;=> #{:member}
+
+  ;; list-users includes roles
+  (-> (user/list-users conn) first :user/roles) ;=> #{:member}
+
+  (db/release-conn! conn)
+  )
+
 ;;=============================================================================
 ;; Collection Constructor
 ;;=============================================================================
@@ -96,3 +125,16 @@
   [conn user-id]
   (coll/collection (->UserRolesDataSource conn user-id)
                    {:id-key :role/name :indexes #{#{:role/name}}}))
+
+^:rct/test
+(comment
+  (def conn (db/create-conn!))
+  (db/create-user! conn #:user{:id "u1" :email "a@b.com" :name "A" :picture ""})
+
+  (:role/name (coll/mutate! (user-roles conn "u1") nil {:role/name :member})) ;=> :member
+  (:role/name (get (user-roles conn "u1") {:role/name :member})) ;=> :member
+  (coll/mutate! (user-roles conn "u1") {:role/name :member} nil) ;=> true
+  (coll/mutate! (user-roles conn "u1") {:role/name :admin} nil) ;=> false
+
+  (db/release-conn! conn)
+  )

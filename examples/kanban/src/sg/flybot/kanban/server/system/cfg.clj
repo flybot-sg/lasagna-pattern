@@ -99,6 +99,11 @@
         (throw (ex-info "Session secret must be 32 hex characters (16 bytes)" {:length (count hex)})))
       (byte-array (map #(unchecked-byte (Integer/parseInt (apply str %) 16)) (partition 2 hex))))))
 
+^:rct/test
+(comment
+  (count (parse-session-secret "0123456789abcdef0123456789abcdef")) ;=> 16
+  )
+
 (defn prepare-cfg
   "Defaults applied, sets parsed, validated. Throws when invalid."
   [cfg]
@@ -107,6 +112,18 @@
     (when-not (m/validate config-schema cfg)
       (throw (ex-info "Invalid config" {:errors (m/explain config-schema cfg)})))
     cfg))
+
+^:rct/test
+(comment
+  (:mode (prepare-cfg {:mode :dev})) ;=> :dev
+  (prepare-cfg {:mode :prod}) ;throws=>> {:error/message "Invalid config"}
+  (:mode (prepare-cfg {:mode :prod
+                       :auth {:google-client-id "id" :google-client-secret "s"}
+                       :session {:secret "0123456789abcdef0123456789abcdef"}})) ;=> :prod
+  (prepare-cfg {:mode :dev :db {:backend :file}}) ;throws=>> {:error/message "Invalid config"}
+  (get-in (prepare-cfg {:mode :dev :auth {:owner-emails "a@x.test, b@x.test"}}) [:auth :owner-emails])
+  ;=> #{"a@x.test" "b@x.test"}
+  )
 
 (defn- env [k] (System/getenv k))
 
@@ -132,16 +149,3 @@
            :init {:seed? (= "true" (env "KANBAN_SEED"))}
            :github {:app (env "KANBAN_GITHUB_APP")}}
     (env "KANBAN_MODE") (assoc :mode (keyword (env "KANBAN_MODE")))))
-
-^:rct/test
-(comment
-  (:mode (prepare-cfg {:mode :dev})) ;=> :dev
-  (prepare-cfg {:mode :prod}) ;throws=>> {:error/message "Invalid config"}
-  (:mode (prepare-cfg {:mode :prod
-                       :auth {:google-client-id "id" :google-client-secret "s"}
-                       :session {:secret "0123456789abcdef0123456789abcdef"}})) ;=> :prod
-  (prepare-cfg {:mode :dev :db {:backend :file}}) ;throws=>> {:error/message "Invalid config"}
-  (get-in (prepare-cfg {:mode :dev :auth {:owner-emails "a@x.test, b@x.test"}}) [:auth :owner-emails])
-  ;=> #{"a@x.test" "b@x.test"}
-  (count (parse-session-secret "0123456789abcdef0123456789abcdef")) ;=> 16
-  )

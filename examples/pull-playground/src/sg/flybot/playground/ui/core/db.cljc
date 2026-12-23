@@ -83,7 +83,7 @@
                              :sample {:users [{:name "Alice"}]}})]
     [(:schema db) (:data db) (:schema-error db) (:schema-loading? db)])
   ;=> [[:map [:name :string]] {:users [{:name "Alice"}]} nil false]
-  nil)
+  )
 
 ;;=============================================================================
 ;; Autocomplete updaters
@@ -109,4 +109,4 @@
   (let [db {:autocomplete {:completions [:a :b :c] :selected 2}}]
     (get-in (move-autocomplete-selection db 1) [:autocomplete :selected]))
   ;=> 0
-  nil)
+  )

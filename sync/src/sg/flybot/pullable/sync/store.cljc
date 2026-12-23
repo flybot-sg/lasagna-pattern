@@ -34,6 +34,19 @@
       (remove-item [_ k cb] (swap! items dissoc k) (ok cb k))
       (item-keys [_ cb] (ok cb (set (keys @items)))))))
 
+^:rct/test
+(comment
+  (require '[sg.flybot.pullable.sync :as sync])
+  (defn sync-call [f & args] (let [r (atom nil)] (apply f (concat args [#(reset! r %)])) @r))
+
+  (def m (memory-store))
+  (sync-call sync/save-item m :a {:x 1}) ;=> {:result :a}
+  (sync-call sync/load-item m :a) ;=> {:result {:x 1}}
+  (sync-call sync/item-keys m) ;=> {:result #{:a}}
+  (sync-call sync/remove-item m :a) ;=> {:result :a}
+  (sync-call sync/load-item m :a) ;=> {:result nil}
+  )
+
 ;;=============================================================================
 ;; File (CLJ)
 ;;=============================================================================
@@ -86,6 +99,29 @@
                 (catch java.io.IOException e (failed cb e))))
          (item-keys [_ cb] (ok cb (set (keys @items)))))))))
 
+^:rct/test
+(comment
+  ;; the file store survives a restart, with EDN values of any shape
+  (def path (str (System/getProperty "java.io.tmpdir") "/lasagna-sync-store-test-" (random-uuid) ".edn"))
+  (def value {:pattern '{:posts {{:post/id 1} ?p}} :state {:cells {[:a {:id 1}] 1}} :id (random-uuid)})
+  (sync-call sync/save-item (file-store path) [:sub 1] value) ;=> {:result [:sub 1]}
+  (= value (:result (sync-call sync/load-item (file-store path) [:sub 1]))) ;=> true
+  (sync-call sync/item-keys (file-store path)) ;=> {:result #{[:sub 1]}}
+  (sync-call sync/remove-item (file-store path) [:sub 1]) ;=> {:result [:sub 1]}
+  (sync-call sync/item-keys (file-store path)) ;=> {:result #{}}
+
+  ;; concurrent saves: every one of them is in the file afterwards
+  (def fs (file-store path))
+  (run! deref (doall (for [i (range 50)] (future (sync-call sync/save-item fs i i)))))
+  (count (:result (sync-call sync/item-keys (file-store path)))) ;=> 50
+
+  ;; a failed write is an error, not silence, and is not remembered either
+  (def bad (file-store "/dev/null/x/store.edn"))
+  (-> (sync-call sync/save-item bad :k 1) :error :type) ;=> :store
+  (sync-call sync/load-item bad :k) ;=> {:result nil}
+  (.delete (clojure.java.io/file path)) ;=> true
+  )
+
 ;;=============================================================================
 ;; localStorage (CLJS)
 ;;=============================================================================
@@ -119,36 +155,3 @@
                               :let [n (.key ls i)]
                               :when (.startsWith n prefix)]
                           (sync-edn/read (subs n (count prefix)) opts))))))))))
-
-^:rct/test
-(comment
-  (require '[sg.flybot.pullable.sync :as sync])
-  (defn sync-call [f & args] (let [r (atom nil)] (apply f (concat args [#(reset! r %)])) @r))
-
-  (def m (memory-store))
-  (sync-call sync/save-item m :a {:x 1}) ;=> {:result :a}
-  (sync-call sync/load-item m :a) ;=> {:result {:x 1}}
-  (sync-call sync/item-keys m) ;=> {:result #{:a}}
-  (sync-call sync/remove-item m :a) ;=> {:result :a}
-  (sync-call sync/load-item m :a) ;=> {:result nil}
-
-  ;; the file store survives a restart, with EDN values of any shape
-  (def path (str (System/getProperty "java.io.tmpdir") "/lasagna-sync-store-test-" (random-uuid) ".edn"))
-  (def value {:pattern '{:posts {{:post/id 1} ?p}} :state {:cells {[:a {:id 1}] 1}} :id (random-uuid)})
-  (sync-call sync/save-item (file-store path) [:sub 1] value) ;=> {:result [:sub 1]}
-  (= value (:result (sync-call sync/load-item (file-store path) [:sub 1]))) ;=> true
-  (sync-call sync/item-keys (file-store path)) ;=> {:result #{[:sub 1]}}
-  (sync-call sync/remove-item (file-store path) [:sub 1]) ;=> {:result [:sub 1]}
-  (sync-call sync/item-keys (file-store path)) ;=> {:result #{}}
-
-  ;; concurrent saves: every one of them is in the file afterwards
-  (def fs (file-store path))
-  (run! deref (doall (for [i (range 50)] (future (sync-call sync/save-item fs i i)))))
-  (count (:result (sync-call sync/item-keys (file-store path)))) ;=> 50
-
-  ;; a failed write is an error, not silence, and is not remembered either
-  (def bad (file-store "/dev/null/x/store.edn"))
-  (-> (sync-call sync/save-item bad :k 1) :error :type) ;=> :store
-  (sync-call sync/load-item bad :k) ;=> {:result nil}
-  (.delete (clojure.java.io/file path)) ;=> true
-  )

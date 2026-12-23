@@ -151,6 +151,36 @@
       ;; Create new user
       (create-user! conn user-data))))
 
+^:rct/test
+(comment
+  (require '[sg.flybot.flybot-site.server.system.db :as db])
+
+  (def conn (db/create-conn!))
+
+  (create-user! conn #:user{:id "u1" :email "a@b.com" :name "Alice" :picture ""})
+  (:user/slug (get-user conn "u1")) ;=> "alice"
+  (:user/id (get-user-by-name conn "Alice")) ;=> "u1"
+
+  ;; Duplicate name gets suffixed slug
+  (create-user! conn #:user{:id "u2" :email "b@b.com" :name "Alice" :picture ""})
+  (:user/slug (get-user conn "u2")) ;=> "alice-2"
+
+  ;; Upsert updates name but preserves slug
+  (upsert-user! conn #:user{:id "u1" :email "a@b.com" :name "Alice Updated" :picture ""})
+  (:user/name (get-user conn "u1")) ;=> "Alice Updated"
+  (:user/slug (get-user conn "u1")) ;=> "alice"
+
+  ;; Upsert claims matching placeholder
+  (d/transact conn [{:user/id "placeholder:z" :user/slug "zhang" :user/name "Zhang"
+                     :user/email "" :user/picture ""}])
+  (some? (get-placeholder-by-name conn "Zhang")) ;=> true
+  (upsert-user! conn #:user{:id "real-z" :email "z@b.com" :name "Zhang" :picture ""})
+  (get-user conn "placeholder:z") ;=> nil
+  (:user/email (get-user conn "real-z")) ;=> "z@b.com"
+
+  (db/release-conn! conn)
+  )
+
 ;;=============================================================================
 ;; User Statistics
 ;;=============================================================================
@@ -197,6 +227,31 @@
                        0)]
       (max 0 (- tx-count (count post-eids))))))
 
+^:rct/test
+(comment
+  (def conn (db/create-conn!))
+  (create-user! conn #:user{:id "u1" :email "a@b.com" :name "A" :picture ""})
+  (def p (db/posts conn))
+  (coll/mutate! p nil {:post/title "P1" :post/content "x" :post/author "u1"})
+  (coll/mutate! p nil {:post/title "P2" :post/content "y" :post/author "u1"})
+
+  (count-user-posts conn "u1") ;=> 2
+  (count-user-posts conn nil) ;=> 0
+
+  ;; No edits yet
+  (count-user-revisions conn "u1") ;=> 0
+
+  ;; Edit content -> 1 revision
+  (coll/mutate! p {:post/id 1} {:post/title "P1" :post/content "x edited"})
+  (count-user-revisions conn "u1") ;=> 1
+
+  ;; Edit title of other post -> 2 revisions
+  (coll/mutate! p {:post/id 2} {:post/title "P2 renamed" :post/content "y"})
+  (count-user-revisions conn "u1") ;=> 2
+
+  (db/release-conn! conn)
+  )
+
 ;;=============================================================================
 ;; User Listing
 ;;=============================================================================
@@ -239,3 +294,16 @@
   [conn]
   (coll/collection (->UsersDataSource conn)
                    {:id-key :user/id :indexes #{#{:user/id}}}))
+
+^:rct/test
+(comment
+  (def conn (db/create-conn!))
+  (create-user! conn #:user{:id "u1" :email "a@b.com" :name "Alice" :picture ""})
+  (create-user! conn #:user{:id "u2" :email "b@b.com" :name "Bob" :picture ""})
+  (def u (users conn))
+
+  (count (seq u)) ;=> 2
+  (:user/name (get u {:user/id "u1"})) ;=> "Alice"
+
+  (db/release-conn! conn)
+  )

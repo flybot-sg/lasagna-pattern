@@ -286,21 +286,16 @@
 
 ^:rct/test
 (comment
-  (require '[sg.flybot.pullable.impl :as pattern])
-
-  (m/schema? post-schema) ;=> true
-  (m/schema? version-schema) ;=> true
-  (m/schema? (:guest schema)) ;=> true
-  (m/schema? (:member schema)) ;=> true
+  (require '[sg.flybot.pullable.impl :as impl])
 
   (m/validate [:map [:guest (:guest schema)] [:member (:member schema)]]
               sample-data) ;=> true
 
-  (:vars ((pattern/compile-pattern '{:guest {:posts {{:post/id 1} ?p}}} {:schema schema})
-          (pattern/vmr {:guest {:posts {{:post/id 1} :hit}}})))
+  (:vars ((impl/compile-pattern '{:guest {:posts {{:post/id 1} ?p}}} {:schema schema})
+          (impl/vmr {:guest {:posts {{:post/id 1} :hit}}})))
   ;=> {'p :hit}
-  (let [check (fn [ptn] (:matcher-type ((pattern/compile-pattern ptn {:schema schema})
-                                        (pattern/vmr {}))))]
+  (let [check (fn [ptn] (:matcher-type ((impl/compile-pattern ptn {:schema schema})
+                                        (impl/vmr {}))))]
     [(check '{:guest {:posts {{:post/id "1"} ?p}}})
      (check '{:member {:posts/history {{:bogus 1} ?v}}})
      (check '{:owner {:users/roles {{:user/id "u1" :role/name :admin} ?r}}})])

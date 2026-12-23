@@ -289,7 +289,7 @@
 (comment
   ;; a map of writes only goes, at any depth; an empty map of the client stays
   (without-writes '{:a {:b {[nil {:x 1}] ?r}} :c {:d {[nil {:x 1}] ?s} :e ?e} :f {}})
-  ;=> {:c {:e ?e} :f {}}
+  ;=> '{:c {:e ?e} :f {}}
   )
 
 (defn- read-backs

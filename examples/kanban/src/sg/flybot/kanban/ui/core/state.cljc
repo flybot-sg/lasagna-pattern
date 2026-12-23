@@ -39,8 +39,27 @@
       state
       (assoc state :project (:project/id (first projects))))))
 
+^:rct/test
+(comment
+  (def s (board-result initial {'projects [{:project/id "b" :project/name "Beta" :project/lanes board/default-lanes}
+                                           {:project/id "a" :project/name "Alpha" :project/lanes board/default-lanes}]
+                                'cards [{:card/id "c1" :card/project "a" :card/title "One" :card/lane :todo :card/rank "V"
+                                         :card/tags #{"ui"}}
+                                        {:card/id "c2" :card/project "b" :card/title "Two" :card/lane :todo :card/rank "V"}]}))
+  ;; the first project by name is selected
+  (:project s) ;=> "a"
+
+  ;; a selection that is still there is kept
+  (:project (board-result (assoc s :project "b") {'projects (get-in s [:board :projects]) 'cards []})) ;=> "b"
+  )
+
 (defn current-project [state]
   (some #(when (= (:project state) (:project/id %)) %) (get-in state [:board :projects])))
+
+^:rct/test
+(comment
+  (:project/name (current-project s)) ;=> "Alpha"
+  )
 
 (defn role
   "My role in the selected project."
@@ -50,6 +69,12 @@
 (defn can-edit? [state] (contains? #{:editor :admin} (role state)))
 (defn admin? [state] (= :admin (role state)))
 
+^:rct/test
+(comment
+  (can-edit? (assoc s :me {:memberships {"a" :viewer}})) ;=> false
+  (can-edit? (assoc s :me {:memberships {"a" :editor}})) ;=> true
+  )
+
 (defn lanes
   "The selected project's lanes, each with its cards in order."
   [state]
@@ -57,6 +82,12 @@
         project (current-project state)]
     (for [lane (:project/lanes project)]
       (assoc lane :cards (board/lane-cards cards project (:lane/id lane))))))
+
+^:rct/test
+(comment
+  (mapv (juxt :lane/id (comp count :cards)) (lanes s))
+  ;=> [[:backlog 0] [:todo 1] [:doing 0] [:review 0] [:done 0]]
+  )
 
 (defn card [state id]
   (some #(when (= id (:card/id %)) %) (get-in state [:board :cards])))
@@ -68,6 +99,11 @@
                            :body  (or (:card/body c) "")
                            :tags  (str/join ", " (sort (:card/tags c)))})))
 
+^:rct/test
+(comment
+  (:editing (start-editing s "c1")) ;=> {:id "c1" :title "One" :body "" :tags "ui"}
+  )
+
 (defn edits
   "The attributes the card editor changes, nil for ones it removes."
   [state]
@@ -77,6 +113,14 @@
                :card/body  (when-not (str/blank? body) body)
                :card/tags  (not-empty (board/parse-tags tags))}]
     (into {} (remove (fn [[k v]] (= v (get c k)))) attrs)))
+
+^:rct/test
+(comment
+  (edits (-> (start-editing s "c1") (update :editing assoc :title " One " :tags "ui, api")))
+  ;=> {:card/tags #{"ui" "api"}}
+  (edits (-> (start-editing s "c1") (update :editing assoc :tags "")))
+  ;=> {:card/tags nil}
+  )
 
 ;;=============================================================================
 ;; Settings: the project's name and lanes, its connectors
@@ -94,6 +138,16 @@
                             :systems    []        ; the kinds the server runs
                             :adding     {:system nil :repo "" :pending? false}
                             :editing    nil})))   ; {:id :repo :import-label :done-closes?}
+
+^:rct/test
+(comment
+  ;; settings: a draft of the name and lanes
+  (def t (-> s
+             (assoc-in [:board :cards 2] {:card/id "c3" :card/project "a" :card/title "Old" :card/lane :old
+                                          :card/rank "V" :card/archived? true})
+             open-settings))
+  (get-in t [:settings :name]) ;=> "Alpha"
+  )
 
 (def ^:private max-lane-id
   "GitHub's labels are 50 characters at most, and a lane's is `lane:<id>`."
@@ -116,6 +170,20 @@
                     suffix))]
     (first (remove (set taken) (map #(keyword (fit (if (= 1 %) "" (str "-" %)))) (iterate inc 1))))))
 
+^:rct/test
+(comment
+  (def ids (map :lane/id board/default-lanes))
+  (lane-id-for ids "In QA!") ;=> :in-qa
+  (lane-id-for ids " Doing ") ;=> :doing-2
+  (lane-id-for ids "完成") ;=> :lane
+  (lane-id-for ids "2nd pass") ;=> :lane-2nd-pass
+  ;; short enough for its label, `lane:<id>`, suffix and all
+  (count (name (lane-id-for [] (apply str (repeat 40 "ab"))))) ;=> 45
+  (let [long (apply str (repeat 45 "a"))]
+    (name (lane-id-for [(keyword long)] long)))
+  ;=> "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-2"
+  )
+
 (defn- used-lane-ids
   "Lane ids a new lane must not take: the draft's, the project's, and any a
    card of the project is in, archived ones too. A lane removed earlier
@@ -137,6 +205,15 @@
       (-> state
           (update-in [:settings :lanes] conj {:lane/id (lane-id-for (used-lane-ids state) n) :lane/name n})
           (assoc-in [:settings :new-lane] "")))))
+
+^:rct/test
+(comment
+  ;; a lane removed earlier, whose archived card is still there, keeps its id
+  (-> t (assoc-in [:settings :lanes] [{:lane/id :todo :lane/name "To do"}])
+      (assoc-in [:settings :new-lane] "Old") add-lane
+      (get-in [:settings :lanes 1 :lane/id]))
+  ;=> :old-2
+  )
 
 (defn rename-lane [state i lane-name]
   (assoc-in state [:settings :lanes i :lane/name] lane-name))
@@ -161,6 +238,11 @@
     (frequencies (keep #(when (and (= pid (:card/project %)) (not (:card/archived? %))) (:card/lane %))
                        (get-in state [:board :cards])))))
 
+^:rct/test
+(comment
+  (lane-counts t) ;=> {:todo 1}
+  )
+
 (defn settings-problem
   "Why the draft's name and lanes cannot be saved, or nil."
   [state]
@@ -173,6 +255,14 @@
       (some (comp str/blank? :lane/name) lanes)          "Every lane needs a name"
       (some #(< 40 (count (str/trim (:lane/name %)))) lanes) "Lane names are 40 characters at most")))
 
+^:rct/test
+(comment
+  (settings-problem t) ;=> nil
+  (settings-problem (assoc-in t [:settings :lanes] [])) ;=> "The project needs a lane"
+  (settings-problem (rename-lane t 0 " ")) ;=> "Every lane needs a name"
+  (settings-problem (assoc-in t [:settings :name] "")) ;=> "The project needs a name"
+  )
+
 (defn settings-edits
   "What the draft changes of the project: `:project/name` and
    `:project/lanes`, those that differ."
@@ -184,6 +274,26 @@
       (not= (str/trim name) (:project/name p)) (assoc :project/name (str/trim name))
       (not= lanes (:project/lanes p))          (assoc :project/lanes lanes))))
 
+^:rct/test
+(comment
+  (settings-edits t) ;=> {}
+
+  ;; a lane added, renamed, moved, moved out of bounds, and one removed
+  (let [t (-> t
+              (assoc-in [:settings :name] " Alpha 2 ")
+              (assoc-in [:settings :new-lane] "QA")
+              add-lane
+              (rename-lane 1 "Next ")
+              (move-lane 1 -1)
+              (move-lane 0 -1)
+              (remove-lane 2))]
+    [(get-in t [:settings :new-lane]) (settings-edits t)])
+  ;=> ["" {:project/name "Alpha 2"
+  ;        :project/lanes [{:lane/id :todo :lane/name "Next"} {:lane/id :backlog :lane/name "Backlog"}
+  ;                        {:lane/id :review :lane/name "Review"} {:lane/id :done :lane/name "Done"}
+  ;                        {:lane/id :qa :lane/name "QA"}]}]
+  )
+
 (defn connector-form
   "A connector's config as the form edits it (GitHub's)."
   [config]
@@ -191,6 +301,11 @@
    :import-label (or (:import-label config) "")
    :import-open? (true? (:import-open? config))
    :done-closes? (not (false? (:done-closes? config)))})
+
+^:rct/test
+(comment
+  (connector-form {:repo "o/r"}) ;=> {:repo "o/r" :import-label "" :import-open? false :done-closes? true}
+  )
 
 (defn form-config
   "`config` with the form's values; a blank import label, importing open
@@ -201,6 +316,16 @@
     (not (str/blank? import-label)) (assoc :import-label (str/trim import-label))
     import-open?                    (assoc :import-open? true)
     (not done-closes?)              (assoc :done-closes? false)))
+
+^:rct/test
+(comment
+  ;; other keys stay
+  (form-config {:repo "o/r" :installation-id 7 :import-label "kb" :import-open? true}
+               {:repo " o/s " :import-label "" :import-open? false :done-closes? false})
+  ;=> {:repo "o/s" :installation-id 7 :done-closes? false}
+  (form-config {:repo "o/r"} (assoc (connector-form {:repo "o/r"}) :import-open? true))
+  ;=> {:repo "o/r" :import-open? true}
+  )
 
 (defn flow-requested
   "A new flow request: returns the state and the request's number."
@@ -227,40 +352,8 @@
       flow       (assoc :flow flow :flow-error nil)
       (nil? flow) (assoc :flow-error (or error "Progress is not available for this project")))))
 
-(defn add-toast [state type message]
-  (let [id (inc (:toast-id state))]
-    (-> state
-        (assoc :toast-id id)
-        (update :toasts conj {:id id :type type :message message}))))
-
-(defn remove-toast [state id]
-  (update state :toasts (fn [ts] (vec (remove #(= id (:id %)) ts)))))
-
 ^:rct/test
 (comment
-  (def s (board-result initial {'projects [{:project/id "b" :project/name "Beta" :project/lanes board/default-lanes}
-                                           {:project/id "a" :project/name "Alpha" :project/lanes board/default-lanes}]
-                                'cards [{:card/id "c1" :card/project "a" :card/title "One" :card/lane :todo :card/rank "V"
-                                         :card/tags #{"ui"}}
-                                        {:card/id "c2" :card/project "b" :card/title "Two" :card/lane :todo :card/rank "V"}]}))
-  ;; the first project by name is selected
-  (:project s) ;=> "a"
-  (:project/name (current-project s)) ;=> "Alpha"
-  (mapv (juxt :lane/id (comp count :cards)) (lanes s))
-  ;=> [[:backlog 0] [:todo 1] [:doing 0] [:review 0] [:done 0]]
-
-  ;; a selection that is still there is kept
-  (:project (board-result (assoc s :project "b") {'projects (get-in s [:board :projects]) 'cards []})) ;=> "b"
-
-  (can-edit? (assoc s :me {:memberships {"a" :viewer}})) ;=> false
-  (can-edit? (assoc s :me {:memberships {"a" :editor}})) ;=> true
-
-  (:editing (start-editing s "c1")) ;=> {:id "c1" :title "One" :body "" :tags "ui"}
-  (edits (-> (start-editing s "c1") (update :editing assoc :title " One " :tags "ui, api")))
-  ;=> {:card/tags #{"ui" "api"}}
-  (edits (-> (start-editing s "c1") (update :editing assoc :tags "")))
-  ;=> {:card/tags nil}
-
   ;; two flow requests in flight: only the latest's reply counts
   (let [[s a] (flow-requested initial)
         [s b] (flow-requested s)
@@ -285,55 +378,19 @@
   (let [[s n] (flow-requested initial)]
     (:flow-error (flow-replied s n nil "Failed to fetch")))
   ;=> "Failed to fetch"
+  )
 
-  ;; settings: a draft of the name and lanes
-  (def t (-> s
-             (assoc-in [:board :cards 2] {:card/id "c3" :card/project "a" :card/title "Old" :card/lane :old
-                                          :card/rank "V" :card/archived? true})
-             open-settings))
-  (lane-counts t) ;=> {:todo 1}
-  (settings-edits t) ;=> {}
-  (def ids (map :lane/id board/default-lanes))
-  (lane-id-for ids "In QA!") ;=> :in-qa
-  (lane-id-for ids " Doing ") ;=> :doing-2
-  (lane-id-for ids "完成") ;=> :lane
-  (lane-id-for ids "2nd pass") ;=> :lane-2nd-pass
-  ;; short enough for its label, `lane:<id>`, suffix and all
-  (count (name (lane-id-for [] (apply str (repeat 40 "ab"))))) ;=> 45
-  (let [long (apply str (repeat 45 "a"))]
-    (name (lane-id-for [(keyword long)] long)))
-  ;=> "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-2"
-  ;; a lane removed earlier, whose archived card is still there, keeps its id
-  (-> t (assoc-in [:settings :lanes] [{:lane/id :todo :lane/name "To do"}])
-      (assoc-in [:settings :new-lane] "Old") add-lane
-      (get-in [:settings :lanes 1 :lane/id]))
-  ;=> :old-2
-  (let [t (-> t
-              (assoc-in [:settings :name] " Alpha 2 ")
-              (assoc-in [:settings :new-lane] "QA")
-              add-lane
-              (rename-lane 1 "Next ")
-              (move-lane 1 -1)
-              (move-lane 0 -1)                  ; out of bounds: nothing
-              (remove-lane 2))]
-    [(get-in t [:settings :new-lane]) (settings-edits t)])
-  ;=> ["" {:project/name "Alpha 2"
-  ;        :project/lanes [{:lane/id :todo :lane/name "Next"} {:lane/id :backlog :lane/name "Backlog"}
-  ;                        {:lane/id :review :lane/name "Review"} {:lane/id :done :lane/name "Done"}
-  ;                        {:lane/id :qa :lane/name "QA"}]}]
-  (settings-problem t) ;=> nil
-  (settings-problem (assoc-in t [:settings :lanes] [])) ;=> "The project needs a lane"
-  (settings-problem (rename-lane t 0 " ")) ;=> "Every lane needs a name"
-  (settings-problem (assoc-in t [:settings :name] "")) ;=> "The project needs a name"
+(defn add-toast [state type message]
+  (let [id (inc (:toast-id state))]
+    (-> state
+        (assoc :toast-id id)
+        (update :toasts conj {:id id :type type :message message}))))
 
-  ;; a connector's config, through the form: other keys stay
-  (connector-form {:repo "o/r"}) ;=> {:repo "o/r" :import-label "" :import-open? false :done-closes? true}
-  (form-config {:repo "o/r" :installation-id 7 :import-label "kb" :import-open? true}
-               {:repo " o/s " :import-label "" :import-open? false :done-closes? false})
-  ;=> {:repo "o/s" :installation-id 7 :done-closes? false}
-  (form-config {:repo "o/r"} (assoc (connector-form {:repo "o/r"}) :import-open? true))
-  ;=> {:repo "o/r" :import-open? true}
+(defn remove-toast [state id]
+  (update state :toasts (fn [ts] (vec (remove #(= id (:id %)) ts)))))
 
+^:rct/test
+(comment
   (-> initial (add-toast :error "x") (add-toast :info "y") (remove-toast 1) :toasts)
   ;=> [{:id 2 :type :info :message "y"}]
   )
