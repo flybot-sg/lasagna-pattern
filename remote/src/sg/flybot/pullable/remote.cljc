@@ -53,7 +53,7 @@
 ;; Public API
 ;;=============================================================================
 
-(def make-handler
+(defn make-handler
   "Create a Ring handler for pull-based API.
 
    Arguments:
@@ -80,7 +80,8 @@
           :schema my-schema
           :errors {:codes {:forbidden 403}}})))
    ```"
-  http/make-handler)
+  ([api-fn] (http/make-handler api-fn))
+  ([api-fn opts] (http/make-handler api-fn opts)))
 
 (defn wrap-api
   "Ring middleware that adds pull API at specified path.
@@ -108,7 +109,7 @@
          (pull-handler request)
          (next-handler request))))))
 
-(def execute
+(defn execute
   "Execute a pull pattern directly (no HTTP). Used by in-process callers
    like browser sandboxes that share the same execution engine as the server.
 
@@ -132,21 +133,25 @@
    (execute api-fn '{:posts ?all})
    ;; => {'all [...]}
    ```"
-  http/execute)
+  ([api-fn pattern] (http/execute api-fn pattern))
+  ([api-fn pattern opts] (http/execute api-fn pattern opts)))
 
-(def default-ex->error
+(defn default-ex->error
   "Exception → {:code :execution-error :reason <message>}.
    Default for :ex->error; compose with it to log then delegate."
-  http/default-ex->error)
+  ([e] (http/default-ex->error e))
+  ([e context] (http/default-ex->error e context)))
 
 ;; For client implementations
-(def encode
+(defn encode
   "Encode Clojure data to bytes. Format: :transit-json, :transit-msgpack, :edn."
-  http/encode)
+  ([value fmt] (http/encode value fmt))
+  ([value fmt opts] (http/encode value fmt opts)))
 
-(def decode
+(defn decode
   "Decode bytes to Clojure data."
-  http/decode)
+  ([input fmt] (http/decode input fmt))
+  ([input fmt opts] (http/decode input fmt opts)))
 
 ^:rct/test
 (comment

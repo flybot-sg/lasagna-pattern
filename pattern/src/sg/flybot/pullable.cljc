@@ -6,7 +6,7 @@
 ;; Core API
 ;;=============================================================================
 
-(def failure?
+(defn failure?
   "Predicate for MatchFailure records.
 
    MatchFailure fields:
@@ -18,9 +18,10 @@
      (let [result ((match-fn {:a ?x} ?x) \"not a map\")]
        (when (failure? result)
          (:reason result)))  ;=> \"expected map, got ...\""
-  impl/failure?)
+  [x]
+  (impl/failure? x))
 
-(def register-var-option!
+(defn register-var-option!
   "Register a custom option handler for extended matching variables.
 
    Extended vars have syntax: (?x :opt1 val1 :opt2 val2 ...)
@@ -41,9 +42,10 @@
      ;; callable (a keyword here). Only (? :pred ...) resolves symbols.
      ((match-fn {:user (?n :extract :name)} ?n)
       {:user {:name \"alice\"}})  ;=> \"alice\""
-  impl/register-var-option!)
+  [option handler]
+  (impl/register-var-option! option handler))
 
-(def register-schema-rule!
+(defn register-schema-rule!
   "Register a rule for schema type inference and validation.
 
    Rule is a function:
@@ -68,9 +70,10 @@
                   :child-schema (constantly ?elem-type)}))
 
      ;; Usage: [:non-empty :number] validates sequences of numbers"
-  impl/register-schema-rule!)
+  [rule]
+  (impl/register-schema-rule! rule))
 
-(def get-schema-info
+(defn get-schema-info
   "Get type and child accessor from a schema using registered rules.
 
    Returns a map with:
@@ -84,7 +87,8 @@
      ;=> {:type :map,
      ;    :child-schema fn,
      ;    :valid-keys #{:name :age}}"
-  impl/get-schema-info)
+  [schema]
+  (impl/get-schema-info schema))
 
 (defmacro match-fn
   "Create a pattern-matching function. Returns body result on match, MatchFailure on failure.
@@ -143,7 +147,7 @@
   [pattern template]
   `(impl/rule ~pattern ~template))
 
-(def apply-rules
+(defn apply-rules
   "Apply rules recursively throughout a data structure (bottom-up).
    Each node is transformed by the first matching rule.
 
@@ -154,4 +158,5 @@
      (apply-rules [simplify-mul-2 simplify-add-0]
                   '(+ 0 (* 2 y)))
      ;=> (+ y y)"
-  impl/apply-rules)
+  [rules data]
+  (impl/apply-rules rules data))
