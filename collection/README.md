@@ -32,7 +32,7 @@ posts                                                             ; no restricti
 [sg.flybot/lasagna-collection "RELEASE"]
 ```
 
-The only required dependency is `org.clojure/clojure`. Add `metosin/malli` to use [`lookup-key-schema`](#lookup-key-schema). The core namespace runs on [ClojureCLR](https://github.com/clojure/clojure-clr). Malli has no CLR port, so `lookup-key-schema` and `sample` do not.
+The only required dependency is `org.clojure/clojure`. Add `metosin/malli` to use [`key-schema`](#key-schema). The core namespace runs on [ClojureCLR](https://github.com/clojure/clojure-clr). Malli has no CLR port, so `key-schema` and `sample` do not.
 
 ## Quick Start
 
@@ -134,17 +134,17 @@ A wrapper refuses a read or a write by returning an error value in place of the 
 
 ## Write keys
 
-A write key `[query value]` holds the arguments of `mutate!`. `lookup-key` runs it: `mutate!` on a `Mutable` collection, a `:not-found` error on nil, a `:forbidden` error on any other. An update or a delete that matches no item is a `:not-found` error too. It passes any other key to `get`, which only reads.
+A write key `[query value]` holds the arguments of `mutate!`. `run-key` runs it: `mutate!` on a `Mutable` collection, a `:not-found` error on nil, a `:forbidden` error on any other. An update or a delete that matches no item is a `:not-found` error too. It passes any other key to `get`, which only reads.
 
 ```clojure
 (def items (coll/collection (coll/atom-source)))
 
-(coll/lookup-key items [nil {:name "Alice"}])     ;=> {:name "Alice", :id 1}
-(coll/lookup-key items [{:id 1} {:name "Bob"}])   ;=> {:name "Bob", :id 1}
-(coll/lookup-key items {:id 1})                   ;=> {:name "Bob", :id 1}, as get
-(coll/lookup-key items [{:id 1} nil])             ;=> true
+(coll/run-key items [nil {:name "Alice"}])     ;=> {:name "Alice", :id 1}
+(coll/run-key items [{:id 1} {:name "Bob"}])   ;=> {:name "Bob", :id 1}
+(coll/run-key items {:id 1})                   ;=> {:name "Bob", :id 1}, as get
+(coll/run-key items [{:id 1} nil])             ;=> true
 
-(coll/lookup-key (coll/read-only items) [{:id 1} nil])
+(coll/run-key (coll/read-only items) [{:id 1} nil])
 ;=> {::coll/error {:type :forbidden :message "Collection is read-only"}}
 ```
 
@@ -189,9 +189,9 @@ Each write calls your function with the inner collection, the query and the valu
 (coll/mutate! restricted nil {:title "New"})    ; calls the function
 ```
 
-### lookup-key-schema
+### key-schema
 
-`lookup-key-schema` returns the Malli schema of the keys that a pattern may use on a collection. Requires `metosin/malli`. It takes a map with a schema per operation, and an operation the map leaves out is refused:
+`key-schema` returns the Malli schema of the keys that a pattern may use on a collection. Requires `metosin/malli`. It takes a map with a schema per operation, and an operation the map leaves out is refused:
 
 ```clojure
 (require '[sg.flybot.pullable.collection.malli :as coll-malli])
@@ -202,7 +202,7 @@ Each write calls your function with the inner collection, the query and the valu
                                      [:content {:optional true} :string]])
 
 (def PostKey
-  (coll-malli/lookup-key-schema
+  (coll-malli/key-schema
     {:read   PostQuery                ; {:post/id 1}
      :create PostCreate               ; [nil {:title "New" :content "..."}]
      :update [PostQuery PostUpdate]   ; [{:post/id 1} {:title "Updated"}]
@@ -278,8 +278,8 @@ A map you can read but not list, where some fields are cheap and some cost a que
 | `atom-source` | `[]` or `[opts]` | An atom-backed DataSource and TxSource |
 | `read-only` | `[coll]` | `coll` without writes |
 | `wrap-mutable` | `[coll mutate-fn]` | `coll` with `mutate-fn` for writes |
-| `lookup-key-schema` | `[schemas]` | Malli schema of the keys `lookup-key` takes, from a schema per operation (`sg.flybot.pullable.collection.malli`) |
-| `lookup-key` | `[coll k]` | `mutate!` for a write key, `get` for any other key |
+| `key-schema` | `[schemas]` | Malli schema of the keys `run-key` takes, from a schema per operation (`sg.flybot.pullable.collection.malli`) |
+| `run-key` | `[coll k]` | `mutate!` for a write key, `get` for any other key |
 | `write-key?` | `[k]` | True for a write key `[query value]` |
 | `write-op` | `[query value]` | `:create`, `:update`, `:delete`, or nil for nil nil |
 | `error` | `[type message]` | Error value a wrapper returns to refuse a read or a write |

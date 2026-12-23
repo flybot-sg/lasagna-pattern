@@ -125,7 +125,7 @@
   "Keys a role may read and write posts with. Same for :member and :admin:
    the two differ in *which* posts they may touch (ownership, enforced by
    member-posts), not in which fields they may set."
-  (coll-malli/lookup-key-schema
+  (coll-malli/key-schema
    {:read   post-key
     :create post-create-input
     :update [post-key post-update-input]
@@ -147,7 +147,7 @@
 
 (def ^:private role-keys
   "Keys of :users/roles: grant is CREATE, revoke is DELETE of the same map."
-  (coll-malli/lookup-key-schema
+  (coll-malli/key-schema
    {:read   [:map {:closed true} [:user/id :string]]
     :create role-grant-input
     :delete role-grant-input}))

@@ -30,7 +30,7 @@
    (mutate! posts nil {:title \"New\"}) ; create
    (mutate! posts {:post/id 3} data)  ; update
    (mutate! posts {:post/id 3} nil)   ; delete
-   (lookup-key posts [{:post/id 3} data]) ; a [query value] key runs mutate!
+   (run-key posts [{:post/id 3} data]) ; a [query value] key runs mutate!
 
    ;; 4. Compose wrappers for different access levels
    (def public     (read-only posts))
@@ -69,7 +69,7 @@
      - (mutate! coll query data) -> UPDATE
      - (mutate! coll query nil) -> DELETE
      An update returns nil, and a delete false, only when no item matched:
-     `lookup-key` then answers :not-found."))
+     `run-key` then answers :not-found."))
 
 (defprotocol Wireable
   "A value that turns into Clojure data to go over the wire. `realize`
@@ -198,11 +198,11 @@
   ;=> [true false false false false]
   )
 
-(defn lookup-key
-  "Look up `k` in `coll`. When `k` is a write key, run it with `mutate!`.
-   Return a :not-found `error` when `coll` is nil or no item matches the query
-   of the write, and a :forbidden one when `coll` is not Mutable. `get` only
-   reads."
+(defn run-key
+  "Run the key `k` of a pattern on `coll`: `mutate!` for a write key, `get`
+   for any other. A write returns a :not-found `error` when `coll` is nil or
+   no item matches its query, and a :forbidden one when `coll` is not
+   Mutable."
   [coll k]
   (cond
     (not (write-key? k)) (get coll k)
@@ -216,20 +216,20 @@
   (def wk (collection (atom-source)))
 
   ;; a write key runs mutate! on a Mutable collection
-  (lookup-key wk [nil {:name "Carol"}]) ;=>> {:id 1 :name "Carol"}
+  (run-key wk [nil {:name "Carol"}]) ;=>> {:id 1 :name "Carol"}
 
   ;; a write key on what is not Mutable returns an error
-  (::error (lookup-key (read-only wk) [nil {:name "Eve"}])) ;=>> {:type :forbidden}
+  (::error (run-key (read-only wk) [nil {:name "Eve"}])) ;=>> {:type :forbidden}
 
   ;; a write key on nil
-  (::error (lookup-key nil [nil {:name "Eve"}])) ;=>> {:type :not-found}
+  (::error (run-key nil [nil {:name "Eve"}])) ;=>> {:type :not-found}
 
   ;; an update or a delete of no item; a create that returns nil did write
-  (map #(:type (::error (lookup-key wk [{:id 99} %]))) [{:name "Eve"} nil]) ;=> [:not-found :not-found]
-  (lookup-key (wrap-mutable wk (constantly nil)) [nil {:name "Eve"}]) ;=> nil
+  (map #(:type (::error (run-key wk [{:id 99} %]))) [{:name "Eve"} nil]) ;=> [:not-found :not-found]
+  (run-key (wrap-mutable wk (constantly nil)) [nil {:name "Eve"}]) ;=> nil
 
   ;; any other key goes to get
-  (lookup-key wk {:id 1}) ;=>> {:name "Carol"}
+  (run-key wk {:id 1}) ;=>> {:name "Carol"}
   )
 
 ;;=============================================================================
@@ -409,7 +409,7 @@
    Delegates ILookup. `->wire` returns `coll`. Implements Seqable and
    Counted only when `coll` implements them, so wrapping a lookup-only
    collection produces a lookup-only wrapper. Never implements Mutable, so
-   `lookup-key` refuses a write key.
+   `run-key` refuses a write key.
 
    Use this for public API endpoints where reads are allowed but writes
    should be gated behind authentication.

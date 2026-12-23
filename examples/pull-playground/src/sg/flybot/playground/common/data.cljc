@@ -15,7 +15,7 @@
 (def ^:private by-id [:map [:id :int]])
 
 (def ^:private user-keys
-  (coll-malli/lookup-key-schema
+  (coll-malli/key-schema
    {:read   by-id
     :create [:map {:closed true} [:name :string] [:email :string] [:role :keyword]]
     :update [by-id [:map {:closed true}
@@ -25,7 +25,7 @@
     :delete by-id}))
 
 (def ^:private post-keys
-  (coll-malli/lookup-key-schema
+  (coll-malli/key-schema
    {:read   by-id
     :create [:map {:closed true} [:title :string] [:author :string] [:tags {:optional true} [:vector :string]]]
     :update [by-id [:map {:closed true}

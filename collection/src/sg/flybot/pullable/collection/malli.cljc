@@ -10,8 +10,8 @@
   [k]
   (if (coll/write-key? k) (apply coll/write-op k) :read))
 
-(defn lookup-key-schema
-  "Malli schema of the keys `coll/lookup-key` takes. `schemas` has a key per
+(defn key-schema
+  "Malli schema of the keys `coll/run-key` takes. `schemas` has a key per
    operation, and refuses an operation it leaves out:
 
    - `:read`   schema of the query

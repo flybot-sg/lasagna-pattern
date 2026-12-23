@@ -399,7 +399,7 @@
                             (pop path))]
     (if (coll/error? target)
       (assoc-in acc [:result :opaque at] target)
-      (let [v (coll/lookup-key target (peek path))]
+      (let [v (coll/run-key target (peek path))]
         (if (coll/error? v)
           (update acc :errs conj (refusal->error v path))
           (attempt (assoc acc :wrote? true) path ex->error

@@ -52,7 +52,7 @@
    [:fn {:error/message "lane ids must be distinct"} #(apply distinct? (map :lane/id %))]])
 
 (def ^:private project-keys
-  (coll-malli/lookup-key-schema
+  (coll-malli/key-schema
    {:read   [:map [:project/id :string]]
     :create [:map {:closed true} [:project/name [:string {:min 1 :max 100}]] [:project/lanes {:optional true} lanes-schema]]
     :update [[:map {:closed true} [:project/id :string]]
@@ -62,7 +62,7 @@
 
 (def ^:private member-keys
   (let [member [:map {:closed true} [:project/id :string] [:user/id :string]]]
-    (coll-malli/lookup-key-schema
+    (coll-malli/key-schema
      {:read   [:map [:project/id :string]]
       :create [:map {:closed true} [:project/id :string] [:user/email :string] [:member/role role-schema]]
       :update [member [:map {:closed true} [:member/role role-schema]]]
@@ -189,7 +189,7 @@
 
 (def ^:private connector-keys
   (let [connector [:map {:closed true} [:connector/id :string]]]
-    (coll-malli/lookup-key-schema
+    (coll-malli/key-schema
      {:read   :map
       :create [:map {:closed true} [:project/id :string] [:connector/system :keyword] [:connector/config :map]]
       :update [connector [:map {:closed true} [:connector/config :map]]]

@@ -40,7 +40,7 @@ A client sends a [pattern](../pattern) over HTTP. The server matches it against 
   {:data   {:posts posts-collection
             :users users-collection}
    :schema (m/schema [:map
-                      [:posts [:vector {:ilookup (coll-malli/lookup-key-schema {:read ById :create CreatePost})} Post]]
+                      [:posts [:vector {:ilookup (coll-malli/key-schema {:read ById :create CreatePost})} Post]]
                       [:users [:vector {:ilookup true} User]]])  ; reads only
    :errors {:codes {:forbidden 403}}})
 
@@ -211,14 +211,14 @@ The [pattern](../pattern) syntax, sent as EDN:
 
 A write key `[query value]` holds the arguments of [collection](../collection/README.md#write-keys)'s `mutate!`. The value pattern reads the result back. A write key is the only key of its map, so one request writes some keys and reads others. Any other key is a read, so a literal in a read is a condition, as in `match-fn`. [Writes](docs/SPECIFICATION.md#writes) says when a write runs and where a write key may sit.
 
-The schema checks writes as it checks reads, when the key schema declares them with `lookup-key-schema`:
+The schema checks writes as it checks reads, when `:ilookup` declares them with `key-schema`:
 
 ```clojure
 (require '[sg.flybot.pullable.collection.malli :as coll-malli])
 
 (def ById [:map {:closed true} [:id :int]])
 
-[:posts [:vector {:ilookup (coll-malli/lookup-key-schema
+[:posts [:vector {:ilookup (coll-malli/key-schema
                             {:read   ById                ; {:id 1}
                              :create CreatePost          ; [nil {:title "New"}]
                              :update [ById UpdatePost]   ; [{:id 1} {:title "Updated"}]
