@@ -8,12 +8,12 @@ Remote protocol for pattern-based APIs (GraphQL-like) over HTTP.
 
 ## Rationale
 
-Building APIs typically requires defining schemas, writing resolvers, and maintaining separate query languages. This library lets you **send patterns directly over HTTP**:
+A client sends a [pattern](../pattern) over HTTP. The server matches it against its data and returns the bindings:
 
-- **No schema language** - Patterns are EDN, same as your Clojure code
-- **Unified CRUD** - Same pattern syntax for queries and mutations
-- **Thin transport** - Just serializes patterns and results
-- **Client included** - Connect and query with a single function (JVM only)
+- **No query language**: a pattern is EDN, like your Clojure code.
+- **Reads and writes**: one pattern syntax for both.
+- **Server side**: remote replaces the `$params`, sandboxes the pattern and checks it against the schema. Then it runs the writes, matches the reads and trims the result to the schema. A failed path gives a partial success.
+- **Client included**: one function connects and queries (JVM only).
 
 ## Installation
 
@@ -32,18 +32,16 @@ Building APIs typically requires defining schemas, writing resolvers, and mainta
 ```clojure
 (require '[sg.flybot.pullable.remote :as remote]
          '[sg.flybot.pullable.malli] ; lets :schema take Malli schemas
+         '[sg.flybot.pullable.collection.malli :as coll-malli]
          '[malli.core :as m])
 
-;; Define API function: ring-request → {:data :schema :errors :sample}
+;; api-fn: a Ring request to {:data :schema :errors :sample}
 (defn my-api [ring-request]
   {:data   {:posts posts-collection
             :users users-collection}
    :schema (m/schema [:map
-                      [:posts [:vector {:ilookup true} Post]]
-                      [:users [:vector {:ilookup true} User]]])
-   :errors {:detect :error
-            :codes  {:forbidden 403
-                     :not-found 404}}})
+                      [:posts [:vector {:ilookup (coll-malli/key-schema {:read ById :create CreatePost})} Post]]
+                      [:users [:vector {:ilookup true} User]]])})  ; reads only
 
 ;; Create Ring handler
 (def handler (remote/make-handler my-api))
@@ -63,7 +61,7 @@ Building APIs typically requires defining schemas, writing resolvers, and mainta
 ;; Pull patterns over HTTP
 (api '{:posts ?all})
 (api '{:posts {{:id 1} ?post}})
-(api {:posts {nil {:title "New Post"}}})  ; mutations
+(api '{:posts {[nil {:title "New Post"}] {:id ?id}}})  ; create, read back the id
 
 ;; Introspect schema
 (client/schema api)
@@ -71,7 +69,7 @@ Building APIs typically requires defining schemas, writing resolvers, and mainta
 
 ### Wire formats
 
-The pull API and sync share their wire formats (`sg.flybot.pullable.remote.format`), and pick one by content negotiation:
+The pull API and sync use the formats of `sg.flybot.pullable.remote.format`. Each request or connection picks one by content negotiation:
 
 | Format | Media type | Encodes to | Platforms |
 |---|---|---|---|
@@ -80,9 +78,17 @@ The pull API and sync share their wire formats (`sg.flybot.pullable.remote.forma
 | `transit-msgpack` | `application/transit+msgpack` | bytes | CLJ |
 | `remote.format.cbor/cbor` | `application/cbor` | bytes | CLJ, CLJS; needs [`org.replikativ/boring`](https://github.com/replikativ/boring) |
 
-Each takes `:handlers` for types it has no syntax for, e.g. `java.time` values. The map has the same shape as `sync.edn` handlers, keyed by tag. A handled value travels as its tag and `:write` form in every format: an EDN tagged element, a transit tag, or a CBOR named tag. Sync formats are `:strict?`, so a value that is neither plain data nor handled fails where it is sent. The pull API's default formats are not strict and leave such values to the format, as before. Whatever the format, a tag with no handler fails to decode.
+Each format takes `:handlers`, keyed by tag, for the types it has no syntax for:
 
-CBOR comes from `boring`, a beta library. It does not check that the input it decodes is canonical. Here, it decodes with tags and records it has no handler for refused, and its nesting depth is bounded.
+```clojure
+{'time/instant {:type  java.time.Instant          ; a class, or a JS constructor
+                :write str                        ; value to a form the format has
+                :read  #(java.time.Instant/parse %)}}
+```
+
+A handled value travels as its tag and its `:write` form: an EDN tagged element, a transit tag, or a CBOR named tag. A `:strict?` format throws on a value that is neither plain data nor handled. Sync formats are strict. The pull API's default formats are not: transit, for example, writes a record as a map. Every format throws when it decodes a tag with no handler.
+
+CBOR comes from `boring`, a beta library. It does not check that its input is canonical. The CBOR format refuses tags and records with no handler, and limits the nesting depth.
 
 ### Sync over WebSockets or Server-Sent Events (optional)
 
@@ -151,35 +157,17 @@ The function passed to `make-handler`/`wrap-api` receives a Ring request and ret
 
 ### Error Handling
 
-Collections return errors as data: `{:error {:type :forbidden :message "..."}}`
+A collection refuses a read or a write by returning an [error value](../collection/README.md#errors), `(coll/error :forbidden "...")`. Put one in `:data` to refuse a path, for example for a role the request lacks.
 
-The `:errors` config tells the handler how to detect and translate these:
+The `:codes` of the `:errors` config map an error `:type` of your own to an HTTP status, e.g. `{:codes {:rate-limited 429}}`. See [Error Codes](docs/SPECIFICATION.md#error-codes) for the status of each response.
 
-```clojure
-{:detect :error           ; keyword: (get result :error)
-                          ; or fn: (fn [result] error-map-or-nil)
- :codes {:forbidden 403   ; Map error :type to HTTP status
-         :not-found 404
-         :invalid   422}}
-```
+The matcher does not look inside an error, in plain data or from a lookup. Each error it meets fails its own path, and a [partial success](docs/SPECIFICATION.md#partial-success) reports it:
 
-Role-gate errors must be plain data in the tree, for example `{:error {:type :forbidden}}`, so the pre-match walk sees them before the pattern descends. An error returned from inside an `ILookup` is only seen by the post-match walk: it is reported when the match succeeds, but a pattern that nests past it far enough for the match to fail returns `:match-failure` (422) instead of the mapped code.
-
-**Mutations** are all-or-nothing — a detected error fails the entire mutation. Errors along the path (e.g., a role gate) are detected before attempting the mutation.
-
-**Reads** support partial success — when some branches succeed and others contain detected errors, the response includes both the successful bindings and an `:errors` array for the failed paths. If all paths fail, the response is a full error.
-
-Partial success applies to **reads only**. Mutations remain all-or-nothing.
-
-Example:
-
-```clojure
-(def error-config
-  {:detect :error
-   :codes {:forbidden 403
-           :not-found 404
-           :invalid-mutation 422}})
-```
+- A variable whose pattern meets an error binds nothing.
+- `:or` and `:case` try an alternative that meets an error last: `(? :or {:admin {:u ?u}} {:member {:u ?u}})` reads `:member` when `:admin` is an error.
+- Under `:not`, an error fails its path.
+- A test of an error, such as `{:role :admin}` where `:role` is an error, fails the reads with that error.
+- A variable binds its value whole, so an error inside that value is not in `:errors`. It comes back as data, or a schema trims it.
 
 ## Wire Protocol
 
@@ -187,17 +175,12 @@ Example:
 - `POST /api` - Execute pull pattern
 - `GET /api/_schema` - Schema introspection
 
-**Content negotiation** via Accept/Content-Type (see [Wire formats](#wire-formats)):
-- `application/transit+json` (default)
-- `application/transit+msgpack`
-- `application/edn`
-
-`Accept` is ranked by q, then by order. A request that names none of the handler's formats gets the first one. To speak others, e.g. CBOR, or to use `:handlers`, give `make-handler` or `wrap-api` its `:formats`. A response its format cannot encode (with a strict format, a value that has no handler) is answered 500 with an `:encode-error`.
+**Content negotiation** picks one of the [wire formats](#wire-formats) by `Content-Type` and `Accept`. The handler ranks `Accept` by q, then by order. A request that names none of its formats gets the first one. To speak others, such as CBOR, or to use `:handlers`, give `make-handler` or `wrap-api` its `:formats`. A response its format cannot encode gets an `:encode-error`: 500, or 200 when a write ran.
 
 **Request format:**
 ```clojure
 {:pattern '{:posts ?all}
- :params {:user-id 123}}  ; optional, replaces $user-id in pattern
+ :params {:user-id 123}}  ; replaces $user-id in pattern, which fails without it
 ```
 
 **Response format:**
@@ -206,30 +189,54 @@ Example:
 {'all [{:id 1 :title "Hello"}]}
 
 ;; Error
-{:errors [{:code :forbidden :reason "You don't own this post"}]}
+{:errors [{:code :forbidden :reason "Not authorized" :path [:private]}]}
 
-;; Partial success (reads only): bindings + errors for failed paths
+;; Partial success: bindings + errors for failed paths
 {'all [{:id 1 :title "Hello"}]
  :errors [{:code :forbidden :reason "Not authorized" :path [:private]}]}
 ```
 
 ## Pattern Syntax
 
-Same as [pattern](../pattern) DSL, sent over the wire:
+The [pattern](../pattern) syntax, sent as EDN:
 
 ```clojure
-'{:posts ?all}                           ; List
-'{:posts {{:id 1} ?post}}                ; Read by key
-{:posts {nil {:title "New"}}}            ; Create
-{:posts {{:id 1} {:title "Updated"}}}    ; Update
-{:posts {{:id 1} nil}}                   ; Delete
+'{:posts ?all}                                        ; List
+'{:posts {{:id 1} ?post}}                             ; Read by key
+'{:posts {[nil {:title "New"}] {:id ?id}}}            ; Create, read back the id
+'{:posts {[{:id 1} {:title "Updated"}] {:title ?t}}}  ; Update, read back the title
+'{:posts {[{:id 1} nil] ?_}}                          ; Delete
 ```
 
-A pattern is a mutation when it is a chain of single-key maps ending in `{query value}` with no `?` variables in the value. A multi-key map is always a read, and a request carries at most one mutation.
+A write key `[query value]` holds the arguments of [collection](../collection/README.md#write-keys)'s `mutate!`. The value pattern reads the result back. A write key is the only key of its map, so one request writes some keys and reads others. Any other key is a read, so a literal in a read is a condition, as in `match-fn`. [Writes](docs/SPECIFICATION.md#writes) says when a write runs and where a write key may sit.
+
+The schema checks writes as it checks reads, when `:ilookup` declares them with `key-schema`:
+
+```clojure
+(require '[sg.flybot.pullable.collection.malli :as coll-malli])
+
+(def ById [:map {:closed true} [:id :int]])
+
+[:posts [:vector {:ilookup (coll-malli/key-schema
+                            {:read   ById                ; {:id 1}
+                             :create CreatePost          ; [nil {:title "New"}]
+                             :update [ById UpdatePost]   ; [{:id 1} {:title "Updated"}]
+                             :delete ById})}             ; [{:id 1} nil]
+         Post]]
+```
+
+Remote checks every key before a write runs, so a request the schema refuses writes nothing. `{:ilookup true}` takes any map as key, so it refuses every write. `{:ilookup :any}` takes any key, a write included.
 
 ## Security
 
-Patterns are sandboxed: `:when` predicates are limited to a whitelist of type checks (`string?`, `int?`, ...), `fn` forms are rejected, nesting is capped at 100 levels, and with a `:schema` any undeclared key or invalid lookup key fails with `:schema-violation` (403). `remote` also drops from every response the data the schema does not declare, and a match error holds no matched data.
+Remote compiles each pattern in the [sandbox](../pattern/README.md#untrusted-patterns-sgflybotpullablesandbox):
+
+- `:when` takes only whitelisted predicates (`string?`, `integer?`, ...).
+- A `fn` form fails with `:invalid-pattern`.
+- A pattern nested deeper than 100 levels fails.
+- With a `:schema`, an undeclared key fails with `:schema-violation` (403), and so does a lookup key of a form the key schema does not take. A lookup key with a wrong value fails with `:invalid-pattern` (422).
+
+`remote` also drops from every response the data the schema does not declare, and a match error holds no matched data.
 
 ## Public API
 
@@ -239,12 +246,17 @@ Patterns are sandboxed: `:when` predicates are limited to a whitelist of type ch
 |----------|-----------|-------------|
 | `make-handler` | `[api-fn]` or `[api-fn opts]` | Create Ring handler for pull API |
 | `wrap-api` | `[handler api-fn]` or `[handler api-fn opts]` | Ring middleware that adds pull API |
-| `parse-mutation` | `[pattern]` | Detect mutation in pattern → `{:path :query :value}` or nil |
-| `execute` | `[api-fn pattern]` or `[api-fn pattern opts]` | Execute pattern directly (no HTTP) |
+| `execute` | `[api-fn pattern]` or `[api-fn pattern opts]` | Run a pattern without HTTP |
 | `encode` | `[value format]` | Encode to bytes (for custom clients) |
 | `decode` | `[bytes format]` | Decode from bytes (for custom clients) |
 
-`make-handler` and `wrap-api` take `:path` (default `"/api"`), `:formats` (default `default-formats`, the `remote.format` ones) and `:ex->error`, a `(fn [throwable {:keys [pattern context]}] {:code _ :reason _})` that turns an exception thrown during a pull into the wire error; it must not throw, and the default returns `:execution-error` (500). `execute` takes `:ex->error` plus `:params`, `:resolve`, `:eval-fn`, and `:context`.
+`make-handler` and `wrap-api` take:
+
+- `:path`, default `"/api"`.
+- `:formats`, default `default-formats`, the `remote.format` ones.
+- `:ex->error`, a `(fn [throwable {:keys [pattern context]}] {:code _ :reason _})`. It turns an exception thrown during a pull into the wire error, and must not throw. The default returns `:execution-error` (500).
+
+`execute` takes `:ex->error`, `:params`, `:resolve`, `:eval-fn` and `:context`.
 
 ### Client (`sg.flybot.pullable.remote.client`)
 
@@ -254,7 +266,7 @@ Patterns are sandboxed: `:when` predicates are limited to a whitelist of type ch
 | `schema` | `[api-fn]` | Fetch schema from connected API |
 | `url` | `[api-fn]` | Get URL of connected API |
 
-Options: `{:format :transit-json, :handlers handlers, :client http-client}`. `:format` may also be a `remote.format/Format`, e.g. CBOR. `:handlers` are the same as the server's, for the types it sends. A tag with no handler fails to decode.
+Options: `{:format :transit-json, :handlers handlers, :client http-client}`. `:format` may also be a `remote.format/Format`, e.g. CBOR. Give the same `:handlers` as the server.
 
 ### Sync (`sg.flybot.pullable.remote.sync`, needs `lasagna-sync`)
 
@@ -297,11 +309,11 @@ Formats (`sg.flybot.pullable.remote.format`):
 
 ## Development
 
-All commands are run from the **repository root** (see [root README](../README.md) for full task list):
+Run from the repository root:
 
 ```bash
 bb rct remote     # Run RCT tests only
-bb test remote    # Run full Kaocha test suite (RCT + integration)
+bb test remote    # Run the full Kaocha suite (RCT and integration)
 bb cljs-test remote  # Run the sync WebSocket and SSE clients on node, against a JVM server
 bb dev remote     # Start REPL
 ```

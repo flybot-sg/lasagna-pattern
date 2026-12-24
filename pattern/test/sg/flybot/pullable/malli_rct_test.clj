@@ -13,7 +13,7 @@
   (let [m (compile-pattern '{:users {{:id 1} ?u}}
                            {:schema (m/schema [:map [:users [:vector [:map [:id :int] [:name :string]]]]])})]
     m ;=>> fn?
-    (:matcher-type (m (vmr {})))) ;=> :schema
+    (:matcher-type (m (vmr {})))) ;=> :pattern
 
   ;; With :ilookup true - indexed lookup pattern compiles
   (compile-pattern '{:users {{:id 1} ?u}}
@@ -54,19 +54,15 @@
   ;=> {'u {:id 1 :name "Alice"}}
 
   (:reason ((compile-pattern '{:users {{:id "1"} ?u}} {:schema keyed}) (vmr {})))
-  ;=> "Invalid key {:id \"1\"}: {:id [\"should be an integer\"]}"
+  ;=> "Invalid key: {:id [\"should be an integer\"]}"
 
   (:reason ((compile-pattern '{:users {{:id 1 :x 2} ?u}} {:schema keyed}) (vmr {})))
-  ;=> "Invalid key {:id 1, :x 2}: {:x [\"disallowed key\"]}"
-  (:matcher-type ((compile-pattern '{:users {nil ?u}} {:schema keyed}) (vmr {})))
-  ;=> :schema
-  (:matcher-type ((compile-pattern '{:users {:admin ?u}} {:schema keyed}) (vmr {})))
-  ;=> :schema
+  ;=> "Key not in schema: {:x [\"disallowed key\"]}"
 
   (:reason ((compile-pattern '{:users {{:id "1"} {:name (?n :when string?)}}}
                              {:schema keyed})
             (vmr {})))
-  ;=> "Invalid key {:id \"1\"}: {:id [\"should be an integer\"]}"
+  ;=> "Invalid key: {:id [\"should be an integer\"]}"
 
   (:vars ((compile-pattern '{:users ?all} {:schema keyed}) (vmr {:users [1 2]})))
   ;=> {'all [1 2]}
@@ -89,9 +85,28 @@
           (vmr {:history {{:id 1} {:title "t"}}})))
   ;=> {'v {:title "t"}}
   (:reason ((compile-pattern '{:history {{:id "1"} ?v}} {:schema by-id}) (vmr {})))
-  ;=> "Invalid key {:id \"1\"}: {:id [\"should be an integer\"]}"
+  ;=> "Invalid key: {:id [\"should be an integer\"]}"
   (:reason ((compile-pattern '{:history {{:id 1} {:bogus ?x}}} {:schema by-id}) (vmr {})))
   ;=> "Key :bogus not in schema"
+
+  ;; a key schema by form: a wrong value is :pattern, an undeclared map key or
+  ;; a form with no branch is :schema
+  (def by-form (m/schema [:map [:xs [:vector {:ilookup [:multi {:dispatch map?}
+                                                        [true [:map {:closed true} [:id :int]]]]}
+                                     :any]]]))
+  (map #((juxt :matcher-type :reason) ((compile-pattern {:xs {% '?x}} {:schema by-form}) (vmr {})))
+       [{:id "1"} {:id 1 :v 2} [1]])
+  ;=>
+  [[:pattern "Invalid key: {:id [\"should be an integer\"]}"]
+   [:schema "Key not in schema: {:v [\"disallowed key\"]}"]
+   [:schema "Key not in schema"]]
+
+  ;; :ilookup true takes a map
+  (map #(:matcher-type ((compile-pattern {:users {% '?u}}
+                                         {:schema (m/schema [:map [:users [:vector {:ilookup true} :any]]])})
+                        (vmr {:users {}})))
+       [{:id 1} [nil {:id 1}]])
+  ;=> [nil :schema]
 
   ;; Results are trimmed: a map of elements by lookup key and an element from
   ;; an indexed lookup, each value of a :map-of, each element of a :set
@@ -119,12 +134,32 @@
         [[:ref ::a] ::a [:merge ::a [:map [:b :int]]]])
   ;=> [{:a 1} {:a 1} {:a 1 :b 2}]
 
-  ;; :or, :orn and :multi keep the keys one alternative declares
+  ;; :or and :orn keep the keys one alternative declares
   (mapv #(:val ((compile-pattern '{} {:schema (m/schema %)}) (vmr {:a 1 :b 2 :z 0})))
         [[:or [:map [:a :int]] [:map [:b :int]]]
-         [:orn [:x [:map [:a :int]]] [:y [:map [:b :int]]]]
-         [:multi {:dispatch :a} [1 [:map [:a :int]]] [2 [:map [:b :int]]]]])
-  ;=> [{:a 1 :b 2} {:a 1 :b 2} {:a 1 :b 2}]
+         [:orn [:x [:map [:a :int]]] [:y [:map [:b :int]]]]])
+  ;=> [{:a 1 :b 2} {:a 1 :b 2}]
+
+  ;; :multi keeps the keys the branch of the value declares, under a key, in
+  ;; `$` and in a variable: the default branch when none has its tag, and no
+  ;; key when there is no default or :dispatch throws
+  (def item [:multi {:dispatch :type}
+             [:pub [:map [:n :int]]]
+             [:priv [:map [:n :int] [:pw :string]]]])
+  (defn read-item [schema type]
+    (mapv #(:vars ((compile-pattern % {:schema (m/schema schema)}) (vmr {:type type :n 1 :pw "s"})))
+          '[{:n ?n :pw ?pw} ?item]))
+  (mapv #(read-item item %) [:pub :priv :other])
+  ;=>
+  '[[{n 1 pw nil} {item {:n 1}}]
+    [{n 1 pw "s"} {item {:n 1 :pw "s"}}]
+    [{n nil pw nil} {item {}}]]
+  (mapv #(read-item % :other) [(conj item [::m/default [:map [:n :int]]])
+                               (assoc-in item [1 :dispatch] (comp inc :type))])
+  ;=> '[[{n 1 pw nil} {item {:n 1}}] [{n nil pw nil} {item {}}]]
+
+  ;; a union that holds a :multi trims by its branch too
+  (read-item [:or :string item] :pub) ;=> '[{n 1 pw nil} {item {:n 1}}]
 
   ;; :and trims to the children that declare keys
   (:val ((compile-pattern '{} {:schema (m/schema [:and [:map [:a :int]] [:fn map?]])})

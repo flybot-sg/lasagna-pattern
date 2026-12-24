@@ -23,7 +23,7 @@ Traditional data access requires writing custom traversal code for each query sh
 - **Composable**: build complex queries from simple primitives
 - **Cross-platform**: works in Clojure, ClojureScript and [ClojureCLR](https://github.com/clojure/clojure-clr)
 
-**By design**: reads support partial success (one branch can fail without failing the request), writes are one mutation per request. No subscriptions/streaming.
+**By design**: one branch of a request can fail without failing the request (partial success). No subscriptions/streaming.
 
 ## Try It
 
@@ -111,7 +111,7 @@ See [collection/README.md](./collection/README.md) for the full protocol referen
 
 ### remote
 
-Ring middleware that receives EDN patterns over HTTP, detects reads vs writes, and routes accordingly. Reads go through `pattern` (compile + match). Writes go directly to `collection/mutate!`.
+Ring middleware that receives EDN patterns over HTTP and matches them with `pattern`. A `[query value]` key writes through `collection/mutate!`, any other key reads.
 
 ```clojure
 ;; Over HTTP (Ring middleware)
@@ -125,13 +125,13 @@ Ring middleware that receives EDN patterns over HTTP, detects reads vs writes, a
 ;; => {'all [{:post/id 1 ...} {:post/id 2 ...}]}
 ```
 
-Transit/EDN content negotiation, `$param` substitution, Malli schema validation, error detection with configurable HTTP status mapping, partial success for reads, and a schema introspection endpoint.
+Transit/EDN content negotiation, `$param` substitution, Malli schema validation, error detection with configurable HTTP status mapping, partial success, and a schema introspection endpoint.
 
 See [remote/README.md](./remote/README.md) for the full middleware reference.
 
 ## Architecture
 
-READ and CREATE on a blog post at [flybot.sg](https://www.flybot.sg), same pattern syntax, different paths through the stack:
+READ and CREATE on a blog post at [flybot.sg](https://www.flybot.sg), same pattern syntax:
 
 ```mermaid
 sequenceDiagram
@@ -149,20 +149,20 @@ sequenceDiagram
     DS-->>P: entity
     R-->>C: {'post {:post/id 1 :title "Hello" ...}}
 
-    Note over C,DS: CREATE - nil key = new entity
-    C->>R: {:member {:posts {nil {:title "New"}}}}
-    R->>R: parse-mutation -> create
+    Note over C,DS: CREATE - [nil value] key = new entity
+    C->>R: {:member {:posts {[nil {:title "New"}] {:post/id ?id}}}}
     R->>Coll: mutate!(posts, nil, {:title "New"})
     Coll->>DS: create!
     DS-->>R: {:post/id 42 :title "New" :created-at ...}
-    R-->>C: {'posts {:post/id 42 :title "New" ...}}
+    R->>P: match read-back {:post/id ?id}
+    R-->>C: {'id 42}
 
     Note over C: merge each response into local state - no re-fetch
 ```
 
 UPDATE and DELETE follow the same pattern, see component READMEs for details.
 
-**pattern** matches and binds data (READ path only). **collection** makes data mutable via `mutate!`. **remote** detects reads vs writes and routes accordingly. Mutation responses contain the full entity, used directly by the client without re-fetching.
+**pattern** matches and binds data. **collection** runs a `[query value]` key as `mutate!` and any other key as `get`. **remote** checks the pattern against the schema, runs the writes, then matches the reads. A write's read-back pattern takes only what the client needs from the result, so the client does not re-fetch.
 
 Note: responses use **symbol keys** for variable bindings (e.g. `{'post {...}}`, not `{:post {...}}`). On the client side, use `(get response 'post)` to extract values.
 
@@ -194,6 +194,8 @@ The `with-role` guard still exists: authorization conditionals have been relocat
 
 This is something traditional middleware cannot do: middleware is all-or-nothing per request. Fine-grained concerns like ownership enforcement are handled at the collection level via `wrap-mutable` decorators, not at the structural level.
 
+The API schema follows the same shape, so each role's branch declares the writes it accepts. On flybot.sg, `:guest` declares none, so remote refuses a guest write before it runs.
+
 ## Why not REST? Why not GraphQL?
 
 In a typical Clojure web app, every API endpoint is a function: parse parameters, check authorization, call the database, transform the result, build a response. Each endpoint repeats this ceremony. Add a field? New endpoint. Change the shape? New version. REST gives you URLs for nouns but forces you to write verbs.
@@ -222,7 +224,7 @@ Lasagna Pattern is the latest generation of that work:
 2. **[robertluo/pull](https://github.com/robertluo/pull)** (2016). A fork adding shadow attributes, wildcard support, stealth keys, and sequential map support. Inspired by [Datomic pull](https://docs.datomic.com/query/query-pull.html) and [EQL](https://edn-query-language.org/eql/1.0.0/what-is-eql.html).
 3. **[lasagna-pull](https://github.com/flybot-sg/lasagna-pull)** (2020). A complete rewrite with an entirely new pattern syntax: named variables (`?x`), pattern options (`:when`, `:not-found`, `:with`, `:seq`), Malli schema validation, and cross-platform CLJ/CLJS support. [First public release](https://clojars.org/sg.flybot/lasagna-pull) in March 2023.
 4. **[remote-pull](https://github.com/robertluo/remote-pull)** (2020). HTTP transport companion for lasagna-pull. Ring middleware with content negotiation (Transit/EDN), optional Malli validation, and SSE streaming. Read-only, no mutation support.
-5. **Lasagna Pattern** (this toolbox). A complete rewrite that splits concerns into three independent libraries. The `pattern` component reimplements the DSL with `match-fn` and bidirectional patterns (same syntax for reads and writes). The `collection` component adds CRUD via the `DataSource` protocol. The `remote` component evolves remote-pull into a full read/write transport with mutation detection, partial success, errors-as-data, security sandboxing, parameter substitution, and schema introspection.
+5. **Lasagna Pattern** (this toolbox). A complete rewrite that splits concerns into three independent libraries. The `pattern` component reimplements the DSL with `match-fn` and bidirectional patterns (same syntax for reads and writes). The `collection` component adds CRUD via the `DataSource` protocol. The `remote` component evolves remote-pull into a full read/write transport with write keys, partial success, errors-as-data, security sandboxing, parameter substitution, and schema introspection.
 
 The core insight remains: *your data already has shape, your query language should match it*.
 
@@ -343,7 +345,7 @@ bb cljr-test [component]   # generate the RCT test file, run every suite on Cloj
 | [CONTRIBUTING.md](./CONTRIBUTING.md) | Filing issues, component labels, branch naming, PR and commit format, changelog entries, the local gate |
 | [pattern/docs/internals.md](./pattern/docs/internals.md) | Core `(? :type ...)` forms, extension handlers, symbol resolution, gotchas |
 | [pattern/docs/performance-analysis.md](./pattern/docs/performance-analysis.md) | Compilation vs runtime cost, backtracking, worst-case patterns to avoid |
-| [remote/docs/SPECIFICATION.md](./remote/docs/SPECIFICATION.md) | Wire protocol reference: error codes, HTTP statuses, headers, grammar |
+| [remote/docs/SPECIFICATION.md](./remote/docs/SPECIFICATION.md) | Wire protocol reference: error codes, HTTP statuses, writes, headers, grammar |
 
 Release notes live in the per-component changelogs listed under [Components](#components).
 

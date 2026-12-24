@@ -7,9 +7,7 @@
    Usage:
      (require '[malli.core :as m])
      (require '[sg.flybot.pullable.malli])
-     (compile-pattern '{:name ?n} {:schema (m/schema [:map [:name :string]])})
-
-   {:ilookup key-form} and [:map-of key-schema _] check lookup keys."
+     (compile-pattern '{:name ?n} {:schema (m/schema [:map [:name :string]])})"
   (:require [sg.flybot.pullable.schema :as schema]
             #?(:cljs [malli.core :as m])
             #?(:cljs [malli.error :as me])))
@@ -32,17 +30,32 @@
   #{:cat :catn :alt :altn :* :+ :? :repeat})
 
 (defn- key-error-fn
-  "(fn [k]) -> why `k` fails `key-schema`, or nil."
+  "The :key-error of `key-schema`, (fn [k]) ->
+   - nil when `k` passes;
+   - {::schema/undeclared why} when `key-schema` takes no key of this form or
+     does not declare a map key in it, `why` naming those map keys, or nil;
+   - else the humanized errors."
   [m-explainer humanize key-schema]
   (let [explain (delay (m-explainer key-schema))]
-    (fn [k] (some-> (@explain k) humanize))))
+    (fn [k]
+      (when-let [{:keys [errors] :as explanation} (@explain k)]
+        (let [extra (filter #(= :malli.core/extra-key (:type %)) errors)]
+          (cond
+            (seq extra)                      {::schema/undeclared (humanize (assoc explanation :errors extra))}
+            (some (comp empty? :in) errors)  {::schema/undeclared nil}
+            :else                            (humanize explanation)))))))
 
 (defn- make-malli-rule
   "Create a schema rule for Malli schemas."
-  [m-schema? m-type m-children m-entries m-properties m-explainer humanize m-deref-all]
+  [m-schema? m-type m-children m-entries m-properties m-explainer humanize m-deref-all m-eval m-options]
   (letfn [(alternatives [s] (if-let [es (m-entries s)] (map second es) (m-children s)))
           (elements [s] (let [s (m-deref-all s)]
-                          (if (regex-types (m-type s)) (mapcat elements (alternatives s)) [s])))]
+                          (if (regex-types (m-type s)) (mapcat elements (alternatives s)) [s])))
+          (picker [s] (let [branches (into {} (map (juxt first second)) (m-entries s))
+                            dispatch (m-eval (:dispatch (m-properties s)) (m-options s))]
+                        (fn [v]
+                          (try (get branches (dispatch v) (:malli.core/default branches))
+                               (catch #?(:cljs :default :default Exception) _ nil)))))]
     (fn malli-rule [s]
       (when (m-schema? s)
         (let [s (m-deref-all s)
@@ -61,14 +74,14 @@
               (cond-> {:type :seq
                        :child-schema (when (seq cs) (constantly (first cs)))
                        :indexed-lookup? ilookup}
-                (and ilookup (not (true? ilookup)))
-                (assoc :key-error (key-error-fn m-explainer humanize ilookup))))
+                ilookup (assoc :key-error (key-error-fn m-explainer humanize (if (true? ilookup) :map ilookup)))))
             :map-of (let [[k v] (m-children s)]
                       {:type :map
                        :child-schema (constantly v)
                        :key-error (key-error-fn m-explainer humanize k)})
             :maybe (when-let [inner (first (m-children s))] (malli-rule inner))
-            (:or :orn :multi) (schema/union-info (alternatives s))
+            (:or :orn) (schema/union-info (alternatives s))
+            :multi (schema/tagged-info s (alternatives s) (picker s))
             ;; A child that declares no keys or elements, such as [:fn ...], adds none
             :and (let [cs (remove #(= :any (schema/infer-schema-type %)) (m-children s))
                        declaring (filter #(some (schema/get-schema-info %) [:valid-keys :child-schema :key-error]) cs)]
@@ -84,31 +97,21 @@
 #?(:clj
    (let [malli-available? (try (require 'malli.core) true (catch Exception _ false))]
      (when malli-available?
-       (let [m-schema? @(requiring-resolve 'malli.core/schema?)
-             m-form @(requiring-resolve 'malli.core/form)
-             schema-class (Class/forName "malli.core.Schema")]
-         ;; Register schema rule for pattern matching
-         (schema/register-schema-rule!
-          (make-malli-rule
-           m-schema?
-           @(requiring-resolve 'malli.core/type)
-           @(requiring-resolve 'malli.core/children)
-           @(requiring-resolve 'malli.core/entries)
-           @(requiring-resolve 'malli.core/properties)
-           @(requiring-resolve 'malli.core/explainer)
-           @(requiring-resolve 'malli.error/humanize)
-           @(requiring-resolve 'malli.core/deref-all)))
-         ;; Extend Wireable for serialization if collection is available
-         (when (try (require 'sg.flybot.pullable.collection) true (catch Exception _ false))
-           (let [wireable-protocol @(requiring-resolve 'sg.flybot.pullable.collection/Wireable)]
-             (extend schema-class
-               wireable-protocol
-               {:->wire (fn [this] (m-form this))})))))))
+       (schema/register-schema-rule!
+        (make-malli-rule
+         @(requiring-resolve 'malli.core/schema?)
+         @(requiring-resolve 'malli.core/type)
+         @(requiring-resolve 'malli.core/children)
+         @(requiring-resolve 'malli.core/entries)
+         @(requiring-resolve 'malli.core/properties)
+         @(requiring-resolve 'malli.core/explainer)
+         @(requiring-resolve 'malli.error/humanize)
+         @(requiring-resolve 'malli.core/deref-all)
+         @(requiring-resolve 'malli.core/eval)
+         @(requiring-resolve 'malli.core/options))))))
 
 ;; CLJS: malli required at compile time via ns :require
-;; Note: Wireable extension for CLJS should be done in the consuming project
-;; that has both malli and collection as dependencies
 #?(:cljs
    (schema/register-schema-rule!
     (make-malli-rule m/schema? m/type m/children m/entries m/properties
-                     m/explainer me/humanize m/deref-all)))
+                     m/explainer me/humanize m/deref-all m/eval m/options)))

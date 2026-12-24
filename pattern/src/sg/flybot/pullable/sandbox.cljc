@@ -23,7 +23,8 @@
 
 (def safe-predicates
   "Whitelisted predicates for sandboxed patterns: type and value checks only,
-   no side effects, no I/O."
+   no side effects, no I/O. Each takes any value, as whoever sends a pattern
+   does not know the data: `pos?` of a string is false."
   {'string?   string?
    'number?   number?
    'integer?  integer?
@@ -42,12 +43,12 @@
    'true?     true?
    'false?    false?
    'boolean?  boolean?
-   'empty?    empty?
-   'pos?      pos?
-   'neg?      neg?
-   'zero?     zero?
-   'even?     even?
-   'odd?      odd?
+   'empty?    #(and (seqable? %) (empty? %))
+   'pos?      #(and (number? %) (pos? %))
+   'neg?      #(and (number? %) (neg? %))
+   'zero?     #(and (number? %) (zero? %))
+   'even?     #(and (integer? %) (even? %))
+   'odd?      #(and (integer? %) (odd? %))
    'pos-int?  pos-int?
    'neg-int?  neg-int?
    'nat-int?  nat-int?
@@ -84,13 +85,16 @@
   "Default maximum nesting depth for `check-depth!`."
   100)
 
-(defn depth
-  "Nesting depth of a pattern."
-  [pattern]
-  (cond
-    (map? pattern)        (inc (reduce max 0 (map depth (vals pattern))))
-    (sequential? pattern) (inc (reduce max 0 (map depth pattern)))
-    :else                 0))
+(defn too-deep?
+  "Whether `pattern`, its map keys included, is nested deeper than `limit`
+   (default `max-depth`). Looks no deeper than `limit`."
+  ([pattern]
+   (too-deep? pattern max-depth))
+  ([pattern limit]
+   (and (coll? pattern)
+        (or (<= limit 0)
+            (boolean (some #(too-deep? % (dec limit))
+                           (if (map? pattern) (mapcat identity pattern) pattern)))))))
 
 (defn check-depth!
   "Throw when `pattern` is nested deeper than `limit` (default `max-depth`).
@@ -98,11 +102,9 @@
   ([pattern]
    (check-depth! pattern max-depth))
   ([pattern limit]
-   (let [d (depth pattern)]
-     (when (> d limit)
-       (throw (ex-info "Pattern too deeply nested"
-                       {:depth d :max-depth limit})))
-     pattern)))
+   (when (too-deep? pattern limit)
+     (throw (ex-info "Pattern too deeply nested" {:max-depth limit})))
+   pattern))
 
 ^:rct/test
 (comment
@@ -113,7 +115,14 @@
   ;; extend the whitelist
   (((resolver (assoc safe-predicates 'big? #(> % 100))) 'big?) 101) ;=> true
 
-  (depth '{:a {:b [?x]}}) ;=> 3
+  ;; any predicate takes any value
+  (into {} (for [v [nil 0 1 -1.5 "" "a" :k 'x [] {:a 1} #{} inc]]
+             [v (set (for [[sym pred] safe-predicates :when (pred v)] sym))]))
+  ;=>> {0 '#{number? integer? some? zero? even? nat-int?} "" '#{string? some? empty?} nil '#{nil? empty?}}
+
   (check-depth! '{:a ?a}) ;=> '{:a ?a}
-  (check-depth! '{:a {:b ?b}} 1) ;throws=>> #:error{:data {:depth 2 :max-depth 1}}
+  (check-depth! '{:a {:b ?b}} 1) ;throws=>> #:error{:data {:max-depth 1}}
+
+  ;; at the limit, over it, and over it in a key
+  (map #(too-deep? % 2) '[{:a [?x]} {:a [[?x]]} {[[1]] ?x}]) ;=> [false true true]
   )

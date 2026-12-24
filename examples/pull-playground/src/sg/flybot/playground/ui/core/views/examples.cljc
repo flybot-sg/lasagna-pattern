@@ -71,22 +71,58 @@
     :description "Selective fields + sequence destructure in one lookup"
     :pattern "{:posts {{:id 2} {:title ?title :tags [?first ?rest*]}}}"}
 
-   ;; --- Mutations: create, update, delete ---
-   {:name "Create (nil key)"
-    :description "nil key = create — auto-detected as mutation"
-    :pattern "{:users {nil {:name \"Dave\" :email \"dave@example.com\" :role :user}}}"}
+   ;; --- Writes: a [query value] key writes, its value pattern binds the result ---
+   {:name "Partial success"
+    :description ":config is read, :admin is forbidden: the result shows both"
+    :pattern "{:config {:version ?v} :admin {:stats ?s}}"}
 
-   {:name "Update fields"
-    :description "Map value = update — click 'Read back' next to verify"
-    :pattern "{:posts {{:id 1} {:title \"Hello Patterns!\"}}}"}
+   {:name "Fallback past an error"
+    :description ":admin is forbidden, so :or takes the next alternative"
+    :pattern "(? :or {:admin {:stats ?s}} {:config {:version ?v}})"}
 
-   {:name "Read back"
-    :description "Read post 1 — title reflects the update above"
-    :pattern "{:posts {{:id 1} {:title ?t :tags [?first ?second]}}}"}
+   {:name "Condition on an error"
+    :description ":admin is forbidden, so the :role test cannot be checked: 403, and ?c binds nothing"
+    :pattern "{:admin {:role :owner} :config ?c}"}
 
-   {:name "Delete (nil value)"
-    :description "nil value = delete — use Reset in Data panel to restore"
-    :pattern "{:users {{:id 2} nil}}"}])
+   {:name "Create"
+    :description "[nil data] key = create, the value pattern binds fields of the new user"
+    :pattern "{:users {[nil {:name \"Dave\" :email \"dave@example.com\" :role :user}] {:id ?id :name ?name}}}"}
+
+   {:name "Update"
+    :description "[query data] key = update, the value pattern binds fields of the updated post"
+    :pattern "{:posts {[{:id 1} {:title \"Hello Patterns!\"}] {:title ?t :author ?a}}}"}
+
+   {:name "Create + read"
+    :description "Create a post and read the config in one pattern: the write runs first, then the read"
+    :pattern "{:posts {[nil {:title \"Draft\" :author \"Carol\" :tags [\"draft\"]}] {:id ?id}} :config {:version ?v}}"}
+
+   {:name "Read and write one key"
+    :description "A write key is the only key of its map, so :posts is not also read: 422, and nothing runs"
+    :pattern "{:posts {{:id 1} ?old [{:id 1} {:title \"New\"}] ?new}}"}
+
+   {:name "Write next to an error"
+    :description ":admin is forbidden, and the post is still created: the result shows both"
+    :pattern "{:posts {[nil {:title \"Draft\" :author \"Carol\"}] {:id ?id}} :admin {:stats ?s}}"}
+
+   {:name "Two writes"
+    :description "Create a user and retitle a post, on two paths, in one pattern"
+    :pattern "{:users {[nil {:name \"Erin\" :email \"erin@example.com\" :role :user}] {:id ?uid}} :posts {[{:id 2} {:title \"Retitled\"}] {:title ?t}}}"}
+
+   {:name "Delete"
+    :description "[query nil] key = delete. Use Reset in the Data panel to restore"
+    :pattern "{:users {[{:id 2} nil] ?deleted}}"}
+
+   {:name "Refused write"
+    :description "The schema's write policy has no :admin? field: 403, and the user is not created"
+    :pattern "{:users {[nil {:name \"Eve\" :email \"eve@example.com\" :role :user :admin? true}] ?u}}"}
+
+   {:name "Read-back fails"
+    :description "The update runs, but its read-back wants another title: the write's path holds the failure"
+    :pattern "{:posts {[{:id 1} {:title \"Retitled\"}] {:title \"Other\"}}}"}
+
+   {:name "Wrong value"
+    :description "The write policy wants a string title: 422, and the post is not changed"
+    :pattern "{:posts {[{:id 1} {:title 42}] ?p}}"}])
 
 (def remote-examples
   [;; --- Basics: role-as-top-level API ---
@@ -109,7 +145,7 @@
    ;; --- Sequences ---
    {:name "First tag"
     :description "Bind the first tag of a post"
-    :pattern "{:guest {:posts {{:post/id 4} {:post/tags [?first ?rest*]}}}}"}
+    :pattern "{:guest {:posts {{:post/id 2} {:post/tags [?first ?rest*]}}}}"}
 
    {:name "All tags [?t+]"
     :description "Collect all tags — fails if vector is empty"
@@ -129,13 +165,17 @@
     :pattern "{:guest {:posts {{:post/id 2} {:post/title (?t :when string?)}}}}"}
 
    ;; --- Auth-gated role ---
-   {:name "Nil role (no auth)"
-    :description "Member requires login — returns nil for anonymous users"
+   {:name "Member without login"
+    :description "Member requires login: an anonymous request gets 403 :forbidden"
     :pattern "{:member ?m}"}
+
+   {:name "Guest write"
+    :description "The schema declares no write for :guest: 403, and the post is not changed"
+    :pattern "{:guest {:posts {[{:post/id 2} {:post/title \"Hacked\"}] ?p}}}"}
 
    {:name "Partial success"
     :description "Guest succeeds, member fails — response has both data and :errors"
-    :pattern "{:guest {:posts {{:post/id 15} {:post/title ?t}}} :member {:me ?user}}"}
+    :pattern "{:guest {:posts {{:post/id 2} {:post/title ?t}}} :member {:me ?user}}"}
 
    ;; --- Schema validation ---
    {:name "Schema error"
@@ -157,6 +197,6 @@
    {:syntax "[]" :description "Sequence pattern"}
    {:syntax ":when" :description "Predicate constraint"}
    {:syntax ":default" :description "Fallback value"}
-   {:syntax "{nil data}" :description "Create entity"}
-   {:syntax "{{:id 1} data}" :description "Update entity"}
-   {:syntax "{{:id 1} nil}" :description "Delete entity"}])
+   {:syntax "{[nil data] ?e}" :description "Create entity"}
+   {:syntax "{[{:id 1} data] ?e}" :description "Update entity"}
+   {:syntax "{[{:id 1} nil] ?ok}" :description "Delete entity"}])

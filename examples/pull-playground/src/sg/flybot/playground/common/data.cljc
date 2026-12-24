@@ -1,5 +1,6 @@
 (ns sg.flybot.playground.common.data
-  "Sample data and schema shared between sandbox and remote modes.")
+  "Sample data and schema shared between sandbox and remote modes."
+  (:require [sg.flybot.pullable.collection.malli :as coll-malli]))
 
 (def default-data
   {:users [{:id 1 :name "Alice" :email "alice@example.com" :role :admin}
@@ -11,19 +12,41 @@
    :config {:version "1.0.0"
             :features {:dark-mode true :notifications false}}})
 
+(def ^:private by-id [:map [:id :int]])
+
+(def ^:private user-keys
+  (coll-malli/key-schema
+   {:read   by-id
+    :create [:map {:closed true} [:name :string] [:email :string] [:role :keyword]]
+    :update [by-id [:map {:closed true}
+                    [:name {:optional true} :string]
+                    [:email {:optional true} :string]
+                    [:role {:optional true} :keyword]]]
+    :delete by-id}))
+
+(def ^:private post-keys
+  (coll-malli/key-schema
+   {:read   by-id
+    :create [:map {:closed true} [:title :string] [:author :string] [:tags {:optional true} [:vector :string]]]
+    :update [by-id [:map {:closed true}
+                    [:title {:optional true} :string]
+                    [:author {:optional true} :string]
+                    [:tags {:optional true} [:vector :string]]]]
+    :delete by-id}))
+
 (def default-schema
   "Malli hiccup form. Server wraps in m/schema, sandbox uses raw."
   [:map {:version "1.0.0"
          :doc "Sample API for Lasagna Pattern Playground"}
    [:users {:doc "User accounts"}
-    [:vector {:ilookup true}
+    [:vector {:ilookup user-keys}
      [:map
       [:id {:doc "Unique identifier" :example 1} :int]
       [:name {:doc "Display name" :example "Alice"} :string]
       [:email {:doc "Email address" :example "alice@example.com"} :string]
       [:role {:doc "User role" :example :admin} :keyword]]]]
    [:posts {:doc "Blog posts"}
-    [:vector {:ilookup true}
+    [:vector {:ilookup post-keys}
      [:map
       [:id {:doc "Post identifier" :example 1} :int]
       [:title {:doc "Post title" :example "Hello World"} :string]

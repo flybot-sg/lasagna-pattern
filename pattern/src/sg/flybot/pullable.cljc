@@ -6,7 +6,7 @@
 ;; Core API
 ;;=============================================================================
 
-(def failure?
+(defn failure?
   "Predicate for MatchFailure records.
 
    MatchFailure fields:
@@ -18,9 +18,10 @@
      (let [result ((match-fn {:a ?x} ?x) \"not a map\")]
        (when (failure? result)
          (:reason result)))  ;=> \"expected map, got ...\""
-  impl/failure?)
+  [x]
+  (impl/failure? x))
 
-(def register-var-option!
+(defn register-var-option!
   "Register a custom option handler for extended matching variables.
 
    Extended vars have syntax: (?x :opt1 val1 :opt2 val2 ...)
@@ -41,9 +42,10 @@
      ;; callable (a keyword here). Only (? :pred ...) resolves symbols.
      ((match-fn {:user (?n :extract :name)} ?n)
       {:user {:name \"alice\"}})  ;=> \"alice\""
-  impl/register-var-option!)
+  [option handler]
+  (impl/register-var-option! option handler))
 
-(def register-schema-rule!
+(defn register-schema-rule!
   "Register a rule for schema type inference and validation.
 
    Rule is a function:
@@ -53,7 +55,10 @@
    - :type        - Schema type keyword (:map, :seq, :string, :number, etc.)
    - :child-schema - (optional) fn: (key-or-index) -> sub-schema for children
    - :valid-keys   - (optional) set of allowed keys (for record schemas)
-   - :key-error    - (optional) fn: (key) -> why a pattern key is invalid, or nil
+   - :key-error    - (optional) fn: (key) -> nil when valid.
+                     {:sg.flybot.pullable.schema/undeclared why} when not
+                     declared, why naming what is missing, or nil. Else why
+                     it is invalid.
 
    Use match-fn to define rules that pattern-match the schema structure.
    Rules are tried in reverse order (last registered wins).
@@ -65,23 +70,25 @@
                   :child-schema (constantly ?elem-type)}))
 
      ;; Usage: [:non-empty :number] validates sequences of numbers"
-  impl/register-schema-rule!)
+  [rule]
+  (impl/register-schema-rule! rule))
 
-(def get-schema-info
+(defn get-schema-info
   "Get type and child accessor from a schema using registered rules.
 
    Returns a map with:
    - :type        - Schema type keyword (:map, :seq, :string, :number, etc.)
    - :child-schema - (optional) fn: (key-or-index) -> sub-schema for children
    - :valid-keys   - (optional) set of allowed keys (for record schemas)
-   - :key-error    - (optional) fn: (key) -> why a pattern key is invalid, or nil
+   - :key-error    - (optional) see register-schema-rule!
 
    Example:
      (get-schema-info {:name :string :age :number})
      ;=> {:type :map,
      ;    :child-schema fn,
      ;    :valid-keys #{:name :age}}"
-  impl/get-schema-info)
+  [schema]
+  (impl/get-schema-info schema))
 
 (defmacro match-fn
   "Create a pattern-matching function. Returns body result on match, MatchFailure on failure.
@@ -101,6 +108,8 @@
      :schema  - schema for compile-time validation
      :resolve - custom symbol resolver (fn [sym] -> value)
      :eval-fn - custom form evaluator (fn [form] -> value)
+     :opaque  - (fn [v]) flags the values a match does not look into,
+                see compile-pattern
 
    Special binding: $ is bound to the matched/transformed value.
 
@@ -138,7 +147,7 @@
   [pattern template]
   `(impl/rule ~pattern ~template))
 
-(def apply-rules
+(defn apply-rules
   "Apply rules recursively throughout a data structure (bottom-up).
    Each node is transformed by the first matching rule.
 
@@ -149,4 +158,5 @@
      (apply-rules [simplify-mul-2 simplify-add-0]
                   '(+ 0 (* 2 y)))
      ;=> (+ y y)"
-  impl/apply-rules)
+  [rules data]
+  (impl/apply-rules rules data))

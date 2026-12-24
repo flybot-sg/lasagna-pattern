@@ -431,6 +431,10 @@ body {
   color: var(--error);
 }
 
+.result-value + .result-value {
+  margin-top: 0.5rem;
+}
+
 .result-value.empty {
   color: var(--text-muted);
   font-style: italic;

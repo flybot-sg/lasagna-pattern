@@ -1,46 +1,49 @@
 (ns sg.flybot.pullable.collection.malli-rct-test
   "RCT blocks that need Malli. Outside src so rct-clr skips them."
-  (:require [sg.flybot.pullable.collection :as coll]
-            [sg.flybot.pullable.collection.malli :refer [validated]]
+  (:require [sg.flybot.pullable.collection.malli :refer [key-schema wire-form]]
+            [malli.core :as m]
             [sg.flybot.pullable.sample :refer [generate]]))
 
 ^:rct/test
 (comment
-  (def v-coll (coll/collection (coll/atom-source) {:indexes #{#{:id}}}))
-  (def v (validated v-coll
-                    {:query  [:map {:closed true} [:id :int]]
-                     :create [:map {:closed true} [:name :string]]
-                     :update [:map {:closed true} [:name {:optional true} :string]]}))
+  (def by-id [:map {:closed true} [:id :int]])
+  (def schemas {:read   by-id
+                :create [:map {:closed true} [:name :string]]
+                :update [by-id [:map {:closed true} [:name {:optional true} :string]]]
+                :delete by-id})
 
-  (:name (coll/mutate! v nil {:name "Alice"})) ;=> "Alice"
-  (:type (:error (coll/mutate! v nil {}))) ;=> :invalid-mutation
-  (:type (:error (coll/mutate! v nil {:name "Bob" :admin? true})))
-  ;=> :invalid-mutation
+  ;; one branch per operation, and none for an operation left out
+  (def ks [{:id 1} [nil {:name "A"}] [{:id 1} {:name "A"}] [{:id 1} nil]])
+  (map (fn [op] (mapv (partial m/validate (key-schema (select-keys schemas [op]))) ks))
+       [:read :create :update :delete])
+  ;=>
+  [[true false false false]
+   [false true false false]
+   [false false true false]
+   [false false false true]]
 
-  ;; rejected input never reaches the inner collection
-  (count v) ;=> 1
+  ;; a value its schema refuses
+  (m/validate (key-schema schemas) [nil {:name "Bob" :admin? true}]) ;=> false
 
-  (:message (:error (coll/mutate! v {:id 1} {:name 42})))
-  ;=> "{:name [\"should be a string\"]}"
-  (:name (coll/mutate! v {:id 1} {:name "Alice2"})) ;=> "Alice2"
+  ;; a read schema that takes any key takes no write
+  (map (partial m/validate (key-schema {:read :any})) ks)
+  ;=> [true false false false]
 
-  ;; the query is checked before the value
-  (:message (:error (coll/mutate! v {:id "1"} {:name 42})))
-  ;=> "{:id [\"should be an integer\"]}"
+  ;; no operation
+  (key-schema {})
+  ;throws=>> {:error/message #"Give one or more"}
 
-  ;; delete checks only the query
-  (:type (:error (coll/mutate! v {:bogus 1} nil))) ;=> :invalid-mutation
-  (coll/mutate! v {:id 1} nil) ;=> true
-  (count v) ;=> 0
+  ;; an unknown operation
+  (key-schema {:read by-id :delet by-id})
+  ;throws=>> {:error/message #"no other key"}
 
-  (def v-update-only (validated v-coll {:update [:map {:closed true}]}))
-  (:name (coll/mutate! v-update-only nil {:anything 1 :name "raw"}))
-  ;=> "raw"
-  (:type (:error (coll/mutate! v-update-only {:id 2} {:name "x"})))
-  ;=> :invalid-mutation
+  ;; wire-form: a function, a regex, a schema in the properties of another
+  (wire-form [:map {:in (m/schema :int)} [:a [:fn {:error/message "odd"} odd?]] [:b [:re #"a+"]]])
+  ;=> '[:map {:in :int} [:a [:fn {:error/message "odd"} fn]] [:b [:re "a+"]]]
 
-  (:name (coll/mutate! (validated v-coll {}) nil {:name "anything"}))
-  ;=> "anything"
+  ;; an :orn for a :multi whose :dispatch is a function only
+  (map wire-form [[:multi {:dispatch map? :doc "d"} [true :map]] [:multi {:dispatch :type} [:a :map]]])
+  ;=> [[:orn {:doc "d"} [true :map]] [:multi {:dispatch :type} [:a :map]]]
   )
 
 ^:rct/test

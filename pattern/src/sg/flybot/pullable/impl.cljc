@@ -9,7 +9,7 @@
    [clojure.walk :as walk]
    [clojure.zip :as zip]
    [sg.flybot.pullable.schema :as schema]
-   [sg.flybot.pullable.util :refer [vars-> variable?]])
+   [sg.flybot.pullable.util :refer [contains-variables? vars-> variable?]])
   #?(:cljs (:require-macros [sg.flybot.pullable.impl])))
 
 ;;=============================================================================
@@ -50,7 +50,9 @@
 ;;
 ;; A MatchFailure represents a failed match with diagnostic information.
 ;; - reason: Human-readable failure message
-;; - matcher-type: Keyword identifying the matcher (e.g., :pred, :map)
+;; - matcher-type: Keyword identifying the matcher (e.g., :pred, :map), or
+;;   :schema (a key the schema does not declare), :pattern (a pattern that
+;;   does not compile) or :opaque (a test met the opaque value in :value)
 ;; - path: Vector of keys/indices showing location in data
 ;; - value: The value that failed to match
 ;; - depth: Integer tracking match progress (for "best failure" selection)
@@ -111,20 +113,37 @@
   (nest-failure (fail "r" :t 1 [:inner] 1) :outer) ;=>> {:path [:outer :inner] :depth 2}
   )
 
-(defrecord ValMatchResult [val vars]
+(deftype Unknown [v])
+
+(defn unknown?
+  "True when `x` is the Unknown a variable binds under an opaque value."
+  [x]
+  (instance? Unknown x))
+
+(defn- opaque-failure
+  "The failure of a test of `v`, an opaque value."
+  [v]
+  (fail "a test met an opaque value" :opaque v))
+
+(defrecord ValMatchResult [val vars opaque]
   IMatchResult
   (-fapply [this f]
     (let [v (f this)]
       (if (failure? v)
         v
-        (ValMatchResult. v vars))))
+        (ValMatchResult. v vars opaque))))
   (-bind [this sym v]
     (cond
       ;; new binding
       (not (contains? vars sym))
-      (ValMatchResult. val (assoc vars sym v))
+      (ValMatchResult. val (assoc vars sym v) opaque)
       ;; unification succeeds - same value
       (= (get vars sym) v)
+      this
+      (or (unknown? (get vars sym)) (unknown? v))
+      (opaque-failure (.-v ^Unknown (if (unknown? v) v (get vars sym))))
+      ;; the values differ only in what a schema does not declare
+      (schema/same-declared? (find vars sym) [sym v])
       this
       ;; unification fails - conflicting values
       :else
@@ -139,6 +158,10 @@
   ;; -bind adds a binding, keeps an equal one, and fails on a conflict
   (map #(-bind (vmr 3 {'a 4}) %1 %2) '[b a a] [5 4 5])
   ;=>> [{:vars {'a 4 'b 5}} {:vars {'a 4}} {:reason "binding conflict for 'a'"}]
+
+  ;; and with :opaque when either value is an Unknown
+  (map #(:matcher-type (-bind (vmr 3 {'a %1}) 'a %2)) [(->Unknown :e) 4] [4 (->Unknown :e)])
+  ;=> [:opaque :opaque]
   )
 
 (defn vapply
@@ -156,15 +179,17 @@
   ([val]
    (vmr val {}))
   ([val vars]
-   (ValMatchResult. val vars)))
+   (ValMatchResult. val vars nil)))
 
 (defn merge-vars
-  "Merge variables from `other` into `mr`, enforcing unification.
-   Returns MatchFailure if same variable has conflicting values."
+  "Merge the variables and opaque values of `other` into `mr`, enforcing
+   unification. Returns MatchFailure if same variable has conflicting values."
   [mr other]
-  (if-let [vo (:vars other)]
-    (reduce-kv (fn [acc sym v] (-bind acc sym v)) mr vo)
-    mr))
+  ;; a direct call of -bind: as a value, a protocol fn dispatches slower
+  (let [r (reduce-kv (fn [acc sym v] (-bind acc sym v)) mr (:vars other))]
+    (if-let [o (when-not (failure? r) (:opaque other))]
+      (update r :opaque merge o)
+      r)))
 
 ^:rct/test
 (comment
@@ -172,7 +197,44 @@
 
   ;; other holds no vars
   (merge-vars (vmr 1 {'a 1}) (vmr 2 nil)) ;=>> {:val 1 :vars {'a 1}}
+
+  ;; and the opaque values of other
+  (:opaque (merge-vars (assoc (vmr 1) :opaque {[:a] 1}) (assoc (vmr 2) :opaque {[:b] 2})))
+  ;=> {[:a] 1 [:b] 2}
   )
+
+(defn- nest-opaque
+  "`result` with key or index `k` before the path of each of its opaque
+   values."
+  [result k]
+  (cond-> result
+    ;; not update-keys: MAGIC runs Clojure 1.10
+    (:opaque result) (update :opaque (fn [o] (into {} (map (fn [[p v]] [(into [k] p) v])) o)))))
+
+(defn- without-opaque
+  "`mr` with no opaque values. Not dissoc: on a record field it returns a
+   plain map."
+  [mr]
+  (cond-> mr (:opaque mr) (assoc :opaque nil)))
+
+(defn- restore-opaque
+  "`result`, of a match run without its opaque values, with `opaque` merged
+   back in."
+  [result opaque]
+  (if (or (nil? opaque) (failure? result))
+    result
+    (update result :opaque #(merge opaque %))))
+
+(defn- unknown-or
+  "An Unknown of the first value in `opaque`, else `v`."
+  [opaque v]
+  (if-let [e (first opaque)] (->Unknown (val e)) v))
+
+(defn- bind-or-unknown
+  "`result`, of a match run without its opaque values, with `sym` bound to
+   `v`, or to an Unknown when the match met one, and `opaque` merged back in."
+  [result opaque sym v]
+  (restore-opaque (-bind result sym (unknown-or (:opaque result) v)) opaque))
 
 ;;=============================================================================
 ;; SECTION 2: Matcher Primitives
@@ -183,10 +245,49 @@
 ;; A matcher is a function that takes a mr and returns a mr,
 ;; or a MatchFailure if not matching.
 
+(def ^:private ^:dynamic *opaque*
+  "(fn [v]) set by the :opaque option of compile-pattern."
+  nil)
+
+(def ^:private zipper-matcher-types
+  "The types of the sub-matchers whose :val is a zipper, not a value."
+  #{:subseq :collect})
+
 (defn matcher
-  "Create a matcher function with metadata tracking its type"
-  [mt f & {:as other}]
-  (with-meta f (merge other {::matcher-type mt})))
+  "Create a matcher function with metadata tracking its type. `::under` names
+   the matchers it runs, `::binds` a symbol it binds, and `::tests?` that it
+   tests the value. A matcher of a value made while `*opaque*` is bound does
+   not run on a value `*opaque*` flags. It fails with :opaque when it or a
+   matcher under it tests. Else it binds an Unknown to each variable under
+   it and records the value in :opaque at path []."
+  [mt f & {::keys [under binds] :as other}]
+  (let [tests? (boolean (or (::tests? other) (some (comp ::tests? meta) under)))
+        syms (cond-> (into #{} (mapcat (comp ::vars meta)) under) binds (conj binds))]
+    (with-meta (if-let [opaque (when-not (zipper-matcher-types mt) *opaque*)]
+                 (fn [mr]
+                   (let [v (:val mr)]
+                     (cond
+                       (not (opaque v)) (f mr)
+                       tests? (opaque-failure v)
+                       :else (reduce #(-bind %1 %2 (->Unknown v)) (update mr :opaque assoc [] v) syms))))
+                 f)
+      (-> other (dissoc ::under ::binds) (assoc ::matcher-type mt ::tests? tests? ::vars syms)))))
+
+^:rct/test
+(comment
+  ;; made while *opaque* is bound, fails a test of a value it flags
+  (map (binding [*opaque* #{:e}] (mvar 'a (mval 1))) [(vmr :e) (vmr 1)])
+  ;=>> [{:matcher-type :opaque :value :e} {:vars {'a 1}}]
+
+  ;; and binds an Unknown to each variable under it
+  (let [r ((binding [*opaque* #{:e}] (mmap {:a (mvar 'a wildcard) :b (mvar 'b wildcard)})) (vmr :e))]
+    [(:opaque r) (map unknown? (vals (:vars r)))])
+  ;=> [{[] :e} [true true]]
+
+  ;; a sub-matcher does not check its zipper, a vector here
+  ((binding [*opaque* vector?] (mseq [(mzone (mval 1)) mterm])) (vmr '(1)))
+  ;=>> {:val '(1)}
+  )
 
 (defn matcher-type
   "Get the matcher type from a matcher's metadata"
@@ -200,7 +301,8 @@
            (fn [{:keys [val] :as mr}]
              (if (pred val)
                mr
-               (fail "Predicate fail" :val val)))))
+               (fail "Predicate fail" :val val)))
+           ::tests? true))
 
 ^:rct/test
 (comment
@@ -244,19 +346,28 @@
   )
 
 (defn mvar
-  "bind a `child` matcher's `:val` to a `sym`"
+  "bind a `child` matcher's `:val` to a `sym`, or an Unknown when `child` met
+   an opaque value"
   [sym child]
   (matcher :var
            (fn [mr]
-             (let [mr' (child mr)]
+             (let [mr' (child (without-opaque mr))]
                (if (failure? mr')
                  mr'
-                 (-bind mr' sym (:val mr')))))
-           ::child-type (matcher-type child)))
+                 (bind-or-unknown mr' (:opaque mr) sym (:val mr')))))
+           ::child-type (matcher-type child)
+           ::under [child]
+           ::binds sym))
 
 ^:rct/test
 (comment
   (map (mvar 'a (mpred even?)) [(vmr 4) (vmr 3)]) ;=>> [{:val 4 :vars {'a 4}} failure?]
+
+  ;; binds an Unknown when its child met an opaque value, not one met before
+  (map #(update (:vars %) 'a unknown?)
+       (map (binding [*opaque* #{:e}] (mvar 'a (mmap {:b (mmap {})})))
+            [(assoc (vmr {:b {}}) :opaque {[:x] :e}) (assoc (vmr {:b :e}) :opaque {[:x] :e})]))
+  ;=> '[{a false} {a true}]
   )
 
 (defn regex?
@@ -266,21 +377,54 @@
      :cljr (instance? System.Text.RegularExpressions.Regex x)
      :cljs (regexp? x)))
 
+;;## Alternatives
+
+(defn- first-match
+  "[i result] of the first of `matchers` that matches `mr` and meets no
+   opaque value, else of the first that matches. Else [nil failure], the
+   first :opaque failure or else the deepest one, nil when there is no
+   matcher. Each matcher runs on `mr` without its opaque values."
+  [matchers mr]
+  (let [mr (without-opaque mr)]
+    (loop [i 0 opaque-match nil opaque-fail nil best-fail nil]
+      (if (< i (count matchers))
+        (let [result ((nth matchers i) mr)]
+          (cond
+            (= :opaque (:matcher-type result)) (recur (inc i) opaque-match (or opaque-fail result) best-fail)
+            (failure? result) (recur (inc i) opaque-match opaque-fail (deeper-failure best-fail result))
+            (:opaque result) (recur (inc i) (or opaque-match [i result]) opaque-fail best-fail)
+            :else [i result]))
+        (or opaque-match [nil (or opaque-fail best-fail)])))))
+
+^:rct/test
+(comment
+  ;; a match that met no opaque value, else the first match, else none
+  (let [ms (binding [*opaque* #{:e}] [(mmap {:a (mmap {})}) (mmap {:b (mmap {})})])]
+    (map #(first (first-match ms (vmr %))) [{:a :e :b {}} {:a :e :b :e} {}]))
+  ;=> [1 0 nil]
+
+  ;; the :opaque of the result holds only what its matcher met
+  (let [[i r] (first-match [(binding [*opaque* #{:e}] (mmap {:a (mmap {})}))]
+                           (assoc (vmr {:a :e}) :opaque {[:x] 1}))]
+    [i (:opaque r)])
+  ;=> [0 {[:a] :e}]
+
+  ;; with no match, a test of an opaque value over another failure
+  (let [ms (binding [*opaque* #{:e}] [(mmap {:b (mval 1)}) (mmap {:a (mval 1)})])]
+    (:matcher-type (second (first-match ms (vmr {:a :e :b 2})))))
+  ;=> :opaque
+  )
+
 (defn mor
-  "a matcher tests `matchers` and returns the first success, or the best (deepest) failure.
+  "a matcher tests `matchers` and returns the result first-match picks.
    Returns identity matcher if `matchers` is empty or nil."
   [matchers]
   (if (seq matchers)
-    (matcher :or
-             (fn [mr]
-               (loop [[m & rest] matchers
-                      best-fail nil]
-                 (if m
-                   (let [result (m mr)]
-                     (if (failure? result)
-                       (recur rest (deeper-failure best-fail result))
-                       result))
-                   (or best-fail (fail "no matchers to try" :or (:val mr)))))))
+    (let [matchers (vec matchers)]
+      (matcher :or
+               (fn [mr]
+                 (restore-opaque (second (first-match matchers mr)) (:opaque mr)))
+               ::under matchers))
     identity))
 
 ^:rct/test
@@ -289,24 +433,29 @@
   (map (mor [(mpred neg?) (mpred even?)]) [(vmr -1) (vmr 2) (vmr 3)])
   ;=>> [{:val -1} {:val 2} failure?]
 
+  ;; keeps the :opaque of mr
+  (:opaque ((binding [*opaque* #{:e}] (mor [(mmap {:a (mmap {})})]))
+            (assoc (vmr {:a :e}) :opaque {[:x] 1})))
+  ;=> {[:x] 1 [:a] :e}
+
   ;; no matchers: the mr unchanged
   ((mor nil) (vmr 42)) ;=>> {:val 42}
   )
 
 (defn mcase
-  "a matcher tests sequentially `kv-matchers`, which is a key to a matcher,
-  bind the successful key to `sym`"
+  "a matcher tests `kv-matchers`, a key to a matcher, as mor tests its
+   matchers, and binds to `sym` the key of the one it takes"
   [kv-matchers sym]
-  (matcher :case
-           (fn [mr]
-             (loop [kvs (partition 2 kv-matchers)
-                    best-fail nil]
-               (if-let [[[k mch] & rest] (seq kvs)]
-                 (let [result (mch mr)]
-                   (if (failure? result)
-                     (recur rest (deeper-failure best-fail result))
-                     (cond-> result sym (-bind sym k))))
-                 (or best-fail (fail "no matchers matched" :case (:val mr))))))))
+  (let [ks (vec (take-nth 2 kv-matchers))
+        ms (vec (take-nth 2 (rest kv-matchers)))]
+    (matcher :case
+             (fn [mr]
+               (let [[i result] (first-match ms mr)]
+                 (if i
+                   (restore-opaque (cond-> result sym (-bind sym (ks i))) (:opaque mr))
+                   (or result (fail "no matchers matched" :case (:val mr))))))
+             ::under ms
+             ::binds sym)))
 
 ^:rct/test
 (comment
@@ -319,17 +468,29 @@
   )
 
 (defn mnot
-  "a matcher that succeeds when `child` fails, and fails when `child` succeeds"
+  "a matcher that succeeds when `child` fails, and fails when `child`
+   succeeds. Fails with :opaque when `child` fails with :opaque or meets an
+   opaque value."
   [child]
   (matcher :not
            (fn [mr]
-             (if (failure? (child mr))
-               mr
-               (fail "negation failed: child matcher succeeded" :not (:val mr))))))
+             (let [result (child (without-opaque mr))]
+               (cond
+                 (= :opaque (:matcher-type result)) result
+                 (failure? result) mr
+                 (:opaque result) (let [[path v] (first (:opaque result))] (assoc (opaque-failure v) :path path))
+                 :else (fail "negation failed: child matcher succeeded" :not (:val mr)))))
+           ::tests? true))
 
 ^:rct/test
 (comment
   (map (mnot (mval 3)) [(vmr 4) (vmr 3)]) ;=>> [{:val 4} failure?]
+
+  ;; fails with :opaque when child tests an opaque value, or meets one
+  ((binding [*opaque* #{:e}] (mnot (mmap {:a (mval 1)}))) (vmr {:a :e}))
+  ;=>> {:matcher-type :opaque}
+  ((binding [*opaque* #{:e}] (mnot (mmap {:a (mmap {})}))) (vmr {:a :e}))
+  ;=>> {:matcher-type :opaque :path [:a]}
   )
 
 ;;## Map matcher
@@ -342,23 +503,24 @@
   [matcher-map]
   (matcher :map
            (fn [mr]
-             (let [m (:val mr)
-                   is-map? (map? m)]
+             (let [m (:val mr)]
                (if-not #?(:cljs (satisfies? ILookup m)
                           :default (instance? clojure.lang.ILookup m))
                  (fail (str "expected map, got " (pr-str (type m))) :map m)
                  (reduce
                   (fn [mr' [k mch]]
-                    (let [result (mch (vmr (get m k)))]
-                      (if (failure? result)
-                        (reduced (nest-failure result k))
-                        (-> mr'
-                            (update :val assoc k (:val result))
-                            (merge-vars result)))))
+                    (let [result (mch (vmr (get m k)))
+                          merged (if (failure? result)
+                                   result
+                                   (merge-vars (update mr' :val assoc k (:val result)) (nest-opaque result k)))]
+                      (if (failure? merged)
+                        (reduced (nest-failure merged k))
+                        merged)))
                   ;; For maps: preserve unmatched keys (passthrough)
                   ;; For ILookup: start with empty map (can't enumerate)
-                  (if is-map? mr (assoc mr :val {}))
-                  matcher-map))))))
+                  (if (map? m) mr (assoc mr :val {}))
+                  matcher-map))))
+           ::under (vals matcher-map)))
 
 ^:rct/test
 (comment
@@ -437,14 +599,17 @@
 
                  :else
                  (let [node (zip/node zip)
-                       result (child (assoc zmr :val node))]
-                   (if (failure? result)
-                     result
-                     (let [nv (:val result)
-                           z' (if (= node nv) zip (zip/replace zip nv))]
-                       (-> zmr
-                           (assoc :val (zip-advance z'))
-                           (merge-vars result))))))))))
+                       index #(count (zip/lefts zip))
+                       result (child (assoc (without-opaque zmr) :val node))
+                       merged (if (failure? result)
+                                result
+                                (let [nv (:val result)
+                                      z' (if (= node nv) zip (zip/replace zip nv))]
+                                  (-> zmr
+                                      (assoc :val (zip-advance z'))
+                                      (merge-vars (cond-> result (:opaque result) (nest-opaque (index)))))))]
+                   (cond-> merged (failure? merged) (nest-failure (index)))))))
+           ::under [child]))
 
 ^:rct/test
 (comment
@@ -491,19 +656,23 @@
    (let [children (expand-optionals sub-matchers)]
      (matcher :subseq
               (fn [zmr]
-                (let [result (reduce (fn [[zmr' acc idx] child]
+                (let [result (reduce (fn [[zmr' acc] child]
                                        (let [zv (:val zmr')
                                              child-result (child zmr')]
                                          (if (failure? child-result)
-                                           (reduced (nest-failure child-result idx))
+                                           (reduced child-result)
                                            [child-result
-                                            (cond-> acc (not (zip/end? zv)) (conj (zip/node zv)))
-                                            (inc idx)])))
-                                     [zmr [] 0] children)]
+                                            (cond-> acc (not (zip/end? zv)) (conj (zip/node zv)))])))
+                                     [(cond-> zmr sym without-opaque) []]
+                                     children)]
                   (if (failure? result)
                     result
-                    (let [[rslt vals _] result]
-                      (cond-> rslt sym (-bind sym (cond->> vals (some? len) (take len))))))))))))
+                    (let [[rslt vals] result]
+                      (if sym
+                        (bind-or-unknown rslt (:opaque zmr) sym (cond->> vals (some? len) (take len)))
+                        rslt)))))
+              ::under children
+              ::binds sym))))
 
 ^:rct/test
 (comment
@@ -512,8 +681,9 @@
    (vmr [2 4 7]))
   ;=>> {:vars {'a [2 4]}}
 
-  ;; a failure carries the index of the matcher that failed
-  ((mseq [(mzsubseq [(mzone wildcard) (mzone (mval 2))] nil)]) (vmr [1 3])) ;=>> {:path [1]}
+  ;; a failure holds the path into the element that failed
+  (:path ((mseq [(mzsubseq [(mzone wildcard) (mzone (mmap {:a (mval 2)}))] nil)]) (vmr [1 {:a 3}])))
+  ;=> [1 :a]
   )
 
 (defn mzoption
@@ -523,6 +693,7 @@
   ([child lazy?]
    (matcher :subseq
             child
+            ::under [child]
             ::optional (fn [c nxt]
                          (let [m1 (mzsubseq (cons (mzone c) nxt) nil)
                                m0 (mzsubseq nxt nil)]
@@ -570,7 +741,7 @@
                                      (if (failure? child-result)
                                        (reduced child-result)
                                        child-result)))
-                                 (vmr initial-z (:vars mr)) children)]
+                                 (assoc mr :val initial-z) children)]
                      (if (failure? result)
                        result
                        ;; Preserve original collection type using empty + into
@@ -582,7 +753,8 @@
                                               (if (list? e)
                                                 (apply list matched)
                                                 (into e matched)))
-                                            matched))))))))))))
+                                            matched)))))))))
+             ::under children)))
 
 ^:rct/test
 (comment
@@ -618,24 +790,30 @@
 
 (defn- try-match-elements
   "Try to match elements from zipper using child matcher.
-   Returns [items final-zipper] where items are matched elements."
+   Returns [items final-zipper opaques] where items are matched elements,
+   and opaques maps an item's index to the opaque values it met, by their
+   path in the sequence."
   [child zmr max-len]
   (loop [z (:val zmr)
-         items []]
+         items []
+         opaques {}]
     (cond
       ;; Hit max limit
       (and max-len (>= (count items) max-len))
-      [items z]
+      [items z opaques]
       ;; End of sequence
       (zip/end? z)
-      [items z]
+      [items z opaques]
       ;; Try to match
       :else
       (let [node (zip/node z)
-            result (child (assoc zmr :val node))]
+            result (child (assoc (without-opaque zmr) :val node))]
         (if (failure? result)
-          [items z]
-          (recur (zip-advance z) (conj items (:val result))))))))
+          [items z opaques]
+          (recur (zip-advance z)
+                 (conj items (:val result))
+                 (cond-> opaques
+                   (:opaque result) (assoc (count items) (:opaque (nest-opaque result (count (zip/lefts z))))))))))))
 
 ^:rct/test
 (comment
@@ -644,12 +822,18 @@
     (map #(first (try-match-elements (mpred even?) zmr %)) [1 nil]))
   ;=> [[2] [2 4]]
   (first (try-match-elements wildcard (vmr (-> (zip/vector-zip [1 2]) zip/down)) nil)) ;=> [1 2]
+
+  ;; with the opaque values of each element, at its position
+  (last (try-match-elements (binding [*opaque* #{:e}] (mmap {}))
+                            (vmr (-> (zip/vector-zip [0 {} :e]) zip/down zip/right)) nil))
+  ;=> {1 {[2] :e}}
   )
 
 (defn- try-lengths
   "Try matching at different lengths in order, returns first success or failure.
-   `lengths` is a seq of lengths to try (e.g., (range min max) or (range max min -1))."
-  [zmr items lengths nxt-matcher sym]
+   `lengths` is a seq of lengths to try (e.g., (range min max) or (range max min -1)).
+   `opaques` maps the index of an item to the opaque values it met."
+  [zmr items opaques lengths nxt-matcher sym]
   (let [start-z (:val zmr)]
     (loop [[len & more] lengths]
       (if (nil? len)
@@ -658,16 +842,24 @@
               attempt (nxt-matcher (assoc zmr :val z-at-len))]
           (if (failure? attempt)
             (recur more)
-            (cond-> (merge-vars zmr attempt)
-              sym (-bind sym (take len items)))))))))
+            (let [met (apply merge (keep (fn [[i o]] (when (< i len) o)) opaques))]
+              (cond-> (merge-vars zmr (cond-> attempt met (update :opaque merge met)))
+                sym (-bind sym (unknown-or met (take len items)))))))))))
 
 ^:rct/test
 (comment
   ;; the first length after which the rest matches, its items bound to sym
   (let [zmr (vmr (-> (zip/vector-zip [1 2 3]) zip/down))
         nxt (mzsubseq [(mzone (mval 3)) mterm] nil)]
-    [(try-lengths zmr [1 2 3] [0 1 2] nxt 'a) (try-lengths zmr [1 2 3] [0 1] nxt 'a)])
+    [(try-lengths zmr [1 2 3] {} [0 1 2] nxt 'a) (try-lengths zmr [1 2 3] {} [0 1] nxt 'a)])
   ;=>> [{:vars {'a [1 2]}} failure?]
+
+  ;; binds an Unknown when one of those items holds an opaque value
+  (let [zmr (vmr (-> (zip/vector-zip [1 2 3]) zip/down))
+        nxt (mzsubseq [(mzone (mval 3)) mterm] nil)
+        r (try-lengths zmr [1 2 3] {1 {[1] :e}} [2] nxt 'a)]
+    [(unknown? ((:vars r) 'a)) (:opaque r)])
+  ;=> [true {[1] :e}]
   )
 
 (defn mzrepeat
@@ -686,7 +878,7 @@
                                  (matcher :subseq
                                           (fn [zmr]
                                             ;; Collect all matching elements up to max-len (nil = unbounded)
-                                            (let [[items _final-z] (try-match-elements child zmr max-len)
+                                            (let [[items _final-z opaques] (try-match-elements child zmr max-len)
                                                   item-count (count items)]
                                               (if (< item-count min-len)
                                                 (fail (str "need at least " min-len " elements, got " item-count) :subseq items)
@@ -694,7 +886,9 @@
                                                 (let [lengths (if greedy?
                                                                 (range item-count (dec min-len) -1)
                                                                 (range min-len (inc item-count)))]
-                                                  (try-lengths zmr items lengths nxt-matcher sym)))))))))
+                                                  (try-lengths zmr items opaques lengths nxt-matcher sym)))))
+                                          ::under (cons zc nxt)
+                                          ::binds sym))))
        ;; Fixed length - match exactly min-len elements
        (mzsubseq (repeat min-len zc) sym)))))
 
@@ -718,22 +912,33 @@
   "A sub-matcher that filters remaining elements by `pred`, collecting matches.
    Consumes all remaining elements but only keeps those matching pred.
    Options:
-   - `sym` if we bind the filtered elements to a symbol"
+   - `sym` if we bind the filtered elements to a symbol, or an Unknown when
+     an element is an opaque value"
   [pred {:keys [sym]}]
-  (matcher :subseq
-           (fn [zmr]
-             (loop [z (:val zmr)
-                    filtered []]
-               (if (zip/end? z)
-                 (cond-> (assoc zmr :val z)
-                   sym (-bind sym filtered))
-                 (let [node (zip/node z)]
-                   (recur (zip-advance z)
-                          (if (pred node) (conj filtered node) filtered))))))))
+  (let [opaque *opaque*]
+    (matcher :subseq
+             (fn [zmr]
+               (loop [z (:val zmr)
+                      filtered []
+                      met nil]
+                 (if (zip/end? z)
+                   (cond-> (assoc zmr :val z)
+                     met (update :opaque merge met)
+                     sym (-bind sym (unknown-or met filtered)))
+                   (let [node (zip/node z)]
+                     (if (and opaque (opaque node))
+                       (recur (zip-advance z) filtered (assoc met [(count (zip/lefts z))] node))
+                       (recur (zip-advance z) (cond-> filtered (pred node) (conj node)) met))))))
+             ::binds sym)))
 
 ^:rct/test
 (comment
   ((mseq [(mzfilter even? {:sym 'evens})]) (vmr [1 2 3 4])) ;=>> {:vars '{evens [2 4]}}
+
+  ;; binds an Unknown when an element is an opaque value
+  (let [r ((binding [*opaque* #{:e}] (mseq [(mzfilter even? {:sym 'evens})])) (vmr [2 :e]))]
+    [(unknown? ((:vars r) 'evens)) (:opaque r)])
+  ;=> [true {[1] :e}]
   )
 
 (defn mzfirst
@@ -743,24 +948,37 @@
    Options:
    - `sym` if we bind the found element to a symbol"
   [pred {:keys [sym]}]
-  (matcher :subseq
-           (fn [zmr]
-             (loop [z (:val zmr)]
-               (if (zip/end? z)
-                 (fail "no element matches predicate" :first nil)
-                 (let [node (zip/node z)]
-                   (if (pred node)
-                     ;; Found it - create a fake end-zipper where zip/root returns the found value
-                     ;; [value :end] is a zipper at end position, zip/root returns (node loc) = value
-                     (cond-> (assoc zmr :val [node :end])
-                       sym (-bind sym node))
-                     (recur (zip-advance z)))))))))
+  (let [opaque *opaque*]
+    (matcher :subseq
+             (fn [zmr]
+               (loop [z (:val zmr)]
+                 (if (zip/end? z)
+                   (fail "no element matches predicate" :first nil)
+                   (let [node (zip/node z)]
+                     (cond
+                       (and opaque (opaque node))
+                       (assoc (opaque-failure node) :path [(count (zip/lefts z))])
+
+                       (pred node)
+                       ;; Found it - create a fake end-zipper where zip/root returns the found value
+                       ;; [value :end] is a zipper at end position, zip/root returns (node loc) = value
+                       (cond-> (assoc zmr :val [node :end])
+                         sym (-bind sym node))
+
+                       :else
+                       (recur (zip-advance z)))))))
+             ::tests? true
+             ::binds sym)))
 
 ^:rct/test
 (comment
   ;; the first element pred accepts, or a failure when none does
   [((mseq [(mzfirst even? {:sym 'e})]) (vmr [1 4 6])) ((mseq [(mzfirst neg? {})]) (vmr [1]))]
   ;=>> [{:val 4 :vars '{e 4}} failure?]
+
+  ;; fails with :opaque at an opaque value before that element
+  ((binding [*opaque* #{:e}] (mseq [(mzfirst even? {})])) (vmr [1 :e 2]))
+  ;=>> {:matcher-type :opaque :path [1]}
   )
 
 (defn mzcollect
@@ -802,7 +1020,8 @@
                          (if (failure? result)
                            (reduced result)
                            result)))
-                     mr children))))
+                     mr children))
+           ::under children))
 
 ^:rct/test
 (comment
@@ -951,7 +1170,10 @@
    args - human-readable argument format string
    parse - matcher that validates and extracts arguments
    make - a (fn [vars] ...) that creates the matcher from parsed vars
-   opts - optional map with :subseq? true for subsequence matchers"
+   opts - optional map:
+     :subseq?      - true for subsequence matchers
+     :pattern-arg? - (fn [args i]), whether argument i is a pattern, and not
+                     data to keep as written; by default each one is"
   ([type args parse make]
    (swap! matcher-specs* assoc type
           {:args args
@@ -966,15 +1188,30 @@
 
 (defmatcher :pred "(? :pred <fn>)"
   (mzone (mvar 'f wildcard))
-  (vars-> [f] (mpred (resolve-fn f))))
+  (vars-> [f] (mpred (resolve-fn f)))
+  {:pattern-arg? (constantly false)})
 
 (defmatcher :val "(? :val <value>)"
   (mzone (mvar 'val wildcard))
-  (vars-> [val] (mval val)))
+  (vars-> [val] (mval val))
+  {:pattern-arg? (constantly false)})
 
 (defmatcher :any "(? :any)"
   mterm  ;; no args expected
-  (vars-> [] wildcard))
+  (vars-> [] (matcher :wildcard identity)))
+
+^:rct/test
+(comment
+  ;; made while *opaque* is bound, it records an opaque value
+  ((binding [*opaque* #{1}] (core->matcher '(? :any))) (vmr 1))
+  ;=>> {:opaque {[] 1}}
+  )
+
+(defn- check-data
+  "Throws when `x`, the data `what` names, holds a variable: it would not bind."
+  [what x]
+  (when (contains-variables? x)
+    (throw (ex-info (str what " holds a variable") {:value x}))))
 
 (defmatcher :map "(? :map <key> <pattern>...)"
   ;; Collect key-pattern pairs as flat variadic args
@@ -985,12 +1222,18 @@
                          (every? matcher-type (take-nth 2 (rest pairs))))
             (throw (ex-info "Invalid :map args: expected alternating keys and matchers"
                             {:pairs pairs})))
-          (mmap (apply hash-map pairs))))
+          (run! #(check-data "Key" %) (take-nth 2 pairs))
+          (mmap (apply hash-map pairs)))
+  {:pattern-arg? (fn [_ i] (odd? i))})
 
 ^:rct/test
 (comment
   ;; keys and patterns must alternate
   (core->matcher '(? :map :a)) ;throws=>> {:error/data {:pairs [:a]}}
+
+  ;; a key must not hold a variable
+  (core->matcher '(? :map [nil {:name ?n}] (? :any)))
+  ;throws=>> {:error/message "Key holds a variable"}
   )
 
 (defmatcher :one "(? :one <matcher>)"
@@ -1034,8 +1277,9 @@
                 max-len (:max kw-args)
                 sym (:as kw-args)
                 greedy? (contains? kw-args :greedy)]
+            (check-data ":as" sym)
             (mzrepeat child min-len {:max-len max-len :greedy? greedy? :sym sym})))
-  {:subseq? true})
+  {:subseq? true :pattern-arg? (fn [_ i] (zero? i))})
 
 (defmatcher :seq "(? :seq <matcher>...)"
   ;; Collect matchers as variadic args
@@ -1077,13 +1321,19 @@
             (throw (ex-info (str "Invalid :case arguments. Expected: "
                                  "(? :case [<sym>] <key> <matcher>...)")
                             {:items items})))
-          (mcase (vec items) sym)))
+          (run! #(check-data "Key" %) (take-nth 2 items))
+          (mcase (vec items) sym))
+  {:pattern-arg? (fn [args i] (= (symbol? (first args)) (even? i)))})
 
 ^:rct/test
 (comment
   ;; keys and patterns must alternate
   (core->matcher '(? :case :a (? :any) :b))
   ;throws=>> {:error/message "Invalid :case arguments. Expected: (? :case [<sym>] <key> <matcher>...)"}
+
+  ;; a key must not hold a variable
+  (core->matcher '(? :case [?k] (? :any)))
+  ;throws=>> {:error/message "Key holds a variable"}
   )
 
 (defmatcher :filter "(? :filter <pred> [<sym>])"
@@ -1091,21 +1341,22 @@
              (mzoption (mvar 'sym (mpred symbol?)))]
             nil)
   (vars-> [pred sym] (mzfilter pred {:sym sym}))
-  {:subseq? true})
+  {:subseq? true :pattern-arg? (fn [_ i] (pos? i))})
 
 (defmatcher :first "(? :first <pred> [<sym>])"
   (mzsubseq [(mzone (mvar 'pred (mpred ifn?)))
              (mzoption (mvar 'sym (mpred symbol?)))]
             nil)
   (vars-> [pred sym] (mzfirst pred {:sym sym}))
-  {:subseq? true})
+  {:subseq? true :pattern-arg? (fn [_ i] (pos? i))})
 
 (defmatcher :sub "(? :sub [<matcher>] <fn>)"
   (mzsubseq [(mzoption (mvar 'child (mpred matcher-type)))
              (mzone (mvar 'f (mpred ifn?)))]
             nil)
   (vars-> [child f]
-          (mchain [(or child wildcard) (msub f)])))
+          (mchain [(or child wildcard) (msub f)]))
+  {:pattern-arg? (fn [args i] (< i (dec (count args))))})
 
 ^:rct/test
 (comment
@@ -1119,7 +1370,8 @@
   (vars-> [f]
           (matcher :update
                    (fn [mr]
-                     (assoc mr :val (f (:val mr)))))))
+                     (assoc mr :val (f (:val mr))))))
+  {:pattern-arg? (constantly false)})
 
 (defmatcher :regex "(? :regex <pattern>)"
   (mzone (mvar 'pattern (mpred regex?)))
@@ -1132,7 +1384,9 @@
                          (if-let [result (re-matches pattern v)]
                            ;; re-matches returns: string (no groups), or vector [full-match & groups]
                            (assoc mr :val (if (string? result) [result] result))
-                           (fail (str "regex " pattern " did not match: " (pr-str v)) :regex v))))))))
+                           (fail (str "regex " pattern " did not match") :regex v)))))
+                   ::tests? true))
+  {:pattern-arg? (constantly false)})
 
 ^:rct/test
 (comment
@@ -1142,7 +1396,7 @@
 
   ;; fails on a string it does not match, and on a value that is not a string
   (map (core->matcher (list '? :regex #"a")) [(vmr "b") (vmr nil)])
-  ;=>> [failure? {:reason "expected string for regex match, got nil"}]
+  ;=>> [{:reason "regex a did not match"} {:reason "expected string for regex match, got nil"}]
   )
 
 (defn- get-spec
@@ -1214,22 +1468,54 @@
 ;; A rewrite rule is a function: pattern -> core-pattern | nil
 ;;-----------------------------------------------------------------------------
 
+(defn- walk-patterns
+  "`x` with `f` applied to each pattern it holds. Data stays as written: a map
+   key, an argument that is no :pattern-arg? of its form, the value of a
+   variable's option, and an fn form, which resolve-fn evaluates."
+  [f x]
+  (cond
+    (fn-form? x) x
+
+    ;; not update-vals: MAGIC runs Clojure 1.10
+    (and (map? x) (not (record? x)))
+    (reduce-kv (fn [m k v] (assoc m k (f v))) (empty x) x)
+
+    (and (seq? x) (= '? (first x)))
+    (let [args     (drop 2 x)
+          pattern? (:pattern-arg? (get @matcher-specs* (second x)) (constantly true))]
+      (apply list (concat (take 2 x)
+                          (map-indexed (fn [i arg] (if (pattern? args i) (f arg) arg)) args))))
+
+    (and (seq? x) (variable? (first x)))
+    (cons (f (first x)) (rest x))
+
+    :else (walk/walk f identity x)))
+
+^:rct/test
+(comment
+  ;; f gets the patterns, and not the data beside them
+  (map #(walk-patterns (constantly 'p) %)
+       '[{:a 1} [1 2] (? :or 1 2) (?x :default 1) (fn [x] x) (?)])
+  ;=> '[{:a p} [p p] (? :or p p) (p :default 1) (fn [x] x) (?)]
+
+  ;; each form says which of its arguments are patterns
+  (map #(walk-patterns (constantly 'p) %)
+       '[(? :val 1) (? :pred f) (? :regex r) (? :update f) (? :map :a 1 :b 2) (? :repeat 1 :min 2) (? :filter f x)
+         (? :first f x) (? :sub f) (? :sub 1 f) (? :case :a 1 :b 2) (? :case t :a 1 :b 2)])
+  ;=>
+  '[(? :val 1) (? :pred f) (? :regex r) (? :update f) (? :map :a p :b p) (? :repeat p :min 2) (? :filter f p)
+    (? :first f p) (? :sub f) (? :sub p f) (? :case :a p :b p) (? :case p :a p :b p)]
+  )
+
 (defn rewrite-pattern
-  "Rewrite syntax sugar to core patterns.
-   Uses postwalk to apply rules bottom-up (inner forms first).
-   Skips descending into fn forms (they're kept as-is for resolve-fn).
-   For maps, only walks values (keys are literal lookup keys).
+  "Rewrite syntax sugar to core patterns, inner patterns first, see
+   `walk-patterns`.
    Each rule is a fn: pattern -> core-pattern or nil"
   [ptn rules]
-  (let [apply-rules (fn [x] (or (some #(% x) rules) x))]
-    ((fn walk [x]
-       (cond
-         (fn-form? x) x
-         ;; not update-vals: MAGIC runs Clojure 1.10
-         (and (map? x) (not (record? x)))
-         (apply-rules (reduce-kv (fn [m k v] (assoc m k (walk v))) (empty x) x))
-         :else (apply-rules (walk/walk walk identity x))))
-     ptn)))
+  ((fn rewrite [x]
+     (let [x (walk-patterns rewrite x)]
+       (or (some #(% x) rules) x)))
+   ptn))
 
 ^:rct/test
 (comment
@@ -1407,9 +1693,10 @@
 ^:rct/test
 (comment
   (map parse-matching-var '[?x? ?x+ ?_*!])
-  ;=> '[{:sym ?x :quantifier :optional :greedy? false}
-  ;     {:sym ?x :quantifier :one-or-more :greedy? false}
-  ;     {:sym nil :quantifier :zero-or-more :greedy? true}]
+  ;=>
+  '[{:sym ?x :quantifier :optional :greedy? false}
+    {:sym ?x :quantifier :one-or-more :greedy? false}
+    {:sym nil :quantifier :zero-or-more :greedy? true}]
 
   ;; nil without a quantifier or a ? prefix
   (map parse-matching-var '[?x x* 1]) ;=> [nil nil nil]
@@ -1423,13 +1710,12 @@
    - ?x+ -> (? :repeat (? :any) :min 1 :max nil :as x)
    - ?x* -> (? :repeat (? :any) :min 0 :max nil :as x)
    - ?x+!, ?x*! -> same with :greedy
-   Bare ? is not a matching var - it's the core pattern marker.
+   Throws for another symbol that starts with ?, such as ?x?*.
    Returns nil if not applicable."
   [x]
   (when (symbol? x)
     (let [nm (name x)]
-      (when (and (= \? (first nm))
-                 (> (count nm) 1))  ;; bare ? is not a matching var
+      (when (= \? (first nm))
         (if-let [{:keys [sym quantifier greedy?]} (parse-matching-var x)]
           ;; Quantified var: ?x?, ?x+, ?x*, etc.
           (let [var-sym (when sym (symbol (subs (name sym) 1)))
@@ -1450,10 +1736,11 @@
 
           ;; Simple var: ?x or ?_ (must not contain forbidden chars)
           (let [var-name (subs nm 1)]
-            (when-not (re-find forbidden-var-chars var-name)
-              (if (= "_" var-name)
-                '(? :any)
-                (list '? :var (symbol var-name) '(? :any))))))))))
+            (when (or (= "" var-name) (re-find forbidden-var-chars var-name))
+              (throw (ex-info (str x " is not a variable") {:symbol x})))
+            (if (= "_" var-name)
+              '(? :any)
+              (list '? :var (symbol var-name) '(? :any)))))))))
 
 ^:rct/test
 (comment
@@ -1464,12 +1751,17 @@
 
   ;; ?x+ needs one element, ?x*! none and is greedy, ?_* binds nothing
   (map matching-var-rewrite '[?x+ ?x*! ?_*])
-  ;=> '[(? :repeat (? :any) :min 1 :max nil :as x)
-  ;     (? :repeat (? :any) :min 0 :max nil :as x :greedy)
-  ;     (? :repeat (? :any) :min 0 :max nil)]
+  ;=>
+  '[(? :repeat (? :any) :min 1 :max nil :as x)
+    (? :repeat (? :any) :min 0 :max nil :as x :greedy)
+    (? :repeat (? :any) :min 0 :max nil)]
 
-  ;; nil without ?, for the bare ?, and for a name with a forbidden character
-  (map matching-var-rewrite '[x ? ?a!b]) ;=> [nil nil nil]
+  ;; nil without ?
+  (matching-var-rewrite 'x) ;=> nil
+
+  ;; a ? alone, and a name with a forbidden character
+  (matching-var-rewrite '?) ;throws=>> {:error/message "? is not a variable"}
+  (matching-var-rewrite '?a!b) ;throws=>> {:error/message "?a!b is not a variable"}
   )
 
 ;;-----------------------------------------------------------------------------
@@ -1501,6 +1793,7 @@
 ;; Built-in chain option: :default - provides default for nil values
 (register-var-option! :default
                       (fn [default-val]
+                        (check-data ":default" default-val)
                         (list '? :sub (fn [x] (if (nil? x) default-val x)))))
 
 ^:rct/test
@@ -1508,6 +1801,8 @@
   ;; :default replaces nil only
   (map (core->matcher ((@var-option-handlers :default) 42)) [(vmr nil) (vmr 5)])
   ;=>> [{:val 42} {:val 5}]
+
+  ((@var-option-handlers :default) '[?y]) ;throws=>> {:error/message ":default holds a variable"}
   )
 
 ;;-----------------------------------------------------------------------------
@@ -1573,13 +1868,15 @@
   (:wrap-var? (apply-structural-options {:inner '(? :any)} [[:take 2]])) ;=> false
   )
 
+(declare default-rewrite-rules)
+
 (defn- apply-chain-options
   "Apply chain options (like :when) that post-process the result."
   [base opt-pairs]
   (let [opt-patterns (for [[k v] opt-pairs
                            :let [handler (get @var-option-handlers k)]
                            :when handler]
-                       (handler v))]
+                       (rewrite-pattern (handler v) default-rewrite-rules))]
     (if (seq opt-patterns)
       (apply list '? :-> base opt-patterns)
       base)))
@@ -1587,6 +1884,11 @@
 ^:rct/test
 (comment
   (apply-chain-options '(? :any) [[:when 'odd?] [:take 3]]) ;=> '(? :-> (? :any) (? :pred odd?))
+
+  ;; the sugar a handler returns, rewritten
+  (with-redefs [var-option-handlers (atom {:matches identity})]
+    (apply-chain-options '(? :any) [[:matches '[?a]]]))
+  ;=> '(? :-> (? :any) (? :seq (? :one (? :var a (? :any))) (? :term)))
 
   ;; no chain option
   (apply-chain-options '(? :any) [[:take 3]]) ;=> '(? :any)
@@ -1597,6 +1899,31 @@
 
 (defn- chain-option? [k]
   (contains? @var-option-handlers k))
+
+(defn- var-option-pairs
+  "The [option value] pairs of `opts`. Throws on an option neither
+   registry knows, or on one with no value."
+  [opts]
+  (let [pairs (partition-all 2 opts)]
+    (doseq [[k :as pair] pairs]
+      (cond
+        (not (or (structural-option? k) (chain-option? k)))
+        (throw (ex-info (str "Unknown variable option " (pr-str k)) {:option k}))
+
+        (= 1 (count pair))
+        (throw (ex-info (str "Variable option " k " has no value") {:option k}))))
+    pairs))
+
+^:rct/test
+(comment
+  (var-option-pairs [:when 'odd? :take 2]) ;=> '[[:when odd?] [:take 2]]
+
+  (var-option-pairs [:whne 'pos?])
+  ;throws=>> {:error/message "Unknown variable option :whne"}
+
+  (var-option-pairs [:take 2 :when])
+  ;throws=>> {:error/message "Variable option :when has no value"}
+  )
 
 (defn- parse-var-context
   "Parse a var symbol or already-rewritten pattern into context map.
@@ -1642,18 +1969,20 @@
 (comment
   ;; a quantified var
   (map parse-var-context '[?x* ?x+ ?x?])
-  ;=> '[{:var-sym x :inner (? :any) :min-len 0 :greedy? false}
-  ;     {:var-sym x :inner (? :any) :min-len 1 :greedy? false}
-  ;     {:var-sym x :inner (? :any) :min-len 0 :max-len 1}]
+  ;=>
+  '[{:var-sym x :inner (? :any) :min-len 0 :greedy? false}
+    {:var-sym x :inner (? :any) :min-len 1 :greedy? false}
+    {:var-sym x :inner (? :any) :min-len 0 :max-len 1}]
 
   ;; a simple var, ?_ binding nothing
   (map parse-var-context '[?x ?_]) ;=> '[{:var-sym x :inner (? :any)} {:var-sym nil :inner (? :any)}]
 
   ;; a pattern an earlier rule rewrote
   (map parse-var-context '[(? :any) (? :var x (? :val 1)) (? :repeat (? :any) :min 1 :as x :greedy)])
-  ;=> '[{:inner (? :any)}
-  ;     {:var-sym x :inner (? :val 1)}
-  ;     {:var-sym x :inner (? :any) :min-len 1 :max-len nil :greedy? true}]
+  ;=>
+  '[{:inner (? :any)}
+    {:var-sym x :inner (? :val 1)}
+    {:var-sym x :inner (? :any) :min-len 1 :max-len nil :greedy? true}]
 
   ;; nil for anything else
   (map parse-var-context '[(? :map) ?a*b foo]) ;=> [nil nil nil]
@@ -1664,11 +1993,12 @@
    Options are processed in two phases:
    1. Structural options (:take, :skip) - modify the base pattern
    2. Chain options (:when, :default) - post-process the result
+   Throws on an unknown option or one with no value.
    Returns nil if not applicable."
   [form]
   (when (seq? form)
     (when-let [ctx (parse-var-context (first form))]
-      (let [opt-pairs (partition 2 (rest form))
+      (let [opt-pairs (var-option-pairs (rest form))
             struct-opts (filter (fn [[k _]] (structural-option? k)) opt-pairs)
             chain-opts (filter (fn [[k _]] (chain-option? k)) opt-pairs)
             ;; Apply structural options to build the inner pattern
@@ -1740,9 +2070,9 @@
 
 (defn- check-pattern!
   "Validate pattern against schema. Throws on violation.
-   Returns [ptn var-schemas], see schema/check-pattern!."
-  [ptn s]
-  (schema/check-pattern! ptn s core-pattern?))
+   Returns the pattern, see schema/check-pattern!."
+  [ptn s opaque]
+  (schema/check-pattern! ptn s core-pattern? (or opaque (constantly false))))
 
 ;;-----------------------------------------------------------------------------
 ;; Pattern Compilation (Phase 2)
@@ -1750,20 +2080,13 @@
 
 (defn core->matcher
   "Compile a core pattern to a matcher.
-   Expects only (? :type ...) core patterns (use rewrite-pattern first for syntax sugar).
-   Uses postwalk to compile bottom-up, avoiding stack overflow on deep nesting."
+   Expects only (? :type ...) core patterns (use rewrite-pattern first for syntax sugar)."
   [ptn]
-  (walk/postwalk (fn [x]
-                   (cond
-                     ;; Already a matcher - return as-is
-                     (matcher-type x) x
-                     ;; Core pattern with compiled children - build matcher
-                     (core-pattern? x)
-                     (or (rule-of core-rule x)
-                         (throw (ex-info "Failed to compile core pattern" {:pattern x})))
-                     ;; Other values - keep as-is (literals, etc.)
-                     :else x))
-                 ptn))
+  (let [x (walk-patterns core->matcher ptn)]
+    (if (core-pattern? x)
+      (or (rule-of core-rule x)
+          (throw (ex-info "Failed to compile core pattern" {:pattern x})))
+      x)))
 
 ^:rct/test
 (comment
@@ -1787,8 +2110,8 @@
 
 (defn- wrap-with-schema-filter
   "Wrap matcher to filter :val and the vars by schema structure."
-  [matcher s var-schemas]
-  (schema/wrap-with-schema-filter matcher s var-schemas failure?))
+  [matcher s]
+  (schema/wrap-with-schema-filter matcher s failure?))
 
 (defn compile-pattern
   "Compile a pattern through two phases:
@@ -1801,6 +2124,11 @@
      :schema  - schema to validate pattern against at compile time
      :resolve - custom symbol resolver (fn [sym] -> var-or-value)
      :eval-fn - custom form evaluator (fn [form] -> value)
+     :opaque  - (fn [v]) flags the values a match does not look into.
+                Each variable under one binds an Unknown, and the result's
+                :opaque holds the value by its path. A test of one fails
+                with :opaque, as do a test of an Unknown and :not of a match
+                that met one. :or takes any match over that failure.
    The :resolve and :eval-fn options enable:
    - Sandboxed evaluation for security (e.g., using SCI)
    - CLJS compatibility (provide SCI's resolve/eval)
@@ -1840,27 +2168,37 @@
                       {:resolve sci/resolve :eval-fn sci/eval})"
   ([ptn]
    (compile-pattern ptn nil))
-  ([ptn {:keys [rules only schema resolve eval-fn]}]
-   (let [rewritten (cond
-                     only (rewrite-pattern ptn only)
-                     rules (-> ptn
-                               (rewrite-pattern rules)  ; custom rules first
-                               (rewrite-pattern default-rewrite-rules))  ; then defaults
-                     :else (rewrite-pattern ptn default-rewrite-rules))]
-     (try
-       (let [[checked var-schemas] (check-pattern! rewritten schema)]
-         (binding [*resolve-sym* (or resolve *resolve-sym*)
-                   *eval-form* (or eval-fn *eval-form*)]
-           (cond-> (core->matcher checked)
-             schema (wrap-with-schema-filter schema var-schemas))))
-       (catch #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) e
-         (constantly (fail (ex-message e) :schema nil)))))))
+  ([ptn {:keys [rules only schema resolve eval-fn opaque]}]
+   (try
+     (let [rewritten (cond
+                       only (rewrite-pattern ptn only)
+                       rules (-> ptn
+                                 (rewrite-pattern rules)  ; custom rules first
+                                 (rewrite-pattern default-rewrite-rules))  ; then defaults
+                       :else (rewrite-pattern ptn default-rewrite-rules))
+           checked (check-pattern! rewritten schema opaque)]
+       (binding [*resolve-sym* (or resolve *resolve-sym*)
+                 *eval-form* (or eval-fn *eval-form*)
+                 *opaque* (or opaque *opaque*)]
+         (let [m (core->matcher checked)]
+           (when-not (matcher-type m)
+             (throw (ex-info (str "Not a pattern: " (pr-str ptn)) {:pattern ptn})))
+           (cond-> m schema (wrap-with-schema-filter schema)))))
+     (catch #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) e
+       (let [f (fail (ex-message e) (if (::schema/undeclared (ex-data e)) :schema :pattern) nil)]
+         (with-meta (constantly f) {::compile-failure f}))))))
 
 ^:rct/test
 (comment
   ;; rewrites with the default rules, then compiles
   ((compile-pattern '{:user {:name ?n} :tags [?t ?more*]}) (vmr {:user {:name "A"} :tags [:a :b]}))
   ;=>> {:vars {'n "A" 't :a 'more [:b]}}
+
+  ;; data in a form stays as written: a default, a value and a :case key
+  (map (fn [[p v]] (:vars ((compile-pattern p) (vmr v))))
+       '[[{:a (?x :default [])} {}] [{:a (?x :default {:b #{1}})} {}]
+         [(? :var x (? :val {:b [1]})) {:b [1]}] [(? :case k {:b 1} (? :any)) 1]])
+  ;=> '[{x []} {x {:b #{1}}} {x {:b [1]}} {k {:b 1}}]
 
   ;; :rules run before the default rules
   ((compile-pattern '(not-nil ?n) {:rules [(fn [x] (when (and (seq? x) (= 'not-nil (first x)))
@@ -1879,9 +2217,49 @@
                       (vmr {:name "A" :age 30})))
   ;=> [{:name "A"} '{n "A"}]
 
-  ;; a pattern the schema refuses compiles to a matcher that fails
-  ((compile-pattern '{:age ?a} {:schema {:name :string}}) (vmr {}))
-  ;=>> {:matcher-type :schema :reason "Key :age not in schema"}
+  ;; an invalid pattern fails with :schema for an undeclared key, else :pattern
+  (map #(:matcher-type ((compile-pattern % {:schema {:name :string}}) (vmr {})))
+       ['{:age ?a} '[?n]])
+  ;=> [:schema :pattern]
+
+  ;; a literal is no pattern on its own
+  (map #(:reason (compile-failure (compile-pattern %))) [nil "a"])
+  ;=> ["Not a pattern: nil" "Not a pattern: \"a\""]
+
+  ;; a variable bound twice: a difference in :pw, which no place declares, does
+  ;; not show, one in :n does
+  (let [m (compile-pattern '{:a ?x :b ?x} {:schema {:a {:n :number} :b {:n :number}}})]
+    (map #(:vars (m (vmr %))) [{:a {:n 1 :pw "s"} :b {:n 1 :pw "t"}} {:a {:n 1} :b {:n 2}}]))
+  ;=> '[{x {:n 1}} nil]
+
+  ;; a variable is trimmed by the schema of the place that bound it
+  (let [m (compile-pattern '(? :or {:member {:u ?u}} {:admin {:u ?u}})
+                           {:schema {:member {:u {:name :string}}
+                                     :admin  {:u {:name :string :secret :string}}}})]
+    (map #(:vars (m (vmr {% {:u {:name "ann" :secret "pw"}}}))) [:member :admin]))
+  ;=> '[{u {:name "ann"}} {u {:name "ann" :secret "pw"}}]
+
+  ;; :opaque records a value it flags by its path, and binds an Unknown to
+  ;; each variable under it
+  (let [r ((compile-pattern '[{:a {:b ?x}} {:a ?y}] {:opaque :error}) (vmr [{:error 1} {:a 2}]))]
+    [(:val r) (update (:vars r) 'x unknown?) (:opaque r)])
+  ;=> [[{:error 1} {:a 2}] '{x true y 2} {[0] {:error 1}}]
+
+  ;; also when the schema trims the value before the match
+  (:opaque ((compile-pattern '[?x ?more*] {:schema [:tuple :number :string] :opaque :error}) (vmr [1 {:error 1}])))
+  ;=> {[1] {:error 1}}
+  )
+
+(defn compile-failure
+  "The failure of `m` when compile-pattern could not compile its pattern,
+   else nil."
+  [m]
+  (::compile-failure (meta m)))
+
+^:rct/test
+(comment
+  (map #(:matcher-type (compile-failure (compile-pattern % {:schema {:a :string}}))) ['{:a ?a} '{:b ?b}])
+  ;=> [nil :schema]
   )
 
 (defn restrict-vars
@@ -1898,37 +2276,6 @@
                 (vmr {:posts []}))]
     (restrict-vars '{all [{:id 1 :views 10}]} result))
   ;=> '{all [{:id 1}]}
-  )
-
-(defn restrict-element
-  "Trim `value`, an element written to the collection at `path`, to the keys
-   `schema` declares for one element. Steps through seq and [:map-of K V]
-   schemas until it reaches a record map or a leaf."
-  [value schema path]
-  (schema/filter-by-schema
-   value
-   (loop [s (reduce (fn [s k]
-                      (let [{:keys [type child-schema]} (get-schema-info s)]
-                        (if child-schema (child-schema k) (when (#{:any :map :seq} type) :any))))
-                    schema
-                    path)]
-     (let [{:keys [type child-schema valid-keys]} (get-schema-info s)]
-       (if (and child-schema (not valid-keys) (#{:seq :map} type))
-         (recur (child-schema 0))
-         s)))))
-
-^:rct/test
-(comment
-  ;; through seq and [:map-of k v] schemas, to the schema of one element
-  (restrict-element {:role/name :admin :x 2}
-                    {:roles [:map-of :map [{:role/name :keyword}]]}
-                    [:roles])
-  ;=> {:role/name :admin}
-
-  ;; whole under a schema that declares no keys, dropped under an undeclared key
-  [(restrict-element {:id 3 :x 1} {:posts :any} [:posts])
-   (restrict-element {:id 3 :x 1} {:posts [{:id :number}]} [:secrets])]
-  ;=> [{:id 3 :x 1} nil]
   )
 
 ;;-----------------------------------------------------------------------------
@@ -2043,6 +2390,8 @@
      :schema  - schema for compile-time validation
      :resolve - custom symbol resolver (fn [sym] -> value)
      :eval-fn - custom form evaluator (fn [form] -> value)
+     :opaque  - (fn [v]) flags the values a match does not look into,
+                see compile-pattern
 
    Special binding: $ is bound to the matched/transformed value.
 

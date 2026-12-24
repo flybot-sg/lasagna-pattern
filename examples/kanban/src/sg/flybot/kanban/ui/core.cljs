@@ -266,9 +266,9 @@
       ;; projects
       :project/name   (swap! app assoc :new-project (first args))
       :project/create (do (.preventDefault dom-event)
-                          (pull! {:member {:projects {nil {:project/name (str/trim (:new-project s))}}}}
+                          (pull! {:member {:projects {[nil {:project/name (str/trim (:new-project s))}] '?project}}}
                                  (fn [r]
-                                   (swap! app assoc :new-project "" :project (:project/id (get r 'projects)))
+                                   (swap! app assoc :new-project "" :project (:project/id (get r 'project)))
                                    (refresh-me!))
                                  api-error!))
 
@@ -281,13 +281,13 @@
       :members/add      (let [{:keys [email role]} (:members s)]
                           (.preventDefault dom-event)
                           (swap! app assoc-in [:members :email] "")
-                          (member-change! {:member {:members {nil {:project/id (:project s)
-                                                                   :user/email (str/trim email)
-                                                                   :member/role role}}}}))
+                          (member-change! {:member {:members {[nil {:project/id (:project s)
+                                                                    :user/email (str/trim email)
+                                                                    :member/role role}] '?_}}}))
       :members/set-role (let [[uid r] args]
-                          (member-change! {:member {:members {{:project/id (:project s) :user/id uid}
-                                                              {:member/role (keyword r)}}}}))
-      :members/remove   (member-change! {:member {:members {{:project/id (:project s) :user/id (first args)} nil}}})
+                          (member-change! {:member {:members {[{:project/id (:project s) :user/id uid}
+                                                               {:member/role (keyword r)}] '?_}}}))
+      :members/remove   (member-change! {:member {:members {[{:project/id (:project s) :user/id (first args)} nil] '?_}}})
 
       ;; settings: the project's name and lanes, its connectors
       :settings/open        (do (swap! app state/open-settings)
@@ -307,9 +307,9 @@
                                   edits (state/settings-edits s)]
                               (.preventDefault dom-event)
                               (when (and (seq edits) (not (state/settings-problem s)))
-                                (pull! {:member {:projects {{:project/id pid} edits}}}
+                                (pull! {:member {:projects {[{:project/id pid} edits] '?project}}}
                                        (fn [r]
-                                         (let [p (get r 'projects)]
+                                         (let [p (get r 'project)]
                                            (swap! app update :settings
                                                   #(when % (assoc % :name (:project/name p) :lanes (vec (:project/lanes p))))))
                                          (toast! :info "Saved")
@@ -326,9 +326,9 @@
                               ;; one at a time: a second click would add the repo twice
                               (when-not (or (:pending? adding) (str/blank? (:repo adding)))
                                 (swap! app assoc-in [:settings :adding :pending?] true)
-                                (pull! {:member {:connectors {nil {:project/id       (:project s)
-                                                                   :connector/system system
-                                                                   :connector/config {:repo (str/trim (:repo adding))}}}}}
+                                (pull! {:member {:connectors {[nil {:project/id       (:project s)
+                                                                    :connector/system system
+                                                                    :connector/config {:repo (str/trim (:repo adding))}}] '?_}}}
                                        (fn [_]
                                          (done)
                                          (swap! app update :settings (fn [st] (some-> st (assoc-in [:adding :repo] ""))))
@@ -342,11 +342,11 @@
       :connector/save       (let [{:keys [id] :as form} (get-in s [:settings :editing])
                                   c (some #(when (= id (:connector/id %)) %) (get-in s [:settings :connectors]))]
                               (.preventDefault dom-event)
-                              (connector-change! {:member {:connectors {{:connector/id id}
-                                                                        {:connector/config (state/form-config (:connector/config c) form)}}}}
+                              (connector-change! {:member {:connectors {[{:connector/id id}
+                                                                         {:connector/config (state/form-config (:connector/config c) form)}] '?_}}}
                                                  #(swap! app assoc-in [:settings :editing] nil)))
       :connector/remove     (when (js/confirm "Remove this connector? Its cards stay on the board.")
-                              (connector-change! {:member {:connectors {{:connector/id (first args)} nil}}}
+                              (connector-change! {:member {:connectors {[{:connector/id (first args)} nil] '?_}}}
                                                  #(toast! :info "Connector removed")))
 
       :toast/dismiss (swap! app state/remove-toast (first args))

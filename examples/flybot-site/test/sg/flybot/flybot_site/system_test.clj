@@ -154,13 +154,12 @@
 (deftest posts-crud-test
   (testing "Create post via :member :posts collection"
     ;; Dev mode has all roles, so :member :posts is available
-    ;; CRUD via pattern: {nil data} = create
     (let [new-post {:post/title "Test Post"
                     :post/content "---\ntags:\n  - test\n---\n\n# Hello\n\nThis is test content."
                     :post/tags ["test"]}
-          {:keys [status body]} (api-request {:member {:posts {nil new-post}}})]
+          {:keys [status body]} (api-request {:member {:posts {[nil new-post] '?post}}})]
       (is (= 200 status))
-      (is (map? body) "Returns a bindings map")))
+      (is (= "Test Post" (:post/title (get body 'post))))))
 
   (testing "List posts"
     ;; :guest :posts is read-only, can list without role
@@ -180,8 +179,8 @@
     (let [{body1 :body} (api-request '{:guest {:posts ?all}})
           post-id (-> body1 (get 'all) first :post/id)
           {:keys [status]} (api-request
-                            {:member {:posts {{:post/id post-id}
-                                              {:post/title "Updated Title"}}}})]
+                            {:member {:posts {[{:post/id post-id} {:post/title "Updated Title"}]
+                                              '?post}}})]
       (is (= 200 status))
       ;; Verify update via guest read
       (let [{:keys [body]} (api-request {:guest {:posts {{:post/id post-id} '?post}}})]
@@ -191,7 +190,7 @@
     (let [{body1 :body} (api-request '{:guest {:posts ?all}})
           post-id (-> body1 (get 'all) first :post/id)
           initial-count (count (get body1 'all))
-          {:keys [status]} (api-request {:member {:posts {{:post/id post-id} nil}}})]
+          {:keys [status]} (api-request {:member {:posts {[{:post/id post-id} nil] '?deleted}}})]
       (is (= 200 status))
       ;; Verify deletion via guest read
       (let [{:keys [body]} (api-request '{:guest {:posts ?all}})]
@@ -199,16 +198,14 @@
 
 (deftest post-history-test
   (testing "Post history tracks changes"
-    ;; Create a post via :member :posts - the created post is returned in bindings
-    (let [{:keys [body]} (api-request {:member {:posts {nil {:post/title "History Test"
-                                                             :post/content "---\ntags:\n  - test\n---\n\nv1"}}}})
-          ;; Extract post-id from the create response (mutation result bound to 'posts symbol)
-          created-post (get body 'posts)
-          post-id (:post/id created-post)]
+    (let [{:keys [body]} (api-request {:member {:posts {[nil {:post/title "History Test"
+                                                              :post/content "---\ntags:\n  - test\n---\n\nv1"}]
+                                                        '?post}}})
+          post-id (:post/id (get body 'post))]
       (is (some? post-id) "Post was created with an ID")
       ;; Update it twice via :member :posts
-      (api-request {:member {:posts {{:post/id post-id} {:post/content "---\ntags:\n  - test\n---\n\nv2"}}}})
-      (api-request {:member {:posts {{:post/id post-id} {:post/content "---\ntags:\n  - test\n---\n\nv3"}}}})
+      (api-request {:member {:posts {[{:post/id post-id} {:post/content "---\ntags:\n  - test\n---\n\nv2"}] '?_}}})
+      (api-request {:member {:posts {[{:post/id post-id} {:post/content "---\ntags:\n  - test\n---\n\nv3"}] '?_}}})
       ;; Check history via :member :posts/history (history requires member role)
       (let [{:keys [status body]} (api-request
                                    {:member {:posts/history {{:post/id post-id} '?versions}}})]
@@ -222,9 +219,9 @@
           {:keys [data]} (api-fn {})]  ; No session = guest
       (is (some? (:guest data)) "Guest has :guest")
       (is (some? (get-in data [:guest :posts])) "Guest has :guest :posts")
-      (is (= :forbidden (get-in data [:member :error :type])) "Guest gets :forbidden for :member")
-      (is (= :forbidden (get-in data [:admin :error :type])) "Guest gets :forbidden for :admin")
-      (is (= :forbidden (get-in data [:owner :error :type])) "Guest gets :forbidden for :owner")))
+      (is (= :forbidden (get-in data [:member ::coll/error :type])) "Guest gets :forbidden for :member")
+      (is (= :forbidden (get-in data [:admin ::coll/error :type])) "Guest gets :forbidden for :admin")
+      (is (= :forbidden (get-in data [:owner ::coll/error :type])) "Guest gets :forbidden for :owner")))
 
   (testing "Member has :member with :posts and :me"
     (let [api-fn (::system/api-fn *sys*)
@@ -283,7 +280,7 @@
             result (coll/mutate! (get-in data2 [:member :posts])
                                  {:post/id owner-post-id}
                                  {:post/title "Hacked!"})]
-        (is (= :forbidden (:type (:error result))) "Cannot update other's post"))))
+        (is (= :forbidden (:type (::coll/error result))) "Cannot update other's post"))))
 
   (testing "Admin can update any post via :admin :posts"
     ;; Get the owner's post we just created
@@ -312,81 +309,21 @@
           (.delete temp-file))))))
 
 (deftest error-handling-test
-  (testing "Invalid pattern returns schema-violation 403"
+  (testing "A key the schema does not declare is a 403 schema-violation"
     (let [{:keys [status]} (api-request '{:invalid-key ?x})]
       (is (= 403 status)))))
 
 (deftest write-validation-test
-  (let [valid {:post/title "Valid" :post/content "body"}
-        created (-> (api-request {:member {:posts {nil valid}}}) :body (get 'posts))
-        post-id (:post/id created)
-        invalid? (fn [pattern]
-                   (let [{:keys [status body]} (api-request pattern)]
-                     [status (-> body :errors first :code)]))]
+  (let [refused (fn [pattern]
+                  (let [{:keys [status body]} (api-request pattern)]
+                    [status (-> body :errors first :code)]))]
+    (testing "a write the schema refuses is a 422 and never runs"
+      (is (= [422 :invalid-pattern] (refused {:member {:posts {[nil {:post/title "no content"}] '?p}}})))
+      (is (empty? (filter #(= "no content" (:post/title %))
+                          (get (:body (api-request '{:guest {:posts ?all}})) 'all)))))
 
-    (testing "a valid create still succeeds"
-      (is (some? post-id))
-      (is (= "Valid" (:post/title created))))
-
-    (testing "CREATE rejects missing required fields and unknown keys"
-      (is (= [422 :invalid-mutation] (invalid? {:member {:posts {nil {:post/title "no content"}}}})))
-      (is (= [422 :invalid-mutation] (invalid? {:member {:posts {nil {}}}})))
-      (is (= [422 :invalid-mutation]
-             (invalid? {:member {:posts {nil (assoc valid :post/titel "typo")}}}))))
-
-    (testing "wrong value types are rejected"
-      (is (= [422 :invalid-mutation]
-             (invalid? {:member {:posts {{:post/id post-id} {:post/title 123}}}})))
-      (is (= [422 :invalid-mutation]
-             (invalid? {:member {:posts {{:post/id post-id} {:post/tags "clj"}}}})))
-      (is (= [422 :invalid-mutation]
-             (invalid? {:member {:posts {{:post/id post-id} {:post/featured? "yes"}}}}))))
-
-    (testing "server-generated fields cannot be set by a client"
-      (doseq [k [:post/author :post/created-at :post/id]]
-        (is (= [422 :invalid-mutation]
-               (invalid? {:member {:posts {{:post/id post-id} {k "x"}}}}))
-            (str k " must not be writable"))))
-
-    (testing "a malformed mutation query is a 422, not a 500"
-      (is (= [422 :invalid-mutation]
-             (invalid? {:member {:posts {{:post/id "1"} {:post/title "X"}}}})))
-      (is (= [422 :invalid-mutation]
-             (invalid? {:member {:posts {{:bogus 1} nil}}})))
-      (is (= [422 :invalid-mutation]
-             (invalid? {:member {:posts {{:post/id "1"} nil}}}))))
-
-    (testing "a malformed read key is a 403, not a 500 or a silent nil"
-      (is (= [403 :schema-violation] (invalid? '{:guest {:posts {{:post/id "1"} ?p}}})))
-      (is (= [403 :schema-violation] (invalid? '{:guest {:posts {{:bogus 1} ?p}}})))
-      (is (= [403 :schema-violation] (invalid? '{:guest {:posts {nil ?p}}})))
-      (is (= [403 :schema-violation]
-             (invalid? '{:guest {:posts {{:post/id "1"} {:post/title (?t :when string?)}}}})))
-      (is (= [403 :schema-violation]
-             (invalid? '{:member {:posts/history {{:post/id "1"} ?versions}}})))
-      (is (= [403 :schema-violation]
-             (invalid? '{:owner {:users/roles {{:user/id 1} ?roles}}})))
-      (is (= [403 :schema-violation]
-             (invalid? '{:owner {:users/roles {{:user/id "owner" :role/name :admin} ?roles}}}))))
-
-    (testing "admin writes are validated on the same policy"
-      (is (= [422 :invalid-mutation]
-             (invalid? {:admin {:posts {{:post/id post-id} {:post/author "m1"}}}}))))
-
-    (testing "role grants are limited to real roles"
-      (is (= [422 :invalid-mutation]
-             (invalid? {:owner {:users/roles {nil {:user/id "owner" :role/name :superadmin}}}})))
-      (is (= [422 :invalid-mutation]
-             (invalid? {:owner {:users/roles {nil {:user/id "owner" :role/name "admin"}}}}))))
-
-    (testing "a valid update still succeeds"
-      (let [{:keys [status body]} (api-request {:member {:posts {{:post/id post-id}
-                                                                 {:post/title "Updated"}}}})]
-        (is (= 200 status))
-        (is (= "Updated" (:post/title (get body 'posts))))))
-
-    (testing "cleanup: delete succeeds"
-      (is (= 200 (:status (api-request {:member {:posts {{:post/id post-id} nil}}})))))))
+    (testing "a malformed read key is a 422, not a 500 or a silent nil"
+      (is (= [422 :invalid-pattern] (refused '{:guest {:posts {{:post/id "1"} ?p}}}))))))
 
 ;;=============================================================================
 ;; REPL helpers

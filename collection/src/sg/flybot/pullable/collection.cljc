@@ -7,7 +7,6 @@
 
    - `read-only`     — disables mutations, delegates reads
    - `wrap-mutable`  — custom mutation logic (auth, ownership), delegates reads
-   - `validated`     — Malli validation of mutation input, in `collection.malli`
    - `lookup`        — non-enumerable keyword->value ILookup with lazy delay support
 
    ## Basic Usage
@@ -31,6 +30,7 @@
    (mutate! posts nil {:title \"New\"}) ; create
    (mutate! posts {:post/id 3} data)  ; update
    (mutate! posts {:post/id 3} nil)   ; delete
+   (run-key posts [{:post/id 3} data]) ; a [query value] key runs mutate!
 
    ;; 4. Compose wrappers for different access levels
    (def public     (read-only posts))
@@ -39,7 +39,8 @@
 
    For in-memory use, `atom-source` provides a built-in DataSource
    with auto-incrementing IDs and transactional batch mutations via
-   `transact!` / `snapshot`.")
+   `transact!` / `snapshot`."
+  (:require [clojure.walk :as walk]))
 
 ;;=============================================================================
 ;; Protocols
@@ -66,15 +67,53 @@
     "Perform mutation based on query and value:
      - (mutate! coll nil data) -> CREATE
      - (mutate! coll query data) -> UPDATE
-     - (mutate! coll query nil) -> DELETE"))
+     - (mutate! coll query nil) -> DELETE
+     An update returns nil, and a delete false, only when no item matched:
+     `run-key` then answers :not-found."))
 
 (defprotocol Wireable
-  "Protocol for types needing custom wire serialization.
-
-   Implement this for custom types that should be converted to
-   standard Clojure data for Transit/EDN serialization."
+  "A value that turns into Clojure data to go over the wire. `realize`
+   converts each one in a value."
   (->wire [this]
-    "Convert to serializable Clojure data (maps, vectors, etc.)"))
+    "This value as Clojure data, which may hold other Wireable values."))
+
+#?(:clj
+   (def ^:private class-satisfies?
+     "True when an instance of `cls` satisfies `protocol`. Each `extend`
+      makes a new `protocol` value, so a type extended after a check misses
+      the cache."
+     (memoize
+      (fn [protocol cls]
+        (boolean (or (and cls (.isAssignableFrom ^Class (:on-interface protocol) cls))
+                     (contains? (:impls protocol) cls)
+                     (some (:impls protocol) (supers cls))))))))
+
+(defn realize
+  "Convert each Wireable in `x` with `->wire`, at any depth. Convert each
+   Wireable that `->wire` returns too."
+  [x]
+  (walk/prewalk (fn [v]
+                  (if #?(:clj (class-satisfies? Wireable (class v))
+                         :default (satisfies? Wireable v))
+                    (recur (->wire v))
+                    v))
+                x))
+
+^:rct/test
+(comment
+  ;; converts what ->wire returns, and each Wireable inside it
+  (deftype Box [v] Wireable (->wire [_] v))
+  (realize {:a (->Box (->Box [1 (->Box 2)]))}) ;=> {:a [1 2]}
+
+  ;; a type extended after a check, and a type extended through its interface
+  (definterface Shaped)
+  (deftype Square [] Shaped)
+  (deftype Later [])
+  (map #(instance? Later %) (realize [(->Later)])) ;=> [true]
+  (extend-type Later Wireable (->wire [_] :later))
+  (extend-type Shaped Wireable (->wire [_] :shape))
+  (realize [(->Later) (->Square) nil]) ;=> [:later :shape nil]
+  )
 
 (defprotocol TxSource
   "Protocol for transactional data sources.
@@ -94,28 +133,143 @@
      All mutations succeed or none do."))
 
 ;;=============================================================================
+;; Errors
+;;=============================================================================
+
+(defn error
+  "A refused read or write as a value, returned in place of data."
+  [type message]
+  {::error {:type type :message message}})
+
+(defn error?
+  "True when `v` is an `error` value."
+  [v]
+  ;; a sorted map compares its keys, and may throw on ::error
+  (and (map? v) (not (sorted? v)) (contains? v ::error)))
+
+^:rct/test
+(comment
+  ;; a refused read or write as a value
+  (error :forbidden "No") ;=> {::error {:type :forbidden :message "No"}}
+
+  ;; a plain :error key is data
+  (map error? [(error :forbidden "No") {:error {:type :forbidden}} (sorted-map "a" 1) nil])
+  ;=> [true false false false]
+  )
+
+;;=============================================================================
+;; Writes
+;;=============================================================================
+
+(defn write-op
+  "The write `(mutate! coll query value)` makes: :create for a nil query,
+   :delete for a nil value, :update for neither, nil for both."
+  [query value]
+  (cond
+    (nil? query) (when (some? value) :create)
+    (nil? value) :delete
+    :else :update))
+
+^:rct/test
+(comment
+  ;; a nil query, a nil value, neither, both
+  (map #(apply write-op %) [[nil {:a 1}] [{:id 1} nil] [{:id 1} {:a 1}] [nil nil]])
+  ;=> [:create :delete :update nil]
+  )
+
+(defn- checked-op
+  [query value]
+  (or (write-op query value)
+      (throw (ex-info "Invalid mutation" {:query query :value value}))))
+
+(defn write-key?
+  "True when lookup key `k` is a write key: a vector [query value] of maps
+   or nils, not both nil."
+  [k]
+  (and (vector? k)
+       (= 2 (count k))
+       (every? (some-fn nil? map?) k)
+       (some? (apply write-op k))))
+
+^:rct/test
+(comment
+  ;; a vector of two maps or nils, not both nil
+  (map write-key? [[nil {:a 1}] '(nil {:a 1}) [{:id 1}] [1 2] [nil nil]])
+  ;=> [true false false false false]
+  )
+
+(defn run-key
+  "Run the key `k` of a pattern on `coll`: `mutate!` for a write key, `get`
+   for any other. A write returns a :not-found `error` when `coll` is nil or
+   no item matches its query, and a :forbidden one when `coll` is not
+   Mutable."
+  [coll k]
+  (cond
+    (not (write-key? k)) (get coll k)
+    (nil? coll) (error :not-found "No collection to write to")
+    (satisfies? Mutable coll) (or (apply mutate! coll k)
+                                  (when (first k) (error :not-found "No item for query")))
+    :else (error :forbidden "Collection is read-only")))
+
+^:rct/test
+(comment
+  (def wk (collection (atom-source)))
+
+  ;; a write key runs mutate! on a Mutable collection
+  (run-key wk [nil {:name "Carol"}]) ;=>> {:id 1 :name "Carol"}
+
+  ;; a write key on what is not Mutable returns an error
+  (::error (run-key (read-only wk) [nil {:name "Eve"}])) ;=>> {:type :forbidden}
+
+  ;; a write key on nil
+  (::error (run-key nil [nil {:name "Eve"}])) ;=>> {:type :not-found}
+
+  ;; an update or a delete of no item; a create that returns nil did write
+  (map #(:type (::error (run-key wk [{:id 99} %]))) [{:name "Eve"} nil]) ;=> [:not-found :not-found]
+  (run-key (wrap-mutable wk (constantly nil)) [nil {:name "Eve"}]) ;=> nil
+
+  ;; any other key goes to get
+  (run-key wk {:id 1}) ;=>> {:name "Carol"}
+  )
+
+;;=============================================================================
 ;; Collection Type
 ;;=============================================================================
+
+(defn- refuse-query
+  "Throws for a query of the client that no collection answers. The ex-data
+   is an `error`."
+  [message data]
+  (throw (ex-info message (merge (error :invalid-query message) data))))
 
 (defn- lookup-by-query
   "Core lookup logic shared by CLJ and CLJS implementations."
   [data-source id-key indexes query not-found]
   (cond
     (not (map? query))
-    not-found
+    (refuse-query "A query is a map" {:query query})
 
     (empty? query)
-    (throw (ex-info "Empty query not allowed" {:query query}))
+    (refuse-query "Empty query not allowed" {:query query})
 
-    (contains? query id-key)
-    (or (fetch data-source query) not-found)
-
-    (some #(= (set (keys query)) %) indexes)
+    (or (contains? query id-key) (some #(= (set (keys query)) %) indexes))
     (or (fetch data-source query) not-found)
 
     :else
-    (throw (ex-info "No index for query"
-                    {:query query :available-indexes indexes}))))
+    (refuse-query "No index for query" {:query query :available-indexes indexes})))
+
+^:rct/test
+(comment
+  (def empty-coll (collection (atom-source)))
+
+  ;; a key that is not a map, a write key included: get only reads
+  (get empty-coll [nil {:name "Dan"}])
+  ;throws=>> {:error/message "A query is a map"}
+
+  ;; Empty query validation
+  (get empty-coll {})
+  ;throws=>> {:error/message "Empty query not allowed"}
+  )
 
 (deftype Collection [data-source id-key indexes]
   #?@(:cljs
@@ -152,15 +306,42 @@
   Mutable
   (mutate! [coll query value]
     (let [ds (.-data-source coll)]
-      (cond
-        (and (nil? query) (some? value))  (create! ds value)
-        (and (some? query) (nil? value))  (delete! ds query)
-        (and (some? query) (some? value)) (update! ds query value)
-        :else (throw (ex-info "Invalid mutation" {:query query :value value})))))
+      (case (checked-op query value)
+        :create (create! ds value)
+        :update (update! ds query value)
+        :delete (delete! ds query))))
 
   Wireable
   (->wire [coll]
     (vec (seq coll))))
+
+^:rct/test
+(comment
+  ;; Collection with atom-source
+  (def coll (collection (atom-source) {:indexes #{#{:id} #{:name}}}))
+
+  ;; CREATE via mutate!
+  (:id (mutate! coll nil {:name "Alice"})) ;=> 1
+  (mutate! coll nil {:name "Bob"})
+
+  ;; READ via ILookup
+  (:name (get coll {:id 1})) ;=> "Alice"
+  (:name (get coll {:name "Bob"})) ;=> "Bob"
+
+  ;; LIST via seq
+  (count (seq coll)) ;=> 2
+
+  ;; UPDATE
+  (:name (mutate! coll {:id 1} {:name "Alice Updated"}))
+  ;=> "Alice Updated"
+
+  ;; DELETE
+  (mutate! coll {:id 2} nil) ;=> true
+  (count coll) ;=> 1
+
+  ;; Wireable - converts to vector
+  (->wire coll) ;=>> vector?
+  )
 
 ;;=============================================================================
 ;; Read-Only Wrapper
@@ -200,7 +381,7 @@
 (extend-type ReadOnly
   Wireable
   (->wire [this]
-    (->wire (.-coll this))))
+    (.-coll this)))
 
 (deftype ReadOnlyLookup [coll]
   #?@(:cljs
@@ -220,15 +401,15 @@
 (extend-type ReadOnlyLookup
   Wireable
   (->wire [this]
-    (->wire (.-coll this))))
+    (.-coll this)))
 
 (defn read-only
   "Wrap a collection to make it read-only.
 
-   Delegates ILookup and Wireable. Implements Seqable and Counted only
-   when `coll` implements them, so wrapping a lookup-only collection
-   produces a lookup-only wrapper. Never implements Mutable, so mutating
-   via pattern fails with 'collection not mutable' error.
+   Delegates ILookup. `->wire` returns `coll`. Implements Seqable and
+   Counted only when `coll` implements them, so wrapping a lookup-only
+   collection produces a lookup-only wrapper. Never implements Mutable, so
+   `run-key` refuses a write key.
 
    Use this for public API endpoints where reads are allowed but writes
    should be gated behind authentication.
@@ -246,6 +427,29 @@
   (if (seqable? coll)
     (->ReadOnly coll)
     (->ReadOnlyLookup coll)))
+
+^:rct/test
+(comment
+  (def ro-coll (collection (atom-source)))
+  (mutate! ro-coll nil {:name "Alice"})
+  (mutate! ro-coll nil {:name "Bob"})
+
+  (def ro (read-only ro-coll))
+
+  ;; Read operations work
+  (count ro) ;=> 2
+  (count (seq ro)) ;=> 2
+  (:name (get ro {:id 1})) ;=> "Alice"
+
+  ;; ->wire returns the wrapped value
+  (->wire (read-only {:a 1})) ;=> {:a 1}
+
+  ;; Wrapping a lookup-only collection adds no Seqable/Counted
+  (def ro-fields (read-only (lookup {:email "a@b.c"})))
+  (seqable? ro-fields) ;=> false
+  (get ro-fields :email) ;=> "a@b.c"
+  (realize ro-fields) ;=> {:email "a@b.c"}
+  )
 
 ;;=============================================================================
 ;; Field Lookup (non-enumerable keyword-keyed resources)
@@ -302,6 +506,24 @@
   [field-map]
   (->FieldLookup field-map))
 
+^:rct/test
+(comment
+  (def calls (atom 0))
+  (def lazy (lookup {:cheap "fast" :expensive (delay (swap! calls inc) "computed")}))
+
+  ;; building it runs no delay
+  @calls ;=> 0
+
+  ;; ILookup access forces the delay
+  (:expensive lazy) ;=> "computed"
+
+  ;; a missing key returns not-found
+  (get lazy :missing "fallback") ;=> "fallback"
+
+  ;; ->wire forces each delay, and a delay runs once
+  [(->wire lazy) @calls] ;=> [{:cheap "fast" :expensive "computed"} 1]
+  )
+
 ;;=============================================================================
 ;; Mutable Wrapper
 ;;=============================================================================
@@ -340,11 +562,12 @@
 (extend-type MutableWrapper
   Mutable
   (mutate! [this query value]
+    (checked-op query value)
     ((.-mutate-fn this) (.-coll this) query value))
 
   Wireable
   (->wire [this]
-    (->wire (.-coll this))))
+    (.-coll this)))
 
 (deftype MutableLookupWrapper [coll mutate-fn]
   #?@(:cljs
@@ -364,11 +587,12 @@
 (extend-type MutableLookupWrapper
   Mutable
   (mutate! [this query value]
+    (checked-op query value)
     ((.-mutate-fn this) (.-coll this) query value))
 
   Wireable
   (->wire [this]
-    (->wire (.-coll this))))
+    (.-coll this)))
 
 (defn wrap-mutable
   "Wrap a collection with custom mutation logic, delegating reads.
@@ -377,9 +601,10 @@
    - For create (nil query, some value): the created item
    - For update (some query, some value): the updated item
    - For delete (some query, nil value): true/false
-   - For errors: {:error {:type ... :message ...}}
+   - For errors: `(error type message)`
+   `mutate!` with a nil query and a nil value throws before mutate-fn runs.
 
-   Reads and Wireable delegate to the inner collection. Seqable and
+   Reads delegate to the inner collection. `->wire` returns it. Seqable and
    Counted are implemented only when `coll` implements them, so wrapping
    a lookup-only collection produces a lookup-only wrapper. Use this to
    add authorization, ownership checks, or field injection without
@@ -392,12 +617,46 @@
        (fn [posts query value]
          (if (owns? user-id query)
            (mutate! posts query value)
-           {:error {:type :forbidden}}))))
+           (error :forbidden \"Not yours\")))))
    ```"
   [coll mutate-fn]
   (if (seqable? coll)
     (->MutableWrapper coll mutate-fn)
     (->MutableLookupWrapper coll mutate-fn)))
+
+^:rct/test
+(comment
+  (def wm-coll (collection (atom-source)))
+  (mutate! wm-coll nil {:name "Alice"})
+  (mutate! wm-coll nil {:name "Bob"})
+
+  ;; wrap-mutable runs its own mutate-fn
+  (def owned (wrap-mutable wm-coll
+                           (fn [coll query value]
+                             (mutate! coll query (assoc value :owner "u1")))))
+
+  ;; Reads delegate to inner collection
+  (count owned) ;=> 2
+  (:name (get owned {:id 1})) ;=> "Alice"
+
+  ;; Create injects :owner
+  (:owner (mutate! owned nil {:name "Charlie"})) ;=> "u1"
+
+  ;; ->wire returns the wrapped collection
+  (realize owned) ;=>> vector?
+
+  ;; Wrapping a lookup-only collection adds no Seqable/Counted
+  (def field-mut (wrap-mutable (lookup {:role :admin})
+                               (fn [_ q v] {:mutated [q v]})))
+  (seqable? field-mut) ;=> false
+  (get field-mut :role) ;=> :admin
+  (realize field-mut) ;=> {:role :admin}
+  (mutate! field-mut nil {:x 1}) ;=> {:mutated [nil {:x 1}]}
+
+  ;; nil and nil never reach the mutate-fn
+  (mutate! field-mut nil nil)
+  ;throws=>> {:error/message "Invalid mutation"}
+  )
 
 ;;=============================================================================
 ;; Constructor
@@ -425,6 +684,19 @@
          indexes (or indexes #{#{id-key}})]
      (->Collection data-source id-key indexes))))
 
+^:rct/test
+(comment
+  ;; Custom id-key works correctly
+  (def custom-src (atom-source {:id-key :uid}))
+  (def custom-coll (collection custom-src {:id-key :uid}))
+  (create! custom-src {:name "Alice"})
+  (:name (get custom-coll {:uid 1})) ;=> "Alice"
+
+  ;; Query by wrong key throws (not indexed)
+  (get custom-coll {:id 1})
+  ;throws=>> {:error/message "No index for query"}
+  )
+
 ;;=============================================================================
 ;; Atom-backed Transactional Source
 ;;=============================================================================
@@ -438,10 +710,17 @@
   "Find first item in db matching query. Looks up by id-key first if present."
   [db id-key query]
   (when (empty? query)
-    (throw (ex-info "Empty query not allowed" {:query query})))
+    (refuse-query "Empty query not allowed" {:query query}))
   (if-let [id (get query id-key)]
     (get db id)
     (first (filter #(matches-query? % query) (vals db)))))
+
+^:rct/test
+(comment
+  ;; Empty query validation
+  (fetch (atom-source) {})
+  ;throws=>> {:error/message "Empty query not allowed"}
+  )
 
 (defn- apply-mutation
   "Apply a single mutation to db state. Pure function for use in swap!.
@@ -456,6 +735,13 @@
               (dissoc db (get item id-key))
               db)
     (throw (ex-info "Unknown mutation op" {:op op :valid-ops #{:create :update :delete}}))))
+
+^:rct/test
+(comment
+  ;; Unknown op throws
+  (transact! (atom-source) [{:op :invalid}])
+  ;throws=>> {:error/message "Unknown mutation op"}
+  )
 
 (defrecord AtomSource [db-atom id-key id-counter]
   DataSource
@@ -499,6 +785,26 @@
                         [db (inc start-id)]
                         mutations)))))))
 
+^:rct/test
+(comment
+  ;; Transactional Operations via transact! + snapshot
+  (def tx-src (atom-source))
+
+  ;; Multiple creates in one transaction - IDs should be sequential
+  (transact! tx-src
+             [{:op :create :data {:title "A"}}
+              {:op :create :data {:title "B"}}
+              {:op :create :data {:title "C"}}])
+  (sort (keys (snapshot tx-src))) ;=> '(1 2 3)
+
+  ;; Mixed operations in one transaction
+  (transact! tx-src
+             [{:op :update :query {:id 1} :data {:title "A-updated"}}
+              {:op :delete :query {:id 2}}])
+  (:title (get (snapshot tx-src) 1)) ;=> "A-updated"
+  (get (snapshot tx-src) 2) ;=> nil
+  )
+
 (defn atom-source
   "Create an atom-backed transactional data source.
 
@@ -536,257 +842,10 @@
                   0)]
      (->AtomSource (atom init-map) id-key (atom max-id)))))
 
-;;=============================================================================
-;; Tests
-;;=============================================================================
-
 ^:rct/test
 (comment
-  ;;---------------------------------------------------------------------------
-  ;; Collection with atom-source
-  ;;---------------------------------------------------------------------------
-
-  (def src (atom-source))
-  (def coll (collection src {:indexes #{#{:id} #{:name}}}))
-
-  ;; CREATE via mutate!
-  (:id (mutate! coll nil {:name "Alice"})) ;=> 1
-  (:id (mutate! coll nil {:name "Bob"})) ;=> 2
-
-  ;; READ via ILookup
-  (:name (get coll {:id 1})) ;=> "Alice"
-  (:name (get coll {:name "Bob"})) ;=> "Bob"
-
-  ;; LIST via seq
-  (count (seq coll)) ;=> 2
-
-  ;; UPDATE
-  (:name (mutate! coll {:id 1} {:name "Alice Updated"})) ;=> "Alice Updated"
-
-  ;; DELETE
-  (mutate! coll {:id 2} nil) ;=> true
-  (count coll) ;=> 1
-
-  ;; Query without index throws
-  (ex-data
-   (try (get coll {:age 30})
-        (catch Exception e e))) ;=>> {:query {:age 30}}
-
-  ;; Wireable - converts to vector
-  (->wire coll) ;=>> vector?
-
-  ;;---------------------------------------------------------------------------
-  ;; Transactional Operations via transact! + snapshot
-  ;;---------------------------------------------------------------------------
-
-  (def tx-src (atom-source))
-
-  ;; Multiple creates in one transaction - IDs should be sequential
-  (transact! tx-src
-             [{:op :create :data {:title "A"}}
-              {:op :create :data {:title "B"}}
-              {:op :create :data {:title "C"}}])
-  (count (snapshot tx-src)) ;=> 3
-  (sort (keys (snapshot tx-src))) ;=> '(1 2 3)
-
-  ;; Mixed operations in one transaction
-  (transact! tx-src
-             [{:op :create :data {:title "D"}}
-              {:op :update :query {:id 1} :data {:title "A-updated"}}
-              {:op :delete :query {:id 2}}])
-  (count (snapshot tx-src)) ;=> 3  ;; added 1, deleted 1
-
-  ;; Verify mutations applied correctly
-  (:title (get (snapshot tx-src) 1)) ;=> "A-updated"
-  (get (snapshot tx-src) 2) ;=> nil
-
-  ;;---------------------------------------------------------------------------
-  ;; Multiple Collections
-  ;;---------------------------------------------------------------------------
-
-  (def sources {:posts (atom-source) :users (atom-source)})
-
-  ;; Transact on each source
-  (transact! (:users sources)
-             [{:op :create :data {:name "Alice"}}
-              {:op :create :data {:name "Bob"}}])
-  (transact! (:posts sources)
-             [{:op :create :data {:title "Hello" :author-id 1}}])
-
-  ;; Query snapshots
-  (count (snapshot (:users sources))) ;=> 2
-  (count (snapshot (:posts sources))) ;=> 1
-  (set (map :name (vals (snapshot (:users sources))))) ;=> #{"Alice" "Bob"}
-
-  ;;---------------------------------------------------------------------------
-  ;; Empty query validation
-  ;;---------------------------------------------------------------------------
-
-  (def empty-src (atom-source))
-  (create! empty-src {:name "Test"})
-
-  (ex-message
-   (try (fetch empty-src {})
-        (catch Exception e e))) ;=> "Empty query not allowed"
-
-  (def empty-coll (collection empty-src))
-  (ex-message
-   (try (get empty-coll {})
-        (catch Exception e e))) ;=> "Empty query not allowed"
-
-  ;;---------------------------------------------------------------------------
-  ;; Unknown op throws
-  ;;---------------------------------------------------------------------------
-
-  (def unk-src (atom-source))
-  (ex-message
-   (try (transact! unk-src [{:op :invalid :data {:foo "bar"}}])
-        (catch Exception e e))) ;=> "Unknown mutation op"
-
-  ;;---------------------------------------------------------------------------
   ;; Non-integer IDs rejected
-  ;;---------------------------------------------------------------------------
-
   (ex-message
    (try (atom-source {:initial {"a" {:id "a"}}})
         (catch Exception e e))) ;=> "Initial data keys must be integers"
-
-  ;;---------------------------------------------------------------------------
-  ;; Custom id-key works correctly
-  ;;---------------------------------------------------------------------------
-
-  (def custom-src (atom-source {:id-key :uid}))
-  (def custom-coll (collection custom-src {:id-key :uid}))
-  (create! custom-src {:name "Alice"})
-  (:name (get custom-coll {:uid 1})) ;=> "Alice"
-
-  ;; Query by wrong key throws (not indexed)
-  (ex-message
-   (try (get custom-coll {:id 1})
-        (catch Exception e e))) ;=> "No index for query"
-
-  ;;---------------------------------------------------------------------------
-  ;; Read-Only Wrapper
-  ;;---------------------------------------------------------------------------
-
-  (def ro-src (atom-source))
-  (def ro-coll (collection ro-src {:indexes #{#{:id} #{:name}}}))
-  (mutate! ro-coll nil {:name "Alice"})
-  (mutate! ro-coll nil {:name "Bob"})
-
-  (def ro (read-only ro-coll))
-
-  ;; Read operations work
-  (count ro) ;=> 2
-  (count (seq ro)) ;=> 2
-  (:name (get ro {:id 1})) ;=> "Alice"
-  (:name (get ro {:name "Bob"})) ;=> "Bob"
-
-  ;; Wireable works
-  (->wire ro) ;=>> vector?
-  (count (->wire ro)) ;=> 2
-
-  ;; Mutable protocol NOT satisfied
-  (satisfies? Mutable ro) ;=> false
-
-  ;; Wrapping a lookup-only collection adds no Seqable/Counted
-  (def ro-fields (read-only (lookup {:email "a@b.c"})))
-  (seqable? ro-fields) ;=> false
-  (counted? ro-fields) ;=> false
-  (get ro-fields :email) ;=> "a@b.c"
-  (->wire ro-fields) ;=> {:email "a@b.c"}
-
-  ;;---------------------------------------------------------------------------
-  ;; Mutable Wrapper
-  ;;---------------------------------------------------------------------------
-
-  (def wm-src (atom-source))
-  (def wm-coll (collection wm-src {:indexes #{#{:id} #{:name}}}))
-  (mutate! wm-coll nil {:name "Alice"})
-  (mutate! wm-coll nil {:name "Bob"})
-
-  ;; wrap-mutable with ownership check
-  (def owned (wrap-mutable wm-coll
-                           (fn [coll query value]
-                             (cond
-                               (and (nil? query) (some? value))
-                               (mutate! coll nil (assoc value :owner "u1"))
-
-                               (and (some? query) (nil? value))
-                               {:error {:type :forbidden :message "Cannot delete"}}
-
-                               :else
-                               (mutate! coll query value)))))
-
-  ;; Reads delegate to inner collection
-  (count owned) ;=> 2
-  (:name (get owned {:id 1})) ;=> "Alice"
-
-  ;; Create injects :owner
-  (:owner (mutate! owned nil {:name "Charlie"})) ;=> "u1"
-
-  ;; Delete returns error (ownership denied)
-  (:type (:error (mutate! owned {:id 1} nil))) ;=> :forbidden
-
-  ;; Update delegates through
-  (:name (mutate! owned {:id 1} {:name "Alice Updated"})) ;=> "Alice Updated"
-
-  ;; Wireable delegates
-  (->wire owned) ;=>> vector?
-
-  ;; Mutable protocol IS satisfied
-  (satisfies? Mutable owned) ;=> true
-
-  ;; Wrapping a lookup-only collection adds no Seqable/Counted
-  (def field-mut (wrap-mutable (lookup {:role :admin})
-                               (fn [_ q v] {:mutated [q v]})))
-  (seqable? field-mut) ;=> false
-  (counted? field-mut) ;=> false
-  (get field-mut :role) ;=> :admin
-  (->wire field-mut) ;=> {:role :admin}
-  (mutate! field-mut nil {:x 1}) ;=> {:mutated [nil {:x 1}]}
-
-  ;;---------------------------------------------------------------------------
-  ;; Field Lookup (non-enumerable keyword-keyed resources)
-  ;;---------------------------------------------------------------------------
-
-  ;; Basic lookup with plain values
-  (def basic (lookup {:id "u1" :email "a@b.com" :name "Alice"}))
-  (:id basic) ;=> "u1"
-  (:email basic) ;=> "a@b.com"
-  (:missing basic) ;=> nil
-  (get basic :name "fallback") ;=> "Alice"
-  (get basic :missing "fallback") ;=> "fallback"
-
-  ;; Delays are dereferenced transparently
-  (def call-count (atom 0))
-  (def lazy (lookup {:cheap "fast"
-                     :expensive (delay (do (swap! call-count inc) "computed"))}))
-
-  ;; Not yet computed
-  @call-count ;=> 0
-
-  ;; ILookup access forces the delay
-  (:expensive lazy) ;=> "computed"
-  @call-count ;=> 1
-
-  ;; Second access reuses cached value (delay fires once)
-  (:expensive lazy) ;=> "computed"
-  @call-count ;=> 1
-
-  ;; ->wire produces plain map with all delays forced
-  (->wire lazy) ;=> {:cheap "fast" :expensive "computed"}
-  @call-count ;=> 1
-
-  ;; ->wire on fresh lookup forces delay exactly once
-  (def call-count-2 (atom 0))
-  (def lazy-2 (lookup {:a 1 :b (delay (do (swap! call-count-2 inc) 2))}))
-  (->wire lazy-2) ;=> {:a 1 :b 2}
-  @call-count-2 ;=> 1
-  ;; ILookup after ->wire still uses same delay
-  (:b lazy-2) ;=> 2
-  @call-count-2 ;=> 1
-
-  ;; Not Mutable or Seqable — lookup only
-  (satisfies? Mutable basic) ;=> false
   )

@@ -19,12 +19,12 @@
    ## Pattern-Based CRUD (role in pattern)
 
    ```clojure
-   '{:guest {:posts ?all}}                       ; guest list
-   '{:member {:posts/history {{:post/id 1} ?v}}} ; member history
-   {:member {:posts {nil {:post/title ...}}}}    ; member create
-   {:member {:posts {{:post/id 1} nil}}}         ; member delete own
-   {:admin {:posts {{:post/id 1} {...}}}}        ; admin update any
-   '{:owner {:users ?all}}                       ; owner list users
+   '{:guest {:posts ?all}}                             ; guest list
+   '{:member {:posts/history {{:post/id 1} ?v}}}       ; member history
+   '{:member {:posts {[nil {:post/title ..}] ?post}}}  ; member create
+   '{:member {:posts {[{:post/id 1} nil] ?deleted}}}   ; member delete own
+   '{:admin {:posts {[{:post/id 1} {..}] ?post}}}      ; admin update any
+   '{:owner {:users ?all}}                             ; owner list users
    ```
 
    See remote/docs/SPECIFICATION.md for wire protocol."
@@ -85,7 +85,7 @@
     [:post/updated-at {:doc "Last update timestamp"} :any]]))
 
 (def ^:private post-key
-  "One post by id. A form, not m/schema, so it serializes."
+  "One post by id."
   [:map {:closed true} [:post/id :int]])
 
 (def ^:private guest-post-schema
@@ -105,10 +105,6 @@
   "Schema for guest posts collection."
   (m/schema [:vector {:ilookup post-key} guest-post-schema]))
 
-(def ^:private posts-schema
-  "Schema for posts collection (list or lookup)."
-  (m/schema [:vector {:ilookup post-key} post-schema]))
-
 (def ^:private writable-post-keys
   "Fields a client may set through the API. Server-generated fields
    (:post/id, :post/author, timestamps) are excluded."
@@ -125,13 +121,19 @@
   "Input schema for post CREATE: title and content required."
   (mu/required-keys post-update-input [:post/title :post/content]))
 
-(def ^:private post-writes
-  "Write policy for posts. Same for :member and :admin — the two differ in
-   *which* posts they may touch (ownership, enforced by member-posts), not
-   in which fields they may set."
-  {:query  post-key
-   :create post-create-input
-   :update post-update-input})
+(def ^:private post-keys
+  "Keys a role may read and write posts with. Same for :member and :admin:
+   the two differ in *which* posts they may touch (ownership, enforced by
+   member-posts), not in which fields they may set."
+  (coll-malli/key-schema
+   {:read   post-key
+    :create post-create-input
+    :update [post-key post-update-input]
+    :delete post-key}))
+
+(def ^:private posts-schema
+  "Schema for posts a role reads and writes with `post-keys`."
+  (m/schema [:vector {:ilookup post-keys} post-schema]))
 
 (def ^:private role-name-schema
   "The roles this API can grant. Anything else is a typo, not a role."
@@ -143,18 +145,16 @@
              [:user/id :string]
              [:role/name role-name-schema]]))
 
-(def ^:private role-query
-  "Query schema for revoking a role (DELETE on :users/roles)."
-  role-grant-input)
+(def ^:private role-keys
+  "Keys of :users/roles: grant is CREATE, revoke is DELETE of the same map."
+  (coll-malli/key-schema
+   {:read   [:map {:closed true} [:user/id :string]]
+    :create role-grant-input
+    :delete role-grant-input}))
 
-(def ^:private role-writes
-  "Write policy for :users/roles: grant is CREATE, revoke is DELETE."
-  {:query  role-query
-   :create role-grant-input})
-
-(def ^:private role-lookup-key
-  "Read key for :users/roles."
-  (m/schema [:map {:closed true} [:user/id :string]]))
+(def ^:private role-schema
+  "A role in :users/roles."
+  [:map [:role/name :keyword]])
 
 (def ^:private history-schema
   "Schema for post history lookup."
@@ -197,8 +197,8 @@
                              [:posts posts-schema]]])
    :owner (m/schema [:maybe [:map
                              [:users [:vector user-schema]]
-                             [:users/roles [:map-of role-lookup-key
-                                            [:vector [:map [:role/name :keyword]]]]]]])})
+                             [:users/roles [:map-of role-keys
+                                            [:or [:vector role-schema] role-schema]]]]])})
 
 (def ^:private sample-data
   "Handcrafted sample data for GET /api/_schema introspection.
@@ -304,7 +304,7 @@
     [(check '{:guest {:posts {{:post/id "1"} ?p}}})
      (check '{:member {:posts/history {{:bogus 1} ?v}}})
      (check '{:owner {:users/roles {{:user/id "u1" :role/name :admin} ?r}}})])
-  ;=> [:schema :schema :schema]
+  ;=> [:pattern :schema :schema]
   )
 
 ;;=============================================================================
@@ -323,37 +323,27 @@
     (update :post/author select-keys public-author-keys)))
 
 (defn- public-posts
-  "Read-transform decorator over a read-only posts collection.
-   Strips author PII (:user/email) on every read for guest access.
-
-   The collection library provides `read-only` (restricts writes) and
-   `wrap-mutable` (intercepts writes), but no built-in way to transform
-   read results. A reify decorator is necessary here to intercept
-   ILookup/Seqable and apply `strip-author-email` to every output,
-   while delegating storage to the inner read-only collection."
+  "`posts` without author PII (:user/email), for guests. Not Mutable, so a
+   write on it is refused."
   [posts]
-  (let [inner (coll/read-only posts)]
-    ;; Decorator: same interfaces as ReadOnly (ILookup, Seqable, Counted,
-    ;; Wireable) but transforms output through strip-author-email.
-    (reify
-      clojure.lang.ILookup
-      (valAt [_ query]
-        (when-let [post (.valAt inner query)]
-          (strip-author-email post)))
-      (valAt [this query not-found]
-        (or (.valAt this query) not-found))
+  (reify
+    clojure.lang.ILookup
+    (valAt [_ query]
+      (some-> (get posts query) strip-author-email))
+    (valAt [this query not-found]
+      (or (.valAt this query) not-found))
 
-      clojure.lang.Seqable
-      (seq [_]
-        (map strip-author-email (seq inner)))
+    clojure.lang.Seqable
+    (seq [_]
+      (map strip-author-email (seq posts)))
 
-      clojure.lang.Counted
-      (count [_]
-        (count inner))
+    clojure.lang.Counted
+    (count [_]
+      (count posts))
 
-      coll/Wireable
-      (->wire [this]
-        (some-> (seq this) vec)))))
+    coll/Wireable
+    (->wire [this]
+      (some-> (seq this) vec))))
 
 (defn- public-history
   "Decorator that strips author email from history versions.
@@ -379,72 +369,35 @@
     (= (post-author-email post) user-email)))
 
 (defn- member-posts
-  "Posts collection with ownership enforcement via wrap-mutable.
-   - CREATE: sets :post/author to user-id (Datahike ref)
-   - UPDATE/DELETE: only allowed if user owns the post (checked by email)"
+  "Posts a member writes as author: a create sets :post/author to
+   `user-id`, an update or a delete needs a post `user-email` wrote."
   [posts user-id user-email]
   (coll/wrap-mutable posts
                      (fn [posts query value]
                        (cond
-                         (and (nil? query) (some? value))
-                         (coll/mutate! posts nil (assoc value :post/author user-id))
-
-                         (and (some? query) (nil? value))
-                         (if (owns-post? posts user-email query)
-                           (coll/mutate! posts query nil)
-                           {:error {:type :forbidden :message "You don't own this post"}})
-
-                         (and (some? query) (some? value))
-                         (if (owns-post? posts user-email query)
-                           (coll/mutate! posts query value)
-                           {:error {:type :forbidden :message "You don't own this post"}})
-
-                         :else
-                         {:error {:type :invalid-mutation :message "Invalid mutation operation"}}))))
+                         (nil? query) (coll/mutate! posts nil (assoc value :post/author user-id))
+                         (owns-post? posts user-email query) (coll/mutate! posts query value)
+                         :else (coll/error :forbidden "You don't own this post")))))
 
 (defn- roles-lookup
-  "Mutable ILookup for role management.
-   Routes to per-user role collections (db/user-roles) for CRUD.
-   - GET: (get lookup {:user/id \"..\"}) => list of roles for user
-   - CREATE (grant): (mutate! lookup nil {:user/id \"..\" :role/name :admin})
-   - DELETE (revoke): (mutate! lookup {:user/id \"..\" :role/name :admin} nil)
-
-   Uses direct protocol implementation rather than coll/wrap-mutable or
-   coll/lookup — this is a routing layer that dispatches to per-user
-   sub-collections based on the :user/id in the query. Library convenience
-   functions cover single-collection cases; composite routing like this
-   requires implementing the protocols directly."
+  "Each user's roles, read by {:user/id ..}. A create of
+   {:user/id .. :role/name ..} grants the role, a delete of it revokes it."
   [conn]
-  (reify
-    clojure.lang.ILookup
-    (valAt [_ query]
-      (when-let [uid (:user/id query)]
-        (db/user-roles conn uid)))
-    (valAt [this query not-found]
-      (or (.valAt this query) not-found))
+  (coll/wrap-mutable
+   (reify
+     clojure.lang.ILookup
+     (valAt [_ query]
+       (some->> (:user/id query) (db/user-roles conn)))
+     (valAt [this query not-found]
+       (or (.valAt this query) not-found))
 
-    coll/Mutable
-    (mutate! [_ query value]
-      (cond
-        ;; GRANT: nil query, value with :user/id and :role/name
-        (and (nil? query) (some? value))
-        (let [{:keys [user/id role/name]} value]
-          (if (and id name)
-            (coll/mutate! (db/user-roles conn id) nil {:role/name name})
-            {:error {:type :invalid-mutation :message "Requires :user/id and :role/name"}}))
-
-        ;; REVOKE: query with :user/id and :role/name, nil value
-        (and (some? query) (nil? value))
-        (let [{:keys [user/id role/name]} query]
-          (if (and id name)
-            (coll/mutate! (db/user-roles conn id) {:role/name name} nil)
-            {:error {:type :invalid-mutation :message "Requires :user/id and :role/name"}}))
-
-        :else
-        {:error {:type :invalid-mutation :message "Invalid role operation"}}))
-
-    coll/Wireable
-    (->wire [_] nil)))
+     coll/Wireable
+     (->wire [_] nil))
+   (fn [_ query value]
+     (let [{:user/keys [id] :role/keys [name]} (or query value)]
+       (coll/mutate! (db/user-roles conn id)
+                     (when query {:role/name name})
+                     (when value {:role/name name}))))))
 
 ;;=============================================================================
 ;; API Builder
@@ -468,23 +421,16 @@
                 :roles          (delay (db/get-user-roles-detailed conn user-id))}))
 
 (defn- with-role
-  "Return data if identity has role, error data otherwise.
-   The :error value is detected by remote's :detect config,
-   producing a :forbidden failure with the correct HTTP 403 status."
+  "Return data if identity has role, a :forbidden error otherwise."
   [ident role data]
   (if (oie-authz/has-role? ident role)
     data
-    {:error {:type :forbidden :message (str "Role " role " required")}}))
+    (coll/error :forbidden (str "Role " role " required"))))
 
 (def ^:private error-config
   "Error handling config for remote layer.
-   - :detect - how to detect errors in mutation results
    - :codes  - map error types to HTTP status codes"
-  {:detect :error
-   :codes {:forbidden 403
-           :not-found 404
-           :invalid-mutation 422
-           :already-granted 422}})
+  {:codes {:already-granted 422}})
 
 (defn make-api
   "Create API function for wrap-api middleware.
@@ -502,10 +448,9 @@
   [{:keys [conn]}]
   (let [posts       (db/posts conn)
         guest-posts (public-posts posts)
-        admin-posts (coll-malli/validated posts post-writes)
         history     (public-history (db/post-history-lookup conn))
         users       (coll/read-only (db/users conn))
-        roles       (coll-malli/validated (roles-lookup conn) role-writes)]
+        roles       (roles-lookup conn)]
     (fn [ring-request]
       (let [ident   (oie/get-identity ring-request)
             user-id (:user-id ident)]
@@ -516,15 +461,14 @@
 
           ;; Member: ILookups — DB calls only when pattern accesses them
           :member (with-role ident :member
-                    {:posts (coll-malli/validated (member-posts posts user-id (:user-email ident))
-                                                  post-writes)
+                    {:posts (member-posts posts user-id (:user-email ident))
                      :posts/history history
                      :me (me-lookup conn ident)
                      :me/profile (profile-lookup conn user-id)})
 
           ;; Admin: CRUD any post
           :admin (with-role ident :admin
-                   {:posts admin-posts})
+                   {:posts posts})
 
           ;; Owner: user management + role grant/revoke
           :owner (with-role ident :owner
@@ -535,148 +479,65 @@
          :errors error-config
          :sample sample-data}))))
 
-;;=============================================================================
-;; Tests
-;;=============================================================================
-
 ^:rct/test
 (comment
-  ;; Setup
+  (require '[sg.flybot.pullable.remote :as remote])
   (def conn (db/create-conn!))
   (db/seed! conn)
-  (def api-fn (make-api {:conn conn}))
-
-  ;; Guest: can read posts via :guest
-  (count (seq (get-in (api-fn {}) [:data :guest :posts]))) ;=> 12
-  (:post/title (get (get-in (api-fn {}) [:data :guest :posts]) {:post/id 1})) ;=> "Welcome to Flybot"
-
-  ;; Guest: author PII stripped (no email, no Google ID)
-  (let [post (get (get-in (api-fn {}) [:data :guest :posts]) {:post/id 1})
-        author (:post/author post)]
-    [(some? (:user/name author))
-     (nil? (:user/email author))
-     (nil? (:user/id author))])
-  ;=> [true true true]
-
-  ;; Guest: PII also stripped from seq path
-  (let [posts (seq (get-in (api-fn {}) [:data :guest :posts]))]
-    (every? #(nil? (:user/email (:post/author %))) posts))
-  ;=> true
-
-  ;; Guest: :guest always present, other roles return :forbidden error
-  (let [{:keys [data]} (api-fn {})]
-    [(some? (:guest data))
-     (get-in data [:member :error :type])
-     (get-in data [:admin :error :type])
-     (get-in data [:owner :error :type])])
-  ;=> [true :forbidden :forbidden :forbidden]
-
-  ;; Member: has :member with :posts, :posts/history, :me
   (db/create-user! conn #:user{:id "m1" :email "m@test.com" :name "M" :picture ""})
-  (db/grant-role! conn "m1" :member)
-  (let [ident {:user-id "m1" :user-email "m@test.com" :roles #{:member}}
-        {:keys [data]} (api-fn {::oie/identity ident})]
-    [(some? (:member data))
-     (some? (get-in data [:member :posts]))
-     (some? (get-in data [:member :me]))
-     (get-in data [:member :me :email])
-     (get-in data [:admin :error :type])])
-  ;=> [true true true "m@test.com" :forbidden]
+  (def api-fn (make-api {:conn conn}))
+  (defn pull [roles pattern]
+    (remote/execute api-fn pattern
+                    {:context {::oie/identity {:user-id "m1" :user-email "m@test.com" :roles roles}}}))
+  (def code (comp :code first :errors))
 
-  ;; Member: author email visible, Google ID still stripped
-  (let [ident {:user-id "m1" :user-email "m@test.com" :roles #{:member}}
-        post (get (get-in (api-fn {::oie/identity ident}) [:data :member :posts]) {:post/id 1})
-        author (:post/author post)]
-    [(some? (:user/email author))
-     (nil? (:user/id author))])
-  ;=> [true true]
+  ;; a role the session lacks is forbidden
+  (code (pull #{} '{:member {:me ?me}})) ;=> :forbidden
 
-  ;; Member: can create post via :member :posts
-  (let [ident {:user-id "m1" :user-email "m@test.com" :roles #{:member}}
-        {:keys [data]} (api-fn {::oie/identity ident})
-        result (coll/mutate! (get-in data [:member :posts]) nil
-                             {:post/title "My Post" :post/content "x" :post/tags []})]
-    (:post/title result))
-  ;=> "My Post"
+  ;; a guest reads no author email, by key or in the list, and writes nothing
+  [(-> (pull #{} '{:guest {:posts {{:post/id 1} {:post/author ?a}}}}) (get 'a) keys set)
+   (->> (get (pull #{} '{:guest {:posts ?all}}) 'all) (mapcat (comp keys :post/author)) set)
+   (code (pull #{} '{:guest {:posts {[{:post/id 1} {:post/title "X"}] ?p}}}))]
+  ;=>
+  [#{:user/name :user/slug :user/picture}
+   #{:user/name :user/slug :user/picture}
+   :schema-violation]
 
-  ;; Member: cannot update other's post
-  (let [ident {:user-id "m1" :user-email "m@test.com" :roles #{:member}}
-        {:keys [data]} (api-fn {::oie/identity ident})
-        result (coll/mutate! (get-in data [:member :posts]) {:post/id 1} {:post/title "Hacked"})]
-    (:type (:error result)))
-  ;=> :forbidden
+  ;; a member creates a post as its author, read back without the Google ID
+  (def created (get (pull #{:member} '{:member {:posts {[nil {:post/title "T" :post/content "c"}] ?p}}})
+                    'p))
+  (:post/author created) ;=>> {:user/email "m@test.com" :user/id nil}
 
-  ;; CREATE: title and content required, nothing outside the writable set
-  (m/validate (:create post-writes) {:post/title "T" :post/content "C"}) ;=> true
-  (m/validate (:create post-writes) {:post/title "T"}) ;=> false
-  (m/validate (:create post-writes) {:post/title "T" :post/content "C" :post/titel "typo"}) ;=> false
+  ;; a member changes its own post, not one someone else wrote
+  [(pull #{:member} {:member {:posts {[(select-keys created [:post/id]) {:post/title "T2"}]
+                                      '{:post/title ?t}}}})
+   (code (pull #{:member} '{:member {:posts {[{:post/id 1} {:post/title "Hacked"}] ?p}}}))]
+  ;=> ['{t "T2"} :forbidden]
 
-  ;; UPDATE: any subset of writable fields, correctly typed
-  (m/validate (:update post-writes) {:post/title "T"}) ;=> true
-  (m/validate (:update post-writes) {:post/tags ["a"] :post/featured? true}) ;=> true
-  (m/validate (:update post-writes) {:post/title 123}) ;=> false
+  ;; a client cannot set a field the server sets, nor a field to a wrong value
+  (map #(code (pull #{:admin} {:admin {:posts {[{:post/id 1} %] '?p}}}))
+       [{:post/author "m1"} {:post/id 9} {:post/created-at "x"}
+        {:post/title 42} {:post/tags "clj"} {:post/featured? "yes"}])
+  ;=>
+  [:schema-violation :schema-violation :schema-violation
+   :invalid-pattern :invalid-pattern :invalid-pattern]
 
-  ;; Server-generated fields are not writable by a client
-  (m/validate (:update post-writes) {:post/id 2}) ;=> false
-  (m/validate (:update post-writes) {:post/author "m1"}) ;=> false
-  (m/validate (:update post-writes) {:post/created-at #inst "2020"}) ;=> false
+  ;; an admin changes any post
+  (pull #{:admin} '{:admin {:posts {[{:post/id 1} {:post/title "Edited"}] {:post/title ?t}}}})
+  ;=> '{t "Edited"}
 
-  (m/validate (:query post-writes) {:post/id 1}) ;=> true
-  (m/validate (:query post-writes) {:post/id "1"}) ;=> false
-  (m/validate (:query post-writes) {:post/author "alice"}) ;=> false
+  ;; the owner grants and revokes a role, and cannot change one or grant
+  ;; one that does not exist
+  [(pull #{:owner} '{:owner {:users/roles {[nil {:user/id "m1" :role/name :admin}] {:role/name ?r}}}})
+   (pull #{:owner} '{:owner {:users/roles {[{:user/id "m1" :role/name :admin} nil] ?ok}}})
+   (code (pull #{:owner} '{:owner {:users/roles {[{:user/id "m1" :role/name :admin}
+                                                  {:role/name :owner}] ?x}}}))
+   (code (pull #{:owner} '{:owner {:users/roles {[nil {:user/id "m1" :role/name :root}] ?x}}}))
+   (code (pull #{:owner} '{:owner {:users/roles {[nil {:user/id "m1" :role/name "admin"}] ?x}}}))]
+  ;=> ['{r :admin} '{ok true} :schema-violation :invalid-pattern :invalid-pattern]
 
-  (m/validate role-lookup-key {:user/id "u1"}) ;=> true
-  (m/validate role-lookup-key {:user/id "u1" :role/name :admin}) ;=> false
-  (m/validate role-query {:user/id "u1"}) ;=> false
-  (m/validate role-query {:user/id "u1" :role/name :admin}) ;=> true
+  ;; a write to a path the schema does not declare is forbidden
+  (code (pull #{:member} '{:member {:secret {[nil {:x 1}] ?r}}})) ;=> :schema-violation
 
-  ;; Roles are an enum — a typo is not a role
-  (m/validate role-grant-input {:user/id "u1" :role/name :admin}) ;=> true
-  (m/validate role-grant-input {:user/id "u1" :role/name :superadmin}) ;=> false
-  (m/validate role-grant-input {:user/id "u1" :role/name "admin"}) ;=> false
-  (m/validate role-grant-input {:role/name :admin}) ;=> false
-
-  ;; Validation sits on the collection itself, so in-process callers get it too
-  (let [ident {:user-id "m1" :user-email "m@test.com" :roles #{:member :admin :owner}}
-        {:keys [data]} (api-fn {::oie/identity ident})
-        invalid (fn [path q v] (:type (:error (coll/mutate! (get-in data path) q v))))]
-    [(invalid [:member :posts] nil {:post/title "no content"})
-     (invalid [:admin :posts] {:post/id 1} {:post/author "m1"})
-     (invalid [:owner :users/roles] nil {:user/id "u" :role/name :superadmin})])
-  ;=> [:invalid-mutation :invalid-mutation :invalid-mutation]
-
-  ;; Ownership still lives in the collection wrapper, not the schema
-  (let [ident {:user-id "m1" :user-email "m@test.com" :roles #{:member}}
-        {:keys [data]} (api-fn {::oie/identity ident})
-        result (coll/mutate! (get-in data [:member :posts]) {:post/id 1} {:post/title "Hacked"})]
-    (:type (:error result)))
-  ;=> :forbidden
-
-  ;; Valid create → partial update → delete round-trip
-  (let [ident {:user-id "m1" :user-email "m@test.com" :roles #{:member}}
-        {:keys [data]} (api-fn {::oie/identity ident})
-        posts (get-in data [:member :posts])
-        created (coll/mutate! posts nil {:post/title "V" :post/content "c"})
-        updated (coll/mutate! posts {:post/id (:post/id created)} {:post/title "V2"})
-        deleted (coll/mutate! posts {:post/id (:post/id created)} nil)]
-    [(:post/title created) (:post/title updated) deleted])
-  ;=> ["V" "V2" true]
-
-  ;; Admin: can update any post via :admin :posts
-  (db/create-user! conn #:user{:id "a1" :email "a@test.com" :name "A" :picture ""})
-  (db/grant-role! conn "a1" :admin)
-  (let [ident {:user-id "a1" :user-email "a@test.com" :roles #{:admin}}
-        {:keys [data]} (api-fn {::oie/identity ident})
-        result (coll/mutate! (get-in data [:admin :posts]) {:post/id 1} {:post/title "Admin Edit"})]
-    (:post/title result))
-  ;=> "Admin Edit"
-
-  ;; Owner: has :owner with :users
-  (db/create-user! conn #:user{:id "o1" :email "o@test.com" :name "O" :picture ""})
-  (db/grant-role! conn "o1" :owner)
-  (let [ident {:user-id "o1" :user-email "o@test.com" :roles #{:owner}}
-        {:keys [data]} (api-fn {::oie/identity ident})]
-    (some? (get-in data [:owner :users])))
-  ;=> true
-
-  (db/release-conn! conn))
+  (db/release-conn! conn)
+  )

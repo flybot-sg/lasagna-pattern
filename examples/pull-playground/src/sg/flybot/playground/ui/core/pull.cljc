@@ -8,7 +8,7 @@
    Pure data — no browser deps, testable on JVM."
   (:require [sg.flybot.playground.ui.core.db :as db]
             [sg.flybot.playground.common.data :as data]
-            [sg.flybot.pullable.remote :as remote]
+            [sg.flybot.pullable.collection :as coll]
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as reader])))
 
@@ -29,13 +29,11 @@
   [result]
   (into {} (map (fn [[k v]] [(keyword (name k)) v])) result))
 
-(defn- mutation?
-  "Returns true if pattern contains a mutation (nil key or nil value)."
+(defn- writes?
+  "True when a map of `pattern` has a [query value] write key."
   [pattern]
-  (try
-    (some? (remote/parse-mutation pattern))
-    (catch #?(:clj Exception :cljs :default) _
-      false)))
+  (boolean (some #(and (map? %) (some coll/write-key? (keys %)))
+                 (tree-seq coll? seq pattern))))
 
 ;;=============================================================================
 ;; Resolve
@@ -86,15 +84,11 @@
         {:error "Enter a pattern to execute"}
         (try
           (let [pattern (read-pattern text)
-                mut? (mutation? pattern)]
+                refresh? (and (= :sandbox (:mode db)) (writes? pattern))]
             {:pattern pattern
-             :then (if mut?
-                     (fn [result]
-                       {:db #(-> %
-                                 (db/set-result result)
-                                 (db/apply-mutation-result pattern result))})
-                     (fn [result]
-                       {:db #(db/set-result % result)}))})
+             :then (fn [result]
+                     (cond-> {:db #(db/set-result % result)}
+                       refresh? (assoc :pull :data)))})
           (catch #?(:clj Exception :cljs :default) e
             {:error (str "Parse error: " #?(:clj (.getMessage e) :cljs (.-message e)))}))))
 
@@ -109,7 +103,7 @@
                {:db #(db/set-schema % (:schema schema-data))}))}
 
     :seed
-    {:pattern '{:seed {nil true}}
+    {:pattern '{:seed {[nil {}] ?_}}
      :then (fn [_] {:db db/clear-result
                     :pull :data})}
 
@@ -129,14 +123,17 @@
 
   ;; :pattern resolves user's text into data
   (:pattern (resolve-pull :pattern {:pattern-text "{:config ?cfg}"}))
-  ;=> {:config ?cfg}
+  ;=> '{:config ?cfg}
 
-  ;; :pattern mutation — :then applies result to data snapshot
-  (let [spec (resolve-pull :pattern {:pattern-text "{:users {nil {:name \"Dave\"}}}"})
-        db {:data {:users [{:id 1 :name "Alice"}]}}
-        effect ((:then spec) {:users {:id 4 :name "Dave"}})]
-    (get-in ((:db effect) db) [:data :users 1 :name]))
-  ;=> "Dave"
+  ;; :pattern write in sandbox mode: :then also refreshes the data panel
+  (let [write "{:users {[nil {:name \"Dave\"}] {:id ?id}}}"]
+    (map #(:pull ((:then (resolve-pull :pattern (assoc % :pattern-text write))) '{id 4}))
+         [{:mode :sandbox} {:mode :remote}]))
+  ;=> [:data nil]
+
+  ;; a read does not refresh it
+  (:pull ((:then (resolve-pull :pattern {:mode :sandbox :pattern-text "{:config ?cfg}"})) {}))
+  ;=> nil
 
   ;; :pattern empty text returns error
   (:error (resolve-pull :pattern {:pattern-text ""}))

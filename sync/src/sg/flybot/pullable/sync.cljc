@@ -114,16 +114,16 @@
 
 (defn- compile*
   "Compile `pattern`, sandboxed unless `opts` give their own `:resolve` /
-   `:eval-fn`. Returns `{:matcher f}` or an error map. Most invalid patterns
-   do not throw here: pattern compiles them to a matcher that always fails
-   with matcher type `:schema`, which `evaluate` reports as
-   `:invalid-pattern`."
+   `:eval-fn`. Returns `{:matcher f}` or an `:invalid-pattern` error map."
   [pattern opts]
   ;; a client's pattern is untrusted input: however it fails to compile, it
   ;; is that subscription's :invalid-pattern, refused without harm
   (try
     (sandbox/check-depth! pattern)
-    {:matcher (impl/compile-pattern pattern (merge sandbox/opts (select-keys opts compile-opt-keys)))}
+    (let [m (impl/compile-pattern pattern (merge sandbox/opts (select-keys opts compile-opt-keys)))]
+      (if-let [f (impl/compile-failure m)]
+        (error :invalid-pattern (:reason f))
+        {:matcher m}))
     (catch #?(:clj Exception :cljs :default) e
       (error :invalid-pattern (ex-message* e)))))
 
@@ -166,15 +166,8 @@
 (defn- evaluate* [matcher d realize]
   (try
     (let [r (matcher (impl/vmr d))]
-      (cond
-        ;; only compile errors produce :schema failures
-        (and (impl/failure? r) (= :schema (:matcher-type r)))
-        (error :invalid-pattern (:reason r))
-
-        (impl/failure? r)
+      (if (impl/failure? r)
         (error :match-failure (:reason r) (:path r))
-
-        :else
         {:result (plain realize (:vars r))}))
     (catch #?(:clj Exception :cljs :default) e
       (error :exception (ex-message* e)))))
@@ -486,7 +479,7 @@
    function. Where the source has nothing at `path` (a new entity or
    attribute), the deepest part of `path` it has, the entity or
    collection it goes in, must be shown; what may be created is then for
-   the accept function, e.g. through `validated` collections in the
+   the accept function, e.g. through `wrap-mutable` collections in the
    subscriber's tree."
   [shown source after path]
   (loop [n 1]

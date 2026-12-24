@@ -83,18 +83,20 @@ On first login a user is granted `:member`, or all three roles when the email is
 Patterns use role as top-level key:
 
 ```clojure
-'{:guest {:posts ?all}}                                          ; List posts (public)
-'{:guest {:posts {{:post/id 1} ?post}}}                          ; Read post (public)
-{:member {:posts {nil {:post/title "New" :post/content "Hi"}}}}   ; Create (member)
-{:member {:posts {{:post/id 1} {:post/title "X"}}}}              ; Update own (member)
-'{:member {:posts/history {{:post/id 1} ?versions}}}             ; Post history (member)
-'{:member {:me ?user}}                                           ; Current user (member)
-'{:member {:me/profile ?profile}}                                ; Own profile (member)
-{:admin {:posts {{:post/id 1} nil}}}                             ; Delete any (admin)
-'{:owner {:users ?all}}                                          ; List users (owner)
-{:owner {:users/roles {nil {:user/id "u1" :role/name :admin}}}}  ; Grant a role (owner)
-{:owner {:users/roles {{:user/id "u1" :role/name :admin} nil}}}  ; Revoke a role (owner)
+'{:guest {:posts ?all}}                                                     ; List posts (public)
+'{:guest {:posts {{:post/id 1} ?post}}}                                     ; Read post (public)
+'{:member {:posts {[nil {:post/title "New" :post/content "Hi"}] ?post}}}    ; Create (member)
+'{:member {:posts {[{:post/id 1} {:post/title "X"}] ?post}}}                ; Update own (member)
+'{:member {:posts/history {{:post/id 1} ?versions}}}                        ; Post history (member)
+'{:member {:me ?user}}                                                      ; Current user (member)
+'{:member {:me/profile ?profile}}                                           ; Own profile (member)
+'{:admin {:posts {[{:post/id 1} nil] ?_}}}                                  ; Delete any (admin)
+'{:owner {:users ?all}}                                                     ; List users (owner)
+'{:owner {:users/roles {[nil {:user/id "u1" :role/name :admin}] ?_}}}       ; Grant a role (owner)
+'{:owner {:users/roles {[{:user/id "u1" :role/name :admin} nil] ?_}}}       ; Revoke a role (owner)
 ```
+
+The API schema declares each role's writes, so a write it refuses never runs.
 
 ## Architecture
 
