@@ -1,6 +1,7 @@
 (ns sg.flybot.lasagna.pattern
   "Public API for the lasagna pattern matching library."
-  (:require [sg.flybot.lasagna.pattern.impl :as impl]))
+  (:require [sg.flybot.lasagna.pattern.impl :as impl]
+            [sg.flybot.lasagna.pattern.schema :as schema]))
 
 ;;=============================================================================
 ;; Core API
@@ -45,42 +46,9 @@
   [option handler]
   (impl/register-var-option! option handler))
 
-(defn register-schema-rule!
-  "Register a rule for schema type inference and validation.
-
-   Rule is a function:
-     (schema) -> {:type t, :child-schema fn, :valid-keys set, :key-error fn} | nil
-
-   Return map fields:
-   - :type        - Schema type keyword (:map, :seq, :string, :number, etc.)
-   - :child-schema - (optional) fn: (key-or-index) -> sub-schema for children
-   - :valid-keys   - (optional) set of allowed keys (for record schemas)
-   - :key-error    - (optional) fn: (key) -> nil when valid.
-                     {:sg.flybot.lasagna.pattern.schema/undeclared why} when not
-                     declared, why naming what is missing, or nil. Else why
-                     it is invalid.
-
-   Use match-fn to define rules that pattern-match the schema structure.
-   Rules are tried in reverse order (last registered wins).
-
-   Example - register a :non-empty seq schema:
-     (register-schema-rule!
-       (match-fn [:non-empty ?elem-type]
-                 {:type :seq
-                  :child-schema (constantly ?elem-type)}))
-
-     ;; Usage: [:non-empty :number] validates sequences of numbers"
-  [rule]
-  (impl/register-schema-rule! rule))
-
 (defn get-schema-info
-  "Get type and child accessor from a schema using registered rules.
-
-   Returns a map with:
-   - :type        - Schema type keyword (:map, :seq, :string, :number, etc.)
-   - :child-schema - (optional) fn: (key-or-index) -> sub-schema for children
-   - :valid-keys   - (optional) set of allowed keys (for record schemas)
-   - :key-error    - (optional) see register-schema-rule!
+  "What `schema`, a value of the :schema option, declares at its first level.
+   Throws for anything else.
 
    Example:
      (get-schema-info {:name :string :age :number})
@@ -88,7 +56,7 @@
      ;    :child-schema fn,
      ;    :valid-keys #{:name :age}}"
   [schema]
-  (impl/get-schema-info schema))
+  (schema/get-schema-info schema))
 
 (defmacro match-fn
   "Create a pattern-matching function. Returns body result on match, MatchFailure on failure.
@@ -105,7 +73,11 @@
    Compile options (optional third argument):
      :rules   - custom rewrite rules (prepended to defaults)
      :only    - use only these rules, ignoring defaults
-     :schema  - schema for compile-time validation
+     :schema  - what the data may contain: (pm/schema <Malli schema>), where pm
+                is sg.flybot.lasagna.pattern.malli, or a plain map such as
+                {:name :string}. A pattern that asks for anything else is
+                refused, and the result keeps only what the schema declares.
+                A Malli schema without pm/schema throws.
      :resolve - custom symbol resolver (fn [sym] -> value)
      :eval-fn - custom form evaluator (fn [form] -> value)
      :opaque  - (fn [v]) flags the values a match does not look into,
@@ -118,8 +90,9 @@
      ((match-fn [?first ?rest*] ?rest) [1 2 3])        ;=> (2 3)
      ((match-fn {:a ?x} (assoc $ :sum ?x)) {:a 1 :b 2});=> {:a 1 :b 2 :sum 1}
 
-     ;; With schema validation
-     ((match-fn {:name ?n} ?n {:schema {:name :string}}) {:name \"alice\"}) ;=> \"alice\"
+     ;; With a schema
+     ((match-fn {:user ?u} ?u {:schema (pm/schema [:map [:user [:map [:name :string]]]])})
+      {:user {:name \"alice\" :age 30}}) ;=> {:name \"alice\"}
 
    Failure handling:
      (let [result ((match-fn {:x ?x} ?x) \"bad\")]

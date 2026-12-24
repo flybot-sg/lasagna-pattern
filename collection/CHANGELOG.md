@@ -10,14 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Write keys: `run-key` runs a lookup key `[query value]` as `mutate!` on a `Mutable` collection, and returns a `:not-found` error on nil and a `:forbidden` error on any other. An update or a delete that matches no item is a `:not-found` error too. Any other key goes to `get`, which only reads. `write-key?` tells a write key, and `write-op` names its write - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
-- `key-schema` in `collection.malli`: a Malli schema of the keys of a pattern, from a map with a schema per operation, `:read`, `:create`, `:update` and `:delete`. It throws on any other key. It checks each key before a write runs. It is a `:multi` with a branch per operation - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
-- `wire-form` in `collection.malli`: a Malli schema as data a client can compile, on CLJ and CLJS. The namespace also makes Malli schemas `Wireable` on CLJ, which `sg.flybot.pullable.malli` did: require it to serve a Malli schema - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - `error` and `error?`: the error value a wrapper returns to refuse a read or a write - [#72](https://github.com/flybot-sg/lasagna-pattern/issues/72).
 - `realize`: converts each `Wireable` in a value with `->wire`, then each one in what `->wire` returns, until only Clojure data remains - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 
 ### Changed
 
-- `sg.flybot.pullable.collection` is now `sg.flybot.lasagna.collection`, its `malli` is under it, and `sg.flybot.pullable.sample` is now `sg.flybot.lasagna.collection.sample`. Change the namespace in each `require` - [#82](https://github.com/flybot-sg/lasagna-pattern/issues/82).
+- `sg.flybot.pullable.collection` is now `sg.flybot.lasagna.collection`. Change the namespace in each `require` - [#82](https://github.com/flybot-sg/lasagna-pattern/issues/82).
 - `wrap-mutable` refuses a `mutate!` with a nil query and a nil value before its function runs, as a collection does - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - `->wire` of `read-only` and `wrap-mutable` returns the wrapped value: call `realize` for Clojure data. Over plain data, such as `(read-only {:a 1})`, `->wire` threw - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - `get` with a key that is not a map throws "A query is a map". It returned nil, so a mistyped query or write looked like a missing item - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
@@ -25,7 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
-- `validated`: declare the writes in the API schema with `key-schema`, and `remote` checks them before they run. To check a `mutate!` outside `remote`, call Malli in the function of `wrap-mutable` - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- `sg.flybot.pullable.sample`: to make sample data from a schema, call `malli.generator/generate` - [#86](https://github.com/flybot-sg/lasagna-pattern/issues/86).
+- `validated`: declare the writes in the API schema, e.g. `[:tuple :nil CreatePost]` in the key schema of a `:map-of`, and `remote` checks them before they run. To check a `mutate!` outside `remote`, call Malli in the function of `wrap-mutable` - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 
 ## [0.1.5] - 2026-09-25
 

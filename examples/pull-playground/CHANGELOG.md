@@ -11,6 +11,8 @@ Releases before 0.3.0 predate this file.
 
 ### Changed
 
+- Remote mode reads the served schema as one Malli form, such as `[:map [:users ...]]`. A map of role to schema gives no completion - [#86](https://github.com/flybot-sg/lasagna-pattern/issues/86).
+- The backend no longer gives its schema in a pull, at `:schema`. `GET /_schema` serves it - [#86](https://github.com/flybot-sg/lasagna-pattern/issues/86).
 - The examples and the syntax reference use write keys: Create, Update, Create + read, Read and write one key, Write next to an error, Two writes and Delete. The data panel refreshes after a sandbox write - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - The result panel shows the variables and every error: a partial success shows both, a failure lists all its errors. The sandbox has the "Partial success" and "Fallback past an error" examples - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - The sandbox has examples of `(? :or ...)`, `(? :var ...)`, `(? :not ...)`, `(? :case ...)`, `:when` on `?x*`, and `:skip` with `:take`. The syntax reference lists these forms and options - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
@@ -19,6 +21,8 @@ Releases before 0.3.0 predate this file.
 
 ### Fixed
 
+- Remote mode shows the schema of a server that serves one Malli form, such as the backend here. It showed `nil`, with no completion - [#86](https://github.com/flybot-sg/lasagna-pattern/issues/86).
+- Completion and tooltips work under a `:maybe`, such as the `:member` role of flybot-site, and completion under a namespaced key, such as `:me/profile` - [#86](https://github.com/flybot-sg/lasagna-pattern/issues/86).
 - `bb serve` and `bb server` start the UI and the backend, as the README says. The playground had no such tasks - [#67](https://github.com/flybot-sg/lasagna-pattern/issues/67).
 - The "Optional [a b?]" example says `?second?` is not bound when the tag is absent. It said the tag is nil - [#67](https://github.com/flybot-sg/lasagna-pattern/issues/67).
 

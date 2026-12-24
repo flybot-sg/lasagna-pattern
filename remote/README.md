@@ -31,17 +31,15 @@ A client sends a [pattern](../pattern) over HTTP. The server matches it against 
 
 ```clojure
 (require '[sg.flybot.lasagna.remote :as remote]
-         '[sg.flybot.lasagna.pattern.malli] ; lets :schema take Malli schemas
-         '[sg.flybot.lasagna.collection.malli :as coll-malli]
-         '[malli.core :as m])
+         '[sg.flybot.lasagna.pattern.malli :as pm])
 
 ;; api-fn: a Ring request to {:data :schema :errors :sample}
 (defn my-api [ring-request]
   {:data   {:posts posts-collection
             :users users-collection}
-   :schema (m/schema [:map
-                      [:posts [:vector {:ilookup (coll-malli/key-schema {:read ById :create CreatePost})} Post]]
-                      [:users [:vector {:ilookup true} User]]])})  ; reads only
+   :schema (pm/schema [:map  ; what a client may ask, see Schema below
+                       [:posts [:or [:vector Post] [:map-of ById Post]]]
+                       [:users [:vector User]]])})
 
 ;; Create Ring handler
 (def handler (remote/make-handler my-api))
@@ -150,7 +148,7 @@ The function passed to `make-handler`/`wrap-api` receives a Ring request and ret
 
 ```clojure
 {:data   {...}     ; Map of collections/data (required)
- :schema {...}     ; Malli schema for validation (optional)
+ :schema (pm/schema [...]) ; What a client may ask (optional)
  :errors {...}     ; Error handling config (optional)
  :sample {...}}    ; Sample data for GET /_schema (optional)
 ```
@@ -210,22 +208,47 @@ The [pattern](../pattern) syntax, sent as EDN:
 
 A write key `[query value]` holds the arguments of [collection](../collection/README.md#write-keys)'s `mutate!`. The value pattern reads the result back. A write key is the only key of its map, so one request writes some keys and reads others. Any other key is a read, so a literal in a read is a condition, as in `match-fn`. [Writes](docs/SPECIFICATION.md#writes) says when a write runs and where a write key may sit.
 
-The schema checks writes as it checks reads, when `:ilookup` declares them with `key-schema`:
+### Schema
+
+Without `:schema`, nothing is checked: a client can read and write everything. `:schema` lists what a client may ask. The keys of a `:map-of` are the reads and writes of a collection:
 
 ```clojure
-(require '[sg.flybot.lasagna.collection.malli :as coll-malli])
+(def Post       [:map [:id :int] [:title :string] [:author :string]])
+(def ById       [:map {:closed true} [:id :int]])
+(def CreatePost [:map {:closed true} [:title :string]])
+(def UpdatePost [:map {:closed true} [:title {:optional true} :string]])
 
-(def ById [:map {:closed true} [:id :int]])
-
-[:posts [:vector {:ilookup (coll-malli/key-schema
-                            {:read   ById                ; {:id 1}
-                             :create CreatePost          ; [nil {:title "New"}]
-                             :update [ById UpdatePost]   ; [{:id 1} {:title "Updated"}]
-                             :delete ById})}             ; [{:id 1} nil]
-         Post]]
+{:schema
+ (pm/schema
+  [:map
+   [:posts
+    [:or
+     [:vector Post]                        ; {:posts ?all}
+     [:map-of
+      [:orn
+       [:read   ById]                      ; {{:id 1} ?post}
+       [:create [:tuple :nil CreatePost]]  ; {[nil {:title "New"}] ?post}
+       [:update [:tuple ById UpdatePost]]  ; {[{:id 1} {:title "Updated"}] ?post}
+       [:delete [:tuple ById :nil]]]       ; {[{:id 1} nil] ?_}
+      Post]]]])}                           ; what each of them returns, but true for a delete
 ```
 
-Remote checks every key before a write runs, so a request the schema refuses writes nothing. `{:ilookup true}` takes any map as key, so it refuses every write. `{:ilookup :any}` takes any key, a write included.
+Call `pm/schema` once, around the whole API. The names, such as `:read`, are for the reader: `pm/schema` does not check them, and an `:or` without names works too.
+
+- **An undeclared write**: without the delete line, a delete gets `:schema-violation` (403). `remote` checks the whole request first, so none of its writes runs.
+- **A hidden field**: `Post` does not declare `:password`, so no response has it. A pattern that names it gets `:schema-violation` (403).
+- **A read-only field**: `:author` is in `Post` only, so a client reads it and cannot write it. `:closed` refuses such a field in a write. Without `:closed`, the write saves it.
+- **No check**: `:any`, and a `:map` with no fields, accept every read and every write.
+- **A missing `pm/schema`**, or a `:schema` that is nil or false: each request gets `:execution-error` (500), and no write runs.
+
+When one key gives a list and another gives an item, use a `:map-of` for each:
+
+```clojure
+[:members
+ [:or
+  [:map-of ByProject [:vector Member]]
+  [:map-of member-keys Member]]]
+```
 
 ## Security
 

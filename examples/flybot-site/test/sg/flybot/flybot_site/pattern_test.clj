@@ -38,34 +38,13 @@
 ;;=============================================================================
 
 (deftest schema-structure-test
-  (testing "Root schema is a map with role keys"
-    (let [info (p/get-schema-info api/schema)]
-      (is (= :map (:type info)))
-      (is (contains? (:valid-keys info) :guest))
-      (is (contains? (:valid-keys info) :member))
-      (is (contains? (:valid-keys info) :admin))
-      (is (contains? (:valid-keys info) :owner))))
-
-  (testing ":guest schema contains :posts only"
-    (let [info (p/get-schema-info (:guest api/schema))]
-      (is (= :map (:type info)))
-      (is (contains? (:valid-keys info) :posts))
-      (is (not (contains? (:valid-keys info) :posts/history)))))
-
-  (testing ":member schema contains :posts, :posts/history, and :me"
-    ;; get-schema-info unwraps :maybe, returns :map info
-    (let [info (p/get-schema-info (:member api/schema))]
-      (is (= :map (:type info)))
-      (is (contains? (:valid-keys info) :posts))
-      (is (contains? (:valid-keys info) :posts/history))
-      (is (contains? (:valid-keys info) :me))))
-
-  (testing "post-schema is a map with expected keys"
-    (let [info (p/get-schema-info api/post-schema)]
-      (is (= :map (:type info)))
-      (is (= #{:post/id :post/title :post/content :post/author
-               :post/tags :post/pages :post/created-at :post/updated-at :post/featured?}
-             (:valid-keys info))))))
+  (let [{:keys [valid-keys child-schema]} (p/get-schema-info api/schema)]
+    (is (= #{:guest :member :admin :owner} valid-keys))
+    (are [role ks] (= ks (:valid-keys (child-schema role)))
+      :guest  #{:posts}
+      :member #{:posts :posts/history :me :me/profile}
+      :admin  #{:posts}
+      :owner  #{:users :users/roles})))
 
 ;;=============================================================================
 ;; Pattern Compilation Tests
@@ -126,44 +105,3 @@
                               {:schema api/schema})
                   {:guest sample-api})]
       (is (= [1 "Alice"] result)))))
-
-;;=============================================================================
-;; Shape Mismatch Tests (non-union schemas)
-;;=============================================================================
-
-(deftest schema-violation-test
-  (testing "Map pattern for primitive field returns MatchFailure"
-    (let [f (eval '(sg.flybot.lasagna.pattern/match-fn {:post/id {:nested ?x}} ?x
-                                                {:schema sg.flybot.flybot-site.server.system.api/post-schema}))
-          result (f {})]
-      (is (p/failure? result))
-      (is (= :pattern (:matcher-type result)))))
-
-  (testing "Seq pattern for map field returns MatchFailure"
-    (let [f (eval '(sg.flybot.lasagna.pattern/match-fn [{:post/title ?t}] ?t
-                                                {:schema sg.flybot.flybot-site.server.system.api/post-schema}))
-          result (f {})]
-      (is (p/failure? result))
-      (is (= :pattern (:matcher-type result))))))
-
-;;=============================================================================
-;; RCT Integration
-;;=============================================================================
-
-^:rct/test
-(comment
-  (require '[sg.flybot.flybot-site.pattern-test :as pt] :reload)
-
-  ;; Schema structure (role-as-top-level)
-  (p/get-schema-info api/schema)
-  ;=>> {:type :map :valid-keys #{:admin :member :owner :guest} :child-schema fn?}
-
-  ;; match-fn works with schema (nested pattern)
-  ((p/match-fn {:guest {:posts ?posts}} (count ?posts) {:schema api/schema})
-   {:guest pt/sample-api})
-  ;=> 1
-
-  ;; The schema checks keys and shapes, not leaf values
-  ((p/match-fn {:post/id ?id} ?id {:schema api/post-schema}) {:post/id "x"})
-  ;=> "x"
-  )

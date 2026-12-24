@@ -14,7 +14,7 @@ A pattern describes *what* you want from nested data, not *how* to walk it:
 - **Variables**: a match binds values to names.
 - **Constraints**: predicates and defaults filter a match.
 - **Lazy data**: a map pattern works on any `ILookup`, such as a database or a collection.
-- **Schema**: an optional schema, Malli or built-in, checks the pattern at compile time and trims the result.
+- **Schema**: an optional Malli schema checks the pattern at compile time and trims the result.
 - **Cross-platform**: `.cljc` throughout, on CLJ, CLJS and [ClojureCLR](https://github.com/clojure/clojure-clr).
 
 ## Installation
@@ -27,7 +27,7 @@ A pattern describes *what* you want from nested data, not *how* to walk it:
 [sg.flybot/lasagna-pattern "RELEASE"]
 ```
 
-The only required dependency is `org.clojure/clojure`. Optional: `org.babashka/sci` (sandboxed eval, required on CLJS) and `metosin/malli` (schemas). ClojureCLR has neither: it uses `resolve`/`eval` and the built-in schema rules.
+The only required dependency is `org.clojure/clojure`. Optional: `org.babashka/sci` (sandboxed eval, required on CLJS) and `metosin/malli` (schemas). ClojureCLR has neither: it uses `resolve`/`eval`, and a schema there is a [plain map](#without-malli).
 
 ## Usage
 
@@ -185,40 +185,60 @@ On an `ILookup` that is not a map, `$` holds only the keys the pattern names, si
 
 ## Schema Validation
 
-Optional compile-time validation using `:schema` option:
+`:schema` says what the data may contain. Without it, nothing is checked. Pass a Malli schema through `pm/schema`:
 
 ```clojure
-;; require sg.flybot.lasagna.pattern.malli before you pass a Malli schema
-(require '[sg.flybot.lasagna.pattern.malli])
-(require '[malli.core :as m])
+(require '[sg.flybot.lasagna.pattern.malli :as pm])
 
-((match-fn {:name ?n} ?n {:schema (m/schema [:map [:name :string]])})
- {:name "alice"})
-;=> "alice"
+(def User [:map [:id :int] [:name :string]])
 
-;; a map pattern on a vector needs :ilookup
-(def api-schema
-  (m/schema [:map [:users [:vector {:ilookup true}
-                           [:map [:id :int] [:name :string]]]]]))
-'{:users ?all}             ; valid with or without :ilookup
-'{:users {{:id 1} ?user}}  ; valid only with :ilookup
+(def schema
+  (pm/schema [:map [:users [:vector User]]]))
 
-;; a key schema in place of true checks each key
-(def strict-schema
-  (m/schema [:map [:users [:vector {:ilookup [:map {:closed true} [:id :int]]}
-                           [:map [:id :int] [:name :string]]]]]))
-'{:users {{:id "1"} ?user}}   ; fails as :pattern: "should be an integer"
-'{:users {{:name "A"} ?user}} ; fails as :schema: Key not in schema
+((match-fn {:users ?all} ?all {:schema schema})
+ {:users [{:id 1 :name "Alice" :password "secret"}]})
+;=> [{:id 1 :name "Alice"}]
 ```
 
-`[:map-of K V]` checks keys against `K` the same way. Give each other Malli form as an `m/schema`. A raw form such as `[:vector X]` inside a plain map is a schema no rule knows: it refuses map and seq patterns.
+- **A hidden field**: the schema does not declare `:password`, so the result does not have it. This holds for `$` and for each variable.
+- **A refused pattern**: `{:users [{:password ?p}]}` fails with "Key :password not in schema", whatever the data.
+- **A missing `pm/schema`**: `{:schema [:map ...]}` throws.
 
-A schema also trims the result. `$` and each variable keep only what the schema declares. A variable is trimmed by the schema of the place that bound it: under `(? :or ...)`, by the alternative that matched. A union such as `[:or ...]` keeps a key one of its alternatives declares. A Malli `[:multi ...]` keeps the keys its branch for the value declares, and no key when no branch has the value's tag. A pattern may name a key of any branch: `?pw` is nil on a value whose branch does not declare `:pw`. A collection with `:ilookup` inside such a value is the exception: a pattern that names its key, such as `{:comments ?cs}`, reads the fields any branch declares for it. Give it the same fields in every branch. `:any`, `:map` and `:seq` keep a value whole. A collection where the schema declares a leaf is dropped. A failure's `:value` is nil.
+### Lookup by key
+
+A `:vector` declares the list. A `:map-of` declares the keys of a lookup, for an `ILookup` such as a database:
 
 ```clojure
-((match-fn {:user ?u} [$ ?u] {:schema {:user {:name :string}}})
+(pm/schema [:map
+            [:users [:or
+                     [:vector User]
+                     [:map-of [:map {:closed true} [:id :int]] User]]]])
+```
+
+| Pattern | Result |
+|---|---|
+| `{:users ?all}` | The list |
+| `{:users {{:id 1} ?user}}` | One user |
+| `{:users {{:id "1"} ?user}}` | Fails as `:pattern`: "should be an integer" |
+| `{:users {{:name "A"} ?user}}` | Fails as `:schema`: "Key not in schema" |
+
+### What the result keeps
+
+- `:any`, and a `:map` with no fields, keep the value whole.
+- `:or` keeps a field that one of its alternatives declares.
+- `:multi` keeps the fields of the value's own branch. A pattern may name a field of another branch, and gets nil. A lookup in an `ILookup` is the exception: under a `:multi`, it reads the fields that any branch declares. Give such a collection the same fields in every branch.
+- A variable keeps what the schema declares at the place that bound it. Under `(? :or ...)`, that is the alternative that matched.
+- A collection is dropped where the schema declares a string, a number or another single value.
+- A failure has a nil `:value`.
+
+### Without Malli
+
+A plain map declares its keys. A value is another map, a `pm/schema`, or one of `:any`, `:map`, `:seq`, `:string`, `:number`, `:keyword` and `:boolean`:
+
+```clojure
+((match-fn {:user ?u} ?u {:schema {:user {:name :string}}})
  {:user {:name "Alice" :age 30}})
-;=> [{:user {:name "Alice"}} {:name "Alice"}]
+;=> {:name "Alice"}
 ```
 
 ## API Reference
@@ -236,7 +256,7 @@ A schema also trims the result. `$` and each variable keep only what the schema 
 
 | Option | Description |
 |--------|-------------|
-| `:schema` | Malli or built-in schema: checks the pattern at compile time and trims the result |
+| `:schema` | What the data may contain, see [Schema Validation](#schema-validation) |
 | `:rules` | Custom rewrite rules, run before the default ones |
 | `:only` | Replace all default rules with these |
 | `:resolve` | Custom symbol resolver `(fn [sym])` |
@@ -260,8 +280,7 @@ Compile a pattern from an untrusted source, such as a client, with `sandbox/opts
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `register-var-option!` | `[key handler-fn]` | Register custom variable option (like `:when`) |
-| `register-schema-rule!` | `[rule-fn]` | Register custom schema type inference |
-| `get-schema-info` | `[schema]` | Query schema type and structure |
+| `get-schema-info` | `[schema]` | What a schema declares at its first level: its type and its keys |
 
 ## Development
 

@@ -9,7 +9,7 @@
    [clojure.walk :as walk]
    [clojure.zip :as zip]
    [sg.flybot.lasagna.pattern.schema :as schema]
-   [sg.flybot.lasagna.pattern.util :refer [contains-variables? vars-> variable?]])
+   [sg.flybot.lasagna.pattern.util :refer [contains-variables? regex? vars-> variable?]])
   #?(:cljs (:require-macros [sg.flybot.lasagna.pattern.impl])))
 
 ;;=============================================================================
@@ -386,13 +386,6 @@
             [(assoc (vmr {:b {}}) :opaque {[:x] :e}) (assoc (vmr {:b :e}) :opaque {[:x] :e})]))
   ;=> '[{a false} {a true}]
   )
-
-(defn regex?
-  "Returns true if x is a regex pattern"
-  [x]
-  #?(:clj (instance? java.util.regex.Pattern x)
-     :cljr (instance? System.Text.RegularExpressions.Regex x)
-     :cljs (regexp? x)))
 
 ;;## Alternatives
 
@@ -2068,53 +2061,6 @@
   )
 
 ;;-----------------------------------------------------------------------------
-;; Schema Support
-;;-----------------------------------------------------------------------------
-;;
-;; Schemas validate pattern structure at compile time. Schema vocabulary:
-;;
-;; Type keywords (structural):
-;;   :map :seq :string :number :keyword :symbol :boolean :any
-;;
-;; Literal/Enum/Union/Optional:
-;;   [:= value]     - literal, type inferred from value
-;;   #{:a :b :c}    - enum (set), type inferred from elements
-;;   [:or s1 s2]    - union, a key passes if one alternative declares it
-;;   [:optional s]  - nullable, type inferred from inner schema
-;;
-;; Map schemas:
-;;   {:key schema}              - record (specific fields)
-;;   [:map-of key-type val-type] - dictionary (homogeneous key/value types)
-;;
-;; Seq schemas:
-;;   [:element-type]         - homogeneous seq
-;;   [:tuple type1 type2]    - positional tuple
-;;
-;; Extensible via register-schema-rule!.
-
-;;-----------------------------------------------------------------------------
-;; Schema Support (delegated to schema namespace)
-;;-----------------------------------------------------------------------------
-
-(def register-schema-rule!
-  "Register a schema rule. Rule: (schema) -> {:type :child-schema :valid-keys :key-error} | nil"
-  schema/register-schema-rule!)
-
-(def get-schema-info
-  "Get schema info: {:type :child-schema :valid-keys :key-error}"
-  schema/get-schema-info)
-
-(def infer-schema-type
-  "Infer type keyword from schema."
-  schema/infer-schema-type)
-
-(defn- check-pattern!
-  "Validate pattern against schema. Throws on violation.
-   Returns the pattern, see schema/check-pattern!."
-  [ptn s opaque]
-  (schema/check-pattern! ptn s core-pattern? (or opaque (constantly false))))
-
-;;-----------------------------------------------------------------------------
 ;; Pattern Compilation (Phase 2)
 ;;-----------------------------------------------------------------------------
 
@@ -2149,11 +2095,6 @@
    core-form-rewrite
    set-rewrite])
 
-(defn- wrap-with-schema-filter
-  "Wrap matcher to filter :val and the vars by schema structure."
-  [matcher s]
-  (schema/wrap-with-schema-filter matcher s failure?))
-
 (defn compile-pattern
   "Compile a pattern through two phases:
    1. Rewrite: Transform syntax sugar to core (? :type ...) patterns
@@ -2162,7 +2103,7 @@
    Options (optional second argument):
      :rules   - additional rewrite rules run BEFORE defaults (separate pass)
      :only    - use only these rules, ignoring defaults
-     :schema  - schema to validate pattern against at compile time
+     :schema  - what the data may contain, see sg.flybot.lasagna.pattern/match-fn
      :resolve - custom symbol resolver (fn [sym] -> var-or-value)
      :eval-fn - custom form evaluator (fn [form] -> value)
      :opaque  - (fn [v]) flags the values a match does not look into.
@@ -2175,34 +2116,12 @@
    - CLJS compatibility (provide SCI's resolve/eval)
    - Custom symbol lookup from a registry
 
-   Schema format:
-     Type keywords (structural validation):
-       :map :seq :string :number :keyword :symbol :any
-
-     Literal/Enum/Union/Optional:
-       [:= value]    - literal value, e.g. [:= :active], [:= 42]
-       #{:a :b :c}   - enum (set of allowed values)
-       [:or s1 s2]   - union (one of several schemas)
-       [:optional s] - nullable (nil allowed), type from inner schema
-
-     Composite schemas:
-       {:key schema ...}          - record map (specific fields)
-       [:map-of key-type val-type] - dictionary map (homogeneous k/v types)
-       [:element-schema]          - homogeneous seq (all elements same type)
-       [:tuple schema1 ...]       - positional tuple (each position typed)
-
-     Extensible: use register-schema-rule! to add custom schema types
-
    Examples:
      (compile-pattern '{:name ?n :age ?_})
      ; Returns a matcher that extracts :name into variable 'n
 
      ;; With schema validation
-     (compile-pattern '{:name ?n} {:schema :map})
-     (compile-pattern '{:name ?n :status ?s}
-                      {:schema {:name :string :status [:= :active]}})
-     (compile-pattern '[?x ?y] {:schema [:tuple :number :string]})
-     (compile-pattern '{:x ?x :y ?y} {:schema [:map-of :keyword :number]})
+     (compile-pattern '{:name ?n} {:schema {:name :string}})
 
      ;; With custom resolver/evaluator (e.g., SCI for security/CLJS)
      (compile-pattern '(? :pred odd?)
@@ -2210,24 +2129,25 @@
   ([ptn]
    (compile-pattern ptn nil))
   ([ptn {:keys [rules only schema resolve eval-fn opaque]}]
-   (try
-     (let [rewritten (cond
-                       only (rewrite-pattern ptn only)
-                       rules (-> ptn
-                                 (rewrite-pattern rules)  ; custom rules first
-                                 (rewrite-pattern default-rewrite-rules))  ; then defaults
-                       :else (rewrite-pattern ptn default-rewrite-rules))
-           checked (check-pattern! rewritten schema opaque)]
-       (binding [*resolve-sym* (or resolve *resolve-sym*)
-                 *eval-form* (or eval-fn *eval-form*)
-                 *opaque* (or opaque *opaque*)]
-         (let [m (core->matcher checked)]
-           (when-not (value-matcher? m)
-             (throw (ex-info (str "Not a pattern: " (pr-str ptn)) {:pattern ptn})))
-           (cond-> m schema (wrap-with-schema-filter schema)))))
-     (catch #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) e
-       (let [f (fail (ex-message e) (if (::schema/undeclared (ex-data e)) :schema :pattern) nil)]
-         (with-meta (constantly f) {::compile-failure f}))))))
+   (let [schema (some-> schema schema/get-schema-info)]
+     (try
+       (let [rewritten (cond
+                         only (rewrite-pattern ptn only)
+                         rules (-> ptn
+                                   (rewrite-pattern rules)  ; custom rules first
+                                   (rewrite-pattern default-rewrite-rules))  ; then defaults
+                         :else (rewrite-pattern ptn default-rewrite-rules))
+             checked (schema/check-pattern! rewritten schema core-pattern? (or opaque (constantly false)))]
+         (binding [*resolve-sym* (or resolve *resolve-sym*)
+                   *eval-form* (or eval-fn *eval-form*)
+                   *opaque* (or opaque *opaque*)]
+           (let [m (core->matcher checked)]
+             (when-not (value-matcher? m)
+               (throw (ex-info (str "Not a pattern: " (pr-str ptn)) {:pattern ptn})))
+             (cond-> m schema (schema/wrap-with-schema-filter schema failure?)))))
+       (catch #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) e
+         (let [f (fail (ex-message e) (if (::schema/undeclared (ex-data e)) :schema :pattern) nil)]
+           (with-meta (constantly f) {::compile-failure f})))))))
 
 ^:rct/test
 (comment
@@ -2287,7 +2207,7 @@
   ;=> [[{:error 1} {:a 2}] '{x true y 2} {[0] {:error 1}}]
 
   ;; also when the schema trims the value before the match
-  (:opaque ((compile-pattern '[?x ?more*] {:schema [:tuple :number :string] :opaque :error}) (vmr [1 {:error 1}])))
+  (:opaque ((compile-pattern '[?x ?more*] {:schema (schema/info {:type :seq :positional? true :child-schema {0 :number 1 :string}}) :opaque :error}) (vmr [1 {:error 1}])))
   ;=> {[1] {:error 1}}
   )
 
@@ -2313,7 +2233,7 @@
 ^:rct/test
 (comment
   ;; with the schemas the match recorded
-  (let [result ((compile-pattern '{:posts ?all} {:schema {:posts [{:id :number}]}})
+  (let [result ((compile-pattern '{:posts ?all} {:schema {:posts (schema/info {:type :seq :child-schema (constantly {:id :number})})}})
                 (vmr {:posts []}))]
     (restrict-vars '{all [{:id 1 :views 10}]} result))
   ;=> '{all [{:id 1}]}
@@ -2428,7 +2348,7 @@
    Compile options (optional third argument):
      :rules   - custom rewrite rules (prepended to defaults)
      :only    - use only these rules, ignoring defaults
-     :schema  - schema for compile-time validation
+     :schema  - what the data may contain, see sg.flybot.lasagna.pattern/match-fn
      :resolve - custom symbol resolver (fn [sym] -> value)
      :eval-fn - custom form evaluator (fn [form] -> value)
      :opaque  - (fn [v]) flags the values a match does not look into,
