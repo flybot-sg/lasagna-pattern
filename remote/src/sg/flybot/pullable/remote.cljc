@@ -69,8 +69,8 @@
    - :ex->error - (fn [throwable {:pattern p :context ring-request}]) →
                   {:code _ :reason _}; default `default-ex->error`;
                   must not throw.
-   - :formats   - `remote.format/Format`s to speak (default those of
-                  `remote.format/formats`)
+   - :formats   - `remote.format/Format`s to speak (default
+                  `(remote.format/formats {:strict? false})`)
 
    Example:
    ```clojure

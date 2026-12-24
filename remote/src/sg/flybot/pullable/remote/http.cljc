@@ -718,7 +718,7 @@
                   must not throw.
    - :formats   - the `remote.format/Format`s it speaks, by Content-Type
                   and Accept; the first when a request names none of them
-                  (default those of `remote.format/formats`)"
+                  (default `(remote.format/formats {:strict? false})`)"
   ([api-fn] (make-handler api-fn {}))
   ([api-fn {:keys [path ex->error formats] :or {path "/api"}}]
    (when (and (some? formats) (empty? formats))
