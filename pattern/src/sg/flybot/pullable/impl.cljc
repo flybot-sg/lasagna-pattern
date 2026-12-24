@@ -738,6 +738,14 @@
   ;=> [[1] [1 2]]
   )
 
+(defn- empty-like
+  "An empty collection of the kind of `coll`: a map for a record, a vector for
+   a map entry or another collection that has no empty one."
+  [coll]
+  (if (record? coll)
+    {}
+    (or (empty coll) [])))
+
 (defn mseq
   "a matcher matches a sequence by its `sub-matchers`"
   [sub-matchers]
@@ -765,7 +773,7 @@
                        (vapply result (fn [z]
                                         (let [matched (zip-root* z)]
                                           (if (and (coll? original) (seqable? matched) (not (string? matched)))
-                                            (let [e (empty original)]
+                                            (let [e (empty-like original)]
                                               ;; Lists need reverse since conj prepends
                                               (if (list? e)
                                                 (apply list matched)
@@ -779,6 +787,10 @@
   (let [m (mseq [(mzone wildcard) mterm])]
     [(vector? (:val (m (vmr [1])))) (list? (:val (m (vmr '(1)))))])
   ;=> [true true]
+
+  ;; a map entry gives a vector, a record a map
+  (map #(:val ((mseq [(mzone wildcard)]) (vmr %))) [(first {:a 1}) (vmr 1)])
+  ;=> [[:a 1] {:val 1 :vars {} :opaque nil}]
 
   ;; a seqable that is not a collection, such as a string, gives a seq
   (:val ((mseq [(mzone wildcard) mterm]) (vmr "a"))) ;=> [\a]
@@ -1242,7 +1254,7 @@
           (doseq [[k v] (partition 2 pairs)]
             (check-data "Key" k)
             (when-not (value-matcher? v)
-              (throw (ex-info (str "Key " (pr-str k) " has a part of a sequence, such as ?x*. Put it in a sequence, as in [?x*]")
+              (throw (ex-info (str (schema/with-key "Key" k) " has a part of a sequence, such as ?x*. Put it in a sequence, as in [?x*]")
                               {:key k}))))
           (when-not (or (empty? pairs) (apply distinct? (take-nth 2 pairs)))
             (throw (ex-info "A key of (? :map ...) is there twice" {:pairs pairs})))
@@ -1352,7 +1364,7 @@
   (vars-> [child] (mnot child)))
 
 (defmatcher :-> "(? :-> <matcher>...)"
-  (mzcollect matcher-type 'steps)
+  (mzcollect value-matcher? 'steps)
   (vars-> [steps] (mchain steps)))
 
 (defmatcher :case "(? :case [<sym>] <key> <matcher>...)"
@@ -1609,22 +1621,17 @@
   (some-> @matcher-specs* (get t) :subseq?))
 
 (defn- subseq-pattern?
-  "Check if x is a subseq core pattern like (? :one ...), (? :repeat ...), etc.
-   Also recognizes chains (? :-> ...) where the first element is a subseq pattern."
+  "Check if x is a subseq core pattern like (? :one ...), (? :repeat ...), etc."
   [x]
   (and (seq? x)
        (= '? (first x))
-       (let [t (second x)]
-         (or (subseq-type? t)
-             ;; Chain starting with a subseq pattern is also a subseq pattern
-             (and (= :-> t)
-                  (subseq-pattern? (nth x 2 nil)))))))
+       (subseq-type? (second x))))
 
 ^:rct/test
 (comment
   (map (comp boolean subseq-pattern?)
-       '[(? :one (? :any)) (? :-> (? :one (? :any))) (? :-> (? :any)) (? :any) 1])
-  ;=> [true true false false false]
+       '[(? :one (? :any)) (? :any) 1])
+  ;=> [true false false]
   )
 
 (defn- wrap-seq-element
@@ -1676,7 +1683,7 @@
   [x]
   (when (and (seq? x) (not (core-pattern? x)))
     (when (= '? (first x))
-      (throw (ex-info (str "A core form starts with ? and a keyword, got " (pr-str x)) {:form x})))
+      (throw (ex-info "A core form starts with ? and a keyword, as in (? :or 1 2)" {:form x})))
     (apply list '? :seq (concat (map wrap-seq-element x) ['(? :term)]))))
 
 ^:rct/test

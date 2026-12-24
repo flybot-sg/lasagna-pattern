@@ -585,6 +585,15 @@
      (get items {:id 1})])
   ;=> [[{:code :invalid-pattern :reason "A write must be the only key of a map nested from the root"}] {:id 1}]
 
+  ;; nor does a pattern that does not compile, wherever it is
+  (let [items (coll/collection (coll/atom-source))]
+    [(set (for [bad '[?r* (?r* :take "a") (?r? :take 1) [(?_ :skip -1)] {:id (? :term)} {:id (? :-> (? :any) (? :term))}
+                      (? :-> (? :one ?x) (? :any)) (? :val 1 2) (? or 1 2)]
+                pattern [{:items {[nil {:name "X"}] bad}} {:items {[nil {:name "X"}] '?r} :n bad}]]
+            (map :code (:errors (execute (serving {:items items :n 1}) pattern)))))
+     (count items)])
+  ;=> [#{[:invalid-pattern]} 0]
+
   ;; a part the schema refuses runs nothing
   (let [items (coll/collection (coll/atom-source))]
     [(:errors (execute (fn [_] {:data {:items items} :schema {:items :any}})

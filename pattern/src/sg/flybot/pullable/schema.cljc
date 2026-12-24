@@ -96,7 +96,7 @@
   ;=> ["bad" {::undeclared nil} nil]
   )
 
-(defn- with-key
+(defn with-key
   "`what` followed by key `k` when it is a name or a number. Another key, such
    as a lookup key, holds data, which may be long or secret."
   [what k]
@@ -489,18 +489,6 @@
   ;=> [1 nil]
   )
 
-(defn- in-sequence?
-  "Whether core pattern `ptn` matches elements of a seq, and not one value."
-  [[_ ptn-type step]]
-  (if (= :-> ptn-type)
-    (and (seq? step) (in-sequence? step))
-    (contains? subseq-pattern-types ptn-type)))
-
-^:rct/test
-(comment
-  (map in-sequence? '[(? :one (? :any)) (? :any) (? :-> (? :one (? :any)) f) (? :->)]) ;=> [true false true false]
-  )
-
 (defn- whole-value-type
   "How core pattern `ptn` meets a value: as its type, or as :map or :seq when
    it compares the value with a map or another collection."
@@ -551,10 +539,6 @@
                                 " (no schema rule knows it: for Malli, require sg.flybot.pullable.malli and pass m/schema)"
                                 nil))
                          {:pattern-type ptn-type :schema-type (:type info) :schema schema})))
-       ;; its next steps meet a place in the seq, which no schema describes
-       (when (and (= :-> ptn-type) (in-sequence? ptn))
-         (throw (ex-info "Under a schema, a chain cannot start with a matcher of seq elements"
-                         {:value ptn :schema schema})))
        ;; a keyword reads a key of a map this schema does not declare
        (when (and (= :sub ptn-type) (not= :any (:type info)) (not (fn? (last ptn))))
          (throw (ex-info (str "(? :sub " (pr-str (last ptn)) ") needs a function under a schema")
@@ -618,10 +602,6 @@
     [(map trimmed '[(? :val {:a 1 :z 0}) (? :pred f) (? :-> (? :any) (? :pred f))])
      (nth (check-pattern! '(? :-> (? :any) (? :pred f)) schema seq?) 3)])
   ;=> '[({:a 1} {:a 1} {:a 1}) (? :-> (? :any) (? :pred f))]
-
-  ;; refuses a chain of seq elements
-  (check-pattern! '(? :-> (? :one (? :any)) (? :pred f)) :number seq?)
-  ;throws=>> {:error/message "Under a schema, a chain cannot start with a matcher of seq elements"}
 
   ;; a map or seq to compare fits a schema of its kind only
   (map #(second (check-pattern! '(? :val {:a 1}) % seq?)) [{:a :number} :any]) ;=> [:-> :val]
