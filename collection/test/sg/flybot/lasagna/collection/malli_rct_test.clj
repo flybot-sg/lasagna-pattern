@@ -2,7 +2,7 @@
   "RCT blocks that need Malli. Outside src so rct-clr skips them."
   (:require [sg.flybot.lasagna.collection.malli :refer [key-schema wire-form]]
             [malli.core :as m]
-            [sg.flybot.lasagna.sample :refer [generate]]))
+            [sg.flybot.lasagna.collection.sample :refer [generate]]))
 
 ^:rct/test
 (comment

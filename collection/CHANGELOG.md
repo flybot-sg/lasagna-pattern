@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `sg.flybot.pullable.collection` is now `sg.flybot.lasagna.collection`, its `malli` is under it, and `sg.flybot.pullable.sample` is now `sg.flybot.lasagna.sample`. Change the namespace in each `require` - [#82](https://github.com/flybot-sg/lasagna-pattern/issues/82).
+- `sg.flybot.pullable.collection` is now `sg.flybot.lasagna.collection`, its `malli` is under it, and `sg.flybot.pullable.sample` is now `sg.flybot.lasagna.collection.sample`. Change the namespace in each `require` - [#82](https://github.com/flybot-sg/lasagna-pattern/issues/82).
 - `wrap-mutable` refuses a `mutate!` with a nil query and a nil value before its function runs, as a collection does - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - `->wire` of `read-only` and `wrap-mutable` returns the wrapped value: call `realize` for Clojure data. Over plain data, such as `(read-only {:a 1})`, `->wire` threw - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - `get` with a key that is not a map throws "A query is a map". It returned nil, so a mistyped query or write looked like a missing item - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).

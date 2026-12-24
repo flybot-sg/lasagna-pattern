@@ -1,4 +1,4 @@
-(ns ^:no-doc sg.flybot.lasagna.sample
+(ns ^:no-doc sg.flybot.lasagna.collection.sample
   "Sample data generation from Malli schemas."
   (:require [malli.core :as m]
             [malli.util :as mu]

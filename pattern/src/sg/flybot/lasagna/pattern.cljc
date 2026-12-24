@@ -1,5 +1,5 @@
 (ns sg.flybot.lasagna.pattern
-  "Public API for the pullable pattern matching library."
+  "Public API for the lasagna pattern matching library."
   (:require [sg.flybot.lasagna.pattern.impl :as impl]))
 
 ;;=============================================================================

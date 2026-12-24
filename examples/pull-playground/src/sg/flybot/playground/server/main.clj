@@ -7,7 +7,7 @@
             [sg.flybot.playground.common.data :as data]
             [sg.flybot.lasagna.remote :as remote]
             [sg.flybot.lasagna.collection :as coll]
-            [sg.flybot.lasagna.sample :as sample]
+            [sg.flybot.lasagna.collection.sample :as sample]
             [sg.flybot.lasagna.pattern.malli]
             [malli.core :as m]))
 

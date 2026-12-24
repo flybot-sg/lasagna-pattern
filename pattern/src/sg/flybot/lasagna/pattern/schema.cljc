@@ -1,5 +1,5 @@
 (ns sg.flybot.lasagna.pattern.schema
-  "Schema validation and filtering for pullable patterns.
+  "Schema validation and filtering for lasagna patterns.
 
    This namespace provides:
    - Schema registry for type inference rules
