@@ -8,7 +8,7 @@
    Pure data — no browser deps, testable on JVM."
   (:require [sg.flybot.playground.ui.core.db :as db]
             [sg.flybot.playground.common.data :as data]
-            [sg.flybot.pullable.collection :as coll]
+            [sg.flybot.lasagna.collection :as coll]
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as reader])))
 

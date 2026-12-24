@@ -8,8 +8,8 @@
    [sg.flybot.kanban.server.system.api :as api]
    [sg.flybot.kanban.server.system.db :as db]
    [sg.flybot.kanban.server.system.sync :as ksync]
-   [sg.flybot.pullable.remote :as remote]
-   [sg.flybot.pullable.remote.http :as http]))
+   [sg.flybot.lasagna.remote :as remote]
+   [sg.flybot.lasagna.remote.http :as http]))
 
 (def ^:private db-cfg {:store {:backend :mem :id "api-test"} :schema-flexibility :write :keep-history? true})
 

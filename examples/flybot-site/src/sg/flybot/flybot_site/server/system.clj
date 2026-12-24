@@ -46,7 +46,7 @@
    [sg.flybot.flybot-site.server.system.auth :as auth]
    [sg.flybot.flybot-site.server.system.s3 :as s3]
    [flybot.oie.session :as oie-session]
-   [sg.flybot.pullable.remote :as remote]
+   [sg.flybot.lasagna.remote :as remote]
    [com.brunobonacci.mulog :as mu]
    [org.httpkit.server :as http-kit]
    [ring.middleware.params :refer [wrap-params]]

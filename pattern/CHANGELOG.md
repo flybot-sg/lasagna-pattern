@@ -9,13 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `sg.flybot.pullable.sandbox`: compile options for untrusted patterns (whitelisted predicates, no code evaluation, nesting limit), moved from `remote` so other components can share it - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
+- `sg.flybot.lasagna.pattern.sandbox`: compile options for untrusted patterns (whitelisted predicates, no code evaluation, nesting limit), moved from `remote` so other components can share it - [#41](https://github.com/flybot-sg/lasagna-pattern/issues/41).
 - `:opaque` compile option: `(fn [v])`. A match does not look into a value it flags, under a key or in a sequence alike. Each variable under one binds an `Unknown` (`unknown?`), and the result's `:opaque` maps the path of each such value to the value. A test of one, a second binding of a variable bound to an `Unknown`, or `:not` of a match that met one fails with matcher type `:opaque`: the match may pass or fail. `:or` takes any match over that failure - [#73](https://github.com/flybot-sg/lasagna-pattern/issues/73).
 - `(? :or ...)`, `(? :not ...)`, `(? :case ...)` and `(? :var ...)` take a plain value where they take a matcher, e.g. `(? :not "open")` for `(? :not (? :val "open"))`. `:case` and `:var` take `?x` as their symbol, e.g. `(? :case ?type :a 1)` - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
 - `compile-failure`: the failure of what `compile-pattern` returned for a pattern that does not compile or fit its schema, so a caller can refuse it before it runs anything - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 
 ### Changed
 
+- `sg.flybot.pullable` is now `sg.flybot.lasagna.pattern`, and its `impl`, `malli`, `schema` and `util` are under it, e.g. `sg.flybot.pullable.malli` is now `sg.flybot.lasagna.pattern.malli`. Change the namespace in each `require` - [#82](https://github.com/flybot-sg/lasagna-pattern/issues/82).
 - `$` in a `match-fn` body is the matched value, not the raw input. It holds the `:default` values and the result of a transform such as `:regex`, a `:schema` trims it, and on an `ILookup` the matcher puts only the looked-up keys in it - [#64](https://github.com/flybot-sg/lasagna-pattern/issues/64).
 - With a `:schema`, a bound variable held every key of its value. The matcher now drops the undeclared keys - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
 - A `[:map-of K V]` schema trims each value to `V` instead of passing it through whole - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
@@ -28,13 +29,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A pattern element past the end of a `[:tuple ...]` schema is refused - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
 - A failure `:reason` holds no matched data, and with a `:schema` a failure's `:value` is nil - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
 - A pattern that does not compile or does not fit the schema compiles to a matcher that fails with matcher type `:pattern`, e.g. an unknown matcher type, a predicate the sandbox refuses, a seq pattern on a map, or a lookup key with a wrong value such as `{{:id "1"} ?u}` where the key schema wants an int. Only a key or position the schema does not declare stays `:schema`, with the reason `Key K not in schema` for a key. Every compile failure used to be `:schema`: a client that reads them that way must accept `:pattern` too - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
-- `register-schema-rule!`: `:key-error` returns `{:sg.flybot.pullable.schema/undeclared why}` for a key the schema does not declare, `why` naming what it lacks or nil. The failure's reason adds `why`, e.g. `Key not in schema: {:x ["disallowed key"]}`. A reason names a key only when it is a name or a number, as a lookup key holds data - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- `register-schema-rule!`: `:key-error` returns `{:sg.flybot.lasagna.pattern.schema/undeclared why}` for a key the schema does not declare, `why` naming what it lacks or nil. The failure's reason adds `why`, e.g. `Key not in schema: {:x ["disallowed key"]}`. A reason names a key only when it is a name or a number, as a lookup key holds data - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A map key that holds a variable, such as `{{:id ?id} ?user}`, fails to compile with matcher type `:pattern`. The matcher looked the key up as it is, so the variable never bound - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - `{:ilookup true}` takes a map as key, as `{:ilookup :map}`. It took any key - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 
 ### Removed
 
-- `sg.flybot.pullable.malli` no longer makes Malli schemas `Wireable`: require `sg.flybot.pullable.collection.malli` - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- `sg.flybot.pullable.malli` no longer makes Malli schemas `Wireable`: require `sg.flybot.lasagna.collection.malli` - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 
 ### Fixed
 

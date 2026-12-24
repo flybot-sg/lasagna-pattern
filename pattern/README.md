@@ -36,7 +36,7 @@ The only required dependency is `org.clojure/clojure`. Optional: `org.babashka/s
 ### Basic matching
 
 ```clojure
-(require '[sg.flybot.pullable :refer [match-fn rule apply-rules failure?]])
+(require '[sg.flybot.lasagna.pattern :refer [match-fn rule apply-rules failure?]])
 
 ;; the body sees the bindings
 ((match-fn {:name ?n :age ?a} {:name ?n :age ?a}) {:name "Alice" :age 30})
@@ -188,8 +188,8 @@ On an `ILookup` that is not a map, `$` holds only the keys the pattern names, si
 Optional compile-time validation using `:schema` option:
 
 ```clojure
-;; require sg.flybot.pullable.malli before you pass a Malli schema
-(require '[sg.flybot.pullable.malli])
+;; require sg.flybot.lasagna.pattern.malli before you pass a Malli schema
+(require '[sg.flybot.lasagna.pattern.malli])
 (require '[malli.core :as m])
 
 ((match-fn {:name ?n} ?n {:schema (m/schema [:map [:name :string]])})
@@ -243,7 +243,7 @@ A schema also trims the result. `$` and each variable keep only what the schema 
 | `:eval-fn` | Custom form evaluator `(fn [form])` |
 | `:opaque` | `(fn [v])`. A match does not look into a value it flags. Each variable under one binds an `Unknown`, and the result's `:opaque` maps the path of each such value to it. A test of one, a second binding of a variable bound to an `Unknown`, or `:not` of a match that met one fails with matcher type `:opaque`. `:or` takes any match over that failure |
 
-### Untrusted patterns (`sg.flybot.pullable.sandbox`)
+### Untrusted patterns (`sg.flybot.lasagna.pattern.sandbox`)
 
 Compile a pattern from an untrusted source, such as a client, with `sandbox/opts` merged into the options. Then `:when` takes only `safe-predicates` (type and value checks), and a `fn` form fails. Each takes any value: `pos?` of a string is false. If a predicate you add with `resolver` throws, the exception goes to the caller. `check-depth!` throws on a pattern nested deeper than 100 levels, its keys included.
 

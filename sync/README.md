@@ -24,7 +24,7 @@ The only required dependency is `sg.flybot/lasagna-pattern`. Optional:
 
 | Dependency | Require | Enables |
 |---|---|---|
-| `juji/editscript` | `sg.flybot.pullable.sync.editscript` | Edit-script view deltas instead of sending the whole new result |
+| `juji/editscript` | `sg.flybot.lasagna.sync.editscript` | Edit-script view deltas instead of sending the whole new result |
 
 ## Two modes
 
@@ -40,7 +40,7 @@ The only required dependency is `sg.flybot/lasagna-pattern`. Optional:
 The server keeps a registry, a plain value. Every operation returns `[registry messages]`; sending the messages is your job.
 
 ```clojure
-(require '[sg.flybot.pullable.sync :as sync])
+(require '[sg.flybot.lasagna.sync :as sync])
 
 (def db (atom {:posts [{:id 1 :title "Hello"}]}))
 
@@ -83,7 +83,7 @@ The server keeps a registry, a plain value. Every operation returns `[registry m
 ### Smaller deltas
 
 ```clojure
-(require '[sg.flybot.pullable.sync.editscript :as es])
+(require '[sg.flybot.lasagna.sync.editscript :as es])
 
 (sync/registry {:delta (es/delta {:algo :quick})})
 (sync/client   {:delta (es/delta)})
@@ -99,7 +99,7 @@ Clients hold a CRDT replica of the entities their pattern reads, run the pattern
 The registry keeps one canonical replica of a `:source` tree with no role restrictions. A replica subscription names the part of its role tree it works in, its `:scope`, and its pattern is relative to that scope:
 
 ```clojure
-(require '[sg.flybot.pullable.sync.lww :as lww])
+(require '[sg.flybot.lasagna.sync.lww :as lww])
 
 ;; shared by the server and every client
 (def layout {:collections {[:posts] :post/id}               ; entities stored by id
@@ -117,7 +117,7 @@ Each subscriber receives only what its own tree shows. A cell is sent only where
 `sync.server` holds the registry, runs your accept function, and sends messages. `start` returns a `Server`, which keeps the registry to itself: read it with `server/registry`, change it only through the functions below.
 
 ```clojure
-(require '[sg.flybot.pullable.sync.server :as server])
+(require '[sg.flybot.lasagna.sync.server :as server])
 
 (def srv
   (server/start
@@ -163,7 +163,7 @@ The pure functions underneath are `sync/propose`, `sync/commit` and `sync/reject
 `sync.connection` wraps the pure client in an async API: `connect` returns a `Connection`, which keeps the client state to itself. Every operation takes a single callback, called once with `{:result ...}` or `{:error ...}`. A listener is called each time the result changes.
 
 ```clojure
-(require '[sg.flybot.pullable.sync.connection :as conn])
+(require '[sg.flybot.lasagna.sync.connection :as conn])
 
 (def c (conn/connect {:send    #(ws-send! socket %)
                       :replica (lww/replica (assoc layout :actor client-id))}))
@@ -187,7 +187,7 @@ A reconnecting client resumes from the version it holds: the server sends just t
 
 
 ```clojure
-(require '[sg.flybot.pullable.sync.store :as store])
+(require '[sg.flybot.lasagna.sync.store :as store])
 
 (def c (conn/connect {:send ... :replica ... :store (store/local-storage-store)}))
 
@@ -213,7 +213,7 @@ Stores: `memory-store`, `file-store` (CLJ, one EDN file), `local-storage-store` 
 Patterns from clients are sandboxed: `:when` may only use a whitelist of type checks such as `string?`. For anything more, e.g. matching a regex, the server names a predicate and clients refer to it by name. In `:replica` mode the client runs the pattern, so give it the same names:
 
 ```clojure
-(require '[sg.flybot.pullable.sandbox :as sandbox])
+(require '[sg.flybot.lasagna.pattern.sandbox :as sandbox])
 
 (def resolve (sandbox/resolver (assoc sandbox/safe-predicates
                                       'slug? #(boolean (re-matches #"[a-z0-9-]+" %)))))
@@ -268,7 +268,7 @@ Replica pushes only ever add what a tree shows. Reconnecting takes care of a rol
 | `History` | `memory-history` | Keep catch-up history in a persistent log |
 | `Store` | `memory-store`, `file-store`, `local-storage-store` | Store replicas in IndexedDB, SQLite, ... |
 
-Transport is yours: anything that delivers the messages both ways. [`remote`](../remote#sync-over-websockets-or-server-sent-events-optional) has `sg.flybot.pullable.remote.sync`, a server and a reconnecting `connect` for CLJ and CLJS clients. Its transports (WebSocket and Server-Sent Events provided), wire formats (transit+json by default, EDN, transit+msgpack, CBOR) and framings (chunks) all plug in, and the format is negotiated for each connection.
+Transport is yours: anything that delivers the messages both ways. [`remote`](../remote#sync-over-websockets-or-server-sent-events-optional) has `sg.flybot.lasagna.remote.sync`, a server and a reconnecting `connect` for CLJ and CLJS clients. Its transports (WebSocket and Server-Sent Events provided), wire formats (transit+json by default, EDN, transit+msgpack, CBOR) and framings (chunks) all plug in, and the format is negotiated for each connection.
 
 ## Limits
 

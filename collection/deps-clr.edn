@@ -10,4 +10,4 @@
          :exec-fn     cognitect.test-runner.api/test
          ;; JVM-only namespaces excluded
          :exec-args   {:dirs     ["test" "test-clr"]
-                       :patterns ["sg\\.flybot\\.pullable\\.collection(?!\\.malli-rct-test$).*"]}}}}
+                       :patterns ["sg\\.flybot\\.lasagna\\.collection(?!\\.malli-rct-test$).*"]}}}}

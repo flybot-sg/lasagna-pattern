@@ -8,7 +8,7 @@
    already sent."
   (:require
    [com.brunobonacci.mulog :as mu]
-   [sg.flybot.pullable.remote.sync.transport :as transport])
+   [sg.flybot.lasagna.remote.sync.transport :as transport])
   (:import
    [java.util.concurrent ExecutorService Executors]))
 
@@ -47,9 +47,9 @@
 
 ^:rct/test
 (comment
-  (require '[sg.flybot.pullable.remote.sync :as remote-sync]
-           '[sg.flybot.pullable.sync :as sync]
-           '[sg.flybot.pullable.sync.connection :as conn])
+  (require '[sg.flybot.lasagna.remote.sync :as remote-sync]
+           '[sg.flybot.lasagna.sync :as sync]
+           '[sg.flybot.lasagna.sync.connection :as conn])
   (def db (atom {:n 1}))
   (def srv (remote-sync/start {:registry (sync/registry) :data (fn [req] {:n (:n @db) :who (:who req)})}))
   (def seen (atom []))
@@ -62,7 +62,7 @@
   (peek @seen) ;=> '{n 1 w "local"}
   (keys (remote-sync/clients srv)) ;=> ["local-1"]
   (swap! db update :n inc)
-  (sg.flybot.pullable.sync.server/notify! srv)
+  (sg.flybot.lasagna.sync.server/notify! srv)
   (wait #(= 2 ('n (peek @seen)))) ;=> true
 
   ;; closing reports to the hub

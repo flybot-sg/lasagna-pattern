@@ -32,7 +32,7 @@
    ```"
   (:require
    [datahike.api :as d]
-   [sg.flybot.pullable.collection :as coll]
+   [sg.flybot.lasagna.collection :as coll]
    [sg.flybot.flybot-site.server.system.db.post :as post]
    [sg.flybot.flybot-site.server.system.db.user :as user]
    [sg.flybot.flybot-site.server.system.db.role :as role]))

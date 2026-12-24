@@ -6,7 +6,7 @@
                      sg.flybot/rct-clr {:mvn/version "0.1.2"}
                      nrepl/nrepl {:mvn/version "1.5.2"}
                      cider/cider-nrepl {:mvn/version "0.58.0"}
-                     ;; Optional: Malli for sg.flybot.pullable.collection.malli and sample
+                     ;; Optional: Malli for sg.flybot.lasagna.collection.malli and sample
                      metosin/malli {:mvn/version "0.20.0"}}}
   :rct {:extra-paths ["test"]
         :exec-fn com.mjdowney.rich-comment-tests.test-runner/run-tests-in-file-tree!

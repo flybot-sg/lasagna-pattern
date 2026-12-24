@@ -5,10 +5,10 @@
   (:require [org.httpkit.server :as http]
             [ring.middleware.params :refer [wrap-params]]
             [sg.flybot.playground.common.data :as data]
-            [sg.flybot.pullable.remote :as remote]
-            [sg.flybot.pullable.collection :as coll]
-            [sg.flybot.pullable.sample :as sample]
-            [sg.flybot.pullable.malli]
+            [sg.flybot.lasagna.remote :as remote]
+            [sg.flybot.lasagna.collection :as coll]
+            [sg.flybot.lasagna.sample :as sample]
+            [sg.flybot.lasagna.pattern.malli]
             [malli.core :as m]))
 
 ;;=============================================================================

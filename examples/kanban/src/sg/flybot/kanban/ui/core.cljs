@@ -15,11 +15,11 @@
    [sg.flybot.kanban.board :as board]
    [sg.flybot.kanban.ui.core.state :as state]
    [sg.flybot.kanban.ui.core.views :as views]
-   [sg.flybot.pullable.remote.sync :as remote-sync]
-   [sg.flybot.pullable.remote.sync.sse :as sse]
-   [sg.flybot.pullable.sync.connection :as conn]
-   [sg.flybot.pullable.sync.lww :as lww]
-   [sg.flybot.pullable.sync.store :as store]))
+   [sg.flybot.lasagna.remote.sync :as remote-sync]
+   [sg.flybot.lasagna.remote.sync.sse :as sse]
+   [sg.flybot.lasagna.sync.connection :as conn]
+   [sg.flybot.lasagna.sync.lww :as lww]
+   [sg.flybot.lasagna.sync.store :as store]))
 
 (defonce app (atom state/initial))
 (defonce sync-conn (atom nil))

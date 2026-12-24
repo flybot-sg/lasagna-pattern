@@ -8,11 +8,11 @@
    [sg.flybot.kanban.board :as board]
    [sg.flybot.kanban.server.system.db :as db]
    [sg.flybot.kanban.server.system.sync :as ksync]
-   [sg.flybot.pullable.remote.format :as format]
-   [sg.flybot.pullable.remote.sync.transport :as transport]
-   [sg.flybot.pullable.sync :as sync]
-   [sg.flybot.pullable.sync.lww :as lww]
-   [sg.flybot.pullable.sync.server :as server]))
+   [sg.flybot.lasagna.remote.format :as format]
+   [sg.flybot.lasagna.remote.sync.transport :as transport]
+   [sg.flybot.lasagna.sync :as sync]
+   [sg.flybot.lasagna.sync.lww :as lww]
+   [sg.flybot.lasagna.sync.server :as server]))
 
 (def ^:private db-cfg {:store {:backend :mem :id "sync-test"} :schema-flexibility :write :keep-history? true})
 

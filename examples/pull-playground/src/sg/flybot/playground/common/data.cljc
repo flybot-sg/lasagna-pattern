@@ -1,6 +1,6 @@
 (ns sg.flybot.playground.common.data
   "Sample data and schema shared between sandbox and remote modes."
-  (:require [sg.flybot.pullable.collection.malli :as coll-malli]))
+  (:require [sg.flybot.lasagna.collection.malli :as coll-malli]))
 
 (def default-data
   {:users [{:id 1 :name "Alice" :email "alice@example.com" :role :admin}

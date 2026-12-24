@@ -4,7 +4,7 @@
    makes on replica data.
 
    Replica data has `:projects` and `:cards`, each an entity collection
-   (see `sg.flybot.pullable.sync.lww`): `(get cards {:card/id id})`, `(seq
+   (see `sg.flybot.lasagna.sync.lww`): `(get cards {:card/id id})`, `(seq
    cards)`, and `assoc` to put or edit an entity."
   (:require
    [clojure.string :as str]
@@ -256,7 +256,7 @@
 
   ;; moving before a card that ties with the one before it: the tied run moves after it
   ;; replica data, as `conn/change!` gives it
-  (require '[sg.flybot.pullable.sync.lww :as lww])
+  (require '[sg.flybot.lasagna.sync.lww :as lww])
   (def data {:projects (conj (lww/entity-coll :project/id) p)
              :cards (into (lww/entity-coll :card/id)
                           [{:card/id "a" :card/project "p" :card/lane :todo :card/rank "V"}

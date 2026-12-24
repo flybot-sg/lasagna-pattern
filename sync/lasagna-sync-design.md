@@ -9,7 +9,7 @@ Sync never changes the user's source data. Mutations and storage belong to the u
 - **Pull is the base.** Re-running a pattern and comparing results is always correct. Read-sets, deltas and replicas are optimizations on top, and every client can fall back to a full snapshot.
 - **Sync updates views, never sources.** The user owns mutations and storage. Sync is told about changes; it does not perform them.
 - **Data in, data out.** Deltas, messages, read-sets and errors are EDN. Sync does no I/O, and transport and persistence plug in through protocols. Types EDN has no syntax for go through EDN's own extension point, tagged elements: `sync.edn` takes a registry of `{tag {:type :write :read}}` handlers, used by the stores, the transport and the resume digests, without touching the global printer.
-- **Replaceable batteries.** Every moving part is a protocol with a default implementation. A default that needs an extra library lives in its own namespace and is an optional dependency, the same way `sg.flybot.pullable.malli` enables Malli in `pattern`.
+- **Replaceable batteries.** Every moving part is a protocol with a default implementation. A default that needs an extra library lives in its own namespace and is an optional dependency, the same way `sg.flybot.lasagna.pattern.malli` enables Malli in `pattern`.
 - **Authorization is structural.** Each subscriber's pattern runs against that subscriber's own data tree, exactly as a pull does.
 - **Async on the client, with callbacks.** Every client operation is asynchronous and takes a callback. Callbacks need no dependencies and work the same on CLJ and CLJS, with any store or transport.
 
@@ -31,11 +31,11 @@ Sync never changes the user's source data. Mutations and storage belong to the u
 
 | Protocol | Responsibility | Default |
 |---|---|---|
-| `ViewDelta` | `diff`, `patch` and `combine` on pattern results | Core: full replacement, which has no dependencies and is always correct. Optional: editscript, in `sg.flybot.pullable.sync.editscript` |
+| `ViewDelta` | `diff`, `patch` and `combine` on pattern results | Core: full replacement, which has no dependencies and is always correct. Optional: editscript, in `sg.flybot.lasagna.sync.editscript` |
 | `Replica` | The entity model, merging, turning local edits into deltas, and the data that patterns run against | `sync.lww`: per-leaf last-writer-wins (LWW) with a hybrid logical clock (HLC), in `sync.hlc`, plus counters and sets declared by path |
 | `History` | Recent pushes per subscription, so a reconnecting client catches up without a snapshot | `memory-history`: in memory, bounded by count |
 | `Store` | Async persistence of a client's subscriptions: views, replica state and pending changes | `sync.store`: `memory-store`, `file-store` (CLJ, one EDN file), `local-storage-store` (CLJS) |
-| Transport | Moving messages | None in `sync`. `remote` has `sg.flybot.pullable.remote.sync`: per-client subscription ids and reconnecting clients on CLJ and CLJS, with pluggable transports (`remote.sync.ws`: Ring's WebSocket API on the server; `remote.sync.sse`: Server-Sent Events and POSTs), wire formats negotiated per connection (`remote.format`: transit+json by default, EDN, transit+msgpack, CBOR) and framings (chunks) |
+| Transport | Moving messages | None in `sync`. `remote` has `sg.flybot.lasagna.remote.sync`: per-client subscription ids and reconnecting clients on CLJ and CLJS, with pluggable transports (`remote.sync.ws`: Ring's WebSocket API on the server; `remote.sync.sse`: Server-Sent Events and POSTs), wire formats negotiated per connection (`remote.format`: transit+json by default, EDN, transit+msgpack, CBOR) and framings (chunks) |
 
 **The entity model is up to the `Replica` implementation.** Sync core does not define an entity, an ID or an attribute; those belong to the `Replica` protocol, which keeps it flexible. Merging is delta-state, so it is idempotent, commutative and associative.
 
@@ -132,7 +132,7 @@ Protocols (all methods pure, except `Store`, which is async):
 2. Read-sets and `affected?`. **Done:** `reads`, `affected?`, and `notify` with `:changes`.
 3. The `Replica` protocol with the LWW/HLC default, `:replica` mode, and the async client. **Done:** the `Replica` protocol, `sync.hlc`, the LWW default with declared collections in `sync.lww`, `:replica` subscriptions with scopes and a canonical source, `propose`/`commit`/`reject`, `sync.server`, and `sync.connection` for both modes.
 4. `Store`, the offline outbox, `History`, permission changes, and more merge types (counter, OR-set, text). **Done:** `History` with `memory-history`, resuming, `detach`/`expire`; `Store` with memory, file and `localStorage` stores; offline support in `sync.connection`. Permission changes with `resync-where`, and `:counter` and `:set` merge types in `sync.lww`.
-5. A transport. **Done:** WebSockets (`sg.flybot.pullable.remote.sync.ws`) and Server-Sent Events (`sg.flybot.pullable.remote.sync.sse`) in `remote`, with the wire format negotiated per connection. Both are tested over Jetty with the JVM client in every format, and with the CLJS client in node.
+5. A transport. **Done:** WebSockets (`sg.flybot.lasagna.remote.sync.ws`) and Server-Sent Events (`sg.flybot.lasagna.remote.sync.sse`) in `remote`, with the wire format negotiated per connection. Both are tested over Jetty with the JVM client in every format, and with the CLJS client in node.
 
 ## 8. Open questions
 
