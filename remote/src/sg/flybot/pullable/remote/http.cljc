@@ -128,9 +128,16 @@
 ;; Response Helpers
 ;;=============================================================================
 
+(defn- with-path
+  "Wire error `err` at `path`, without a write key: it holds the data of the
+   write, and the path to its collection tells which write failed."
+  [err path]
+  (if-let [path (seq (remove coll/write-key? path))]
+    (assoc err :path (vec path))
+    err))
+
 (defn- error [code reason & [path]]
-  (cond-> {:code code :reason reason}
-    path (assoc :path path)))
+  (with-path {:code code :reason reason} path))
 
 (defn- failure [err]
   {:errors (if (sequential? err) err [err])})
@@ -139,7 +146,7 @@
   "Wire error of `v`, a coll/error value at `path`."
   [v path]
   (let [{:keys [type message]} (::coll/error v)]
-    (error (or type :unknown) (or message "Unknown error") (not-empty path))))
+    (error (or type :unknown) (or message "Unknown error") path)))
 
 (defn default-ex->error
   "Exception → {:code :execution-error :reason <message>}, or the wire error
@@ -213,7 +220,7 @@
            :bind    :binding-conflict
            :match-failure)
          reason
-         (not-empty path)))
+         path))
 
 ;;=============================================================================
 ;; Ring Handler Implementation
@@ -374,7 +381,7 @@
   [acc path ex->error f]
   (try (f acc)
        (catch #?(:clj Throwable :cljs :default) e
-         (update acc :errs conj (cond-> (ex->error e) (seq path) (assoc :path path))))))
+         (update acc :errs conj (with-path (ex->error e) path)))))
 
 (defn- add-match
   "`acc` with the variables `matcher` binds in `data`, realized and merged
@@ -435,8 +442,10 @@
    compile."
   [api-fn ctx pattern opts ex->error]
   (let [{:keys [data schema errors]} (api-fn ctx)]
-    (-> (if-let [k (misplaced-write pattern)]
-          (failure (error :invalid-pattern (str "Key " (pr-str k) " must be the only key of a map nested from the root")))
+    (when-let [ks (seq (remove #{:codes} (keys errors)))]
+      (throw (ex-info (str ":errors takes only :codes, got " (pr-str ks)) {:keys ks})))
+    (-> (if (misplaced-write pattern)
+          (failure (error :invalid-pattern "A write must be the only key of a map nested from the root"))
           (let [copts  (compile-opts opts schema)
                 writes (mapv (fn [[path rb]] [path (pattern/compile-pattern (assoc-in {} path rb) copts)])
                              (read-backs pattern))
@@ -515,7 +524,7 @@
   ;; a refused write fails its path
   (execute (serving {:items (coll/wrap-mutable (coll/collection (coll/atom-source)) (fn [_ _ _] denied))})
            '{:items {[nil {:name "X"}] ?r}})
-  ;=> {:errors [{:code :forbidden :reason "No" :path [:items [nil {:name "X"}]]}]}
+  ;=> {:errors [{:code :forbidden :reason "No" :path [:items]}]}
 
   ;; a write under an error does not run, and reports the error
   (let [items (coll/collection (coll/atom-source))]
@@ -532,13 +541,13 @@
   (let [boom (coll/wrap-mutable (coll/collection (coll/atom-source)) (fn [_ _ _] (throw (ex-info "disk full" {}))))
         r    (execute (serving {:items boom :n 1}) '{:items {[nil {:name "X"}] ?r} :n ?n})]
     [r (partial-errors r)])
-  ;=> ['{n 1} [{:code :execution-error :reason "disk full" :path [:items [nil {:name "X"}]]}]]
+  ;=> ['{n 1} [{:code :execution-error :reason "disk full" :path [:items]}]]
 
   ;; a read-back that does not match fails its path only: the write ran
   (let [items (coll/collection (coll/atom-source))
         r     (execute (serving {:items items}) '{:items {[nil {:name "X"}] {:id (?i :when string?)}}})]
     [r (map (juxt :code :path) (partial-errors r)) (count items)])
-  ;=> [{} [[:match-failure [:items [nil {:name "X"}] :id]]] 1]
+  ;=> [{} [[:match-failure [:items :id]]] 1]
 
   ;; a read that binds a variable a read-back bound differently fails
   (let [r (execute (serving {:items (coll/collection (coll/atom-source)) :n "Y"})
@@ -554,7 +563,7 @@
                       '{:items {[nil {:name "X"}] {:id ?id}} :w {[nil {:a 1}] {:x ?x}} :boom {:x ?y}})]
     [r (partial-errors r)])
   ;=>
-  ['{id 1} [{:code :execution-error :reason "down" :path [:w [nil {:a 1}]]}
+  ['{id 1} [{:code :execution-error :reason "down" :path [:w]}
             {:code :execution-error :reason "down"}]]
 
   ;; as does a lazy value that throws once realized, or the path of a write
@@ -562,7 +571,7 @@
         r     (execute (serving {:items (coll/collection (coll/atom-source)) :posts (coll/collection (coll/atom-source)) :boom boom})
                        '{:items {[nil {:name "X"}] {:id ?id}} :posts {{:slug "a"} {[nil {:n 1}] ?w}} :boom ?b})]
     [r (map (juxt :reason :path) (partial-errors r))])
-  ;=> ['{id 1} [["No index for query" [:posts {:slug "a"} [nil {:n 1}]]] ["down" nil]]]
+  ;=> ['{id 1} [["No index for query" [:posts {:slug "a"}]] ["down" nil]]]
 
   ;; and an Error, which is no Exception
   (let [r (execute (serving {:items (coll/collection (coll/atom-source)) :me (coll/lookup {:x (delay (assert false "no"))})})
@@ -574,7 +583,7 @@
   (let [items (coll/collection (coll/atom-source {:initial [{:id 1}]}))]
     [(:errors (execute (serving {:items items}) '{:items {{:id 1} ?old [{:id 1} {:n 2}] ?new}}))
      (get items {:id 1})])
-  ;=> [[{:code :invalid-pattern :reason "Key [{:id 1} {:n 2}] must be the only key of a map nested from the root"}] {:id 1}]
+  ;=> [[{:code :invalid-pattern :reason "A write must be the only key of a map nested from the root"}] {:id 1}]
 
   ;; a part the schema refuses runs nothing
   (let [items (coll/collection (coll/atom-source))]
@@ -589,7 +598,13 @@
     [(:errors (execute (fn [_] {:data {:org {:type :b :items items}} :schema {:org (m/schema org)}})
                        '{:org {:items {[nil {:name "X"}] ?r}}}))
      (count items)])
-  ;=>> [[{:code :invalid-pattern :path [:org :items [nil {:name "X"}]]}] 0]
+  ;=>> [[{:code :invalid-pattern :path [:org :items]}] 0]
+
+  ;; as does an unknown key in :errors
+  (let [items (coll/collection (coll/atom-source))]
+    [(:errors (execute (constantly {:data {:items items} :errors {:detect :error}}) '{:items {[nil {:name "X"}] ?r}}))
+     (count items)])
+  ;=> [[{:code :execution-error :reason ":errors takes only :codes, got (:detect)"}] 0]
 
   ;; --- :ex->error hook ---
 

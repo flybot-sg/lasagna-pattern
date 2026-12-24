@@ -46,7 +46,7 @@ A write key is the only key of its map, in maps nested from the root, so a reque
 
 Remote compiles every part of the pattern first: when one does not compile or the schema refuses it, no write runs. It then runs the writes, and then matches the reads, so a read sees the writes.
 
-A write fails its own path when it is refused or throws, or when the path to it or its read-back throws, or its read-back does not match the result. Data that is not a `Mutable` collection, a plain map included, refuses every write with `:forbidden`. A path that holds nothing refuses it with `:not-found`, and so does an update or a delete that matches no item. When a write ran, the response is a partial success, even with no variable.
+A write fails its own path when it is refused or throws, or when the path to it or its read-back throws, or its read-back does not match the result. The `:path` of its error leaves out the write key, which holds the data of the write: `[:posts]`, or `[:posts :post/id]` in its read-back. Data that is not a `Mutable` collection, a plain map included, refuses every write with `:forbidden`. A path that holds nothing refuses it with `:not-found`, and so does an update or a delete that matches no item. When a write ran, the response is a partial success, even with no variable.
 
 Writes in one request run in no fixed order. Send writes that depend on each other, such as a create and then an update of the same item, in separate requests.
 
