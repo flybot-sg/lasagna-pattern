@@ -327,12 +327,14 @@
 
 (deftest secure-cookie-test
   (testing "the session cookie is secure in prod only"
-    (are [secure? mode] (= secure? (-> (system/make-system
-                                        (assoc test-config
-                                               :mode mode
-                                               :auth {:google-client-id "id" :google-client-secret "secret"}
-                                               :session {:secret "0123456789abcdef0123456789abcdef"}))
-                                       ::system/session-config :cookie-attrs :secure))
+    (are [secure? mode]
+         (= secure? (let [sys (system/make-system
+                               (assoc test-config
+                                      :mode mode
+                                      :auth {:google-client-id "id" :google-client-secret "secret"}
+                                      :session {:secret "0123456789abcdef0123456789abcdef"}))]
+                      (try (-> sys ::system/session-config :cookie-attrs :secure)
+                           (finally (halt! sys)))))
       true  :prod
       false :dev
       false :dev-with-oauth2)))
