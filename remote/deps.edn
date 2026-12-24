@@ -16,8 +16,6 @@
                      ring/ring-jetty-adapter {:mvn/version "1.15.3"}
                      lambdaisland/kaocha {:mvn/version "1.91.1392"}
                      io.github.robertluo/rich-comment-tests {:mvn/version "1.1.82"}
-                     ring/ring-mock {:mvn/version "0.6.2"}
-                     io.github.robertluo/fun-map {:mvn/version "0.5.124"}
                      metosin/malli {:mvn/version "0.20.0"}
                      nrepl/nrepl {:mvn/version "1.5.2"}
                      cider/cider-nrepl {:mvn/version "0.58.0"}}}
