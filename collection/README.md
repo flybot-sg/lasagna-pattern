@@ -303,7 +303,8 @@ Run from the repository root:
 
 ```bash
 bb rct collection     # Run RCT tests only
-bb test collection    # Run the full Kaocha suite (RCT and integration)
+bb test collection    # Run RCT tests (same as bb rct)
 bb dev collection     # Start REPL
+bb cljs-test collection   # Run the clojure.test suite on node
 bb cljr-test collection   # Run the RCT suite on ClojureCLR (needs cljr)
 ```

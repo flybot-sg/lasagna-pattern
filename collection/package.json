@@ -1,0 +1,8 @@
+{
+  "name": "lasagna-collection",
+  "private": true,
+  "description": "ClojureScript test runner for collection (shadow-cljs :node-test)",
+  "devDependencies": {
+    "shadow-cljs": "^3.3.5"
+  }
+}
