@@ -5,7 +5,7 @@
    owned by users, each with a name keyword and grant timestamp."
   (:require
    [datahike.api :as d]
-   [sg.flybot.pullable.collection :as coll]
+   [sg.flybot.lasagna.collection :as coll]
    [com.brunobonacci.mulog :as mu]))
 
 ;;=============================================================================

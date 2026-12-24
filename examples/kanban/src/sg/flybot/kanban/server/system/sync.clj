@@ -16,10 +16,10 @@
    [flybot.oie.core :as oie]
    [sg.flybot.kanban.board :as board]
    [sg.flybot.kanban.server.system.db :as db]
-   [sg.flybot.pullable.remote.sync :as remote-sync]
-   [sg.flybot.pullable.sync :as sync]
-   [sg.flybot.pullable.sync.lww :as lww]
-   [sg.flybot.pullable.sync.server :as server]
+   [sg.flybot.lasagna.remote.sync :as remote-sync]
+   [sg.flybot.lasagna.sync :as sync]
+   [sg.flybot.lasagna.sync.lww :as lww]
+   [sg.flybot.lasagna.sync.server :as server]
    [com.brunobonacci.mulog :as mu]))
 
 ;;=============================================================================

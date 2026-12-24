@@ -11,10 +11,10 @@
    [sg.flybot.kanban.server.system.db :as db]
    [sg.flybot.kanban.server.system.progress :as progress]
    [sg.flybot.kanban.server.system.sync :as ksync]
-   [sg.flybot.pullable.remote.sync :as remote-sync]
-   [sg.flybot.pullable.remote.sync.transport :as transport]
-   [sg.flybot.pullable.sync.connection :as conn]
-   [sg.flybot.pullable.sync.lww :as lww]))
+   [sg.flybot.lasagna.remote.sync :as remote-sync]
+   [sg.flybot.lasagna.remote.sync.transport :as transport]
+   [sg.flybot.lasagna.sync.connection :as conn]
+   [sg.flybot.lasagna.sync.lww :as lww]))
 
 (def ^:private db-cfg {:store {:backend :mem :id "connector-test"} :schema-flexibility :write :keep-history? true})
 

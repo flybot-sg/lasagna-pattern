@@ -7,10 +7,10 @@
    but backed by atom-sources instead of a database.
    Schema and reset are pull-able data in the store, not special endpoints."
   (:require [sg.flybot.playground.common.data :as data]
-            [sg.flybot.pullable.collection :as coll]
-            [sg.flybot.pullable.collection.malli :as coll-malli]
-            [sg.flybot.pullable.remote :as remote]
-            [sg.flybot.pullable.malli]
+            [sg.flybot.lasagna.collection :as coll]
+            [sg.flybot.lasagna.collection.malli :as coll-malli]
+            [sg.flybot.lasagna.remote :as remote]
+            [sg.flybot.lasagna.pattern.malli]
             [malli.core :as m]
             #?(:cljs [sci.core :as sci])))
 

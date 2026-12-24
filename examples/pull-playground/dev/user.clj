@@ -19,7 +19,7 @@
   (stop!)
 
   ;; Test pattern matching against running server data
-  (require '[sg.flybot.pullable.impl :as impl])
+  (require '[sg.flybot.lasagna.pattern.impl :as impl])
 
   (let [pattern '{:users ?users}
         data    (:data @server/system)

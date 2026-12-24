@@ -8,7 +8,7 @@
      (sys/stop!)                     ; stop server"
   (:require
    [sg.flybot.flybot-site.server.system :as sys]
-   [sg.flybot.pullable.remote.client :as client]))
+   [sg.flybot.lasagna.remote.client :as client]))
 
 (def dev-cfg
   "Development configuration - mirrors .env.example structure.

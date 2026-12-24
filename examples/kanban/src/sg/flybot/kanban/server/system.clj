@@ -38,9 +38,9 @@
    [sg.flybot.kanban.server.system.cfg :as cfg]
    [sg.flybot.kanban.server.system.db :as db]
    [sg.flybot.kanban.server.system.sync :as ksync]
-   [sg.flybot.pullable.remote :as remote]
-   [sg.flybot.pullable.remote.sync.sse :as sse]
-   [sg.flybot.pullable.sync.server :as server])
+   [sg.flybot.lasagna.remote :as remote]
+   [sg.flybot.lasagna.remote.sync.sse :as sse]
+   [sg.flybot.lasagna.sync.server :as server])
   (:import
    [java.util.concurrent Executors TimeUnit]))
 

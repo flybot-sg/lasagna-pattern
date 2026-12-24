@@ -30,9 +30,9 @@
    See remote/docs/SPECIFICATION.md for wire protocol."
   (:require
    [sg.flybot.flybot-site.server.system.db :as db]
-   [sg.flybot.pullable.collection :as coll]
-   [sg.flybot.pullable.collection.malli :as coll-malli]
-   [sg.flybot.pullable.malli]
+   [sg.flybot.lasagna.collection :as coll]
+   [sg.flybot.lasagna.collection.malli :as coll-malli]
+   [sg.flybot.lasagna.pattern.malli]
    [flybot.oie.authz :as oie-authz]
    [flybot.oie.core :as oie]
    [malli.core :as m]
@@ -286,7 +286,7 @@
 
 ^:rct/test
 (comment
-  (require '[sg.flybot.pullable.impl :as impl])
+  (require '[sg.flybot.lasagna.pattern.impl :as impl])
 
   (m/validate [:map [:guest (:guest schema)] [:member (:member schema)]]
               sample-data) ;=> true
@@ -476,7 +476,7 @@
 
 ^:rct/test
 (comment
-  (require '[sg.flybot.pullable.remote :as remote])
+  (require '[sg.flybot.lasagna.remote :as remote])
   (def conn (db/create-conn!))
   (db/seed! conn)
   (db/create-user! conn #:user{:id "m1" :email "m@test.com" :name "M" :picture ""})

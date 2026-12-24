@@ -16,7 +16,7 @@
    [flybot.oie.core :as oie]
    [sg.flybot.flybot-site.server.system :as system]
    [sg.flybot.flybot-site.server.system.db :as db]
-   [sg.flybot.pullable.collection :as coll]
+   [sg.flybot.lasagna.collection :as coll]
    [robertluo.fun-map :refer [halt! touch]]))
 
 ;;=============================================================================

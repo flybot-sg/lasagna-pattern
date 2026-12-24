@@ -4,14 +4,14 @@
    Tests pattern compilation and validation against the blog schema
    without requiring HTTP transport or database.
 
-   Uses sg.flybot.pullable directly to test:
+   Uses sg.flybot.lasagna.pattern directly to test:
    - Valid patterns compile with schema
    - Invalid patterns fail at compile time
    - Patterns match expected data structures"
   (:require
    [clojure.test :refer [are deftest is testing]]
-   [sg.flybot.pullable :as p]
-   [sg.flybot.pullable.impl :as impl]
+   [sg.flybot.lasagna.pattern :as p]
+   [sg.flybot.lasagna.pattern.impl :as impl]
    [sg.flybot.flybot-site.server.system.api :as api]))
 
 ;;=============================================================================
@@ -133,14 +133,14 @@
 
 (deftest schema-violation-test
   (testing "Map pattern for primitive field returns MatchFailure"
-    (let [f (eval '(sg.flybot.pullable/match-fn {:post/id {:nested ?x}} ?x
+    (let [f (eval '(sg.flybot.lasagna.pattern/match-fn {:post/id {:nested ?x}} ?x
                                                 {:schema sg.flybot.flybot-site.server.system.api/post-schema}))
           result (f {})]
       (is (p/failure? result))
       (is (= :pattern (:matcher-type result)))))
 
   (testing "Seq pattern for map field returns MatchFailure"
-    (let [f (eval '(sg.flybot.pullable/match-fn [{:post/title ?t}] ?t
+    (let [f (eval '(sg.flybot.lasagna.pattern/match-fn [{:post/title ?t}] ?t
                                                 {:schema sg.flybot.flybot-site.server.system.api/post-schema}))
           result (f {})]
       (is (p/failure? result))

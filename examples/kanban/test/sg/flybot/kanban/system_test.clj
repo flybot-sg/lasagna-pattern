@@ -8,10 +8,10 @@
    [sg.flybot.kanban.board :as board]
    [sg.flybot.kanban.server.system :as sys]
    [sg.flybot.kanban.server.system.db :as db]
-   [sg.flybot.pullable.remote.sync :as remote-sync]
-   [sg.flybot.pullable.remote.sync.sse :as sse]
-   [sg.flybot.pullable.sync.connection :as conn]
-   [sg.flybot.pullable.sync.lww :as lww])
+   [sg.flybot.lasagna.remote.sync :as remote-sync]
+   [sg.flybot.lasagna.remote.sync.sse :as sse]
+   [sg.flybot.lasagna.sync.connection :as conn]
+   [sg.flybot.lasagna.sync.lww :as lww])
   (:import
    [java.io ByteArrayInputStream ByteArrayOutputStream]
    [java.net URI]

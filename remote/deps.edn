@@ -9,9 +9,9 @@
  {:dev {:extra-paths ["test"]
         :override-deps {sg.flybot/lasagna-pattern {:local/root "../pattern"}
                         sg.flybot/lasagna-collection {:local/root "../collection"}}
-        ;; Optional: sync between processes (require sg.flybot.pullable.remote.sync)
+        ;; Optional: sync between processes (require sg.flybot.lasagna.remote.sync)
         :extra-deps {sg.flybot/lasagna-sync {:local/root "../sync"}
-                     ;; Optional: CBOR (require sg.flybot.pullable.remote.format.cbor)
+                     ;; Optional: CBOR (require sg.flybot.lasagna.remote.format.cbor)
                      org.replikativ/boring {:mvn/version "0.1.31"}
                      ring/ring-jetty-adapter {:mvn/version "1.15.3"}
                      lambdaisland/kaocha {:mvn/version "1.91.1392"}

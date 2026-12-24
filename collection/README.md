@@ -39,7 +39,7 @@ The only required dependency is `org.clojure/clojure`. Add `metosin/malli` to us
 ### With atom-source (in-memory)
 
 ```clojure
-(require '[sg.flybot.pullable.collection :as coll])
+(require '[sg.flybot.lasagna.collection :as coll])
 
 (def src (coll/atom-source))
 (def items (coll/collection src))
@@ -194,7 +194,7 @@ Each write calls your function with the inner collection, the query and the valu
 `key-schema` returns the Malli schema of the keys that a pattern may use on a collection. Requires `metosin/malli`. It takes a map with a schema per operation, and an operation the map leaves out is refused:
 
 ```clojure
-(require '[sg.flybot.pullable.collection.malli :as coll-malli])
+(require '[sg.flybot.lasagna.collection.malli :as coll-malli])
 
 (def PostQuery  [:map {:closed true} [:post/id :int]])
 (def PostCreate [:map {:closed true} [:title :string] [:content :string]])
@@ -278,7 +278,7 @@ A map you can read but not list, where some fields are cheap and some cost a que
 | `atom-source` | `[]` or `[opts]` | An atom-backed DataSource and TxSource |
 | `read-only` | `[coll]` | `coll` without writes |
 | `wrap-mutable` | `[coll mutate-fn]` | `coll` with `mutate-fn` for writes |
-| `key-schema` | `[schemas]` | Malli schema of the keys `run-key` takes, from a schema per operation (`sg.flybot.pullable.collection.malli`) |
+| `key-schema` | `[schemas]` | Malli schema of the keys `run-key` takes, from a schema per operation (`sg.flybot.lasagna.collection.malli`) |
 | `run-key` | `[coll k]` | `mutate!` for a write key, `get` for any other key |
 | `write-key?` | `[k]` | True for a write key `[query value]` |
 | `write-op` | `[query value]` | `:create`, `:update`, `:delete`, or nil for nil nil |

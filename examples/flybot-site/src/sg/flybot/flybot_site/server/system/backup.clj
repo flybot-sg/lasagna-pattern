@@ -14,7 +14,7 @@
    [clojure.string :as str]
    [clj-yaml.core :as yaml]
    [datahike.api :as d]
-   [sg.flybot.pullable.collection :as coll]
+   [sg.flybot.lasagna.collection :as coll]
    [sg.flybot.flybot-site.server.system.db :as db]
    [com.brunobonacci.mulog :as mu])
   (:import

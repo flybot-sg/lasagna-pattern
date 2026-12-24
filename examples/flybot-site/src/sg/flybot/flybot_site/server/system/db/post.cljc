@@ -5,7 +5,7 @@
    Handles featured post logic (at most one featured per page) and post history."
   (:require
    [datahike.api :as d]
-   [sg.flybot.pullable.collection :as coll]
+   [sg.flybot.lasagna.collection :as coll]
    [sg.flybot.flybot-site.server.system.db.markdown :as markdown]
    [com.brunobonacci.mulog :as mu]))
 

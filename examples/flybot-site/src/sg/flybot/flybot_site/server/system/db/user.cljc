@@ -5,7 +5,7 @@
    Slugs are auto-generated from names (supports Chinese via pinyin)."
   (:require
    [datahike.api :as d]
-   [sg.flybot.pullable.collection :as coll]
+   [sg.flybot.lasagna.collection :as coll]
    [com.brunobonacci.mulog :as mu]
    [clojure.string :as str]
    [pinyin4clj.core :as pinyin]))

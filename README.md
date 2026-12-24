@@ -58,7 +58,7 @@ Each library is independent. Use one, two, or all three.
 Core DSL. Compiles EDN patterns into matcher functions. Works with maps, sequences, and any `ILookup` implementation (databases, APIs, lazy data sources). Cross-platform CLJ/CLJS/CLR.
 
 ```clojure
-(require '[sg.flybot.pullable :refer [match-fn]])
+(require '[sg.flybot.lasagna.pattern :refer [match-fn]])
 
 ;; Bind a value
 ((match-fn '{:name ?n} ?n) {:name "Alice"})  ;=> "Alice"

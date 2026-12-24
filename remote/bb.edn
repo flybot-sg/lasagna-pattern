@@ -7,7 +7,7 @@
   {:doc "Run the ClojureScript suite on node, against a JVM sync server"
    :task (do (shell "npm install --no-audit --no-fund --silent")
              (shell "npx shadow-cljs compile test")
-             (let [srv (p/process ["clojure" "-M:dev" "-m" "sg.flybot.pullable.remote.sync-test-server"]
+             (let [srv (p/process ["clojure" "-M:dev" "-m" "sg.flybot.lasagna.remote.sync-test-server"]
                                   {:err :inherit})
                    url (->> (io/reader (:out srv))
                             line-seq

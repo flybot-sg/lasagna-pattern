@@ -31,9 +31,9 @@
    [sg.flybot.kanban.server.connector.local :as local]
    [sg.flybot.kanban.server.system.db :as db]
    [sg.flybot.kanban.server.system.sync :as ksync]
-   [sg.flybot.pullable.remote.sync :as remote-sync]
-   [sg.flybot.pullable.sync.connection :as conn]
-   [sg.flybot.pullable.sync.lww :as lww])
+   [sg.flybot.lasagna.remote.sync :as remote-sync]
+   [sg.flybot.lasagna.sync.connection :as conn]
+   [sg.flybot.lasagna.sync.lww :as lww])
   (:import
    [java.util.concurrent Executors ExecutorService RejectedExecutionException ScheduledExecutorService
     ScheduledThreadPoolExecutor ThreadFactory TimeUnit]))

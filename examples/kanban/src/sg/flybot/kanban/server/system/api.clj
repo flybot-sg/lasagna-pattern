@@ -40,9 +40,9 @@
    [sg.flybot.kanban.server.system.db :as db]
    [sg.flybot.kanban.server.system.progress :as progress]
    [sg.flybot.kanban.server.system.sync :as ksync]
-   [sg.flybot.pullable.collection :as coll]
-   [sg.flybot.pullable.collection.malli :as coll-malli]
-   [sg.flybot.pullable.malli]))
+   [sg.flybot.lasagna.collection :as coll]
+   [sg.flybot.lasagna.collection.malli :as coll-malli]
+   [sg.flybot.lasagna.pattern.malli]))
 
 (def ^:private lanes-schema
   [:and

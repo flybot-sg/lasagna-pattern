@@ -30,9 +30,9 @@ A client sends a [pattern](../pattern) over HTTP. The server matches it against 
 ### Server
 
 ```clojure
-(require '[sg.flybot.pullable.remote :as remote]
-         '[sg.flybot.pullable.malli] ; lets :schema take Malli schemas
-         '[sg.flybot.pullable.collection.malli :as coll-malli]
+(require '[sg.flybot.lasagna.remote :as remote]
+         '[sg.flybot.lasagna.pattern.malli] ; lets :schema take Malli schemas
+         '[sg.flybot.lasagna.collection.malli :as coll-malli]
          '[malli.core :as m])
 
 ;; api-fn: a Ring request to {:data :schema :errors :sample}
@@ -54,7 +54,7 @@ A client sends a [pattern](../pattern) over HTTP. The server matches it against 
 ### Client (JVM only)
 
 ```clojure
-(require '[sg.flybot.pullable.remote.client :as client])
+(require '[sg.flybot.lasagna.remote.client :as client])
 
 (def api (client/connect "http://localhost:8080/api"))
 
@@ -69,7 +69,7 @@ A client sends a [pattern](../pattern) over HTTP. The server matches it against 
 
 ### Wire formats
 
-The pull API and sync use the formats of `sg.flybot.pullable.remote.format`. Each request or connection picks one by content negotiation:
+The pull API and sync use the formats of `sg.flybot.lasagna.remote.format`. Each request or connection picks one by content negotiation:
 
 | Format | Media type | Encodes to | Platforms |
 |---|---|---|---|
@@ -92,7 +92,7 @@ CBOR comes from `boring`, a beta library. It does not check that its input is ca
 
 ### Sync over WebSockets or Server-Sent Events (optional)
 
-With [`sync`](../sync) on the classpath, `sg.flybot.pullable.remote.sync` carries its messages between processes. Each pattern subscription stays up to date as the data changes, and `:replica` clients work offline.
+With [`sync`](../sync) on the classpath, `sg.flybot.lasagna.remote.sync` carries its messages between processes. Each pattern subscription stays up to date as the data changes, and `:replica` clients work offline.
 
 The core namespace has no transport or wire format; both plug in:
 
@@ -106,10 +106,10 @@ The core namespace has no transport or wire format; both plug in:
 | `remote.sync.chunk` | `Framing`: messages to frames and back, used by a transport | `chunked`, `whole` |
 
 ```clojure
-(require '[sg.flybot.pullable.remote.sync :as remote-sync]
-         '[sg.flybot.pullable.remote.sync.ws :as ws]
-         '[sg.flybot.pullable.sync :as sync]
-         '[sg.flybot.pullable.sync.server :as server])
+(require '[sg.flybot.lasagna.remote.sync :as remote-sync]
+         '[sg.flybot.lasagna.remote.sync.ws :as ws]
+         '[sg.flybot.lasagna.sync :as sync]
+         '[sg.flybot.lasagna.sync.server :as server])
 
 ;; server (CLJ): a sync.server, served over WebSockets
 (def srv (remote-sync/start
@@ -125,7 +125,7 @@ The core namespace has no transport or wire format; both plug in:
 ```
 
 ```clojure
-(require '[sg.flybot.pullable.sync.connection :as conn])
+(require '[sg.flybot.lasagna.sync.connection :as conn])
 
 ;; client (CLJ and CLJS): a sync.connection that reconnects by itself
 (def c (remote-sync/connect (ws/transport "wss://example.com/sync") {:replica (lww/replica {...})}))
@@ -213,7 +213,7 @@ A write key `[query value]` holds the arguments of [collection](../collection/RE
 The schema checks writes as it checks reads, when `:ilookup` declares them with `key-schema`:
 
 ```clojure
-(require '[sg.flybot.pullable.collection.malli :as coll-malli])
+(require '[sg.flybot.lasagna.collection.malli :as coll-malli])
 
 (def ById [:map {:closed true} [:id :int]])
 
@@ -229,7 +229,7 @@ Remote checks every key before a write runs, so a request the schema refuses wri
 
 ## Security
 
-Remote compiles each pattern in the [sandbox](../pattern/README.md#untrusted-patterns-sgflybotpullablesandbox):
+Remote compiles each pattern in the [sandbox](../pattern/README.md#untrusted-patterns-sgflybotlasagnapatternsandbox):
 
 - `:when` takes only whitelisted predicates (`string?`, `integer?`, ...).
 - A `fn` form fails with `:invalid-pattern`.
@@ -240,7 +240,7 @@ Remote compiles each pattern in the [sandbox](../pattern/README.md#untrusted-pat
 
 ## Public API
 
-### Server (`sg.flybot.pullable.remote`)
+### Server (`sg.flybot.lasagna.remote`)
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
@@ -258,7 +258,7 @@ Remote compiles each pattern in the [sandbox](../pattern/README.md#untrusted-pat
 
 `execute` takes `:ex->error`, `:params`, `:resolve`, `:eval-fn` and `:context`.
 
-### Client (`sg.flybot.pullable.remote.client`)
+### Client (`sg.flybot.lasagna.remote.client`)
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
@@ -268,7 +268,7 @@ Remote compiles each pattern in the [sandbox](../pattern/README.md#untrusted-pat
 
 Options: `{:format :transit-json, :handlers handlers, :client http-client}`. `:format` may also be a `remote.format/Format`, e.g. CBOR. Give the same `:handlers` as the server.
 
-### Sync (`sg.flybot.pullable.remote.sync`, needs `lasagna-sync`)
+### Sync (`sg.flybot.lasagna.remote.sync`, needs `lasagna-sync`)
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
@@ -281,7 +281,7 @@ Options: `{:format :transit-json, :handlers handlers, :client http-client}`. `:f
 | `reconnect!` | `[c]` | A new channel now, e.g. after the session changed |
 | `close!` | `[c]` | Close for good |
 
-WebSockets (`sg.flybot.pullable.remote.sync.ws`):
+WebSockets (`sg.flybot.lasagna.remote.sync.ws`):
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
@@ -289,7 +289,7 @@ WebSockets (`sg.flybot.pullable.remote.sync.ws`):
 | `handler` | `[srv]` or `[srv opts]` | Ring handler upgrading requests (CLJ) |
 | `transport` | `[url]` or `[url opts]` | A client `Transport`; also `:framing` (CLJ, CLJS) |
 
-Server-Sent Events (`sg.flybot.pullable.remote.sync.sse`):
+Server-Sent Events (`sg.flybot.lasagna.remote.sync.sse`):
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
@@ -297,7 +297,7 @@ Server-Sent Events (`sg.flybot.pullable.remote.sync.sse`):
 | `handler` | `[srv]` or `[srv opts]` | Ring handler: `GET` event stream, `POST` messages (CLJ) |
 | `transport` | `[url]` or `[url opts]` | A client `Transport`; also `:headers`, `:credentials` (CLJS), `:max-size` (CLJ, CLJS) |
 
-Formats (`sg.flybot.pullable.remote.format`):
+Formats (`sg.flybot.lasagna.remote.format`):
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
