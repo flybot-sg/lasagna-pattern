@@ -3,7 +3,8 @@
   (:require [malli.core :as m]
             [malli.util :as mu]
             [sg.flybot.lasagna.pattern.impl :refer [compile-pattern vmr]]
-            [sg.flybot.lasagna.pattern.malli :as pm]))
+            [sg.flybot.lasagna.pattern.malli :as pm]
+            [sg.flybot.lasagna.pattern.schema :as schema]))
 
 (defn- items
   "Schema of a list of `item`, and of an item for each key `k` takes."
@@ -192,7 +193,7 @@
   ;=> [1 {:a 1}]
 
   ;; an :enum or := has the type of its values, a leaf when they differ
-  (map (comp :type pm/schema) [[:enum :a :b] [:enum :a 1] [:= "x"] [:maybe [:= 1]]])
+  (map (comp :type schema/get-schema-info pm/schema) [[:enum :a :b] [:enum :a 1] [:= "x"] [:maybe [:= 1]]])
   ;=> [:keyword :leaf :string :number]
 
   ;; An empty :map keeps a map whole, unless closed
@@ -205,10 +206,10 @@
 (comment
   ;; the :form of a schema is plain data: a function, a regex, a schema in the
   ;; properties of another
-  (:form (pm/schema [:map {:in (m/schema :int)} [:a [:fn {:error/message "odd"} odd?]] [:b [:re #"a+"]]]))
+  (schema/form (pm/schema [:map {:in (m/schema :int)} [:a [:fn {:error/message "odd"} odd?]] [:b [:re #"a+"]]]))
   ;=> '[:map {:in :int} [:a [:fn {:error/message "odd"} fn]] [:b [:re "a+"]]]
 
   ;; an :orn for a :multi whose :dispatch is a function only
-  (map (comp :form pm/schema) [[:multi {:dispatch map? :doc "d"} [true :map]] [:multi {:dispatch :type} [:a :map]]])
+  (map (comp schema/form pm/schema) [[:multi {:dispatch map? :doc "d"} [true :map]] [:multi {:dispatch :type} [:a :map]]])
   ;=> [[:orn {:doc "d"} [true :map]] [:multi {:dispatch :type} [:a :map]]]
   )

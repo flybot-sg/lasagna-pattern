@@ -2233,7 +2233,7 @@
 ^:rct/test
 (comment
   ;; with the schemas the match recorded
-  (let [result ((compile-pattern '{:posts ?all} {:schema {:posts (schema/info {:type :seq :child-schema (constantly {:id :number})})}})
+  (let [result ((compile-pattern '{:posts ?all} {:schema {:posts (schema/seq-of {:id :number})}})
                 (vmr {:posts []}))]
     (restrict-vars '{all [{:id 1 :views 10}]} result))
   ;=> '{all [{:id 1}]}

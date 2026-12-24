@@ -2,6 +2,7 @@
   "Schema validation and filtering for lasagna patterns.
 
    A schema is one of:
+   - the result of sg.flybot.lasagna.pattern.malli/schema.
    - an info: a map that describes one level of data, see `info`.
    - a leaf keyword, see `leaves`.
    - a plain map of key to schema, which declares these keys only.")
@@ -28,9 +29,11 @@
   [m]
   (assoc m ::info true))
 
+(deftype ^:no-doc Schema [info])
+
 (def ^:private leaves
   "The keywords that are schemas."
-  #{:any :map :seq :string :number :keyword :boolean})
+  #{:any :map :seq :string :number :keyword :symbol :boolean})
 
 (defn get-schema-info
   "The info of `schema`. Throws when `schema`, or a value in a plain map, is
@@ -38,6 +41,7 @@
   ([schema] (get-schema-info schema []))
   ([schema path]
    (cond
+     (instance? Schema schema) (.-info ^Schema schema)
      (::info schema) schema
      (leaves schema) (info {:type schema})
      (map? schema)   (let [children (into {} (map (fn [[k s]] [k (get-schema-info s (conj path k))])) schema)]
@@ -48,9 +52,14 @@
                                 ". For Malli, use pm/schema (sg.flybot.lasagna.pattern.malli/schema).")
                            {:schema schema :path path})))))
 
+(defn seq-of
+  "The info of a list whose elements are of `schema`, such as {:id :number}."
+  [schema]
+  (let [element (get-schema-info schema)]
+    (info {:type :seq :child-schema (constantly element)})))
+
 ^:rct/test
 (comment
-  (defn seq-of [s] (info {:type :seq :child-schema (constantly s)}))
   (defn tuple [& ss] (info {:type :seq :positional? true :child-schema #(get (vec ss) %)}))
 
   ;; an info as is, a leaf, a plain map
@@ -72,6 +81,7 @@
    none."
   [schema]
   (cond
+    (instance? Schema schema) (form (.-info ^Schema schema))
     (::info schema) (get schema :form (:type schema))
     (map? schema)   (update-vals schema form)
     :else           schema))
@@ -497,7 +507,7 @@
         [i s] (case (second ptn)
                 :var    [2 schema]
                 :repeat [(some #(when (= :as (v %)) (inc %)) (range 3 (count v)))
-                         (info {:type :seq :child-schema (constantly schema)})]
+                         (seq-of schema)]
                 nil)]
     (if (symbol? (get v i))
       (with-meta (apply list (update v i vary-meta assoc ::schema s)) (meta ptn))

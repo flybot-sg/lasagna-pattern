@@ -143,4 +143,4 @@
    [:map [:name :string]] or an m/schema. Throws for an invalid form."
   [?schema]
   (let [s (m/schema ?schema)]
-    (assoc (->info s) :form (plain-form s))))
+    (schema/->Schema (assoc (->info s) :form (plain-form s)))))

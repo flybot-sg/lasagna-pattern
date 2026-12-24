@@ -233,12 +233,20 @@ A `:vector` declares the list. A `:map-of` declares the keys of a lookup, for an
 
 ### Without Malli
 
-A plain map declares its keys. A value is another map, a `pm/schema`, or one of `:any`, `:map`, `:seq`, `:string`, `:number`, `:keyword` and `:boolean`:
+A plain map declares its keys. A value is another map, a `pm/schema`, or one of `:any`, `:map`, `:seq`, `:string`, `:number`, `:keyword`, `:symbol` and `:boolean`:
 
 ```clojure
 ((match-fn {:user ?u} ?u {:schema {:user {:name :string}}})
  {:user {:name "Alice" :age 30}})
 ;=> {:name "Alice"}
+```
+
+`seq-of`, from `sg.flybot.lasagna.pattern.schema`, declares a list and the fields of its elements. `:seq` keeps every field:
+
+```clojure
+((match-fn {:posts ?p} ?p {:schema {:posts (seq-of {:id :number})}})
+ {:posts [{:id 1 :password "secret"}]})
+;=> [{:id 1}]
 ```
 
 ## API Reference

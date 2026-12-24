@@ -5,16 +5,19 @@
       [clojure.test :refer [deftest is testing]]
       [sg.flybot.lasagna.pattern :as p :refer [match-fn rule apply-rules failure?]]
       [sg.flybot.lasagna.pattern.malli :as pm]
+      [sg.flybot.lasagna.pattern.schema :as schema :refer [seq-of]]
       [malli.core :as m])
      :cljr
      (:require
       [clojure.test :refer [deftest is testing]]
-      [sg.flybot.lasagna.pattern :as p :refer [match-fn rule apply-rules failure?]])
+      [sg.flybot.lasagna.pattern :as p :refer [match-fn rule apply-rules failure?]]
+      [sg.flybot.lasagna.pattern.schema :as schema :refer [seq-of]])
      :cljs
      (:require
       [clojure.test :refer [deftest is testing]]
       [sg.flybot.lasagna.pattern :as p :refer [apply-rules failure?]]
       [sg.flybot.lasagna.pattern.malli :as pm]
+      [sg.flybot.lasagna.pattern.schema :as schema :refer [seq-of]]
       [malli.core :as m]))
   #?(:cljs (:require-macros [sg.flybot.lasagna.pattern :refer [match-fn rule]])))
 
@@ -160,10 +163,24 @@
          (is (= [[1] [[2]]] ((match-fn ?t ?t {:schema schema}) [[1] [[2]]])))))
 
      (testing "the :form holds a regex as its source"
-       (is (= [:re "a+"] (:form (pm/schema [:re #"a+"])))))
+       (is (= [:re "a+"] (schema/form (pm/schema [:re #"a+"])))))
 
      (testing "an invalid Malli form throws at pm/schema"
        (is (thrown? #?(:clj Exception :cljs js/Error) (pm/schema [:vecctor :int]))))))
+
+(deftest schema-without-malli-test
+  (testing "seq-of trims each element, checks a pattern, and refuses a wrong schema at once"
+    (let [schema {:posts (seq-of {:id :number})}]
+      (is (= [{:id 1}] ((match-fn {:posts ?p} ?p {:schema schema}) {:posts [{:id 1 :password "pw"}]})))
+      (is (failure? ((match-fn {:posts [{:password ?p}]} ?p {:schema schema}) {:posts [{:password "pw"}]})))
+      (is (thrown-with-msg? #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) #"Not a schema"
+                            (seq-of [:number])))))
+  (testing ":symbol is a leaf"
+    (is (= 'x ((match-fn {:s ?s} ?s {:schema {:s :symbol}}) {:s 'x})))))
+
+(deftest schema-edit-test
+  (is (thrown? #?(:cljs js/Error :default Exception)
+               (dissoc #?(:cljr (schema/->Schema (schema/get-schema-info {:a :any})) :default (pm/schema [:map [:a :any]])) :a))))
 
 (deftest refused-schema-test
   (doseq [schema [[:map [:name :string]]

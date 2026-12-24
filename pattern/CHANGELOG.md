@@ -42,8 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   | `[:vector {:ilookup true} X]` | `[:or [:vector X] [:map-of :map X]]` |
   | `[:vector {:ilookup K} X]` | `[:or [:vector X] [:map-of K X]]` |
 
-- `register-schema-rule!` and the built-in vector and set forms, such as `[:or ...]`, `[:optional s]`, `[:number]` and `#{:a :b}`. Write the schema in Malli, through `pm/schema` - [#86](https://github.com/flybot-sg/lasagna-pattern/issues/86).
-- `sg.flybot.pullable.malli` no longer makes Malli schemas `Wireable`. `(:form (pm/schema s))` is the schema as data - [#86](https://github.com/flybot-sg/lasagna-pattern/issues/86).
+- `register-schema-rule!` and the built-in vector and set forms, such as `[:or ...]`, `[:optional s]`, `[:number]` and `#{:a :b}`. Write the schema in Malli, through `pm/schema`. Without Malli, `(seq-of {:id :number})`, from `sg.flybot.lasagna.pattern.schema`, replaces `[{:id :number}]` - [#86](https://github.com/flybot-sg/lasagna-pattern/issues/86).
+- `sg.flybot.pullable.malli` no longer makes Malli schemas `Wireable`. `(form (pm/schema s))`, with `form` from `sg.flybot.lasagna.pattern.schema`, is the schema as data - [#86](https://github.com/flybot-sg/lasagna-pattern/issues/86).
 
 ### Fixed
 

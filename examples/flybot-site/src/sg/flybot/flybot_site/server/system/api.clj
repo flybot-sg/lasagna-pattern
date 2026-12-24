@@ -265,9 +265,10 @@
 
 ^:rct/test
 (comment
-  (require '[malli.core :as m] '[sg.flybot.lasagna.pattern.impl :as impl])
+  (require '[malli.core :as m] '[sg.flybot.lasagna.pattern.impl :as impl]
+           '[sg.flybot.lasagna.pattern.schema :as schema])
 
-  (m/validate (mu/select-keys (:form schema) [:guest :member]) sample-data) ;=> true
+  (m/validate (mu/select-keys (schema/form schema) [:guest :member]) sample-data) ;=> true
 
   (:vars ((impl/compile-pattern '{:guest {:posts {{:post/id 1} ?p}}} {:schema schema})
           (impl/vmr {:guest {:posts {{:post/id 1} :hit}}})))

@@ -233,7 +233,9 @@ Without `:schema`, nothing is checked: a client can read and write everything. `
       Post]]]])}                           ; what each of them returns, but true for a delete
 ```
 
-Call `pm/schema` once, around the whole API. The names, such as `:read`, are for the reader: `pm/schema` does not check them, and an `:or` without names works too.
+Call `pm/schema` once, around the whole API, or once per key of a plain root map. Only the plain map can be edited, e.g. with `dissoc` to remove a role: on the result of `pm/schema`, `dissoc` throws.
+
+The names, such as `:read`, are for the reader: `pm/schema` does not check them, and an `:or` without names works too.
 
 - **An undeclared write**: without the delete line, a delete gets `:schema-violation` (403). `remote` checks the whole request first, so none of its writes runs.
 - **A hidden field**: `Post` does not declare `:password`, so no response has it. A pattern that names it gets `:schema-violation` (403).

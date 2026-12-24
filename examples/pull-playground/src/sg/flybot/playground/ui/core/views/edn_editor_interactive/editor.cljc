@@ -204,34 +204,18 @@
   (keyword-from-token "foo") ;=> nil
   )
 
-(defn- malli-entry-props
-  "Extract properties from a Malli map entry.
-   Entry format: [:key schema] or [:key props schema]"
-  [entry]
-  (when (and (vector? entry) (>= (count entry) 2))
-    (let [[_key second-elem] entry]
-      (when (map? second-elem)
-        second-elem))))
-
-(defn- malli-entry-schema
-  "Extract the schema from a Malli map entry.
-   Entry format: [:key schema] or [:key props schema]"
-  [entry]
-  (when (and (vector? entry) (>= (count entry) 2))
-    (if (= (count entry) 2)
-      (second entry)
-      (last entry))))
-
 (defn- malli-map-entries
   "Get entries from a Malli hiccup map schema form.
-   Returns entries after the type keyword and optional props map."
+   Returns entries after the type keyword and optional props map, each
+   [key], [key props], [key schema] or [key props schema]."
   [schema-form]
   (when (and (vector? schema-form) (= :map (first schema-form)))
     (let [rest-elems (rest schema-form)]
       ;; Skip properties map if present at the start
-      (if (map? (first rest-elems))
-        (rest rest-elems)
-        rest-elems))))
+      (map #(if (vector? %) % [%])
+           (if (map? (first rest-elems))
+             (rest rest-elems)
+             rest-elems)))))
 
 (defn- alternatives
   "The schemas inside a list, a union, a :maybe or the values of a :map-of, or
@@ -247,12 +231,12 @@
   "Recursively search a Malli hiccup schema for a field's properties."
   [schema-form field-key]
   (let [entries (malli-map-entries schema-form)]
-    (or (some (fn [entry]
-                (when (= (first entry) field-key)
-                  (or (malli-entry-props entry) {})))
+    (or (some (fn [[k props]]
+                (when (= k field-key)
+                  (if (map? props) props {})))
               entries)
         (some #(search-schema-for-field % field-key)
-              (concat (map malli-entry-schema entries) (alternatives schema-form))))))
+              (concat (map last entries) (alternatives schema-form))))))
 
 (defn lookup-field-doc
   "Look up documentation for a field in a Malli hiccup schema.
@@ -331,7 +315,7 @@
                   (malli-map-entries (last (take-while some? (iterate (comp first alternatives) form)))))]
     (->> path
          (reduce (fn [form k]
-                   (some #(when (= k (first %)) (malli-entry-schema %)) (entries form)))
+                   (some #(when (= k (first %)) (last %)) (entries form)))
                  schema)
          entries
          (map first)
@@ -347,6 +331,11 @@
   ;=> [#{:guest :member} #{:id} #{:history} #{:tx} #{} #{}]
 
   (keys-at-path nil [:a]) ;=> #{}
+
+  ;; a bare key
+  (let [schema [:map {:registry {::id :int}} ::id [:name {:doc "Name"} :string]]]
+    [(keys-at-path schema []) (:doc (lookup-field-doc schema :name))])
+  ;=> [#{::id :name} "Name"]
   )
 
 (defn edn-display
