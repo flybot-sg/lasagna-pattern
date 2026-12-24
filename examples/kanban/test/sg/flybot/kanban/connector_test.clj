@@ -97,6 +97,12 @@
     (conn/change! c :board f #(deliver p %))
     (deref p 5000 {:error :timeout})))
 
+(defn- shown?
+  "Whether `c`'s board holds card `card-id`. The server pushes a card only
+   once it holds it, and drops an edit of a card it does not hold yet."
+  [c card-id]
+  (some? (get (:cards (conn/data c :board)) {:card/id card-id})))
+
 (defn- updated-by [conn card-id]
   (d/q '[:find ?u . :in $ ?id :where [?c :card/id ?id] [?c :card/updated-by ?u]] @conn card-id))
 
@@ -360,6 +366,10 @@
           (is (= {:running? true :ready? true} (dissoc (connector/status reg cid) :reconciled-at))))
 
         (testing "a failed write is its last error"
+          (is (eventually #(shown? ann (:card/id (card "o/r#1")))))
+          (is (eventually #(let [l (db/link @conn cid "o/r#1")]
+                             (and (= :backlog (get-in l [:link/synced :card/lane])) (nil? (:link/pushing l)))))
+              "the lane it was given is written back first")
           (swap! mode assoc :outbound :fail)
           (is (uuid? (:result (change! ann #(board/edit-card % (:card/id (card "o/r#1")) {:card/lane :doing})))))
           (is (eventually #(= {:step :outbound :message "unavailable"}
