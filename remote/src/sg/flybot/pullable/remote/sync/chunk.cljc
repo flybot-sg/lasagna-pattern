@@ -11,12 +11,12 @@
   #?(:clj (:import [java.nio ByteBuffer]
                    [java.util Arrays])))
 
-(def default-size
+(def ^:private default-size
   "Characters per text frame: at most 48 KB of UTF-8, under the 64 KB
    message limit common in servers (e.g. Jetty's default)."
   16384)
 
-(def default-byte-size
+(def ^:private default-byte-size
   "Bytes per binary frame, with the frame's header: 48 KB."
   49152)
 
@@ -58,7 +58,7 @@
                   end)]
         (recur end (conj acc (subs text start end)))))))
 
-(defn bytes?*
+(defn ^:no-doc bytes?*
   "Whether `x` is bytes: a `byte[]`, or a `Uint8Array`."
   [x]
   #?(:clj (bytes? x) :cljs (instance? js/Uint8Array x)))
@@ -150,10 +150,10 @@
           [state nil])))))
 
 (defn chunked
-  "Frames of at most `:size` characters (default `default-size`) for text:
+  "Frames of at most `:size` characters (default 16384) for text:
    a text that fits goes as it is, a longer one as chunks
    `<mark><id>:<i>:<n>:<piece>`. For bytes, frames of at most `:byte-size`
-   bytes (default `default-byte-size`), each starting with a header. A
+   bytes (default 49152), each starting with a header. A
    reassembled message may have `:max-size` characters or bytes (default
    `default-max-size`)."
   ([] (chunked {}))
@@ -187,16 +187,6 @@
            (add-part state id (some-> i parse-long) (some-> n parse-long) piece max-size
                      (fn [parts _] (apply str parts)))))))))
 
-(defn whole
-  "One frame per message, text or bytes, of at most `:max-size` characters
-   or bytes (default `default-max-size`), for a transport with no frame
-   size limit."
-  ([] (whole {}))
-  ([{:keys [max-size] :or {max-size default-max-size}}]
-   (reify Framing
-     (frames [_ _ data] [data])
-     (reassemble [_ _ frame] (whole-frame frame max-size)))))
-
 ^:rct/test
 (comment
   (def f (chunked {:size 5}))
@@ -225,11 +215,6 @@
   (reassemble (chunked {:max-size 3}) nil "{:a 1}") ;=> [nil ::too-large]
   (reassemble f nil "\u001egarbage") ;=> [nil ::bad-chunk]
 
-  ;; whole: one frame, whatever its size, up to the limit
-  (frames (whole) 1 text) ;=> [text]
-  (reassemble (whole) nil text) ;=> [nil text]
-  (reassemble (whole {:max-size 3}) nil text) ;=> [nil ::too-large]
-
   ;; bytes: binary frames with a header, chunks when long
   (def bs (byte-array (range 100)))
   (def bf (chunked {:byte-size 40 :max-size 1000}))
@@ -245,4 +230,22 @@
   (reassemble bf nil (byte-array [7 1 2])) ;=> [nil ::bad-chunk]
   (reassemble bf nil (byte-array [1 1 2])) ;=> [nil ::bad-chunk]
   (reassemble bf nil (byte-array 0)) ;=> [nil ::bad-chunk]
+  )
+
+(defn whole
+  "One frame per message, text or bytes, of at most `:max-size` characters
+   or bytes (default `default-max-size`), for a transport with no frame
+   size limit."
+  ([] (whole {}))
+  ([{:keys [max-size] :or {max-size default-max-size}}]
+   (reify Framing
+     (frames [_ _ data] [data])
+     (reassemble [_ _ frame] (whole-frame frame max-size)))))
+
+^:rct/test
+(comment
+  ;; one frame, whatever its size, up to the limit
+  (frames (whole) 1 text) ;=> [text]
+  (reassemble (whole) nil text) ;=> [nil text]
+  (reassemble (whole {:max-size 3}) nil text) ;=> [nil ::too-large]
   )

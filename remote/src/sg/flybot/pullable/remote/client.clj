@@ -121,10 +121,5 @@
 
 ^:rct/test
 (comment
-  ;; These tests require a running server
-  ;; See examples/blog for a working example
-
-  connect ;=>> fn?
-  schema ;=>> fn?
-  url ;=>> fn?
+  (url (connect "http://localhost/api")) ;=> "http://localhost/api"
   )

@@ -2,7 +2,7 @@
 
 A kanban board for the plans and progress of many projects. It is the example app for [`sync`](../../sync) and the sync side of [`remote`](../../remote), as [flybot-site](../flybot-site) is for the pull API. Several people work on the same boards, cards change often, and each person sees only their own projects.
 
-The design and its rationale are in [DESIGN.md](./DESIGN.md). **Status:** phases 1-5 of the design are built: the board, offline edits, progress, the connector framework, and a GitHub issues connector.
+The design and its rationale are in [DESIGN.md](./DESIGN.md).
 
 ## How the components are used
 
@@ -164,4 +164,4 @@ src/sg/flybot/kanban/
 bb test examples/kanban
 ```
 
-RCT in the source files (the flow arithmetic and chart geometry among them), `api_test.clj` (two admins demoting each other at once; history and flow through the API; lanes renamed, reordered and refused while holding cards; connectors added, changed, refused, run again on new lanes and removed), `sync_test.clj` (several users against the sync server: reads by membership, refused writes, concurrent tags), `connector_test.clj` (the connector framework against a fake tracker: import, webhooks, late and echoed events, writes out, retries, removal, unknown lanes, status, a restart), `github_test.clj` (the App's key and JWT, webhook signatures, and a project mirrored to a fake GitHub API: import rule, labels written at once, done and reopen, tokens kept, 304s), and `system_test.clj` (the dev system on Jetty: the pull API over HTTP, the board over SSE with the JVM client).
+The suite needs no network: the connector tests use a fake tracker and a fake GitHub API.

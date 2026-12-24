@@ -269,6 +269,7 @@ Compile a pattern from an untrusted source, such as a client, with `sandbox/opts
 bb test pattern    # Run full test suite (Kaocha + RCT)
 bb rct pattern     # Run RCT tests only
 bb dev pattern     # Start REPL
+bb cljs-test pattern   # Run the clojure.test suite on node
 bb cljr-test pattern   # Run every suite on ClojureCLR (needs cljr)
 ```
 

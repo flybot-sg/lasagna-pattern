@@ -16,15 +16,11 @@
 ;; Content Types & Negotiation
 ;;=============================================================================
 
-(def default-formats
+(def ^:private default-formats
   "The formats a handler speaks unless given `:formats`: those of
    `remote.format/formats`, transit+json first, not strict (a value with no
    handler is left to the format, e.g. a record goes as a map)."
   (format/formats {:strict? false}))
-
-(def content-types
-  "Format keyword -> media type, for `default-formats`."
-  (into {} (map (juxt format/id format/media-type)) default-formats))
 
 (defn- parse-content-type
   "The format of `fs` named by a Content-Type header, or nil."
@@ -57,7 +53,7 @@
 
 (defn encode
   "Encode value to bytes. `fmt`: a `remote.format/Format`, or a keyword
-   for one of `default-formats` (see `format-of`). Options: `:handlers`,
+   for one of `remote.format/formats` (see `format-of`). Options: `:handlers`,
    with a keyword."
   ([value fmt] (encode value fmt {}))
   ([value fmt {:keys [handlers]}]
@@ -293,7 +289,7 @@
 (comment
   ;; a map of writes only goes, at any depth; an empty map of the client stays
   (without-writes '{:a {:b {[nil {:x 1}] ?r}} :c {:d {[nil {:x 1}] ?s} :e ?e} :f {}})
-  ;=> {:c {:e ?e} :f {}}
+  ;=> '{:c {:e ?e} :f {}}
   )
 
 (defn- read-backs
@@ -722,7 +718,7 @@
                   must not throw.
    - :formats   - the `remote.format/Format`s it speaks, by Content-Type
                   and Accept; the first when a request names none of them
-                  (default `default-formats`)"
+                  (default `(remote.format/formats {:strict? false})`)"
   ([api-fn] (make-handler api-fn {}))
   ([api-fn {:keys [path ex->error formats] :or {path "/api"}}]
    (when (and (some? formats) (empty? formats))

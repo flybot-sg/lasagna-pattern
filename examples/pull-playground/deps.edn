@@ -11,7 +11,7 @@
         no.cjohansen/replicant {:mvn/version "2025.12.1"}}
  :aliases
  {:dev {:extra-paths ["dev"]
-        :extra-deps {io.github.robertluo/rich-comment-tests {:mvn/version "1.1.78"}
+        :extra-deps {io.github.robertluo/rich-comment-tests {:mvn/version "1.1.82"}
                      nrepl/nrepl {:mvn/version "1.5.2"}
                      cider/cider-nrepl {:mvn/version "0.58.0"}}}
   :rct {:exec-fn com.mjdowney.rich-comment-tests.test-runner/run-tests-in-file-tree!

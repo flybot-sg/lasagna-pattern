@@ -40,6 +40,29 @@
     (contains? #{"true" "false" "nil"} token-str) :literal
     :else :symbol))
 
+^:rct/test
+(comment
+  ;; classify-token identifies keywords
+  (classify-token ":foo") ;=> :keyword
+
+  ;; classify-token identifies variables
+  (classify-token "?name") ;=> :variable
+
+  ;; classify-token identifies numbers
+  (classify-token "42") ;=> :number
+  (classify-token "-3.14") ;=> :number
+
+  ;; classify-token identifies parens
+  (classify-token "(") ;=> :paren
+  (classify-token "}") ;=> :paren
+
+  ;; classify-token identifies strings
+  (classify-token "\"hello\"") ;=> :string
+
+  ;; classify-token identifies comments
+  (classify-token "; comment") ;=> :comment
+  )
+
 ;;=============================================================================
 ;; Parsing
 ;;=============================================================================
@@ -147,6 +170,12 @@
                                base-attrs)]
                    [:span attrs token]))))))))
 
+^:rct/test
+(comment
+  ;; highlight-edn returns hiccup
+  (first (highlight-edn "{:a 1}")) ;=> :span.edn-highlighted
+  )
+
 ;;=============================================================================
 ;; Editor Component (read-only display)
 ;;=============================================================================
@@ -167,6 +196,13 @@
   [token-str]
   (when (and token-str (str/starts-with? token-str ":"))
     (keyword (subs token-str 1))))
+
+^:rct/test
+(comment
+  ;; keyword-from-token parses keywords
+  (keyword-from-token ":foo") ;=> :foo
+  (keyword-from-token "foo") ;=> nil
+  )
 
 (defn- malli-entry-props
   "Extract properties from a Malli map entry.
@@ -257,6 +293,50 @@
                                  (:since field-props)))
         field-props))))
 
+^:rct/test
+(comment
+  ;; lookup-field-doc finds top-level fields in Malli hiccup format
+  (let [schema [:map [:name {:doc "User name" :example "Alice"} :string]]]
+    (:doc (lookup-field-doc schema :name)))
+  ;=> "User name"
+
+  ;; lookup-field-doc finds nested fields recursively
+  (let [schema [:map
+                [:user {:doc "User info"}
+                 [:map
+                  [:email {:doc "Email address"} :string]]]]]
+    (:doc (lookup-field-doc schema :email)))
+  ;=> "Email address"
+
+  ;; lookup-field-doc finds fields inside vectors
+  (let [schema [:map
+                [:users {:doc "User list"}
+                 [:vector
+                  [:map
+                   [:id {:doc "User ID" :example 1} :int]]]]]]
+    (:doc (lookup-field-doc schema :id)))
+  ;=> "User ID"
+
+  ;; lookup-field-doc returns nil for unknown fields
+  (let [schema [:map [:name {:doc "Name"} :string]]]
+    (lookup-field-doc schema :unknown))
+  ;=> nil
+
+  ;; lookup-field-doc returns nil when no doc properties
+  (let [schema [:map [:name :string]]]
+    (lookup-field-doc schema :name))
+  ;=> nil
+
+  ;; lookup-field-doc finds fields inside vectors with props map
+  (let [schema [:map
+                [:users {:doc "User list"}
+                 [:vector {:ilookup true}
+                  [:map
+                   [:id {:doc "User ID" :example 1} :int]]]]]]
+    (:doc (lookup-field-doc schema :id)))
+  ;=> "User ID"
+  )
+
 (defn edn-display
   "Read-only EDN display with syntax highlighting.
    For editable version, use edn-editor from edn-editor-interactive.cljs"
@@ -313,6 +393,22 @@
                  (keyword (subs tok 1))))
         path))))
 
+^:rct/test
+(comment
+  ;; extract-context-path: simple nesting
+  (extract-context-path "{:users {:name" 10) ;=> [:users]
+
+  ;; extract-context-path: deeper nesting
+  (extract-context-path "{:config {:features {:" 22)
+  ;=> [:config :features]
+
+  ;; extract-context-path: indexed lookup stays at same level
+  (extract-context-path "{:users {{:id 1} {:na" 21) ;=> [:users]
+
+  ;; extract-context-path: root level
+  (extract-context-path "{:" 2) ;=> []
+  )
+
 (defn get-current-keyword-prefix
   "Get the partial keyword being typed at cursor position.
    Returns {:prefix string :start-pos int} or nil."
@@ -328,6 +424,15 @@
         {:prefix prefix
          :start-pos last-colon}))))
 
+^:rct/test
+(comment
+  ;; get-current-keyword-prefix: typing a keyword
+  (get-current-keyword-prefix "{:na" 4) ;=> {:prefix ":na" :start-pos 1}
+
+  ;; get-current-keyword-prefix: no keyword context
+  (get-current-keyword-prefix "{foo" 4) ;=> nil
+  )
+
 (defn filter-completions
   "Filter schema keys by prefix."
   [schema-keys prefix]
@@ -336,6 +441,15 @@
          (filter #(str/starts-with? (str/lower-case (str %)) prefix-lower))
          (sort-by str)
          (take 10))))
+
+^:rct/test
+(comment
+  ;; filter-completions: filters by prefix
+  (filter-completions #{:name :email :id} ":na") ;=> [:name]
+
+  ;; filter-completions: empty prefix returns all sorted
+  (filter-completions #{:b :a} ":") ;=> [:a :b]
+  )
 
 (defn apply-completion
   "Apply selected completion, returns new text and cursor position."
@@ -349,114 +463,10 @@
     {:text new-text
      :cursor-pos new-cursor-pos}))
 
-;;=============================================================================
-;; Tests
-;;=============================================================================
-
 ^:rct/test
 (comment
-  ;; classify-token identifies keywords
-  (classify-token ":foo") ;=> :keyword
-
-  ;; classify-token identifies variables
-  (classify-token "?name") ;=> :variable
-
-  ;; classify-token identifies numbers
-  (classify-token "42") ;=> :number
-  (classify-token "-3.14") ;=> :number
-
-  ;; classify-token identifies parens
-  (classify-token "(") ;=> :paren
-  (classify-token "}") ;=> :paren
-
-  ;; classify-token identifies strings
-  (classify-token "\"hello\"") ;=> :string
-
-  ;; classify-token identifies comments
-  (classify-token "; comment") ;=> :comment
-
-  ;; highlight-edn returns hiccup
-  (first (highlight-edn "{:a 1}")) ;=> :span.edn-highlighted
-
-  ;; keyword-from-token parses keywords
-  (keyword-from-token ":foo") ;=> :foo
-  (keyword-from-token "foo") ;=> nil
-
-  ;; lookup-field-doc finds top-level fields in Malli hiccup format
-  (let [schema [:map [:name {:doc "User name" :example "Alice"} :string]]]
-    (:doc (lookup-field-doc schema :name)))
-  ;=> "User name"
-
-  ;; lookup-field-doc finds nested fields recursively
-  (let [schema [:map
-                [:user {:doc "User info"}
-                 [:map
-                  [:email {:doc "Email address"} :string]]]]]
-    (:doc (lookup-field-doc schema :email)))
-  ;=> "Email address"
-
-  ;; lookup-field-doc finds fields inside vectors
-  (let [schema [:map
-                [:users {:doc "User list"}
-                 [:vector
-                  [:map
-                   [:id {:doc "User ID" :example 1} :int]]]]]]
-    (:doc (lookup-field-doc schema :id)))
-  ;=> "User ID"
-
-  ;; lookup-field-doc returns nil for unknown fields
-  (let [schema [:map [:name {:doc "Name"} :string]]]
-    (lookup-field-doc schema :unknown))
-  ;=> nil
-
-  ;; lookup-field-doc returns nil when no doc properties
-  (let [schema [:map [:name :string]]]
-    (lookup-field-doc schema :name))
-  ;=> nil
-
-  ;; lookup-field-doc finds fields inside vectors with props map
-  (let [schema [:map
-                [:users {:doc "User list"}
-                 [:vector {:ilookup true}
-                  [:map
-                   [:id {:doc "User ID" :example 1} :int]]]]]]
-    (:doc (lookup-field-doc schema :id)))
-  ;=> "User ID"
-
-  ;; extract-context-path — simple nesting
-  (extract-context-path "{:users {:name" 10)
-  ;=> [:users]
-
-  ;; extract-context-path — deeper nesting
-  (extract-context-path "{:config {:features {:" 22)
-  ;=> [:config :features]
-
-  ;; extract-context-path — indexed lookup stays at same level
-  (extract-context-path "{:users {{:id 1} {:na" 21)
-  ;=> [:users]
-
-  ;; extract-context-path — root level
-  (extract-context-path "{:" 2)
-  ;=> []
-
-  ;; get-current-keyword-prefix — typing a keyword
-  (get-current-keyword-prefix "{:na" 4)
-  ;=> {:prefix ":na" :start-pos 1}
-
-  ;; get-current-keyword-prefix — no keyword context
-  (get-current-keyword-prefix "{foo" 4)
-  ;=> nil
-
-  ;; filter-completions — filters by prefix
-  (filter-completions #{:name :email :id} ":na")
-  ;=> [:name]
-
-  ;; filter-completions — empty prefix returns all sorted
-  (filter-completions #{:b :a} ":")
-  ;=> [:a :b]
-
-  ;; apply-completion — replaces prefix with completed keyword
+  ;; apply-completion: replaces prefix with completed keyword
   (apply-completion "{:na}" 4
                     {:completions [:name] :selected 0 :start-pos 1})
   ;=> {:text "{:name}" :cursor-pos 6}
-  nil)
+  )

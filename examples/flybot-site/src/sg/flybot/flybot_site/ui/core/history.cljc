@@ -99,8 +99,9 @@
   ;=> "/posts/3/history/detail"
 
   ;; Profile -> /profile
-  (state->path {:view :profile}))
-  ;=> "/profile")
+  (state->path {:view :profile})
+  ;=> "/profile"
+  )
 
 (defn path->state
   "Parse URL path to {:view ... :id ... :tag ... :author ...}. Returns nil for unknown paths."
@@ -219,8 +220,9 @@
   ;=> :detail
 
   ;; Round-trip: state->path->state for tag
-  (:tag (path->state (state->path {:view :list :tag-filter "clojure"}))))
-  ;=> "clojure")
+  (:tag (path->state (state->path {:view :list :tag-filter "clojure"})))
+  ;=> "clojure"
+  )
 
 ;;=============================================================================
 ;; Browser History API

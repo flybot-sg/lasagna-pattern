@@ -253,7 +253,7 @@ Remote compiles each pattern in the [sandbox](../pattern/README.md#untrusted-pat
 `make-handler` and `wrap-api` take:
 
 - `:path`, default `"/api"`.
-- `:formats`, default `default-formats`, the `remote.format` ones.
+- `:formats`, default `(remote.format/formats {:strict? false})`.
 - `:ex->error`, a `(fn [throwable {:keys [pattern context]}] {:code _ :reason _})`. It turns an exception thrown during a pull into the wire error, and must not throw. The default returns `:execution-error` (500).
 
 `execute` takes `:ex->error`, `:params`, `:resolve`, `:eval-fn` and `:context`.

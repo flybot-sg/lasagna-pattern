@@ -44,6 +44,19 @@
           [:bucket :string]
           [:region :string]]]]})
 
+^:rct/test
+(comment
+  ;; DB multi-spec: s3 requires bucket+region, file requires path
+  ((validator ::config) {:mode :dev :db {:backend :s3}}) ;=> false
+  ((validator ::config) {:mode :dev :db {:backend :s3 :bucket "b"}})
+  ;=> false
+  ((validator ::config) {:mode :dev :db {:backend :file}}) ;=> false
+  ((validator ::config) {:mode :dev :db {:backend :file :path "/tmp/db"}})
+  ;=> true
+  ((validator ::config) {:mode :dev :db {:backend :s3 :bucket "b" :region "us-east-1"}})
+  ;=> true
+  )
+
 (def auth-registry
   {::auth
    [:map
@@ -136,6 +149,32 @@
       [:log {:optional true} ::log]
       [:uploads {:optional true} ::uploads]]]]})
 
+^:rct/test
+(comment
+  ;; Mode validation - :dev allows everything optional
+  ((validator ::config) {:mode :dev}) ;=> true
+  ((validator ::config) {:mode :dev :server {:port 8080}}) ;=> true
+
+  ;; Mode validation - :dev-with-oauth2 requires OAuth
+  ((validator ::config) {:mode :dev-with-oauth2}) ;=> false
+  ((validator ::config) {:mode :dev-with-oauth2
+                         :auth {:google-client-id "id"
+                                :google-client-secret "secret"}})
+  ;=> true
+
+  ;; Mode validation - :prod requires OAuth + session secret
+  ((validator ::config) {:mode :prod}) ;=> false
+  ((validator ::config) {:mode :prod
+                         :auth {:google-client-id "id"
+                                :google-client-secret "secret"}})
+  ;=> false
+  ((validator ::config) {:mode :prod
+                         :auth {:google-client-id "id"
+                                :google-client-secret "secret"}
+                         :session {:secret "abc123"}})
+  ;=> true
+  )
+
 ;;=============================================================================
 ;; Combined Registry
 ;;=============================================================================
@@ -164,9 +203,6 @@
 (def validator
   (comp m/validator schema-of))
 
-(def explainer
-  (comp m/explainer schema-of))
-
 (defn validate-cfg
   "Validates the given config.
    If validation passes, returns the config.
@@ -190,6 +226,16 @@
        (set? s) s
        (or (nil? s) (str/blank? s)) #{}
        :else (set (map str/trim (str/split s #","))))))
+
+^:rct/test
+(comment
+  ;; Parse sets
+  (parse-set nil) ;=> #{}
+  (parse-set "") ;=> #{}
+  (parse-set "a@b.com") ;=> #{"a@b.com"}
+  (parse-set "a@b.com, c@d.com") ;=> #{"a@b.com" "c@d.com"}
+  (parse-set #{"already" "a-set"}) ;=> #{"already" "a-set"}
+  )
 
 #?(:clj
    (defn parse-email-pattern
@@ -229,6 +275,14 @@
          :context {:app "flybot-site"}}
    :uploads {:type :local :dir "resources/public/uploads"}})
 
+^:rct/test
+(comment
+  ;; Defaults
+  (:mode defaults) ;=> :prod
+  (:server defaults)
+  ;=> {:port 8080 :base-url "http://localhost:8080" :allowed-origins #{}}
+  )
+
 (defn apply-defaults
   "Deep merge config with defaults."
   [cfg]
@@ -237,6 +291,16 @@
               (merge-with deep-merge a b)
               (if (some? b) b a)))]
     (deep-merge defaults cfg)))
+
+^:rct/test
+(comment
+  ;; Apply defaults
+  (:mode (apply-defaults {})) ;=> :prod
+  (:server (apply-defaults {}))
+  ;=> {:port 8080 :base-url "http://localhost:8080" :allowed-origins #{}}
+  (:server (apply-defaults {:server {:port 3000}}))
+  ;=> {:port 3000 :base-url "http://localhost:8080" :allowed-origins #{}}
+  )
 
 ;;=============================================================================
 ;; Environment Config (CLJ only)
@@ -307,51 +371,6 @@
 
 ^:rct/test
 (comment
-  ;; Defaults
-  (:mode defaults) ;=> :prod
-  (:server defaults) ;=> {:port 8080 :base-url "http://localhost:8080" :allowed-origins #{}}
-
-  ;; Mode validation - :dev allows everything optional
-  ((validator ::config) {:mode :dev}) ;=> true
-  ((validator ::config) {:mode :dev :server {:port 8080}}) ;=> true
-
-  ;; Mode validation - :dev-with-oauth2 requires OAuth
-  ((validator ::config) {:mode :dev-with-oauth2}) ;=> false
-  ((validator ::config) {:mode :dev-with-oauth2
-                         :auth {:google-client-id "id"
-                                :google-client-secret "secret"}}) ;=> true
-
-  ;; Mode validation - :prod requires OAuth + session secret
-  ((validator ::config) {:mode :prod}) ;=> false
-  ((validator ::config) {:mode :prod
-                         :auth {:google-client-id "id"
-                                :google-client-secret "secret"}}) ;=> false
-  ((validator ::config) {:mode :prod
-                         :auth {:google-client-id "id"
-                                :google-client-secret "secret"}
-                         :session {:secret "abc123"}}) ;=> true
-
-  ;; DB multi-spec: s3 requires bucket+region, file requires path
-  ((validator ::config) {:mode :dev :db {:backend :s3}}) ;=> false
-  ((validator ::config) {:mode :dev :db {:backend :s3 :bucket "b"}}) ;=> false
-  ((validator ::config) {:mode :dev :db {:backend :file}}) ;=> false
-  ((validator ::config) {:mode :dev :db {:backend :file :path "/tmp/db"}}) ;=> true
-  ((validator ::config) {:mode :dev :db {:backend :s3 :bucket "b" :region "us-east-1"}}) ;=> true
-
-  ;; Apply defaults
-  (:mode (apply-defaults {})) ;=> :prod
-  (:server (apply-defaults {}))
-  ;=> {:port 8080 :base-url "http://localhost:8080" :allowed-origins #{}}
-  (:server (apply-defaults {:server {:port 3000}}))
-  ;=> {:port 3000 :base-url "http://localhost:8080" :allowed-origins #{}}
-
-  ;; Parse sets
-  (parse-set nil) ;=> #{}
-  (parse-set "") ;=> #{}
-  (parse-set "a@b.com") ;=> #{"a@b.com"}
-  (parse-set "a@b.com, c@d.com") ;=> #{"a@b.com" "c@d.com"}
-  (parse-set #{"already" "a-set"}) ;=> #{"already" "a-set"}
-
   ;; Allowed origins
   (get-in (prepare-cfg {:mode :dev}) [:server :allowed-origins]) ;=> #{}
   (get-in (prepare-cfg {:mode :dev :server {:allowed-origins "https://a.test, https://b.test"}})

@@ -56,7 +56,7 @@
 
   (role-map->schema nil)
   ;=> nil
-  nil)
+  )
 
 (defn resolve-pull
   "Resolve a named pull operation to {:pattern ... :then ...}.
@@ -149,4 +149,4 @@
   ;; :seed chains to :data fetch
   (:pull ((:then (resolve-pull :seed {})) nil))
   ;=> :data
-  nil)
+  )

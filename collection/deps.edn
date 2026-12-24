@@ -1,8 +1,7 @@
 {:paths ["src"]
  :deps {org.clojure/clojure {:mvn/version "1.12.4"}}
  :aliases
- {:dev {:extra-paths ["notebook"]
-        :extra-deps {io.github.robertluo/rich-comment-tests {:mvn/version "1.1.82"}
+ {:dev {:extra-deps {io.github.robertluo/rich-comment-tests {:mvn/version "1.1.82"}
                      ;; bb gen-clr-rct
                      sg.flybot/rct-clr {:mvn/version "0.1.2"}
                      nrepl/nrepl {:mvn/version "1.5.2"}
@@ -12,6 +11,10 @@
   :rct {:extra-paths ["test"]
         :exec-fn com.mjdowney.rich-comment-tests.test-runner/run-tests-in-file-tree!
         :exec-args {:dirs #{"src" "test"}}}
+  ;; bb cljs-test: shadow-cljs compiles test/ to a node test runner
+  :cljs {:extra-paths ["test"]
+         :extra-deps {thheller/shadow-cljs {:mvn/version "3.3.5"}
+                      metosin/malli {:mvn/version "0.20.0"}}}
   :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.12"}
                  slipset/deps-deploy {:mvn/version "0.2.2"}}
           :ns-default build}}}

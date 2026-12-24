@@ -3,6 +3,12 @@
   {:doc "Run RCT (no kaocha needed)"
    :task (clojure "-X:dev:rct")}
 
+  cljs-test
+  {:doc "Run the clojure.test suite on ClojureScript (node)"
+   :task (do (shell "npm install --no-audit --no-fund --silent")
+             (shell "npx shadow-cljs compile test")
+             (shell "node target/test.js"))}
+
   gen-clr-rct
   {:doc "Generate the CLR test file from the RCT blocks"
    :task (clojure "-M:dev -m rct-clr.gen -s src -o test-clr/sg/flybot/pullable/collection_rct_generated_test.cljc -n sg.flybot.pullable.collection-rct-generated-test")}}}

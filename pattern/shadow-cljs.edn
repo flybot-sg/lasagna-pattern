@@ -1,8 +1,5 @@
-{:deps true
- :deps-aliases [:cljs]
- :source-paths ["src" "test"]
+{:deps {:aliases [:cljs]}
  :builds
- {:test {:target :node-test
+ {:test {:target    :node-test
          :output-to "target/test.js"
-         :ns-regexp "-test$"
-         :autorun true}}}
+         :ns-regexp "-test$"}}}

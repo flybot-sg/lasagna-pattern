@@ -42,8 +42,8 @@
 
   ;; Transit roundtrip — symbols (used in pull patterns)
   (decode (encode '{:users ?all}))
-  ;=> {:users ?all}
-  nil)
+  ;=> '{:users ?all}
+  )
 
 ;;=============================================================================
 ;; App State
@@ -78,7 +78,7 @@
 
   (safe-decode nil)
   ;=> nil
-  nil)
+  )
 
 #?(:cljs
    (defn- pull!

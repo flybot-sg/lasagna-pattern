@@ -20,12 +20,6 @@
       (< m (* 60 48)) (str (Math/round (/ m 60)) " h")
       :else           (str (one-decimal (/ (Math/round (/ m 144)) 10.0)) " days"))))
 
-(defn- moment
-  "A time in ms, as the reader's local date and time."
-  [ms]
-  #?(:cljs (.toLocaleString (js/Date. ms) js/undefined #js {:dateStyle "medium" :timeStyle "short"})
-     :clj  (str (java.time.Instant/ofEpochMilli ms))))
-
 ^:rct/test
 (comment
   (duration 30000) ;=> "1 min"
@@ -33,6 +27,12 @@
   (duration (* 3 86400000)) ;=> "3.0 days"
   (duration (long (* 2.25 86400000))) ;=> "2.3 days"
   )
+
+(defn- moment
+  "A time in ms, as the reader's local date and time."
+  [ms]
+  #?(:cljs (.toLocaleString (js/Date. ms) js/undefined #js {:dateStyle "medium" :timeStyle "short"})
+     :clj  (str (java.time.Instant/ofEpochMilli ms))))
 
 (defn- header [{:keys [me sync pending] :as s}]
   [:header.top

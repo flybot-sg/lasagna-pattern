@@ -225,7 +225,8 @@
   ;; Deleted post returns nil history
   (post-history @conn 1) ;=> nil
 
-  (db/release-conn! conn))
+  (db/release-conn! conn)
+  )
 
 ;;=============================================================================
 ;; History Lookup (ILookup for API)
@@ -259,3 +260,35 @@
   ([conn] (posts conn {}))
   ([conn {:keys [indexes] :or {indexes #{#{:post/id}}} :as opts}]
    (coll/collection (->PostsDataSource conn) (assoc opts :id-key :post/id :indexes indexes))))
+
+^:rct/test
+(comment
+  (def conn (db/create-conn!))
+  (db/create-user! conn #:user{:id "u1" :email "a@b.com" :name "A" :picture ""})
+  (def p (posts conn))
+
+  ;; CRUD
+  (:post/id (coll/mutate! p nil {:post/title "T" :post/content "x" :post/author "u1"})) ;=> 1
+  (:post/title (get p {:post/id 1})) ;=> "T"
+  (:user/slug (:post/author (get p {:post/id 1}))) ;=> "a"
+  (:post/title (coll/mutate! p {:post/id 1} {:post/title "Updated"})) ;=> "Updated"
+
+  ;; Featured: only one per page
+  (coll/mutate! p nil {:post/title "Hero" :post/content "x" :post/author "u1"
+                       :post/featured? true :post/pages ["Home"]})
+  (coll/mutate! p nil {:post/title "New Hero" :post/content "y" :post/author "u1"
+                       :post/featured? true :post/pages ["Home"]})
+  (:post/featured? (get p {:post/id 2})) ;=> false
+  (:post/featured? (get p {:post/id 3})) ;=> true
+
+  ;; Different page: no interference
+  (coll/mutate! p nil {:post/title "About" :post/content "z" :post/author "u1"
+                       :post/featured? true :post/pages ["About"]})
+  (:post/featured? (get p {:post/id 3})) ;=> true
+  (:post/featured? (get p {:post/id 4})) ;=> true
+
+  ;; Delete
+  (coll/mutate! p {:post/id 1} nil) ;=> true
+
+  (db/release-conn! conn)
+  )

@@ -400,7 +400,7 @@
         h       {'time/instant {:type  java.time.Instant
                                 :write str
                                 :read  #(java.time.Instant/parse %)}}
-        handler (remote/make-handler (fn [_] {:data {:at at}})
+        handler (remote/make-handler (fn [_] {:data {:at at} :schema {:at :any}})
                                      {:formats [(format/transit-json {:handlers h :strict? false})]})
         jetty   (jetty/run-jetty handler {:port 0 :join? false})
         url     (str "http://localhost:" (.getPort (.getURI jetty)) "/api")]
@@ -410,5 +410,7 @@
       (testing "and without them, refuses the tag"
         (is (thrown-with-msg? Exception #"No handler for tag time/instant"
                               ((client/connect url) '{:at ?at}))))
+      (testing "schema returns the schema the server serves"
+        (is (= {:schema {:at :any}} (client/schema (client/connect url)))))
       (finally (.stop jetty)))))
 

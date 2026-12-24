@@ -40,8 +40,9 @@
   ;=> {:posts [{:post/id 1 :post/title "Hi"}]}
 
   ;; Transit encode/decode roundtrip — symbols (used in pull patterns)
-  (decode (encode '{:guest {:posts ?all}})))
-  ;=> {:guest {:posts ?all}})
+  (decode (encode '{:guest {:posts ?all}}))
+  ;=> '{:guest {:posts ?all}}
+  )
 
 #?(:cljs
    (defn pull!
@@ -127,8 +128,9 @@
 
   ;; different author → true
   (should-scroll-top? {:view :list :tag-filter nil :author-filter nil :selected-id nil}
-                      {:view :list :tag-filter nil :author-filter {:slug "bob"} :selected-id nil}))
-  ;=> true)
+                      {:view :list :tag-filter nil :author-filter {:slug "bob"} :selected-id nil})
+  ;=> true
+  )
 
 ;;=============================================================================
 ;; Dispatch

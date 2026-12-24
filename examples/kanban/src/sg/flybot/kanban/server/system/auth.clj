@@ -21,6 +21,12 @@
 (defn- email-allowed? [email pattern]
   (boolean (and pattern email (re-matches pattern email))))
 
+^:rct/test
+(comment
+  (email-allowed? "a@x.test" nil) ;=> false
+  (email-allowed? "a@x.test" #".*@x\.test") ;=> true
+  )
+
 (defn initialize-roles!
   "The user's app roles, granted at first login: all three for an owner
    email, else `:member`."
@@ -46,6 +52,17 @@
            :user-picture picture
            :roles        (initialize-roles! conn sub email owner-emails)}))))
 
+^:rct/test
+(comment
+  (def conn (db/create-conn! {:store {:backend :mem :id "auth-rct"} :schema-flexibility :write :keep-history? true}))
+  (def login (make-login-fn {:allowed-email-pattern #".*@x\.test" :owner-emails #{"boss@x.test"} :conn conn}))
+  (login {:sub "1" :email "a@y.test" :name "A"}) ;=> nil
+  (:roles (login {:sub "2" :email "a@x.test" :name "A"})) ;=> #{:member}
+  (:roles (login {:sub "3" :email "boss@x.test" :name "B"})) ;=> #{:member :admin :owner}
+  (:user/name (db/get-user @conn "2")) ;=> "A"
+  (db/release-conn! conn {:store {:backend :mem :id "auth-rct"}})
+  )
+
 (defn make-oauth2-profiles
   "oie OAuth2 profiles for Google, or nil without credentials."
   [{:keys [client-id client-secret base-url]} login-fn]
@@ -69,6 +86,12 @@
   (oie/wrap-authenticate handler
                          [(oie-session-strategy/session-strategy)
                           {:authenticate (fn [_] {:authenticated {}})}]))
+
+^:rct/test
+(comment
+  ((wrap-authenticate oie/get-identity) {:session {}}) ;=> {}
+  ((wrap-authenticate oie/get-identity) {:session {oie-session/session-key {:user-id "2"}}}) ;=> {:user-id "2"}
+  )
 
 (defn wrap-oauth2
   [handler profiles]
@@ -94,6 +117,16 @@
              (logout request))
          (handler request))))))
 
+^:rct/test
+(comment
+  ;; logout: POST only, and the user is told about
+  (def out (atom []))
+  (def app (wrap-logout-route (fn [_] {:status 200}) #(swap! out conj %)))
+  (:status (app {:uri "/logout" :request-method :get :session {oie-session/session-key {:user-id "2"}}})) ;=> 405
+  (:status (app {:uri "/logout" :request-method :post :session {oie-session/session-key {:user-id "2"}}})) ;=> 302
+  @out ;=> ["2"]
+  )
+
 (defn wrap-dev-user
   "Log `dev-user` in on every request (dev mode)."
   [handler dev-user]
@@ -105,27 +138,3 @@
                           :user-email   (:email dev-user)
                           :user-name    (:name dev-user)
                           :roles        (:roles dev-user)})))))
-
-^:rct/test
-(comment
-  (email-allowed? "a@x.test" nil) ;=> false
-  (email-allowed? "a@x.test" #".*@x\.test") ;=> true
-
-  (def conn (db/create-conn! {:store {:backend :mem :id "auth-rct"} :schema-flexibility :write :keep-history? true}))
-  (def login (make-login-fn {:allowed-email-pattern #".*@x\.test" :owner-emails #{"boss@x.test"} :conn conn}))
-  (login {:sub "1" :email "a@y.test" :name "A"}) ;=> nil
-  (:roles (login {:sub "2" :email "a@x.test" :name "A"})) ;=> #{:member}
-  (:roles (login {:sub "3" :email "boss@x.test" :name "B"})) ;=> #{:member :admin :owner}
-  (:user/name (db/get-user @conn "2")) ;=> "A"
-
-  ;; logout: POST only, and the user is told about
-  (def out (atom []))
-  (def app (wrap-logout-route (fn [_] {:status 200}) #(swap! out conj %)))
-  (:status (app {:uri "/logout" :request-method :get :session {oie-session/session-key {:user-id "2"}}})) ;=> 405
-  (:status (app {:uri "/logout" :request-method :post :session {oie-session/session-key {:user-id "2"}}})) ;=> 302
-  @out ;=> ["2"]
-
-  ((wrap-authenticate oie/get-identity) {:session {}}) ;=> {}
-  ((wrap-authenticate oie/get-identity) {:session {oie-session/session-key {:user-id "2"}}}) ;=> {:user-id "2"}
-  (db/release-conn! conn {:store {:backend :mem :id "auth-rct"}})
-  )

@@ -171,7 +171,8 @@
 
   ;; Cleanup
   (db/release-conn! conn)
-  (db/release-conn! conn2))
+  (db/release-conn! conn2)
+  )
 
 ^:rct/test
 (comment
@@ -203,4 +204,5 @@
   (str/starts-with? (:user/id (db/get-user conn "google-zhang")) "placeholder:") ;=> false
 
   ;; Cleanup
-  (db/release-conn! conn))
+  (db/release-conn! conn)
+  )

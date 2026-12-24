@@ -20,7 +20,7 @@
 (comment
   (format-result nil) ;=> "nil"
   (format-result {:a 1}) ;=> "{:a 1}"
-  nil)
+  )
 
 (defn- format-result-pretty [v]
   (str/trim (edn/pretty-str v)))
@@ -286,7 +286,7 @@
 
   (site-footer nil)
   ;=> nil
-  nil)
+  )
 
 ;;=============================================================================
 ;; App Root
@@ -326,4 +326,4 @@
                           :active-tab :pattern}
                     ::dispatch! identity}))
   ;=> :div.app-container
-  nil)
+  )

@@ -70,7 +70,7 @@
                   {:code _ :reason _}; default `default-ex->error`;
                   must not throw.
    - :formats   - `remote.format/Format`s to speak (default
-                  `http/default-formats`)
+                  `(remote.format/formats {:strict? false})`)
 
    Example:
    ```clojure
@@ -153,13 +153,3 @@
   "Decode bytes to Clojure data."
   ([input fmt] (http/decode input fmt))
   ([input fmt opts] (http/decode input fmt opts)))
-
-^:rct/test
-(comment
-  make-handler ;=>> fn?
-  wrap-api ;=>> fn?
-  execute ;=>> fn?
-  default-ex->error ;=>> fn?
-  encode ;=>> fn?
-  decode ;=>> fn?
-  )

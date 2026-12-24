@@ -70,7 +70,7 @@
      (wire-format [_] fmt)))
 
 #?(:clj
-   (defn negotiate
+   (defn- negotiate
      "The format of `fs` for upgrade `request`: the first subprotocol it
       offers that is one of theirs, or the first of `fs` when it offers
       none. Nil when it offers only others."
@@ -80,7 +80,7 @@
        (first fs))))
 
 #?(:clj
-   (defn listener
+   (defn- listener
      "The Ring WebSocket listener serving `hub` (a `remote.sync/start`
       server) for upgrade `request`, in format `fmt`, or nil when it has no
       client id. Options:
