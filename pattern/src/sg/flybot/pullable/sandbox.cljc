@@ -23,7 +23,8 @@
 
 (def safe-predicates
   "Whitelisted predicates for sandboxed patterns: type and value checks only,
-   no side effects, no I/O."
+   no side effects, no I/O. Each takes any value, as whoever sends a pattern
+   does not know the data: `pos?` of a string is false."
   {'string?   string?
    'number?   number?
    'integer?  integer?
@@ -42,12 +43,12 @@
    'true?     true?
    'false?    false?
    'boolean?  boolean?
-   'empty?    empty?
-   'pos?      pos?
-   'neg?      neg?
-   'zero?     zero?
-   'even?     even?
-   'odd?      odd?
+   'empty?    #(and (seqable? %) (empty? %))
+   'pos?      #(and (number? %) (pos? %))
+   'neg?      #(and (number? %) (neg? %))
+   'zero?     #(and (number? %) (zero? %))
+   'even?     #(and (integer? %) (even? %))
+   'odd?      #(and (integer? %) (odd? %))
    'pos-int?  pos-int?
    'neg-int?  neg-int?
    'nat-int?  nat-int?
@@ -113,6 +114,11 @@
 
   ;; extend the whitelist
   (((resolver (assoc safe-predicates 'big? #(> % 100))) 'big?) 101) ;=> true
+
+  ;; any predicate takes any value
+  (into {} (for [v [nil 0 1 -1.5 "" "a" :k 'x [] {:a 1} #{} inc]]
+             [v (set (for [[sym pred] safe-predicates :when (pred v)] sym))]))
+  ;=>> {0 '#{number? integer? some? zero? even? nat-int?} "" '#{string? some? empty?} nil '#{nil? empty?}}
 
   (check-depth! '{:a ?a}) ;=> '{:a ?a}
   (check-depth! '{:a {:b ?b}} 1) ;throws=>> #:error{:data {:max-depth 1}}

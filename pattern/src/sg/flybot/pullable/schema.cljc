@@ -96,6 +96,17 @@
   ;=> ["bad" {::undeclared nil} nil]
   )
 
+(defn- with-key
+  "`what` followed by key `k` when it is a name or a number. Another key, such
+   as a lookup key, holds data, which may be long or secret."
+  [what k]
+  (cond-> what (or (ident? k) (number? k)) (str " " (pr-str k))))
+
+^:rct/test
+(comment
+  (map #(with-key "Key" %) [:a 1 {:pw "s"} "s"]) ;=> ["Key :a" "Key 1" "Key" "Key"]
+  )
+
 (defn- elements
   "The schemas of the elements seq `info` describes."
   [{:keys [child-schema positional?]}]
@@ -566,10 +577,10 @@
                       (fn [[k child]]
                         (when-let [why (key-problem narrowed k)]
                           (throw (if-let [[_ detail] (when (map? why) (find why ::undeclared))]
-                                   (ex-info (cond-> (str "Key " (pr-str k) " not in schema")
+                                   (ex-info (cond-> (str (with-key "Key" k) " not in schema")
                                               detail (str ": " (pr-str detail)))
                                             {:key k ::undeclared true})
-                                   (ex-info (str "Invalid key " (pr-str k) ": " (pr-str why)) {:key k :error why}))))
+                                   (ex-info (str (with-key "Invalid key" k) ": " (pr-str why)) {:key k :error why}))))
                         ;; On a :seq schema with :ilookup, a key looks up an element
                         [k (check child (when child-schema (child-schema (if (= :seq type) 0 k))) false)]))
                      (partition 2 (drop 2 ptn)))

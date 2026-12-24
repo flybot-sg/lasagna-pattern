@@ -54,15 +54,15 @@
   ;=> {'u {:id 1 :name "Alice"}}
 
   (:reason ((compile-pattern '{:users {{:id "1"} ?u}} {:schema keyed}) (vmr {})))
-  ;=> "Invalid key {:id \"1\"}: {:id [\"should be an integer\"]}"
+  ;=> "Invalid key: {:id [\"should be an integer\"]}"
 
   (:reason ((compile-pattern '{:users {{:id 1 :x 2} ?u}} {:schema keyed}) (vmr {})))
-  ;=> "Key {:id 1, :x 2} not in schema: {:x [\"disallowed key\"]}"
+  ;=> "Key not in schema: {:x [\"disallowed key\"]}"
 
   (:reason ((compile-pattern '{:users {{:id "1"} {:name (?n :when string?)}}}
                              {:schema keyed})
             (vmr {})))
-  ;=> "Invalid key {:id \"1\"}: {:id [\"should be an integer\"]}"
+  ;=> "Invalid key: {:id [\"should be an integer\"]}"
 
   (:vars ((compile-pattern '{:users ?all} {:schema keyed}) (vmr {:users [1 2]})))
   ;=> {'all [1 2]}
@@ -85,7 +85,7 @@
           (vmr {:history {{:id 1} {:title "t"}}})))
   ;=> {'v {:title "t"}}
   (:reason ((compile-pattern '{:history {{:id "1"} ?v}} {:schema by-id}) (vmr {})))
-  ;=> "Invalid key {:id \"1\"}: {:id [\"should be an integer\"]}"
+  ;=> "Invalid key: {:id [\"should be an integer\"]}"
   (:reason ((compile-pattern '{:history {{:id 1} {:bogus ?x}}} {:schema by-id}) (vmr {})))
   ;=> "Key :bogus not in schema"
 
@@ -97,9 +97,9 @@
   (map #((juxt :matcher-type :reason) ((compile-pattern {:xs {% '?x}} {:schema by-form}) (vmr {})))
        [{:id "1"} {:id 1 :v 2} [1]])
   ;=>
-  [[:pattern "Invalid key {:id \"1\"}: {:id [\"should be an integer\"]}"]
-   [:schema "Key {:id 1, :v 2} not in schema: {:v [\"disallowed key\"]}"]
-   [:schema "Key [1] not in schema"]]
+  [[:pattern "Invalid key: {:id [\"should be an integer\"]}"]
+   [:schema "Key not in schema: {:v [\"disallowed key\"]}"]
+   [:schema "Key not in schema"]]
 
   ;; :ilookup true takes a map
   (map #(:matcher-type ((compile-pattern {:users {% '?u}}

@@ -299,15 +299,14 @@
   [pred]
   (matcher :pred
            (fn [{:keys [val] :as mr}]
-             (try (if (pred val) mr (fail "Predicate fail" :val val))
-                  (catch #?(:cljs :default :default Exception) _
-                    (fail "Predicate threw" :val val))))
+             (if (pred val)
+               mr
+               (fail "Predicate fail" :val val)))
            ::tests? true))
 
 ^:rct/test
 (comment
-  (map (mpred #(even? (count %))) [(vmr "ab") (vmr "a") (vmr :a)])
-  ;=>> [{:val "ab"} {:reason "Predicate fail"} {:reason "Predicate threw"}]
+  (map (mpred even?) [(vmr 4) (vmr 3)]) ;=>> [{:val 4} {:reason "Predicate fail"}]
   )
 
 (defn mval
@@ -1212,7 +1211,7 @@
   "Throws when `x`, the data `what` names, holds a variable: it would not bind."
   [what x]
   (when (contains-variables? x)
-    (throw (ex-info (str what " " (pr-str x) " holds a variable") {:value x}))))
+    (throw (ex-info (str what " holds a variable") {:value x}))))
 
 (defmatcher :map "(? :map <key> <pattern>...)"
   ;; Collect key-pattern pairs as flat variadic args
@@ -1234,7 +1233,7 @@
 
   ;; a key must not hold a variable
   (core->matcher '(? :map [nil {:name ?n}] (? :any)))
-  ;throws=>> {:error/message "Key [nil {:name ?n}] holds a variable"}
+  ;throws=>> {:error/message "Key holds a variable"}
   )
 
 (defmatcher :one "(? :one <matcher>)"
@@ -1334,7 +1333,7 @@
 
   ;; a key must not hold a variable
   (core->matcher '(? :case [?k] (? :any)))
-  ;throws=>> {:error/message "Key [?k] holds a variable"}
+  ;throws=>> {:error/message "Key holds a variable"}
   )
 
 (defmatcher :filter "(? :filter <pred> [<sym>])"
@@ -1803,7 +1802,7 @@
   (map (core->matcher ((@var-option-handlers :default) 42)) [(vmr nil) (vmr 5)])
   ;=>> [{:val 42} {:val 5}]
 
-  ((@var-option-handlers :default) '[?y]) ;throws=>> {:error/message ":default [?y] holds a variable"}
+  ((@var-option-handlers :default) '[?y]) ;throws=>> {:error/message ":default holds a variable"}
   )
 
 ;;-----------------------------------------------------------------------------

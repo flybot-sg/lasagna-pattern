@@ -178,7 +178,7 @@ Options run in the order written. An unknown option fails the pattern.
 
 ;; a key may not hold a variable
 ((match-fn {{:id ?id} ?user} ?user) {})
-;=> MatchFailure, "Key {:id ?id} holds a variable"
+;=> MatchFailure, "Key holds a variable"
 ```
 
 On an `ILookup` that is not a map, `$` holds only the keys the pattern names, since the matcher cannot list the others.
@@ -208,7 +208,7 @@ Optional compile-time validation using `:schema` option:
   (m/schema [:map [:users [:vector {:ilookup [:map {:closed true} [:id :int]]}
                            [:map [:id :int] [:name :string]]]]]))
 '{:users {{:id "1"} ?user}}   ; fails as :pattern: "should be an integer"
-'{:users {{:name "A"} ?user}} ; fails as :schema: Key {:name "A"} not in schema
+'{:users {{:name "A"} ?user}} ; fails as :schema: Key not in schema
 ```
 
 `[:map-of K V]` checks keys against `K` the same way. Give each other Malli form as an `m/schema`. A raw form such as `[:vector X]` inside a plain map is a schema no rule knows: it refuses map and seq patterns.
@@ -245,7 +245,7 @@ A schema also trims the result. `$` and each variable keep only what the schema 
 
 ### Untrusted patterns (`sg.flybot.pullable.sandbox`)
 
-Compile a pattern from an untrusted source, such as a client, with `sandbox/opts` merged into the options. Then `:when` takes only `safe-predicates` (type and value checks), and a `fn` form fails. `check-depth!` throws on a pattern nested deeper than 100 levels, its keys included.
+Compile a pattern from an untrusted source, such as a client, with `sandbox/opts` merged into the options. Then `:when` takes only `safe-predicates` (type and value checks), and a `fn` form fails. Each takes any value: `pos?` of a string is false. If a predicate you add with `resolver` throws, the exception goes to the caller. `check-depth!` throws on a pattern nested deeper than 100 levels, its keys included.
 
 | Var | Description |
 |-----|-------------|
