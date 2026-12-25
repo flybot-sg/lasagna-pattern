@@ -35,14 +35,12 @@
   (:require
    [flybot.oie.core :as oie]
    [clojure.string :as str]
-   [malli.core :as m]
    [sg.flybot.kanban.server.connector :as connector]
    [sg.flybot.kanban.server.system.db :as db]
    [sg.flybot.kanban.server.system.progress :as progress]
    [sg.flybot.kanban.server.system.sync :as ksync]
    [sg.flybot.lasagna.collection :as coll]
-   [sg.flybot.lasagna.collection.malli :as coll-malli]
-   [sg.flybot.lasagna.pattern.malli]))
+   [sg.flybot.lasagna.pattern.malli :as pm]))
 
 (def ^:private lanes-schema
   [:and
@@ -52,21 +50,20 @@
    [:fn {:error/message "lane ids must be distinct"} #(apply distinct? (map :lane/id %))]])
 
 (def ^:private project-keys
-  (coll-malli/key-schema
-   {:read   [:map [:project/id :string]]
-    :create [:map {:closed true} [:project/name [:string {:min 1 :max 100}]] [:project/lanes {:optional true} lanes-schema]]
-    :update [[:map {:closed true} [:project/id :string]]
-             [:map {:closed true} [:project/name {:optional true} [:string {:min 1 :max 100}]] [:project/lanes {:optional true} lanes-schema]]]}))
+  [:orn
+   [:read [:map [:project/id :string]]]
+   [:create [:tuple :nil [:map {:closed true} [:project/name [:string {:min 1 :max 100}]] [:project/lanes {:optional true} lanes-schema]]]]
+   [:update [:tuple [:map {:closed true} [:project/id :string]]
+             [:map {:closed true} [:project/name {:optional true} [:string {:min 1 :max 100}]] [:project/lanes {:optional true} lanes-schema]]]]])
 
 (def ^:private role-schema [:enum :viewer :editor :admin])
 
 (def ^:private member-keys
   (let [member [:map {:closed true} [:project/id :string] [:user/id :string]]]
-    (coll-malli/key-schema
-     {:read   [:map [:project/id :string]]
-      :create [:map {:closed true} [:project/id :string] [:user/email :string] [:member/role role-schema]]
-      :update [member [:map {:closed true} [:member/role role-schema]]]
-      :delete member})))
+    [:orn
+     [:create [:tuple :nil [:map {:closed true} [:project/id :string] [:user/email :string] [:member/role role-schema]]]]
+     [:update [:tuple member [:map {:closed true} [:member/role role-schema]]]]
+     [:delete [:tuple member :nil]]]))
 
 (defn- admin? [conn user-id project-id]
   (= :admin (get (db/memberships @conn user-id) project-id)))
@@ -189,11 +186,10 @@
 
 (def ^:private connector-keys
   (let [connector [:map {:closed true} [:connector/id :string]]]
-    (coll-malli/key-schema
-     {:read   :map
-      :create [:map {:closed true} [:project/id :string] [:connector/system :keyword] [:connector/config :map]]
-      :update [connector [:map {:closed true} [:connector/config :map]]]
-      :delete connector})))
+    [:orn
+     [:create [:tuple :nil [:map {:closed true} [:project/id :string] [:connector/system :keyword] [:connector/config :map]]]]
+     [:update [:tuple connector [:map {:closed true} [:connector/config :map]]]]
+     [:delete [:tuple connector :nil]]]))
 
 (defn- with-status [reg c]
   (assoc c :connector/status (connector/status reg (:connector/id c))))
@@ -278,21 +274,22 @@
                                           (System/currentTimeMillis)))))
 
 (def schema
-  {:member (m/schema [:maybe [:map
-                              [:me :map]
-                              [:projects [:vector {:ilookup project-keys}
-                                          :map]]
-                              [:members [:map-of member-keys
-                                         [:or [:vector :map] :map]]]
-                              [:connectors [:map-of connector-keys
-                                            [:or [:vector :map] :map]]]
-                              [:connectors/systems [:vector :keyword]]
-                              [:cards/history [:map-of [:map [:card/id :string]] [:vector :map]]]
-                              [:projects/flow [:map-of [:map
-                                                        [:project/id :string]
-                                                        [:days {:optional true} :int]
-                                                        [:offset {:optional true} :int]]
-                                               :map]]]])})
+  (pm/schema
+   [:map
+    [:member [:maybe [:map
+                      [:me :map]
+                      [:projects [:or [:vector :map] [:map-of project-keys :map]]]
+                      [:members [:or
+                                 [:map-of [:map [:project/id :string]] [:vector :map]]
+                                 [:map-of member-keys :map]]]
+                      [:connectors [:or [:map-of :map [:vector :map]] [:map-of connector-keys :map]]]
+                      [:connectors/systems [:vector :keyword]]
+                      [:cards/history [:map-of [:map [:card/id :string]] [:vector :map]]]
+                      [:projects/flow [:map-of [:map
+                                                [:project/id :string]
+                                                [:days {:optional true} :int]
+                                                [:offset {:optional true} :int]]
+                                       :map]]]]]]))
 
 (defn make-api
   "The `wrap-api` fn: request → `{:data :schema}`. `connectors`: the

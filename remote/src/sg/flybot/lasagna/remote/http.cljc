@@ -325,12 +325,12 @@
 
 ^:rct/test
 (comment
-  (require '[malli.core :as m] '[sg.flybot.lasagna.pattern.malli])
+  (require '[sg.flybot.lasagna.pattern.malli :as pm])
   ;; at the root, on the way, or in a union on the way; not below the write
-  (let [items  (fn [post] [:vector {:ilookup :any} post])
+  (let [items  (fn [post] [:or [:vector post] [:map-of :any post]])
         tagged [:multi {:dispatch :type} [:a [:map [:items (items :any)]]]]
         path   [:org :items [nil {}]]]
-    (map (fn [[s path]] (branch-by-value? (m/schema s) path))
+    (map (fn [[s path]] (branch-by-value? (pm/schema s) path))
          [[[:multi {:dispatch :type} [:a [:map [:org :any]]]] path]
           [[:map [:org tagged]] path]
           [[:map [:org [:or :string tagged]]] path]
@@ -437,7 +437,9 @@
    runs them. Runs nothing when a write key is misplaced or a part does not
    compile."
   [api-fn ctx pattern opts ex->error]
-  (let [{:keys [data schema errors]} (api-fn ctx)]
+  (let [{:keys [data schema errors] :as api} (api-fn ctx)]
+    (when (and (contains? api :schema) (not schema))
+      (throw (ex-info ":schema has no value. Give a schema, or remove the key to check nothing" {})))
     (when-let [ks (seq (remove #{:codes} (keys errors)))]
       (throw (ex-info (str ":errors takes only :codes, got " (pr-str ks)) {:keys ks})))
     (-> (if (misplaced-write pattern)
@@ -493,6 +495,7 @@
   [{:code :invalid-pattern :reason "Predicate not allowed in sandboxed patterns"}
    {:code :invalid-pattern :reason "Pattern too deeply nested"}]
 
+  (require '[malli.core :as m])
   (def denied (coll/error :forbidden "No"))
   (defn serving [data] (constantly {:data data}))
 
@@ -599,11 +602,30 @@
 
   ;; as does a write under a schema that picks its branch from the value
   (let [items (coll/collection (coll/atom-source))
-        org   [:multi {:dispatch :type} [:a [:map [:items [:vector {:ilookup :any} :any]]]] [:b [:map [:n :int]]]]]
-    [(:errors (execute (fn [_] {:data {:org {:type :b :items items}} :schema {:org (m/schema org)}})
+        org   [:multi {:dispatch :type} [:a [:map [:items [:map-of :any :any]]]] [:b [:map [:n :int]]]]]
+    [(:errors (execute (fn [_] {:data {:org {:type :b :items items}} :schema {:org (pm/schema org)}})
                        '{:org {:items {[nil {:name "X"}] ?r}}}))
      (count items)])
   ;=>> [[{:code :invalid-pattern :path [:org :items]}] 0]
+
+  ;; a Malli schema without pm/schema fails every request, and no write runs
+  (let [items (coll/collection (coll/atom-source {:initial [{:id 1}]}))
+        raw   [:or [:vector :any] [:map-of [:tuple :nil [:map [:n :int]]] :any]]]
+    [(set (for [schema  [{:items raw} [:map [:items raw]] (m/schema [:map [:items raw]])]
+                pattern '[{:items {[{:id 1} nil] ?r}} {:items {[nil {:n "x"}] ?r}} {:items ?all}]
+                {:keys [code reason]} (:errors (execute (constantly {:data {:items items} :schema schema}) pattern))]
+            [code (boolean (re-find #"pm/schema" reason))]))
+     (coll/realize items)])
+  ;=> [#{[:execution-error true]} [{:id 1}]]
+
+  ;; so does a :schema without a value. No :schema key checks nothing
+  (let [items (coll/collection (coll/atom-source {:initial [{:id 1}]}))]
+    [(for [schema [nil false]]
+       (:errors (execute (constantly {:data {:items items} :schema schema}) '{:items {[{:id 1} nil] ?r}})))
+     (count items)
+     (execute (constantly {:data {:items items}}) '{:items {[{:id 1} nil] ?r}})])
+  ;=>>
+  [[[{:code :execution-error :reason #":schema has no value"}] [{:code :execution-error}]] 1 '{r true}]
 
   ;; as does an unknown key in :errors
   (let [items (coll/collection (coll/atom-source))]
@@ -684,7 +706,7 @@
   (let [res-fmt (negotiate-format fs (get-in ring-request [:headers "accept"]))
         {:keys [schema sample]} (api-fn ring-request)
         response (if schema
-                   (coll/realize (cond-> {:schema schema}
+                   (coll/realize (cond-> {:schema (schema/form schema)}
                                    sample (assoc :sample sample)))
                    (failure (error :not-found "No schema available")))]
     (respond (if (success? response) 200 404) response res-fmt)))
@@ -705,7 +727,7 @@
 (defn make-handler
   "Create Ring handler for pull API.
 
-   api-fn: (ring-request) -> {:data lazy-map, :schema schema-map, :errors errors-config}
+   api-fn: (ring-request) -> {:data lazy-map, :schema schema, :errors errors-config}
 
    A `coll/error` value the pattern meets fails its path. The :errors key
    of the api-fn response maps the :type of that error to a status:

@@ -1,6 +1,5 @@
 (ns sg.flybot.playground.common.data
-  "Sample data and schema shared between sandbox and remote modes."
-  (:require [sg.flybot.lasagna.collection.malli :as coll-malli]))
+  "Sample data and schema shared between sandbox and remote modes.")
 
 (def default-data
   {:users [{:id 1 :name "Alice" :email "alice@example.com" :role :admin}
@@ -14,44 +13,48 @@
 
 (def ^:private by-id [:map [:id :int]])
 
+(def ^:private user
+  [:map
+   [:id {:doc "Unique identifier" :example 1} :int]
+   [:name {:doc "Display name" :example "Alice"} :string]
+   [:email {:doc "Email address" :example "alice@example.com"} :string]
+   [:role {:doc "User role" :example :admin} :keyword]])
+
 (def ^:private user-keys
-  (coll-malli/key-schema
-   {:read   by-id
-    :create [:map {:closed true} [:name :string] [:email :string] [:role :keyword]]
-    :update [by-id [:map {:closed true}
-                    [:name {:optional true} :string]
-                    [:email {:optional true} :string]
-                    [:role {:optional true} :keyword]]]
-    :delete by-id}))
+  [:orn
+   [:read by-id]
+   [:create [:tuple :nil [:map {:closed true} [:name :string] [:email :string] [:role :keyword]]]]
+   [:update [:tuple by-id [:map {:closed true}
+                           [:name {:optional true} :string]
+                           [:email {:optional true} :string]
+                           [:role {:optional true} :keyword]]]]
+   [:delete [:tuple by-id :nil]]])
+
+(def ^:private post
+  [:map
+   [:id {:doc "Post identifier" :example 1} :int]
+   [:title {:doc "Post title" :example "Hello World"} :string]
+   [:author {:doc "Author name" :example "Alice"} :string]
+   [:tags {:doc "Post tags" :example ["intro" "welcome"]} [:vector :string]]])
 
 (def ^:private post-keys
-  (coll-malli/key-schema
-   {:read   by-id
-    :create [:map {:closed true} [:title :string] [:author :string] [:tags {:optional true} [:vector :string]]]
-    :update [by-id [:map {:closed true}
-                    [:title {:optional true} :string]
-                    [:author {:optional true} :string]
-                    [:tags {:optional true} [:vector :string]]]]
-    :delete by-id}))
+  [:orn
+   [:read by-id]
+   [:create [:tuple :nil [:map {:closed true} [:title :string] [:author :string] [:tags {:optional true} [:vector :string]]]]]
+   [:update [:tuple by-id [:map {:closed true}
+                           [:title {:optional true} :string]
+                           [:author {:optional true} :string]
+                           [:tags {:optional true} [:vector :string]]]]]
+   [:delete [:tuple by-id :nil]]])
 
 (def default-schema
-  "Malli hiccup form. Server wraps in m/schema, sandbox uses raw."
+  "Malli hiccup form."
   [:map {:version "1.0.0"
          :doc "Sample API for Lasagna Pattern Playground"}
    [:users {:doc "User accounts"}
-    [:vector {:ilookup user-keys}
-     [:map
-      [:id {:doc "Unique identifier" :example 1} :int]
-      [:name {:doc "Display name" :example "Alice"} :string]
-      [:email {:doc "Email address" :example "alice@example.com"} :string]
-      [:role {:doc "User role" :example :admin} :keyword]]]]
+    [:or [:vector user] [:map-of user-keys user]]]
    [:posts {:doc "Blog posts"}
-    [:vector {:ilookup post-keys}
-     [:map
-      [:id {:doc "Post identifier" :example 1} :int]
-      [:title {:doc "Post title" :example "Hello World"} :string]
-      [:author {:doc "Author name" :example "Alice"} :string]
-      [:tags {:doc "Post tags" :example ["intro" "welcome"]} [:vector :string]]]]]
+    [:or [:vector post] [:map-of post-keys post]]]
    [:config {:doc "Application configuration"}
     [:map
      [:version {:doc "App version"} :string]

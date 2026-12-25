@@ -1,15 +1,13 @@
 (ns sg.flybot.playground.server.main
   "Demo server for testing remote mode.
    Uses standard Remote Pull Protocol handler.
-   Schema and reset are pull-able data, not separate endpoints."
+   Reset is pull-able data, not a separate endpoint."
   (:require [org.httpkit.server :as http]
             [ring.middleware.params :refer [wrap-params]]
             [sg.flybot.playground.common.data :as data]
             [sg.flybot.lasagna.remote :as remote]
             [sg.flybot.lasagna.collection :as coll]
-            [sg.flybot.lasagna.collection.sample :as sample]
-            [sg.flybot.lasagna.pattern.malli]
-            [malli.core :as m]))
+            [sg.flybot.lasagna.pattern.malli :as pm]))
 
 ;;=============================================================================
 ;; Middleware
@@ -39,22 +37,23 @@
 
 (defn- make-data
   "Build the data map for api-fn.
-   Includes collections, schema as pull-able data, and reset as a Mutable:
-   a write on :seed rebuilds the sources."
-  [system-atom sources schema sample]
-  (let [colls {:users  (coll/collection (:users sources))
-               :posts  (coll/collection (:posts sources))
-               :config (:config data/default-data)}]
-    (assoc colls
-           :schema {:schema schema :sample sample}
-           :seed  (coll/wrap-mutable
-                   (coll/lookup {})
-                   (fn [_ _query _value]
-                     (let [new-srcs (make-sources data/default-data)]
-                       (swap! system-atom assoc
-                              :sources new-srcs
-                              :data (make-data system-atom new-srcs schema sample))
-                       true))))))
+   Includes collections, and reset as a Mutable: a write on :seed rebuilds
+   the sources."
+  [system-atom sources]
+  {:users  (coll/collection (:users sources))
+   :posts  (coll/collection (:posts sources))
+   :config (:config data/default-data)
+   :seed   (coll/wrap-mutable
+            (coll/lookup {})
+            (fn [_ _query _value]
+              (let [new-srcs (make-sources data/default-data)]
+                (swap! system-atom assoc
+                       :sources new-srcs
+                       :data (make-data system-atom new-srcs))
+                true)))})
+
+(def ^:private schema
+  (pm/schema (conj data/default-schema [:seed {:optional true} :any])))
 
 ;;=============================================================================
 ;; Handlers
@@ -69,11 +68,11 @@
      :headers {"Content-Type" "text/plain"}
      :body "OK"}))
 
-(defn- make-app [{:keys [system-atom schema sample]}]
+(defn- make-app [system-atom]
   (let [api-fn       (fn [_ring-request]
                        {:data   (:data @system-atom)
                         :schema schema
-                        :sample sample})
+                        :sample data/default-data})
         pull-handler (remote/make-handler api-fn)]
     (-> (fn [request]
           (or (health-handler request)
@@ -88,17 +87,10 @@
 (defonce system (atom nil))
 
 (defn start! [& [{:keys [port] :or {port 8081}}]]
-  (let [sources    (make-sources data/default-data)
-        schema     (m/schema data/default-schema)
-        api-schema (m/schema (conj data/default-schema
-                                   [:schema {:optional true} :any]
-                                   [:seed {:optional true} :any]))
-        sample     (sample/generate schema {:size 10 :seed 42 :min 5})]
+  (let [sources (make-sources data/default-data)]
     (reset! system {:sources sources
-                    :data    (make-data system sources schema sample)
-                    :schema  api-schema})
-    (let [app     (make-app {:system-atom system :schema api-schema :sample sample})
-          stop-fn (http/run-server app {:port port})]
+                    :data    (make-data system sources)})
+    (let [stop-fn (http/run-server (make-app system) {:port port})]
       (swap! system assoc :stop-fn stop-fn)
       (println (str "Server running at http://localhost:" port)))))
 

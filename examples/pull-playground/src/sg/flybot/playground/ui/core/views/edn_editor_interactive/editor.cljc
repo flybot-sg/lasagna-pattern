@@ -204,63 +204,39 @@
   (keyword-from-token "foo") ;=> nil
   )
 
-(defn- malli-entry-props
-  "Extract properties from a Malli map entry.
-   Entry format: [:key schema] or [:key props schema]"
-  [entry]
-  (when (and (vector? entry) (>= (count entry) 2))
-    (let [[_key second-elem] entry]
-      (when (map? second-elem)
-        second-elem))))
-
-(defn- malli-entry-schema
-  "Extract the schema from a Malli map entry.
-   Entry format: [:key schema] or [:key props schema]"
-  [entry]
-  (when (and (vector? entry) (>= (count entry) 2))
-    (if (= (count entry) 2)
-      (second entry)
-      (last entry))))
-
 (defn- malli-map-entries
   "Get entries from a Malli hiccup map schema form.
-   Returns entries after the type keyword and optional props map."
+   Returns entries after the type keyword and optional props map, each
+   [key], [key props], [key schema] or [key props schema]."
   [schema-form]
   (when (and (vector? schema-form) (= :map (first schema-form)))
     (let [rest-elems (rest schema-form)]
       ;; Skip properties map if present at the start
-      (if (map? (first rest-elems))
-        (rest rest-elems)
-        rest-elems))))
+      (map #(if (vector? %) % [%])
+           (if (map? (first rest-elems))
+             (rest rest-elems)
+             rest-elems)))))
+
+(defn- alternatives
+  "The schemas inside a list, a union, a :maybe or the values of a :map-of, or
+   nil for another form."
+  [schema-form]
+  (when (vector? schema-form)
+    (case (first schema-form)
+      (:vector :sequential :set :seqable :or :maybe) (remove map? (rest schema-form))
+      :map-of [(last schema-form)]
+      nil)))
 
 (defn- search-schema-for-field
   "Recursively search a Malli hiccup schema for a field's properties."
   [schema-form field-key]
-  (when (vector? schema-form)
-    (let [type-kw (first schema-form)]
-      (case type-kw
-        :map
-        (let [entries (malli-map-entries schema-form)]
-          ;; First check direct match in this map
-          (or (some (fn [entry]
-                      (when (and (vector? entry) (= (first entry) field-key))
-                        (or (malli-entry-props entry) {})))
-                    entries)
-              ;; Otherwise search nested schemas
-              (some (fn [entry]
-                      (when-let [child-schema (malli-entry-schema entry)]
-                        (search-schema-for-field child-schema field-key)))
-                    entries)))
-        ;; Collection types - unwrap (skip optional props map) and search inner
-        (:vector :sequential :set :seqable)
-        (let [children (rest schema-form)
-              inner    (if (map? (first children))
-                         (second children)
-                         (first children))]
-          (when inner
-            (search-schema-for-field inner field-key)))
-        ;; Other types - no fields to search
-        nil))))
+  (let [entries (malli-map-entries schema-form)]
+    (or (some (fn [[k props]]
+                (when (= k field-key)
+                  (if (map? props) props {})))
+              entries)
+        (some #(search-schema-for-field % field-key)
+              (concat (map last entries) (alternatives schema-form))))))
 
 (defn lookup-field-doc
   "Look up documentation for a field in a Malli hiccup schema.
@@ -275,23 +251,9 @@
    Searches recursively through nested map schemas.
    Returns map with :doc, :example, :deprecated, :since or nil."
   [schema field-key]
-  (when (and schema field-key)
-    (let [;; Get the schema form - vector form expected (sent over wire)
-          ;; In ClojureScript, schema is always the hiccup form
-          ;; In Clojure, try to extract form from Malli schema object
-          schema-form (if (vector? schema)
-                        schema
-                        #?(:clj (try
-                                  ((requiring-resolve 'malli.core/form) schema)
-                                  (catch Exception _ nil))
-                           :cljs nil))
-          field-props (when schema-form
-                        (search-schema-for-field schema-form field-key))]
-      (when (and field-props (or (:doc field-props)
-                                 (:example field-props)
-                                 (:deprecated field-props)
-                                 (:since field-props)))
-        field-props))))
+  (let [props (search-schema-for-field schema field-key)]
+    (when (some #(get props %) [:doc :example :deprecated :since])
+      props)))
 
 ^:rct/test
 (comment
@@ -330,11 +292,50 @@
   ;; lookup-field-doc finds fields inside vectors with props map
   (let [schema [:map
                 [:users {:doc "User list"}
-                 [:vector {:ilookup true}
+                 [:vector {:min 1}
                   [:map
                    [:id {:doc "User ID" :example 1} :int]]]]]]
     (:doc (lookup-field-doc schema :id)))
   ;=> "User ID"
+
+  ;; lookup-field-doc finds fields in an :or and in the values of a :map-of
+  (let [schema [:map
+                [:users [:or
+                         [:vector :int]
+                         [:map-of [:map [:id :int]] [:map [:id {:doc "User ID"} :int]]]]]]]
+    (:doc (lookup-field-doc schema :id)))
+  ;=> "User ID"
+  )
+
+(defn keys-at-path
+  "The keys a Malli hiccup schema declares at `path`, a path of map keys. In a
+   list or a union, those of its first schema."
+  [schema path]
+  (let [entries (fn [form]
+                  (malli-map-entries (last (take-while some? (iterate (comp first alternatives) form)))))]
+    (->> path
+         (reduce (fn [form k]
+                   (some #(when (= k (first %)) (last %)) (entries form)))
+                 schema)
+         entries
+         (map first)
+         set)))
+
+^:rct/test
+(comment
+  ;; through a :maybe, a list and the values of a :map-of
+  (def api [:map
+            [:guest [:map [:posts [:or {:doc "Posts"} [:vector [:map [:id :int]]] [:map-of :any :any]]]]]
+            [:member {:doc "Member"} [:maybe [:map [:history [:map-of :any [:vector [:map [:tx :int]]]]]]]]])
+  (map #(keys-at-path api %) [[] [:guest :posts] [:member] [:member :history] [:member :nope] [:guest :posts :id]])
+  ;=> [#{:guest :member} #{:id} #{:history} #{:tx} #{} #{}]
+
+  (keys-at-path nil [:a]) ;=> #{}
+
+  ;; a bare key
+  (let [schema [:map {:registry {::id :int}} ::id [:name {:doc "Name"} :string]]]
+    [(keys-at-path schema []) (:doc (lookup-field-doc schema :name))])
+  ;=> [#{::id :name} "Name"]
   )
 
 (defn edn-display
@@ -361,7 +362,7 @@
             '{:users {{:id 1} {:name'     -> [:users]"
   [text cursor-pos]
   (let [before-cursor (subs text 0 cursor-pos)
-        tokens (re-seq #":[a-zA-Z0-9\-_]+|\{|\}" before-cursor)]
+        tokens (re-seq #":[^\s,\"{}()\[\]]+|\{|\}" before-cursor)]
     (loop [tokens     tokens
            path       []
            brace-stack []
@@ -405,6 +406,9 @@
   ;; extract-context-path: indexed lookup stays at same level
   (extract-context-path "{:users {{:id 1} {:na" 21) ;=> [:users]
 
+  ;; extract-context-path: a namespaced key
+  (extract-context-path "{:member {:me/profile {:" 24) ;=> [:member :me/profile]
+
   ;; extract-context-path: root level
   (extract-context-path "{:" 2) ;=> []
   )
@@ -418,7 +422,7 @@
           last-colon (str/last-index-of before-cursor ":")
           prefix (when last-colon
                    (let [after-colon (subs before-cursor last-colon)]
-                     (when (re-matches #":[a-zA-Z0-9\-_]*" after-colon)
+                     (when (re-matches #":[^\s,\"{}()\[\]]*" after-colon)
                        after-colon)))]
       (when prefix
         {:prefix prefix
@@ -428,6 +432,7 @@
 (comment
   ;; get-current-keyword-prefix: typing a keyword
   (get-current-keyword-prefix "{:na" 4) ;=> {:prefix ":na" :start-pos 1}
+  (get-current-keyword-prefix "{:post/ti" 9) ;=> {:prefix ":post/ti" :start-pos 1}
 
   ;; get-current-keyword-prefix: no keyword context
   (get-current-keyword-prefix "{foo" 4) ;=> nil
