@@ -292,6 +292,16 @@
     (testing ":any takes any key, a write included"
       (is (= '{ok true} (pull :any '{:items {[{:id 1} nil] ?ok}}))))))
 
+(deftest recursive-sequence-next-to-a-write-test
+  (let [items  (coll/collection (coll/atom-source))
+        schema (pm/schema [:map
+                           [:items [:map-of [:tuple :nil [:map [:n :int]]] [:map [:id :int]]]]
+                           [:html [:schema {:registry {::node [:catn [:tag :keyword] [:children [:* [:schema [:ref ::node]]]]]}}
+                                   [:ref ::node]]]])]
+    (is (= '{id 1 html [:a [:b]]}
+           (remote/execute (constantly {:data {:items items :html [:a [:b]]} :schema schema})
+                           '{:items {[nil {:n 1}] {:id ?id}} :html ?html})))))
+
 (deftest missing-param-runs-nothing-test
   (let [items (coll/collection (coll/atom-source {:initial [{:id 1}]}))]
     (is (= {:errors [{:code :invalid-pattern :reason "No value for $name"}]}

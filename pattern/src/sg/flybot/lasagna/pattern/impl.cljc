@@ -1742,8 +1742,7 @@
   )
 
 (defn set-rewrite
-  "Throws an error for set patterns - sets are not supported as patterns.
-   Sets in schemas represent enums, but pattern syntax doesn't support them."
+  "Throws an error for set patterns - sets are not supported as patterns."
   [x]
   (when (set? x)
     (throw (ex-info "Sets are not supported as patterns. Use (? :or ...) for alternatives or (? :pred #(contains? #{...} %)) for set membership."

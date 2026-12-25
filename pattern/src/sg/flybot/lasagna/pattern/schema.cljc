@@ -52,18 +52,12 @@
                                 ". For Malli, use pm/schema (sg.flybot.lasagna.pattern.malli/schema).")
                            {:schema schema :path path})))))
 
-(defn seq-of
-  "The info of a list whose elements are of `schema`, such as {:id :number}."
-  [schema]
-  (let [element (get-schema-info schema)]
-    (info {:type :seq :child-schema (constantly element)})))
-
 ^:rct/test
 (comment
   (defn tuple [& ss] (info {:type :seq :positional? true :child-schema #(get (vec ss) %)}))
 
   ;; an info as is, a leaf, a plain map
-  (let [i (seq-of :number)] (identical? i (get-schema-info i))) ;=> true
+  (let [i (info {:type :seq})] (identical? i (get-schema-info i))) ;=> true
   (get-schema-info :number) ;=>> {:type :number}
   (let [{:keys [type valid-keys child-schema]} (get-schema-info {:a :number})]
     [type valid-keys (:type (child-schema :a)) (child-schema :b)])
@@ -83,13 +77,20 @@
   (cond
     (instance? Schema schema) (form (.-info ^Schema schema))
     (::info schema) (get schema :form (:type schema))
-    (map? schema)   (update-vals schema form)
+    ;; not update-vals: MAGIC runs Clojure 1.10
+    (map? schema)   (into {} (map (fn [[k s]] [k (form s)])) schema)
     :else           schema))
+
+(defn seq-of
+  "The schema of a list whose elements are of `schema`, such as {:id :number}."
+  [schema]
+  (let [element (get-schema-info schema)]
+    (->Schema (info {:type :seq :child-schema (constantly element) :form [(form schema)]}))))
 
 ^:rct/test
 (comment
-  (form {:a (info {:type :seq :form :s}) :b {:c :number :d (seq-of :any)}})
-  ;=> {:a :s :b {:c :number :d :seq}}
+  (form {:a (info {:type :seq :form :s}) :b {:c :number :d (seq-of {:e :any}) :f (info {:type :seq})}})
+  ;=> {:a :s :b {:c :number :d [{:e :any}] :f :seq}}
   )
 
 (defn- info-of
@@ -99,7 +100,7 @@
     (if resolve (resolve value) info)))
 
 ;;=============================================================================
-;; Unions
+;; Unions and intersections
 ;;=============================================================================
 
 (defn- kind
@@ -174,7 +175,12 @@
   ;=> [{:id ["should be an integer"]} {::undeclared "why"} {::undeclared nil} nil]
   )
 
-(declare union-of)
+(declare union-of all-of)
+
+(defn- children-at
+  "The schemas of key `k` in the map `infos` that do not refuse it."
+  [infos k]
+  (keep #(when-not (key-problem % k) (if-let [cs (:child-schema %)] (cs k) :any)) infos))
 
 (defn- merge-infos
   "One info for alternatives of one kind: a key or element passes if one of
@@ -187,14 +193,12 @@
             :valid-keys (when (every? :valid-keys infos) (reduce into #{} (map :valid-keys infos)))
             :key-error (when (some :key-error infos)
                          (any-key-error (map #(partial key-problem %) infos)))
-            :child-schema (fn [k] (union-of (keep #(when-not (key-problem % k)
-                                                     (if-let [cs (:child-schema %)] (cs k) :any))
-                                                  infos)))}
+            :child-schema (fn [k] (union-of (children-at infos k)))}
       :seq (if (every? :positional? infos)
              {:type :seq
               :positional? true
               :child-schema (fn [i] (union-of (keep #((:child-schema %) i) infos)))}
-             (let [element (delay (union-of (distinct (mapcat elements infos))))]
+             (let [element (delay (union-of (mapcat elements infos)))]
                {:type :seq :child-schema (fn [_] @element)}))
       :leaf {:type (let [ts (set (map :type infos))] (if (= 1 (count ts)) (first ts) :leaf))})))
 
@@ -218,7 +222,7 @@
 
   ;; tuples merge position by position, a tuple and a seq element by element
   (let [t (merge-infos [(tuple :string) (tuple :string :number)])
-        s (merge-infos [(tuple :string) (seq-of :string)])]
+        s (merge-infos [(tuple :string) (get-schema-info (seq-of :string))])]
     [(map (comp :type (:child-schema t)) [0 1 2]) (:type ((:child-schema s) 5))])
   ;=> [[:string :number nil] :string]
 
@@ -227,26 +231,70 @@
   ;=> [:string :leaf]
   )
 
-(defn- union-of-infos
-  "One info for alternatives. Those of one kind merge; those of several kinds
-   stay apart under :parts, by kind."
+(defn- meet-infos
+  "One info for a value that each of `infos`, none of them a union, describes,
+   or nil when they are of several kinds. One that declares nothing gives way to
+   the others. Each :key-error must accept a key."
   [infos]
-  (let [infos (mapcat #(if (= :union (:type %)) (vals (:parts %)) [%]) infos)
-        parts (into {} (map (fn [[k infos]] [k (merge-infos infos)])) (group-by kind infos))]
+  (let [known     (remove (comp #{:any :leaf} :type) infos)
+        declaring (filter #(some % [:valid-keys :key-error :child-schema]) known)]
     (cond
-      (some #(= :any (:type %)) infos) {:type :any}
-      (= 1 (count parts)) (val (first parts))
-      :else {:type :union :parts parts})))
+      (next (distinct (map kind known))) nil
+      (not (next declaring)) (first (concat declaring known (remove (comp #{:any} :type) infos) infos))
+      (= :seq (kind (first declaring)))
+      {:type :seq
+       :positional? (boolean (some :positional? declaring))
+       :child-schema (fn [i] (let [children (map #((:child-schema %) i) declaring)]
+                               (when (every? some? children) (all-of children))))}
+      :else
+      (assoc (if-let [key-errors (seq (keep :key-error declaring))]
+               {:key-error (fn [k] (some #(% k) key-errors))}
+               {:valid-keys (reduce into (map :valid-keys declaring))})
+             :type :map
+             :child-schema (fn [k] (all-of (children-at declaring k)))))))
+
+(defn- choices
+  "The choices of `info`. A value has one of them, which is a list of infos that
+   all describe it. An info that is no union is its own one choice."
+  [info]
+  (:choices info [[info]]))
+
+(defn- choices-info
+  "One info for a value that has one of `choices`. Those of one kind merge; those
+   of several kinds stay apart under :parts, by kind."
+  [choices]
+  (let [choices (distinct (map distinct choices))
+        infos   (keep meet-infos choices)
+        parts   (into {} (map (fn [[k infos]] [k (merge-infos infos)])) (group-by kind infos))]
+    (assoc (cond
+             (some #(= :any (:type %)) infos) {:type :any}
+             (= 1 (count parts)) (val (first parts))
+             :else {:type :union :parts parts})
+           :choices choices)))
+
+(defn- combine
+  "The info of the choices that `f` makes from those of each of `schemas`, or nil
+   without schemas."
+  [f schemas]
+  (let [infos    (distinct (map get-schema-info schemas))
+        combined #(choices-info (f (map choices %)))]
+    (if (next infos)
+      (info (cond-> (combined infos)
+              (some :resolve infos)
+              (assoc :resolve (fn [v]
+                                (let [infos (distinct (map #(info-of % v) infos))]
+                                  (assoc (combined infos) :branches (into {} (map :branches) infos)))))))
+      (first infos))))
 
 (defn ^:no-doc union-of
   "The info of a value that one of `schemas` describes, or nil without schemas."
   [schemas]
-  (when-let [infos (seq (map get-schema-info schemas))]
-    (info (cond-> (union-of-infos infos)
-            (some :resolve infos)
-            (assoc :resolve (fn [v]
-                              (let [infos (map #(info-of % v) infos)]
-                                (assoc (union-of-infos infos) :branches (into {} (map :branches) infos)))))))))
+  (combine #(apply concat %) schemas))
+
+(defn ^:no-doc all-of
+  "The info of a value that each of `schemas` describes, or nil without schemas."
+  [schemas]
+  (combine #(reduce (fn [acc choices] (for [a acc, c choices] (concat a c))) [[]] %) schemas))
 
 ^:rct/test
 (comment
@@ -263,14 +311,15 @@
 
 (defn ^:no-doc tagged-info
   "The info of union `id` of `schemas`, where `(pick value)` gives the one
-   that describes `value`, or nil. A trimmed map holds the one picked for it
-   as metadata: `pick` may read a key that the trim drops."
+   that describes `value`, or nil: the value then keeps no key. A trimmed map
+   holds the one picked for it as metadata: `pick` may read a key that the trim
+   drops."
   [id schemas pick]
   (assoc (union-of schemas)
          :resolve (fn [v]
                     (if-let [s (or (get-in (meta v) [::branches id]) (pick v))]
                       (update (info-of s v) :branches assoc id s)
-                      {:type :map :valid-keys #{}}))))
+                      {:type :map :valid-keys #{} :choices []}))))
 
 ^:rct/test
 (comment
@@ -515,9 +564,9 @@
 
 ^:rct/test
 (comment
-  (map #(var-schemas (mark-var % :string))
+  (map #(form (var-schemas (mark-var % :string)))
        '[(? :var x (? :any)) (? :repeat (? :any) :min 0 :as xs) (? :repeat (? :any) :min 0) (? :map)])
-  ;=>> '[{x :string} {xs {:type :seq}} {} {}]
+  ;=> '[{x :string} {xs [:string]} {} {}]
   )
 
 (defn- first-var-length
@@ -680,6 +729,7 @@
                             seq?)
         trim (-> ptn (nth 2) (nth 2))]
     [(second ptn) (trim [{:a 1 :z 0} {:b 1 :z 0}])
-     (-> (var-schemas (flatten ptn)) (update 'mid #((:child-schema %) 0)) (update-vals (comp :valid-keys get-schema-info)))])
+     (into {} (map (fn [[k s]] [k (:valid-keys (get-schema-info s))]))
+           (update (var-schemas (flatten ptn)) 'mid #((:child-schema (get-schema-info %)) 0)))])
   ;=> [:-> [{:a 1} {:b 1}] '{x #{:a} mid #{:b :c} y #{:b :c}}]
   )

@@ -226,6 +226,7 @@ A `:vector` declares the list. A `:map-of` declares the keys of a lookup, for an
 
 - `:any`, and a `:map` with no fields, keep the value whole.
 - `:or` keeps a field that one of its alternatives declares.
+- `:and` keeps a field that one of its schemas declares. An open one, such as `:map` or `vector?`, adds no field. A lookup key must pass each of its key schemas.
 - `:multi` keeps the fields of the value's own branch. A pattern may name a field of another branch, and gets nil. A lookup in an `ILookup` is the exception: under a `:multi`, it reads the fields that any branch declares. Give such a collection the same fields in every branch.
 - A variable keeps what the schema declares at the place that bound it. Under `(? :or ...)`, that is the alternative that matched.
 - A collection is dropped where the schema declares a string, a number or another single value.

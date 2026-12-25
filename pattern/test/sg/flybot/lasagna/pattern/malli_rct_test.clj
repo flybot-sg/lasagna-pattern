@@ -147,6 +147,21 @@
         [[:ref ::a] ::a [:merge ::a [:map [:b :int]]]])
   ;=> [{:a 1} {:a 1} {:a 1 :b 2}]
 
+  ;; a name has the meaning of the registry around it
+  (:val ((compile-pattern '?x {:schema (pm/schema [:schema {:registry {::n [:map [:a :int]] ::m [:map [:k [:ref ::n]]]}}
+                                                   [:map [:out [:ref ::m]]
+                                                    [:in [:schema {:registry {::n [:map [:b :int]]}} [:ref ::m]]]]])})
+         (vmr {:out {:k {:a 1 :b 2}} :in {:k {:a 1 :b 2}}})))
+  ;=> {:out {:k {:a 1}} :in {:k {:b 2}}}
+
+  ;; a recursive schema has the same choices at each level
+  (let [m (fn [k] [:map [:k [:maybe [:ref ::n]]] [k :int]])]
+    (->> (schema/get-schema-info (pm/schema [:schema {:registry {::n [:and [:or (m :a) (m :b)] [:or (m :c) (m :d)]]}} [:ref ::n]]))
+         (iterate #((:child-schema %) :k))
+         (map (comp count :choices))
+         (take 4)))
+  ;=> [4 4 4 4]
+
   ;; :or and :orn keep the keys one alternative declares
   (mapv #(:val ((compile-pattern '{} {:schema (pm/schema %)}) (vmr {:a 1 :b 2 :z 0})))
         [[:or [:map [:a :int]] [:map [:b :int]]]
@@ -182,15 +197,37 @@
     (:vars ((compile-pattern '{:n ?n :pw ?pw} {:schema (pm/schema [:or item [:map-of :string item]])}) (vmr lookup))))
   ;=> '{n 1 pw nil}
 
-  ;; :and trims to the children that declare keys
-  (:val ((compile-pattern '{} {:schema (pm/schema [:and [:map [:a :int]] [:fn map?]])})
-         (vmr {:a 1 :z 0})))
-  ;=> {:a 1}
+  ;; :and keeps what its schemas declare: an open one adds nothing, beside a
+  ;; map, a list, a position or a union, and neither does one that no value or
+  ;; not this value can meet
+  (def by-key [:map {:closed true} [:id :int]])
+  (def with-id [:map [:id :int]])
+  (mapv (fn [[schema v]] (:val ((compile-pattern '?x {:schema (pm/schema schema)}) (vmr v))))
+        (let [v {:id 1 :b 2 :pw "s"}]
+          [[[:and with-id [:fn map?] :map] v]
+           [[:and with-id [:map [:b :int]]] v]
+           [[:and (items by-key with-id) 'vector?] [v]]
+           [[:and [:tuple with-id] [:vector :map]] [v]]
+           [[:and [:or :string :map] with-id] v]
+           [[:or with-id [:and [:and :string :map] :map]] v]
+           [[:or with-id [:and item [:map-of :keyword :any]]] v]]))
+  ;=> [{:id 1} {:id 1 :b 2} [{:id 1}] [{:id 1}] {:id 1} {:id 1} {:id 1}]
+
+  ;; each key schema of an :and must accept a key
+  (map #(:reason ((compile-pattern {% '?x} {:schema (pm/schema [:and [:map-of :any with-id] [:map-of by-key with-id]])}) (vmr {})))
+       [{:id 1} [nil {:n 1}]])
+  ;=> [nil "Key not in schema"]
 
   ;; A sequence schema trims each element to the union of its element schemas
   (:val ((compile-pattern '[?n ?m*] {:schema (pm/schema [:cat :int [:* [:map [:a :int]]]])})
          (vmr [1 {:a 1 :z 0}])))
   ;=> [1 {:a 1}]
+
+  ;; a :schema in it is one element, a sequence schema or an entry is not
+  (mapv (fn [[schema v]] (:val ((compile-pattern '?x {:schema (pm/schema schema)}) (vmr v))))
+        [[[:* [:schema [:* :int]]] [[1 2] [3]]]
+         [[:catn [:x [:map [:a :int]]] [:y [:* [:map [:b :int]]]]] [{:a 1 :z 0} {:b 2 :z 0} {:b 3}]]])
+  ;=> [[[1 2] [3]] [{:a 1} {:b 2} {:b 3}]]
 
   ;; an :enum or := has the type of its values, a leaf when they differ
   (map (comp :type schema/get-schema-info pm/schema) [[:enum :a :b] [:enum :a 1] [:= "x"] [:maybe [:= 1]]])

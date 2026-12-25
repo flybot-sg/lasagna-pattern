@@ -241,7 +241,7 @@ The names, such as `:read`, are for the reader: `pm/schema` does not check them,
 - **A hidden field**: `Post` does not declare `:password`, so no response has it. A pattern that names it gets `:schema-violation` (403).
 - **A read-only field**: `:author` is in `Post` only, so a client reads it and cannot write it. `:closed` refuses such a field in a write. Without `:closed`, the write saves it.
 - **No check**: `:any`, and a `:map` with no fields, accept every read and every write.
-- **A missing `pm/schema`**, or a `:schema` that is nil or false: each request gets `:execution-error` (500), and no write runs.
+- **A missing `pm/schema`**, or a `:schema` that is nil or false: each pull gets `:execution-error` (500), and no write runs.
 
 When one key gives a list and another gives an item, use a `:map-of` for each:
 

@@ -6,12 +6,13 @@
   (:require [clojure.walk :as walk]
             [malli.core :as m]
             [malli.error :as me]
+            [malli.registry :as mr]
             [sg.flybot.lasagna.pattern.schema :as schema]
             [sg.flybot.lasagna.pattern.util :refer [regex?]]))
 
 (def ^:private type-mapping
-  "The info `:type` of a Malli type that `->info` has no clause for. A type not
-   listed is a :leaf."
+  "The info `:type` of a Malli type that `make-info` has no clause for. A type
+   not listed is a :leaf."
   {:string :string, :int :number, :double :number, :number :number
    :pos-int :number, :neg-int :number, :nat-int :number, :float :number
    :keyword :keyword, :qualified-keyword :keyword
@@ -21,10 +22,6 @@
    'map? :map, 'vector? :seq, 'sequential? :seq, 'seq? :seq, 'list? :seq, 'set? :seq
    :any :any, :some :any, :not :any, :fn :any, :=> :any, :-> :any
    'any? :any, 'some? :any, 'coll? :any, 'seqable? :any})
-
-(def ^:private regex-types
-  "Sequence schemas whose children are elements of the same seq."
-  #{:cat :catn :alt :altn :* :+ :? :repeat})
 
 (defn- values-type
   "The info `:type` that all of `vs` have, or :leaf when they differ."
@@ -61,21 +58,18 @@
 (defn- alternatives
   "The schemas under `s`, without the names of an :orn, :catn, :altn or :multi."
   [s]
-  (if-let [es (m/entries s)] (map second es) (m/children s)))
+  (cond->> (m/children s) (m/entries s) (map last)))
 
-(defn- flatten-types
-  "The schemas under `s`, nested ones included, that are not of `types`, or `s`
-   when it is not of `types`."
-  [types s]
-  (let [s (m/deref-all s)]
-    (if (types (m/type s)) (mapcat #(flatten-types types %) (alternatives s)) [s])))
-
-(declare ->info)
+(defn- flatten-schema
+  "The schemas under `s`, nested ones included, that are not `nested?`, or `s`
+   when it is not."
+  [nested? s]
+  (if (nested? s) (mapcat #(flatten-schema nested? %) (alternatives (m/deref-all s))) [s]))
 
 (defn- picker
   "(fn [value]) -> the info of the branch of :multi `s` that describes
    `value`, or nil."
-  [s]
+  [->info s]
   (let [branches (into {} (map (fn [e] [(first e) (delay (->info (second e)))])) (m/entries s))
         dispatch (m/eval (:dispatch (m/properties s)) (m/options s))]
     (fn [v]
@@ -85,16 +79,16 @@
 
 (defn- each
   "A :child-schema that gives the info of `s` for any key or position."
-  [s]
+  [->info s]
   (let [child (delay (->info s))]
     (fn [_] @child)))
 
-(defn- ->info
-  "The info of Malli schema `s`. The first call of `:child-schema` for a child
-   makes its info, so `s` can be recursive."
-  [s]
-  (let [s (m/deref-all s)
-        t (m/type s)]
+(defn- make-info
+  "The info of Malli schema `s`, which is no reference. The first call of
+   `:child-schema` for a child makes its info with `->info`, so `s` can be
+   recursive."
+  [->info s]
+  (let [t (m/type s)]
     (case t
       :map
       (let [children (into {} (map (fn [e] [(first e) (delay (->info (last e)))])) (m/entries s))]
@@ -105,24 +99,33 @@
       (let [children (mapv #(delay (->info %)) (m/children s))]
         (schema/info {:type :seq :positional? true :child-schema #(some-> (get children %) deref)}))
       (:vector :sequential :set :seqable :every)
-      (schema/info {:type :seq :child-schema (each (first (m/children s)))})
+      (schema/info {:type :seq :child-schema (each ->info (first (m/children s)))})
       :map-of
-      (let [[k v] (m/children s)]
+      (let [[k v]  (m/children s)
+            union? #(#{:or :orn} (m/type (m/deref-all %)))]
         (schema/info {:type :map
-                      :child-schema (each v)
-                      :key-error (schema/any-key-error (map key-error-fn (flatten-types #{:or :orn} k)))}))
+                      :child-schema (each ->info v)
+                      :key-error (schema/any-key-error (map key-error-fn (flatten-schema union? k)))}))
       :maybe (->info (first (m/children s)))
       (:or :orn) (schema/union-of (map ->info (alternatives s)))
-      :multi (schema/tagged-info s (map ->info (alternatives s)) (picker s))
-      ;; a child that declares no keys, such as [:fn ...], would accept them all
-      :and (let [infos     (remove #(= :any (:type %)) (map ->info (m/children s)))
-                 declaring (filter #(some % [:valid-keys :child-schema :key-error]) infos)]
-             (or (schema/union-of (or (seq declaring) infos)) (schema/info {:type :any})))
+      :multi (schema/tagged-info s (map ->info (alternatives s)) (picker ->info s))
+      :and (schema/all-of (map ->info (m/children s)))
       (:enum :=) (schema/info {:type (values-type (m/children s))})
-      (if (regex-types t)
-        (let [element (delay (schema/union-of (map ->info (distinct (flatten-types regex-types s)))))]
+      ;; a :schema or a :ref in a sequence schema is one element
+      (if (m/-regex-op? s)
+        (let [element (delay (schema/union-of (map ->info (flatten-schema m/-regex-op? s))))]
           (schema/info {:type :seq :child-schema (fn [_] @element)}))
         (schema/info {:type (get type-mapping t :leaf)})))))
+
+(defn- ->info
+  "The info of Malli schema `s`. Atom `named` keeps those of the schemas that a
+   name refers to, by the name and the registry where it has its meaning."
+  [named s]
+  (if (m/-ref-schema? s)
+    (let [id   (when-let [ref (m/-ref s)] [ref (mr/-schemas (m/-registry (m/options s)))])
+          info (or (get @named id) (->info named (m/deref s)))]
+      (if id (get (swap! named #(merge {id info} %)) id) info))
+    (make-info #(->info named %) s)))
 
 (defn- plain-form
   "Schema `s` as plain data: an :orn for each :multi that dispatches with a
@@ -143,4 +146,4 @@
    [:map [:name :string]] or an m/schema. Throws for an invalid form."
   [?schema]
   (let [s (m/schema ?schema)]
-    (schema/->Schema (assoc (->info s) :form (plain-form s)))))
+    (schema/->Schema (assoc (->info (atom {}) s) :form (plain-form s)))))
