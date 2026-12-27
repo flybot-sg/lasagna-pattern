@@ -27,6 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `validated`: declare the writes in the API schema with `key-schema`, and `remote` checks them before they run. To check a `mutate!` outside `remote`, call Malli in the function of `wrap-mutable` - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 
+### Fixed
+
+- `mutate!` of a collection refuses the queries that `get` refuses. An update or a delete with fields that are not in `:indexes` changed the first item that matched, where `get` threw "No index for query" - [#95](https://github.com/flybot-sg/lasagna-pattern/issues/95).
+- `atom-source` finds an item only when it matches the whole query. With the id in the query, it ignored the other keys, so `{:id 1 :owner "b"}` found the item of another owner - [#95](https://github.com/flybot-sg/lasagna-pattern/issues/95).
+- An update of `atom-source` keeps the id of the item. With another id in its data, the item said a new id, and `get` found it under the old one only - [#95](https://github.com/flybot-sg/lasagna-pattern/issues/95).
+- `atom-source` loses no update when several threads update one item at the same time - [#95](https://github.com/flybot-sg/lasagna-pattern/issues/95).
+
 ## [0.1.5] - 2026-09-25
 
 ### Added

@@ -51,15 +51,17 @@
 
    Implement this for your storage layer (database, atom, API, etc.)."
   (fetch [this query]
-    "Fetch item(s) matching query map. Returns item or nil.")
+    "Fetch the item that matches every key of the query map. Returns item
+     or nil.")
   (list-all [this]
     "List all items. Returns sequence.")
   (create! [this data]
     "Create new item. Returns created item with any generated fields.")
   (update! [this query data]
-    "Update item matching query. Returns updated item or nil.")
+    "Update the item `fetch` finds for query. Returns updated item or nil.")
   (delete! [this query]
-    "Delete item matching query. Returns true if deleted, false otherwise."))
+    "Delete the item `fetch` finds for query. Returns true if deleted, false
+     otherwise."))
 
 (defprotocol Mutable
   "Protocol for collections that support CRUD mutations."
@@ -242,9 +244,9 @@
   [message data]
   (throw (ex-info message (merge (error :invalid-query message) data))))
 
-(defn- lookup-by-query
-  "Core lookup logic shared by CLJ and CLJS implementations."
-  [data-source id-key indexes query not-found]
+(defn- check-query
+  "Throws unless `query` is a map with the id key, or the keys of an index."
+  [id-key indexes query]
   (cond
     (not (map? query))
     (refuse-query "A query is a map" {:query query})
@@ -252,11 +254,14 @@
     (empty? query)
     (refuse-query "Empty query not allowed" {:query query})
 
-    (or (contains? query id-key) (some #(= (set (keys query)) %) indexes))
-    (or (fetch data-source query) not-found)
-
-    :else
+    (not (or (contains? query id-key) (some #(= (set (keys query)) %) indexes)))
     (refuse-query "No index for query" {:query query :available-indexes indexes})))
+
+(defn- lookup-by-query
+  "Core lookup logic shared by CLJ and CLJS implementations."
+  [data-source id-key indexes query not-found]
+  (check-query id-key indexes query)
+  (or (fetch data-source query) not-found))
 
 ^:rct/test
 (comment
@@ -305,8 +310,11 @@
 (extend-type Collection
   Mutable
   (mutate! [coll query value]
-    (let [ds (.-data-source coll)]
-      (case (checked-op query value)
+    (let [ds (.-data-source coll)
+          op (checked-op query value)]
+      (when-not (= :create op)
+        (check-query (.-id-key coll) (.-indexes coll) query))
+      (case op
         :create (create! ds value)
         :update (update! ds query value)
         :delete (delete! ds query))))
@@ -338,6 +346,12 @@
   ;; DELETE
   (mutate! coll {:id 2} nil) ;=> true
   (count coll) ;=> 1
+
+  ;; a write refuses the queries a read refuses
+  (mutate! coll {:age 30} {:name "Eve"})
+  ;throws=>> {:error/message "No index for query"}
+  (mutate! coll {:age 30} nil)
+  ;throws=>> {:error/message "No index for query"}
 
   ;; Wireable - converts to vector
   (->wire coll) ;=>> vector?
@@ -712,7 +726,8 @@
   (when (empty? query)
     (refuse-query "Empty query not allowed" {:query query}))
   (if-let [id (get query id-key)]
-    (get db id)
+    (let [item (get db id)]
+      (when (matches-query? item query) item))
     (first (filter #(matches-query? % query) (vals db)))))
 
 ^:rct/test
@@ -720,6 +735,11 @@
   ;; Empty query validation
   (fetch (atom-source) {})
   ;throws=>> {:error/message "Empty query not allowed"}
+
+  ;; a query with the id: the item matches the other keys too
+  (map #(fetch (atom-source {:initial [{:id 1 :owner "a"}]}) %)
+       [{:id 1 :owner "a"} {:id 1 :owner "b"} {:id 2}])
+  ;=> [{:id 1 :owner "a"} nil nil]
   )
 
 (defn- apply-mutation
@@ -729,7 +749,8 @@
   (case op
     :create (assoc db next-id (assoc data id-key next-id))
     :update (if-let [item (find-by-query db id-key query)]
-              (assoc db (get item id-key) (merge item data))
+              (let [id (get item id-key)]
+                (assoc db id (assoc (merge item data) id-key id)))
               db)
     :delete (if-let [item (find-by-query db id-key query)]
               (dissoc db (get item id-key))
@@ -738,6 +759,11 @@
 
 ^:rct/test
 (comment
+  ;; an update keeps the id
+  (transact! (atom-source {:initial [{:id 1 :name "A"}]})
+             [{:op :update :query {:id 1} :data {:id 99 :name "B"}}])
+  ;=> {1 {:id 1 :name "B"}}
+
   ;; Unknown op throws
   (transact! (atom-source) [{:op :invalid}])
   ;throws=>> {:error/message "Unknown mutation op"}
@@ -752,21 +778,19 @@
     (sort-by id-key (vals @db-atom)))
 
   (create! [_ data]
-    (let [id (swap! id-counter inc)
-          item (assoc data id-key id)]
-      (swap! db-atom assoc id item)
-      item))
+    (let [id (swap! id-counter inc)]
+      (get (swap! db-atom apply-mutation id-key id {:op :create :data data}) id)))
 
-  (update! [this query data]
-    (when-let [item (fetch this query)]
-      (let [updated (merge item data)]
-        (swap! db-atom assoc (get item id-key) updated)
-        updated)))
+  (update! [_ query data]
+    (let [[old new] (swap-vals! db-atom apply-mutation id-key nil
+                                {:op :update :query query :data data})]
+      (when-let [item (find-by-query old id-key query)]
+        (get new (get item id-key)))))
 
-  (delete! [this query]
-    (if-let [item (fetch this query)]
-      (do (swap! db-atom dissoc (get item id-key)) true)
-      false))
+  (delete! [_ query]
+    (let [[old new] (swap-vals! db-atom apply-mutation id-key nil
+                                {:op :delete :query query})]
+      (not= (count old) (count new))))
 
   TxSource
   (snapshot [_]
@@ -784,6 +808,22 @@
                            (if (= :create (:op mut)) (inc next-id) next-id)])
                         [db (inc start-id)]
                         mutations)))))))
+
+^:rct/test
+(comment
+  (def src (atom-source {:initial [{:id 1 :name "A"}]}))
+
+  ;; an update that changes a key of its query returns the updated item
+  (update! src {:name "A"} {:name "B"}) ;=> {:id 1 :name "B"}
+
+  ;; no item matches
+  [(update! src {:id 9} {:name "C"}) (delete! src {:id 9})] ;=> [nil false]
+
+  ;; threads that update one item lose no update
+  (run! deref (mapv (fn [t] (future (dotimes [i 500] (update! src {:id 1} {[t i] true}))))
+                    (range 4)))
+  (count (fetch src {:id 1})) ;=> 2002
+  )
 
 ^:rct/test
 (comment
