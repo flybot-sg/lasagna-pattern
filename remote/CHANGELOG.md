@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sg.flybot.lasagna.remote.sync.sse`: a Server-Sent Events transport. The server pushes on an event stream and the client POSTs its messages. The Ring handler has sync and async arities and heartbeats, and the clients are the JDK's `HttpClient` and `fetch` (browsers and Node).
 - `make-handler` and `wrap-api` take `:formats`, e.g. to speak CBOR or to use `:handlers`. A response that cannot be encoded is an `:encode-error`: 500, or 200 when a write ran.
 - `remote.client/connect` takes `:handlers`, and a `remote.format/Format` as its `:format`. `http/encode` and `http/decode` accept them too.
+- `scan` in `sg.flybot.lasagna.remote.malli`, with `metosin/malli` on the classpath (JVM): what a schema lets a client do at each path, `:list`, `:read`, `:create`, `:update` or `:delete`, and warnings about what is too open, such as a sent map that is not `:closed` - [#89](https://github.com/flybot-sg/lasagna-pattern/issues/89).
 
 ### Changed
 

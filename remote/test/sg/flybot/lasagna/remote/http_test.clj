@@ -9,7 +9,8 @@
    [sg.flybot.lasagna.remote :as remote]
    [sg.flybot.lasagna.remote.client :as client]
    [sg.flybot.lasagna.remote.format :as format]
-   [sg.flybot.lasagna.remote.http :as http]))
+   [sg.flybot.lasagna.remote.http :as http]
+   [sg.flybot.lasagna.remote.malli :as rm]))
 
 ;;=============================================================================
 ;; Encoding Tests
@@ -301,6 +302,60 @@
     (is (= '{id 1 html [:a [:b]]}
            (remote/execute (constantly {:data {:items items :html [:a [:b]]} :schema schema})
                            '{:items {[nil {:n 1}] {:id ?id}} :html ?html})))))
+
+(deftest scan-lists-what-runs-test
+  (let [by-id    [:map {:closed true} [:id :int]]
+        input    [:map {:closed true} [:title :string]]
+        post     [:map [:id :int] [:title :string]]
+        requests '{:list   ?r
+                   :read   {{:id 1} ?r}
+                   :create {[nil {:title "B"}] ?r}
+                   :update {[{:id 1} {:title "B"}] ?r}
+                   :delete {[{:id 1} nil] ?r}}
+        ;; the path of the collection, its data and a pattern around `request`
+        places   {[:posts]         [(fn [posts] {:posts posts}) (fn [request] {:posts request})]
+                  [:org :posts]    [(fn [posts] {:org {:type :a :posts posts}}) (fn [request] {:org {:posts request}})]
+                  [:orgs :* :posts] [(fn [posts] {:orgs [{:posts posts}]}) (fn [request] {:orgs [{:posts request}]})]
+                  [:by-id :* :posts] [(fn [posts] {:by-id {{:id 9} {:posts posts}}}) (fn [request] {:by-id {{:id 9} {:posts request}}})]}
+        runs?    (fn [schema [data pattern] op request]
+                   (let [rows   [{:id 1 :title "A"}]
+                         items  (coll/collection (coll/atom-source {:initial rows}))
+                         result (remote/execute (constantly {:data (data items) :schema (pm/schema schema)}) (pattern request))]
+                     (case op
+                       :list (= rows (some->> (get result 'r) (map #(into {} %))))
+                       :read (= (first rows) (get result 'r))
+                       (not= rows (map #(into {} %) items)))))]
+    (doseq [[path schema]
+            (concat
+             (for [keys [by-id
+                         [:map [:id :int]]
+                         :any
+                         [:vector :any]
+                         [:fn coll?]
+                         [:tuple :nil input]
+                         [:tuple by-id input]
+                         [:tuple by-id :nil]
+                         [:tuple by-id [:maybe input]]
+                         [:tuple [:maybe by-id] input]
+                         [:tuple :any :any]
+                         [:vector [:map [:id {:optional true} :int] [:title {:optional true} :string]]]
+                         [:and [:or by-id [:tuple by-id :nil]] [:tuple :any :any]]
+                         [:or by-id [:tuple :nil input] [:tuple by-id :nil]]]]
+               [[:posts] [:map [:posts [:or [:vector post] [:map-of keys post]]]]])
+             (for [posts [[:map-of by-id post] :any :map [:fn some?] [:or :map [:map-of by-id post]] [:and :any [:fn some?]]
+                         [:and [:map-of by-id post] [:map-of :any post]]
+                         [:and [:map-of [:or by-id [:tuple by-id :nil]] post] [:map-of [:tuple :any :any] post]]
+                         [:and [:or [:vector post] [:map-of by-id post]] 'vector?]
+                         [:and [:or [:vector post] [:map-of by-id post]] [:vector :any]]]]
+               [[:posts] [:map [:posts posts]]])
+             (let [posts [:map [:type {:optional true} :keyword] [:posts [:map-of :any post]]]]
+               [[[:org :posts] [:map [:org posts]]]
+                [[:org :posts] [:map [:org [:multi {:dispatch :type} [:a posts]]]]]
+                [[:orgs :* :posts] [:map [:orgs [:vector posts]]]]
+                [[:by-id :* :posts] [:map [:by-id [:map-of by-id posts]]]]]))]
+      (testing (pr-str schema)
+        (is (= (set (for [[op request] requests :when (runs? schema (places path) op request)] op))
+               (get-in (rm/scan (pm/schema schema)) [:allowed path] #{:list})))))))
 
 (deftest missing-param-runs-nothing-test
   (let [items (coll/collection (coll/atom-source {:initial [{:id 1}]}))]

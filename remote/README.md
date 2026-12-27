@@ -252,6 +252,22 @@ When one key gives a list and another gives an item, use a `:map-of` for each:
   [:map-of member-keys Member]]]
 ```
 
+### Check a schema
+
+`scan` lists what a client can do at each path, and warns about what is too open. It is for the REPL and the tests, on the JVM, and needs `metosin/malli`. With `:close` in place of `:closed` in `UpdatePost` above:
+
+```clojure
+(require '[sg.flybot.lasagna.remote.malli :refer [scan]])
+
+(scan schema)
+;=> {:allowed  {[:posts] #{:list :read :create :update :delete}}
+;    :warnings [{:path    [:posts]
+;                :form    [:map {:close true} [:title {:optional true} :string]]
+;                :problem "a client can send fields that this schema does not declare, and the collection receives them"}]}
+```
+
+Compare `:allowed` with the expected value in a test: it fails when a change of the schema allows a new write. A correct schema can have warnings.
+
 ## Security
 
 Remote compiles each pattern in the [sandbox](../pattern/README.md#untrusted-patterns-sgflybotlasagnapatternsandbox):
