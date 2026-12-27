@@ -9,27 +9,369 @@
 ![Flybot Site](https://github.com/flybot-sg/lasagna-pattern/actions/workflows/flybot-site-deploy.yml/badge.svg)
 ![License: Unlicense](https://img.shields.io/badge/license-Unlicense-blue.svg)
 
-Three composable Clojure/ClojureScript libraries that replace REST routes, GraphQL resolvers, and controller functions with a single pull-based API. Your client sends an EDN pattern describing what it wants. Your server is a data structure, not a set of handlers.
+Lasagna Pattern is a set of 3 Clojure(Script) libraries that allows you to design your API in one endpoint and read/write to it using only one pull pattern! `pattern` lets you query your data, `collection` lets you wrap your writes in a "DataSource" and `remote` lets you use the pattern on collections and send it over the wire.
 
-*Why "lasagna"? Three layers that stack: **pattern** matches your data, **collection** stores it, **remote** sends it over the wire. One endpoint. No route table. No controller layer.*
+*Why "lasagna"? Because the three libraries are layers on top of each other.*
 
-## Rationale
+You can try it right now on the [pull-playground](https://pattern.flybot.sg). Its remote mode pulls live data from our website [flybot.sg](https://www.flybot.sg).
 
-Traditional data access requires writing custom traversal code for each query shape. This toolbox provides a **declarative pattern language** inspired by [Datomic pull](https://docs.datomic.com/query/query-pull.html), but designed for Clojure data:
+## Pattern
 
-- **Patterns as data**: queries are EDN, not strings or macros
-- **Unified syntax**: same pattern language for reads and writes (CRUD)
-- **Local/remote parity**: same patterns work in-process and over HTTP
-- **Composable**: build complex queries from simple primitives
-- **Cross-platform**: works in Clojure, ClojureScript and [ClojureCLR](https://github.com/clojure/clojure-clr)
+`pattern` is our DSL to query some data in deeply nested data structures, check it, and bind it the way we want.
 
-**By design**: one branch of a request can fail without failing the request (partial success). No subscriptions/streaming.
+There are quite a few libraries that came up with their own pull pattern over the years, notably [Datomic pull](https://docs.datomic.com/query/query-pull.html) and [juxt/pull](https://github.com/juxt/pull) (more on them in [Credits](#credits)).
 
-## Try It
+Our idea is to have the pattern shape follow the original data being queried and also be able to bind parts of the different branches of this data structure at the same time. If the data sits behind a database, you can think of it as doing multiple database queries at one call site, just getting back part of the results returned by your db on each branch and binding them locally.
 
-Explore the pattern syntax interactively at [pattern.flybot.sg](https://pattern.flybot.sg), no setup required. Write patterns, see results instantly, and work through progressively structured examples covering bindings, collections, sequences, constraints, and mutations.
+For instance:
 
-Switch to **Remote mode** to pull live data from [flybot.sg](https://www.flybot.sg), the same patterns query real blog posts, demonstrating role-based access, schema validation, and autocomplete against a production API. You can also point it at your own pull-compatible server.
+```clojure
+(require '[sg.flybot.lasagna.pattern :refer [match-fn]])
+
+(def post
+  {:title  "A wizard is never late"
+   :author {:name "Gandalf" :email "gandalf@shire.me"}
+   :tags   ["wizard" "time" "shire"]
+   :stats  {:views 120 :likes 42}})
+
+((match-fn {:title  ?title
+            :author {:name ?author}
+            :stats  {:likes ?likes}}
+   {:post ?title :by ?author :likes ?likes})
+ post)
+;=> {:post "A wizard is never late", :by "Gandalf", :likes 42}
+```
+
+You noticed that the bindings starting with `?` are placeholders that will hold the data being pulled, and that the pattern really reads like the data being pulled.
+
+There are many features available in the pattern DSL, for instance you can do this:
+
+```clojure
+((match-fn {:subtitle (?subtitle :default "none")        ; default value
+            :tags     [?tag ?others*]                    ; first and rest
+            :stats    {:likes (?likes :when #(> % 10))}} ; condition
+   {:subtitle ?subtitle :main-tag ?tag :other-tags ?others :likes ?likes})
+ post)
+;=> {:subtitle "none", :main-tag "wizard", :other-tags ("time" "shire"), :likes 42}
+```
+
+A vector is matched by position, so we need `?others*` to take the rest of the tags. And if one branch does not match, let's say the post only has 5 likes, the whole match fails and returns a `MatchFailure` that tells you where and why.
+
+So far we pulled from a map, but your data probably lives in a database (we use [Datahike](https://github.com/replikativ/datahike) for our website, for instance).
+
+To **read** from it, we did not invent a protocol, we rely on the ones Clojure already has: `get` works on anything that implements `ILookup`, `seq` on anything that implements `Seqable`, and `count` on anything that implements `Counted`, not only on maps and vectors. So if you implement these three on top of your database, the same patterns work on it. Here, `conn` is our Datahike connection:
+
+```clojure
+(require '[datahike.api :as d])
+
+(defn find-post [conn id]
+  (d/q '[:find (pull ?e [* {:author [*]}]) .
+         :in $ ?id
+         :where [?e :id ?id]]
+       @conn id))
+
+(defn all-posts [conn]
+  (->> (d/q '[:find [(pull ?e [* {:author [*]}]) ...]
+              :where [?e :id]]
+            @conn)
+       (sort-by :id)))
+
+(def posts
+  (reify
+    clojure.lang.ILookup ; to read one post
+    (valAt [_ {:keys [id]}] (find-post conn id))
+    (valAt [this query not-found] (or (.valAt this query) not-found))
+
+    clojure.lang.Seqable ; to list the posts
+    (seq [_] (seq (all-posts conn)))
+
+    clojure.lang.Counted ; to count the posts
+    (count [_] (count (all-posts conn)))))
+```
+
+To read one post, the key `{:id 1}` is the query:
+
+```clojure
+((match-fn {{:id 1} {:title ?title :author {:name ?author}}
+            {:id 2} {:title ?next-title}}
+   {:post ?title :by ?author :next ?next-title})
+ posts)
+;=> {:post "A wizard is never late", :by "Gandalf", :next "Fly, you fools"}
+```
+
+To list them, we use a vector as usual, with `?_*` to ignore the rest of the posts:
+
+```clojure
+((match-fn [{:title ?first} {:title ?second} ?_*]
+   {:first ?first :second ?second})
+ posts)
+;=> {:first "A wizard is never late", :second "Fly, you fools"}
+```
+
+And `(count posts)` gives 2, like on any Clojure collection.
+
+To play with the different patterns, we have a [pull-playground](https://pattern.flybot.sg) with lots of examples for you to try.
+
+And for more details about the patterns, please read the [pattern/README](./pattern/README.md).
+
+## Collections
+
+Now that we have a way to **read** nested data, let's look at a way to **write** data.
+
+In the example above, we had to `reify` `ILookup`, `Seqable` and `Counted` by hand, and we can still only read. `collection` splits the work in two:
+
+- **`DataSource`** is a protocol that you implement. It says how to read and write in your database.
+- **`Collection`** is a type that we provide. It takes your `DataSource` and implements `ILookup`, `Seqable` and `Counted` on top of it, so you do not have to `reify` them yourself. For the writes, it adds `mutate!`.
+
+So the only thing to implement is `DataSource`, with its 5 methods:
+
+```clojure
+(defprotocol DataSource
+  (fetch [this query])        ; the item that matches the query, or nil
+  (list-all [this])           ; all the items
+  (create! [this data])       ; the created item, with its generated fields
+  (update! [this query data]) ; the updated item, or nil
+  (delete! [this query]))     ; true if deleted, false otherwise
+```
+
+Here it is for Datahike. The two reads are the functions we already wrote for the `reify`, and `next-id` is a small function that gives the next free id:
+
+```clojure
+(require '[sg.flybot.lasagna.collection :as coll])
+
+(defrecord Posts [conn]
+  coll/DataSource
+  ;; read
+  (fetch [_ {:keys [id]}]
+    (find-post conn id))
+  (list-all [_]
+    (all-posts conn))
+  ;; write
+  (create! [_ post]
+    (let [id (next-id conn)]
+      (d/transact conn [(assoc post :id id)])
+      (find-post conn id)))
+  (update! [_ {:keys [id]} post]
+    (when (find-post conn id)
+      (d/transact conn [(assoc post :id id)])
+      (find-post conn id)))
+  (delete! [_ {:keys [id]}]
+    (if (find-post conn id)
+      (do (d/transact conn [[:db/retractEntity [:id id]]]) true)
+      false)))
+```
+
+Then we pass it to `coll/collection`, which returns a `Collection`. Each call on it ends up in one of your 5 methods:
+
+```clojure
+(def posts (coll/collection (->Posts conn)))
+
+;; read
+(get posts {:id 1}) ; calls fetch
+(seq posts)         ; calls list-all
+(count posts)       ; calls list-all, and counts the items
+
+;; write
+(coll/mutate! posts nil {:title "You shall not pas"})      ; calls create!, the new post has the id 3
+(coll/mutate! posts {:id 3} {:title "You shall not pass"}) ; calls update!, to fix the typo
+(coll/mutate! posts {:id 3} nil)                           ; calls delete!
+```
+
+For the reads, these are the Clojure functions we already know: `get` goes through `ILookup`, `seq` through `Seqable` and `count` through `Counted`.
+
+For the writes, there is no Clojure protocol that does exactly what we want: create, update and delete the items of a database. So we added our own, with one function, `mutate!`. It takes a query and a value, and just looks at which one is `nil` to call the right method. In short, this is all it does:
+
+```clojure
+(mutate! [_ query value]
+  (cond
+    (nil? query) (create! data-source value)
+    (nil? value) (delete! data-source query)
+    :else        (update! data-source query value)))
+```
+
+If you change your database one day, you write another `DataSource`, and the code that uses `posts` stays the same.
+
+Now, not everybody should be able to write. So we can wrap a `Collection` in another type that reads the same way, but restricts the writes:
+
+- `(coll/read-only posts)` only reads, there is no `mutate!` on it.
+- `(coll/wrap-mutable posts f)` calls your function `f` on each `mutate!`, so you decide what to write.
+
+For instance, here a user can only edit their own posts:
+
+```clojure
+(defn posts-of [user]
+  (coll/wrap-mutable posts
+    (fn [posts query value]
+      (cond
+        (nil? query)
+        (coll/mutate! posts nil (assoc value :author {:name user}))
+
+        (= user (get-in posts [query :author :name]))
+        (coll/mutate! posts query value)
+
+        :else
+        (coll/error :forbidden "Not your post")))))
+
+(coll/mutate! (posts-of "Saruman") {:id 1} {:title "Mine now"})
+;=> {::coll/error {:type :forbidden, :message "Not your post"}}
+```
+
+Saruman cannot edit Gandalf's post: `mutate!` returns the error, it does not throw. If he creates a post, it is saved under his name, whatever author he sends. And we did not have to touch `Posts` at all.
+
+For more details about the collections, please read the [collection/README](./collection/README.md).
+
+The patterns of the first section can read a `Collection` as is. However, `match-fn` only reads, and `mutate!` does one write at a time. With `remote`, the same pattern can hold both the reads and the writes.
+
+## Remote
+
+`remote` lets you use your **patterns** on your **collections**, reads and writes included, so you can have your entire API be a pullable data structure.
+
+It also serves this API over HTTP with a single Ring endpoint: the client sends a pattern, and gets back the data it asked for.
+
+### Patterns on collections
+
+Let's add top-level keys for the roles to our blog posts example, and reuse the `posts` and `posts-of` from the previous section.
+
+So a guest can only read the posts, and a member can also write their own. `api` takes the request, so it knows the user, and returns under `:data` what this user can access:
+
+```clojure
+(require '[sg.flybot.lasagna.remote :as remote])
+
+(defn api [{:keys [user]}]
+  {:data {:guest  {:posts (coll/read-only posts)}
+          :member (if user
+                    {:posts (posts-of user)}
+                    (coll/error :forbidden "Log in first"))}})
+```
+
+In a pattern, the key `{:id 1}` describes a read. A key can also describe a write. We call it a write key, and it is just the two arguments of `mutate!` in a vector, `[query value]`:
+
+| Key in the pattern | Operation | What it calls |
+|---|---|---|
+| `{:id 1}` | read | `(get posts {:id 1})` |
+| `[nil {:title "You shall not pass"}]` | create | `(coll/mutate! posts nil {:title "You shall not pass"})` |
+| `[{:id 2} {:title "Fly, you fools!"}]` | update | `(coll/mutate! posts {:id 2} {:title "Fly, you fools!"})` |
+| `[{:id 2} nil]` | delete | `(coll/mutate! posts {:id 2} nil)` |
+
+There is no `create-post`, `update-post` or `delete-post` endpoint, the key says which operation to run. So one single pattern can read a post as a guest and create another one as a member:
+
+```clojure
+(def pattern
+  '{:guest  {:posts {{:id 1} {:title ?title :author {:name ?author}}}}
+    :member {:posts {[nil {:title "You shall not pass"}] {:id ?new-id}}}})
+```
+
+`match-fn` only knows how to read, so a write key means nothing to it. That is why `remote` first separates the writes from the reads in your pattern, then runs them one after the other:
+
+1. **Write.** `remote` takes the write key out of the pattern. It was under `:member` then `:posts`, so it gets the collection at the same place in `:data`, which is `(posts-of user)`, and calls `mutate!` on it with the two parts of the key.
+2. **Match what was written.** `mutate!` returns the new post, and `remote` matches it with the pattern under the write key, `{:id ?new-id}`. This is how we get the new id in the same request.
+3. **Read.** The rest of the pattern, `{:guest {:posts {{:id 1} ...}}}`, only has reads now. So it is a normal pattern, and `remote` matches it with `:data`, like `match-fn` would do.
+
+The reads come last, so if you read `posts` in the same request, you see what was just written. And if you put a write key under `:guest`, the write is refused, because a read-only collection has no `mutate!`.
+
+### Execute the pattern
+
+`execute` calls your API directly from Clojure, without HTTP. There is no request in this case, so we give the user ourselves: `api` is called with the `:context` map, here `{:user "Gandalf"}`:
+
+```clojure
+(remote/execute api pattern {:context {:user "Gandalf"}})
+;=> {title "A wizard is never late", author "Gandalf", new-id 3}
+```
+
+To serve the same API over HTTP, wrap your Ring `handler` with `wrap-api`. This time, `api` is called with the Ring request, and your authentication middleware is the one that adds the `:user` to it:
+
+```clojure
+(def app (remote/wrap-api handler api {:path "/api"}))
+```
+
+There is only one endpoint, and the client sends the pattern as is. If nobody is logged in, the pattern above gets this response:
+
+```clojure
+{title  "A wizard is never late"
+ author "Gandalf"
+ :errors [{:code :forbidden, :reason "Log in first", :path [:member]}]}
+```
+
+The guest branch still answers, only the member branch is refused.
+
+This is how our website [flybot.sg](https://www.flybot.sg) works, and you can have a look at its [source](./examples/flybot-site).
+
+This was just an example for a blog, but you can use `execute` with whatever system you want.
+
+For more details about remote, please read the [remote/README](./remote/README.md).
+
+## Validation
+
+The pattern shape is validated internally.
+
+Domain validation is optional but strongly advised: without a schema, a client can read and write everything you put in `:data`. We write the schema with [Malli](https://github.com/metosin/malli), an optional dependency that you add to your project.
+
+For our blog, we need three small schemas:
+
+```clojure
+;; what a client gets back
+(def Post
+  [:map
+   [:id :int]
+   [:title :string]
+   [:author [:map [:name :string]]]])
+
+;; what a client sends to find a post
+(def PostQuery
+  [:map {:closed true} [:id :int]])
+
+;; what a member sends to write a post
+(def PostInput
+  [:map {:closed true} [:title :string]])
+```
+
+`Post` does not mention the email of the author, so the email never comes out, even if the client pulls the whole post. The two others are `:closed`, so any extra key is refused: a member cannot send an `:author` for instance.
+
+A write is a lookup key `[query value]`, so we describe it like any other key, with a `:tuple`. Here are all the keys a member can use on the posts:
+
+```clojure
+(def post-keys
+  [:or
+   PostQuery                       ; read a post
+   [:tuple :nil PostInput]         ; create a post
+   [:tuple PostQuery PostInput]])  ; update a post
+```
+
+Then we write the schema of the API, which has the same shape as `:data`, with one `pm/schema` around it. The posts are a list, or a post for each of these keys:
+
+```clojure
+(require '[sg.flybot.lasagna.pattern.malli :as pm])
+
+(def api-schema
+  (pm/schema
+   [:map
+    [:guest
+     [:map
+      [:posts
+       [:or
+        [:vector Post]
+        [:map-of PostQuery Post]]]]]
+    [:member
+     [:map
+      [:posts
+       [:or
+        [:vector Post]
+        [:map-of post-keys Post]]]]]]))
+```
+
+So a guest can only read the posts, and a member can also create and update them. We did not write any line for a delete, which would be `[:tuple PostQuery :nil]`, so nobody can delete a post.
+
+All that is left is to return `:schema api-schema` next to `:data` in the `api` function:
+
+| The client sends | It gets |
+|---|---|
+| `{:guest {:posts {{:id 1} ?post}}}` | the post, without the email |
+| `{:member {:posts {[nil {:title 42}] ?_}}}` | an error, the title "should be a string" |
+| `{:member {:posts {[{:id 1} nil] ?_}}}` | an error, the key is "not in schema" |
+
+Since a write is just a key, the same schema checks the reads and the writes. And `remote` checks the whole pattern before it runs anything, so if one part is refused by the schema, nothing is written.
+
+To see what your schema lets a client do, and what is too open in it, call [`scan`](./remote/README.md#check-a-schema) in the REPL or in a test.
 
 ## Installation
 
@@ -39,209 +381,29 @@ Each component is published independently to Clojars:
 ;; deps.edn - pick the layer you need
 {:deps
  {sg.flybot/lasagna-pattern    {:mvn/version "RELEASE"}   ;; pattern only
-  sg.flybot/lasagna-collection {:mvn/version "RELEASE"}   ;; + CRUD collections
-  sg.flybot/lasagna-remote     {:mvn/version "RELEASE"}}} ;; + HTTP transport
+  sg.flybot/lasagna-collection {:mvn/version "RELEASE"}   ;; collection only
+  sg.flybot/lasagna-remote     {:mvn/version "RELEASE"}}} ;; all three
 ```
 
-| Artifact | What you get |
-|----------|--------------|
-| [`sg.flybot/lasagna-pattern`](https://clojars.org/sg.flybot/lasagna-pattern) | Core pattern DSL - matching and transforming data |
-| [`sg.flybot/lasagna-collection`](https://clojars.org/sg.flybot/lasagna-collection) | CRUD abstraction with DataSource protocol |
-| [`sg.flybot/lasagna-remote`](https://clojars.org/sg.flybot/lasagna-remote) | HTTP transport - includes pattern + collection |
+## Platforms
 
-## Three Composable Libraries
+| | Clojure | ClojureScript | [ClojureCLR](https://github.com/clojure/clojure-clr) |
+|---|:---:|:---:|:---:|
+| `pattern` | ✓ | ✓ | ✓ |
+| `collection` | ✓ | ✓ | ✓ |
+| `remote` | ✓ | ✓ | |
 
-Each library is independent. Use one, two, or all three.
+## Sync [WIP]
 
-### pattern
+`sync` is work in progress and not yet released, but the idea is to keep the result of a pattern up to date on the client. The client subscribes to a pattern once, and the server sends it an update each time the data changes, so there is no need to pull again.
 
-Core DSL. Compiles EDN patterns into matcher functions. Works with maps, sequences, and any `ILookup` implementation (databases, APIs, lazy data sources). Cross-platform CLJ/CLJS/CLR.
+A client can also keep its own copy of the data, so it can read and edit it offline, and send its edits once it is back online.
 
-```clojure
-(require '[sg.flybot.lasagna.pattern :refer [match-fn]])
-
-;; Bind a value
-((match-fn '{:name ?n} ?n) {:name "Alice"})  ;=> "Alice"
-
-;; Map pattern - extract multiple values
-((match-fn '{:name ?n :age ?a} [?n ?a]) {:name "Alice" :age 30})  ;=> ["Alice" 30]
-
-;; Wildcard - match without binding
-((match-fn '[?_ ?second] ?second) [1 2])  ;=> 2
-
-;; Sequence with rest
-((match-fn '[?first ?rest*] {:first ?first :rest ?rest}) [1 2 3])
-;=> {:first 1, :rest (2 3)}
-
-;; Constrained match
-((match-fn '{:age (?a :when #(>= % 18))} ?a) {:age 25})  ;=> 25
-
-;; Default on missing key
-((match-fn '{:name (?n :default "Anonymous")} ?n) {})  ;=> "Anonymous"
-
-;; Indexed lookup (any ILookup, e.g. a collection backed by a database)
-((match-fn '{{:post/id 1} ?post} ?post) posts-collection)
-;=> {:post/id 1 :post/title "Hello" ...}
-
-;; Matched value in body
-((match-fn '{:a ?x} (assoc $ :sum ?x)) {:a 1 :b 2})  ;=> {:a 1 :b 2 :sum 1}
-```
-
-Variables, wildcards, optional/quantified matches, constraints (`:when`), defaults, and schema validation with Malli are all supported. The pattern language is expressive enough to handle complex queries while staying pure EDN.
-
-See [pattern/README.md](./pattern/README.md) for the full syntax reference.
-
-### collection
-
-CRUD abstraction that makes your storage layer behave like native Clojure data. Implement the `DataSource` protocol (five methods: `fetch`, `list-all`, `create!`, `update!`, `delete!`), wrap it with `collection`, and you get `ILookup`, `Seqable`, `Counted`, `Mutable`, and `Wireable` for free.
-
-The key design: **one DataSource, many access levels.** Instead of writing separate implementations per role, you compose thin decorators:
-
-```clojure
-(def posts (coll/collection (->PostsDataSource conn) {:id-key :post/id}))
-
-(coll/read-only posts)                    ;; guest: no writes
-(coll/wrap-mutable posts ownership-check) ;; member: ownership enforcement
-posts                                     ;; admin: unrestricted
-```
-
-Each decorator overrides one concern. The underlying DataSource handles storage. Reads work through standard Clojure verbs (`get`, `seq`). The pattern engine does not know or care what is behind the `ILookup` interface.
-
-See [collection/README.md](./collection/README.md) for the full protocol reference.
-
-### remote
-
-Ring middleware that receives EDN patterns over HTTP and matches them with `pattern`. A `[query value]` key writes through `collection/mutate!`, any other key reads.
-
-```clojure
-;; Over HTTP (Ring middleware)
-(def app
-  (-> my-handler
-      (remote/wrap-api my-api {:path "/api"})))
-
-;; In-process (no HTTP, same patterns)
-(def api-fn (fn [_ctx] {:data {:posts posts-coll}}))
-(remote/execute api-fn '{:posts ?all})
-;; => {'all [{:post/id 1 ...} {:post/id 2 ...}]}
-```
-
-Transit/EDN content negotiation, `$param` substitution, Malli schema validation, error detection with configurable HTTP status mapping, partial success, and a schema introspection endpoint.
-
-See [remote/README.md](./remote/README.md) for the full middleware reference.
-
-## Architecture
-
-READ and CREATE on a blog post at [flybot.sg](https://www.flybot.sg), same pattern syntax:
-
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant R as remote
-    participant P as pattern
-    participant Coll as collection
-    participant DS as DataSource
-
-    Note over C,DS: READ - pattern matches against collections
-    C->>R: {:guest {:posts {{:post/id 1} ?post}}}
-    R->>P: match-fn(pattern)
-    P->>Coll: get(posts, {:post/id 1})
-    Coll->>DS: fetch
-    DS-->>P: entity
-    R-->>C: {'post {:post/id 1 :title "Hello" ...}}
-
-    Note over C,DS: CREATE - [nil value] key = new entity
-    C->>R: {:member {:posts {[nil {:title "New"}] {:post/id ?id}}}}
-    R->>Coll: mutate!(posts, nil, {:title "New"})
-    Coll->>DS: create!
-    DS-->>R: {:post/id 42 :title "New" :created-at ...}
-    R->>P: match read-back {:post/id ?id}
-    R-->>C: {'id 42}
-
-    Note over C: merge each response into local state - no re-fetch
-```
-
-UPDATE and DELETE follow the same pattern, see component READMEs for details.
-
-**pattern** matches and binds data. **collection** runs a `[query value]` key as `mutate!` and any other key as `get`. **remote** checks the pattern against the schema, runs the writes, then matches the reads. A write's read-back pattern takes only what the client needs from the result, so the client does not re-fetch.
-
-Note: responses use **symbol keys** for variable bindings (e.g. `{'post {...}}`, not `{:post {...}}`). On the client side, use `(get response 'post)` to extract values.
-
-## Structural Authorization
-
-Because the API is just a map, authorization can be embedded in its shape rather than in a middleware chain. For example, [flybot.sg](https://www.flybot.sg) uses role names as top-level keys. Per-role guards produce data values (the branch's collections) or error sentinels, they don't intercept control flow:
-
-```clojure
-{:guest  {:posts guest-posts}
- :member (with-role session :member
-           {:posts member-posts :me user-info})
- :admin  (with-role session :admin
-           {:posts posts})
- :owner  (with-role session :owner
-           {:users users})}
-```
-
-The `with-role` guard still exists: authorization conditionals have been relocated to data construction, not eliminated. But because each guard produces a value that becomes part of the response tree, the remote layer can return **partial success**: a single request can span multiple roles, and branches that fail return errors while successful branches return data.
-
-```clojure
-;; A client requests both public and authenticated data:
-'{:guest {:posts ?all} :member {:me ?user}}
-
-;; If the session lacks :member, the response contains:
-;; - guest posts (success)
-;; - an error for :member (forbidden)
-;; No re-request needed for the public data.
-```
-
-This is something traditional middleware cannot do: middleware is all-or-nothing per request. Fine-grained concerns like ownership enforcement are handled at the collection level via `wrap-mutable` decorators, not at the structural level.
-
-The API schema follows the same shape, so each role's branch declares the writes it accepts. On flybot.sg, `:guest` declares none, so remote refuses a guest write before it runs.
-
-## Why not REST? Why not GraphQL?
-
-In a typical Clojure web app, every API endpoint is a function: parse parameters, check authorization, call the database, transform the result, build a response. Each endpoint repeats this ceremony. Add a field? New endpoint. Change the shape? New version. REST gives you URLs for nouns but forces you to write verbs.
-
-GraphQL improves on this with a query language, and the ecosystem is mature, with [Lacinia](https://github.com/walmartlabs/lacinia) providing solid Clojure support. But GraphQL's structural trade-offs remain: a type system that duplicates your Clojure specs, resolver functions for every field, a schema language that isn't EDN, and a runtime that sits between your data and your client.
-
-| | REST | GraphQL | Lasagna Pattern |
-|---|---|---|---|
-| Query language | None (URLs + params) | Custom SDL | EDN (native Clojure data) |
-| Schema | OpenAPI / Swagger | GraphQL SDL | Malli (optional) |
-| Reads + writes | Separate verbs (GET/POST/PUT) | query vs mutation | Same pattern syntax |
-| Resolvers | One per endpoint | One per field | None - collections are the API |
-| Local/remote parity | No - different APIs | No - requires a server | Yes - same patterns in-process and over HTTP |
-| Transport | HTTP conventions | HTTP POST + JSON | Ring middleware + Transit/EDN |
-| Authorization | Middleware / guards | Resolver-level | Structural (shape of the data) |
-
-## Heritage
-
-This toolbox builds on a decade of pull-based query work at [Flybot](https://www.flybot.sg). The driving motivation: existing solutions (REST, GraphQL) are remote-only, local and remote calls require different APIs. We wanted a single interface that works in-process and over HTTP, using native Clojure data structures instead of a custom query language.
-
-The early Pull API was read-only, requiring a separate `op` layer for mutations, a design flaw we aimed to eliminate. The goal was to unify reads and writes in the same pattern syntax, making Pull a viable alternative to GraphQL for data-driven APIs.
-
-Lasagna Pattern is the latest generation of that work:
-
-1. **[juxt/pull](https://github.com/juxt/pull)** (Malcolm Sparks). The starting point. [@robertluo](https://github.com/robertluo) contributed to the 0.2 version and used it in projects, but found its EQL-style syntax limited for deep and complex data structures: it returns a trimmed map, and users still need to walk the result to find specific values.
-2. **[robertluo/pull](https://github.com/robertluo/pull)** (2016). A fork adding shadow attributes, wildcard support, stealth keys, and sequential map support. Inspired by [Datomic pull](https://docs.datomic.com/query/query-pull.html) and [EQL](https://edn-query-language.org/eql/1.0.0/what-is-eql.html).
-3. **[lasagna-pull](https://github.com/flybot-sg/lasagna-pull)** (2020). A complete rewrite with an entirely new pattern syntax: named variables (`?x`), pattern options (`:when`, `:not-found`, `:with`, `:seq`), Malli schema validation, and cross-platform CLJ/CLJS support. [First public release](https://clojars.org/sg.flybot/lasagna-pull) in March 2023.
-4. **[remote-pull](https://github.com/robertluo/remote-pull)** (2020). HTTP transport companion for lasagna-pull. Ring middleware with content negotiation (Transit/EDN), optional Malli validation, and SSE streaming. Read-only, no mutation support.
-5. **Lasagna Pattern** (this toolbox). A complete rewrite that splits concerns into three independent libraries. The `pattern` component reimplements the DSL with `match-fn` and bidirectional patterns (same syntax for reads and writes). The `collection` component adds CRUD via the `DataSource` protocol. The `remote` component evolves remote-pull into a full read/write transport with write keys, partial success, errors-as-data, security sandboxing, parameter substitution, and schema introspection.
-
-The core insight remains: *your data already has shape, your query language should match it*.
-
-## Related Work
-
-Several Clojure libraries work with nested data, but solve different problems:
-
-- **[Specter](https://github.com/redplanetlabs/specter)** (Nathan Marz, 2015). Composable *navigators* for imperative traversal and transformation: "go here, do this." Excels at surgical in-place transforms but introduces its own DSL to learn. Pull patterns took a different approach: stay as close to natural EDN as possible while being more expressive than `select-keys` or `get-in`. Specter composes paths, pull pattern composes shapes.
-- **[Meander](https://github.com/noprompt/meander)**. General-purpose term rewriting system. The surface similarity with pull patterns is a coincidence, Meander has a far broader scope (logical programming, term rewriting) where pull pattern is focused solely on data querying.
-
-Lasagna Pattern is a declarative query language: "here is the shape of data I need." Patterns follow natural EDN, more expressive than `select-keys` or `get-in` but without a custom DSL to learn. The `remote` component extends the same patterns over HTTP, and `collection` makes mutations clean through a single `mutate!` interface.
-
-## In Production
-
-[flybot.sg](https://www.flybot.sg) is a full-stack Clojure blog built entirely on the toolbox. Google OAuth, Datahike storage, role-based access (guest, member, admin, owner), and a Replicant ClojureScript frontend, all through a single `/api` endpoint. The source is in this monorepo at [examples/flybot-site](./examples/flybot-site).
+You can have a look at our [kanban](./examples/kanban) example, and for more details, please read the [sync/README](./sync/README.md).
 
 ## Development
+
+To set up the repository and run the tests, see [CONTRIBUTING](./CONTRIBUTING.md#development).
 
 ### Components
 
@@ -249,105 +411,32 @@ Each component versions and releases independently, so each keeps its own change
 
 | Component | Description | Changelog |
 |-----------|-------------|-----------|
-| [pattern](./pattern) | Core pattern DSL for matching and transforming data | [CHANGELOG](./pattern/CHANGELOG.md) |
-| [collection](./collection) | CRUD collection abstraction with DataSource protocol | [CHANGELOG](./collection/CHANGELOG.md) |
-| [remote](./remote) | HTTP transport layer using pattern language | [CHANGELOG](./remote/CHANGELOG.md) |
-| [sync](./sync) | Pattern subscriptions, deltas and offline-capable replicas (unreleased) | [CHANGELOG](./sync/CHANGELOG.md) |
-| [flybot-site](./examples/flybot-site) | Production blog demonstrating pull pattern in web development | [CHANGELOG](./examples/flybot-site/CHANGELOG.md) |
-| [pull-playground](./examples/pull-playground) | Interactive browser playground | [CHANGELOG](./examples/pull-playground/CHANGELOG.md) |
-| [kanban](./examples/kanban) | Project boards over sync: live, offline, per-project access | [CHANGELOG](./examples/kanban/CHANGELOG.md) |
-
-### Prerequisites
-
-[devenv](https://devenv.sh) provides the whole toolchain, pinned, on macOS and Linux:
-
-```bash
-devenv shell    # JDK 21, Clojure CLI, Babashka, Node.js, cljr
-devenv test     # every suite CI runs: bb test, bb cljr-test, bb cljs-test
-```
-
-CI runs the same environment. Without devenv, install them yourself:
-
-- [Babashka](https://github.com/babashka/babashka) (for task running)
-- [Clojure CLI](https://clojure.org/guides/install_clojure) 1.11+
-- Java 11+
-- [`cljr`](https://github.com/clojure/clr.core.cli) (optional, ClojureCLR tests, see [ClojureCLR](#clojureclr))
-- [Node.js](https://nodejs.org) (optional, ClojureScript tests)
-
-### Quick Start
-
-```bash
-bb list                        # List all components
-bb dev examples/flybot-site    # Start REPL for component
-```
-
-### Workspace Structure
-
-```
-lasagna-pattern/
-├── pattern/              # Core pattern DSL
-├── collection/           # CRUD collection abstraction
-├── remote/               # HTTP transport layer
-├── sync/                 # Pattern subscriptions and replicas
-├── examples/
-│   ├── flybot-site/      # Production blog example
-│   ├── kanban/           # Project boards over sync
-│   └── pull-playground/  # Interactive playground
-└── bb.edn                # Monorepo task runner
-```
-
-### Tasks
-
-All tasks are run from the repository root.
-
-| Task | Description |
-|------|-------------|
-| `bb list` | List all components |
-| `bb rct` | Run RCT tests for **all** components |
-| `bb rct <component>` | Run RCT tests for a specific component |
-| `bb test` | Run Kaocha tests for **all** components (includes RCT + integration tests) |
-| `bb test <component>` | Run Kaocha tests for a specific component |
-| `bb cljr-test [component]` | Run every suite on ClojureCLR (needs `cljr`) |
-| `bb cljs-test [component]` | Run the ClojureScript suites on node (components with a `cljs-test` task) |
-| `bb dev <component>` | Start REPL with dev config |
-| `bb nrepl <component>` | Start nREPL server |
-| `bb clean` | Clean build artifacts for all components |
-| `bb clean <component>` | Clean build artifacts for a specific component |
-| `bb serve <component>` | Serve static UI (if component supports it) |
-| `bb server <component>` | Start backend server (if component supports it) |
-
-### Testing
-
-Each component has **Rich Comment Tests (RCT)** embedded in source files. Some components also have **Kaocha test suites** that include RCT plus additional integration tests.
-
-- `bb rct` - Fast feedback, runs only RCT assertions
-- `bb test` - Full test suite via Kaocha (RCT + integration tests)
-
-### ClojureCLR
-
-`pattern` and `collection` run on [ClojureCLR](https://github.com/clojure/clojure-clr). devenv provides `cljr`; without it, install it with the .NET 10 SDK (8 also works):
-
-```bash
-dotnet tool install --global Clojure.Main --version 1.12.6
-dotnet tool install --global Clojure.Cljr --version 0.1.0-beta1
-```
-
-```bash
-bb cljr-test [component]   # generate the RCT test file, run every suite on ClojureCLR
-```
-
-`cljr` reads each component's `deps-clr.edn`. [rct-clr](https://github.com/flybot-sg/rct-clr) turns the RCT blocks under `src` into a `clojure.test` file in `test-clr/` (generated, not committed). Malli has no CLR port, so RCT blocks that need it live under `test/`. `remote` is JVM only.
+| [pattern](./pattern) | The pattern DSL, to query and bind nested data | [CHANGELOG](./pattern/CHANGELOG.md) |
+| [collection](./collection) | Read and write your database like a Clojure collection | [CHANGELOG](./collection/CHANGELOG.md) |
+| [remote](./remote) | Patterns on collections, in Clojure or over HTTP | [CHANGELOG](./remote/CHANGELOG.md) |
+| [sync](./sync) | Keeps the result of a pattern up to date on the client (not released yet) | [CHANGELOG](./sync/CHANGELOG.md) |
+| [flybot-site](./examples/flybot-site) | The source of our website [flybot.sg](https://www.flybot.sg) | [CHANGELOG](./examples/flybot-site/CHANGELOG.md) |
+| [pull-playground](./examples/pull-playground) | The playground, to try the patterns in the browser | [CHANGELOG](./examples/pull-playground/CHANGELOG.md) |
+| [kanban](./examples/kanban) | A kanban board that uses `sync` | [CHANGELOG](./examples/kanban/CHANGELOG.md) |
 
 ### Documentation
 
 | Document | Contents |
 |----------|----------|
-| [CONTRIBUTING.md](./CONTRIBUTING.md) | Filing issues, component labels, branch naming, PR and commit format, changelog entries, the local gate |
-| [pattern/docs/internals.md](./pattern/docs/internals.md) | Core `(? :type ...)` forms, extension handlers, symbol resolution, gotchas |
-| [pattern/docs/performance-analysis.md](./pattern/docs/performance-analysis.md) | Compilation vs runtime cost, backtracking, worst-case patterns to avoid |
-| [remote/docs/SPECIFICATION.md](./remote/docs/SPECIFICATION.md) | Wire protocol reference: error codes, HTTP statuses, writes, headers, grammar |
+| [CONTRIBUTING.md](./CONTRIBUTING.md) | How to set up the repository, file an issue and open a pull request |
+| [remote/docs/SPECIFICATION.md](./remote/docs/SPECIFICATION.md) | The wire protocol between the client and the server, with all the error codes |
+| [remote/docs/SYNC.md](./remote/docs/SYNC.md) | Sync over WebSockets or Server-Sent Events |
+| [sync/lasagna-sync-design.md](./sync/lasagna-sync-design.md) | The design of `sync` |
 
-Release notes live in the per-component changelogs listed under [Components](#components).
+## Credits
+
+- **[Datomic pull](https://docs.datomic.com/query/query-pull.html)**: queries Datomic entities with a vector of attributes, an early example of a pull API.
+- **[juxt/pull](https://github.com/juxt/pull)** (Malcolm Sparks): our starting point, the same idea for any Clojure map.
+- **[robertluo/pull](https://github.com/robertluo/pull)**: a fork of `juxt/pull` with shadow attributes, wildcards and stealth keys.
+- **[lasagna-pull](https://github.com/flybot-sg/lasagna-pull)**: our previous version, which brought the named variables (`?x`) and the Malli validation.
+- **[remote-pull](https://github.com/robertluo/remote-pull)**: the HTTP transport of `lasagna-pull`.
+- **[Specter](https://github.com/redplanetlabs/specter)**: composes paths to walk and change nested data.
+- **[Meander](https://github.com/noprompt/meander)**: a general term rewriting system, with patterns that also look like the data.
 
 ## License
 

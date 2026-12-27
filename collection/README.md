@@ -4,23 +4,10 @@
 
 Part of the [Lasagna Pattern](https://github.com/flybot-sg/lasagna-pattern) toolbox.
 
-CRUD collection abstraction that wraps any data source in a uniform `ILookup + Seqable + Mutable` interface.
+`collection` lets you read and write your database like a Clojure collection. There are two parts:
 
-## Rationale
-
-Databases, APIs and in-memory maps each have their own interface. A collection gives them one:
-
-- **`get` and `seq`**: a collection implements `ILookup` and `Seqable`, so any code that reads a map reads it.
-- **One DataSource, many access levels**: write the storage once, then stack wrappers (`read-only`, `wrap-mutable`) for each role.
-- **Patterns**: a pattern reads a collection by key, as any `ILookup`.
-
-```clojure
-(def posts (coll/collection (->MyDataSource conn) {:id-key :post/id}))
-
-(def public     (coll/read-only posts))                           ; no writes
-(def restricted (coll/wrap-mutable posts ownership-check))        ; your write logic
-posts                                                             ; no restriction
-```
+- **You write a `DataSource`.** It is a protocol with 5 methods that say how to read and write in your database.
+- **We provide the `Collection`.** It takes your `DataSource`, and gives you `get`, `seq` and `count` to read, and `mutate!` to write.
 
 ## Installation
 
@@ -32,239 +19,129 @@ posts                                                             ; no restricti
 [sg.flybot/lasagna-collection "RELEASE"]
 ```
 
-The only dependency is `org.clojure/clojure`. It runs on [ClojureCLR](https://github.com/clojure/clojure-clr) too.
+## Write your DataSource
 
-## Quick Start
+These are the 5 methods that you write for your database:
 
-### With atom-source (in-memory)
+| Method | What it must return |
+|---|---|
+| `(fetch this query)` | The item, or nil. The query is a map, such as `{:id 1}` |
+| `(list-all this)` | All the items |
+| `(create! this data)` | The new item, with its id |
+| `(update! this query data)` | The updated item, or nil if there is none |
+| `(delete! this query)` | `true` if it deleted something, `false` if not |
+
+The [root README](../README.md#collections) shows how to write them for Datahike, and you can also look at the [posts of our website](../examples/flybot-site/src/sg/flybot/flybot_site/server/system/db/post.cljc).
+
+If you do not have a database yet, we provide one `DataSource`, `atom-source`, which keeps the items in an atom. We use it in the examples below.
+
+## Use the Collection
+
+Give your `DataSource` to `coll/collection`, and you get a `Collection`:
 
 ```clojure
 (require '[sg.flybot.lasagna.collection :as coll])
 
-(def src (coll/atom-source))
-(def items (coll/collection src))
+(def source
+  (coll/atom-source {:initial [{:id 1 :title "A wizard is never late" :author "Gandalf"}
+                               {:id 2 :title "Fly, you fools" :author "Gandalf"}]}))
 
-;; Clojure's own functions read it
-(seq items)          ;=> nil
-(get items {:id 1})  ;=> nil
-
-;; mutate! writes
-(coll/mutate! items nil {:name "Alice"})    ;=> {:name "Alice", :id 1}, create
-(coll/mutate! items {:id 1} {:name "Bob"})  ;=> {:name "Bob", :id 1}, update
-(coll/mutate! items {:id 1} nil)            ;=> true, delete
+(def posts (coll/collection source))
 ```
 
-### With initial data
+From now on, you only use `posts`. You never call the 5 methods yourself, the `Collection` does it for you:
+
+| You call | It runs your method |
+|---|---|
+| `(get posts {:id 1})` | `fetch` |
+| `(seq posts)` | `list-all` |
+| `(count posts)` | `list-all`, and counts the items |
+| `(coll/mutate! posts nil {:title "Mellon"})` | `create!`, because there is no query |
+| `(coll/mutate! posts {:id 1} {:title "Mellon"})` | `update!` |
+| `(coll/mutate! posts {:id 1} nil)` | `delete!`, because there is no value |
+
+For instance:
 
 ```clojure
-(def users-src
-  (coll/atom-source
-   {:initial [{:id 1 :name "Alice"}
-              {:id 2 :name "Bob"}]}))
+(get posts {:id 1})
+;=> {:id 1, :title "A wizard is never late", :author "Gandalf"}
 
-(def users (coll/collection users-src))
-(count users)  ;=> 2
+(coll/mutate! posts nil {:title "You shall not pas" :author "Gandalf"})
+;=> {:title "You shall not pas", :author "Gandalf", :id 3}
+
+(coll/mutate! posts {:id 3} {:title "You shall not pass"})
+;=> {:title "You shall not pass", :author "Gandalf", :id 3}
+
+(coll/mutate! posts {:id 3} nil)
+;=> true
+
+(count posts)
+;=> 2
 ```
 
-### Custom DataSource (e.g., Datahike)
-
-Implement the `DataSource` protocol for your storage:
+By default, you find an item by its `:id`. If you want to use another key, or several, give them to `collection`:
 
 ```clojure
-(defrecord MyDataSource [conn]
-  coll/DataSource
-  (fetch [_ query] ...)         ; query is a map, e.g. {:post/id 3}; the item or nil
-  (list-all [_] ...)            ; a seq of all items
-  (create! [_ data] ...)        ; the created item, with its generated id
-  (update! [_ query data] ...)  ; the updated item, or nil
-  (delete! [_ query] ...))      ; true when it deleted, else false
+(def users
+  (coll/collection
+   (coll/atom-source {:id-key :user/id :initial [{:user/id 1 :user/email "gandalf@shire.me"}]})
+   {:id-key  :user/id
+    :indexes #{#{:user/id} #{:user/email}}}))
 
-(def posts (coll/collection (->MyDataSource conn)
-                            {:id-key  :post/id
-                             :indexes #{#{:post/id}}}))
+(get users {:user/email "gandalf@shire.me"})
+;=> {:user/id 1, :user/email "gandalf@shire.me"}
 ```
 
-`create!` and `update!` return the whole item, in the shape `fetch` returns: the client gets it back from a write. See [examples/flybot-site/.../db/post.cljc](../examples/flybot-site/src/sg/flybot/flybot_site/server/system/db/post.cljc) for a Datahike implementation.
+## Choose who can write
 
-Create the DataSource and its collection once. Build per request only the wrappers that need the request, such as an ownership check for the current user.
+You usually do not want everybody to write. We provide two functions that wrap a `Collection`, so you do not have to change your `DataSource`.
 
-## Protocols
-
-`DataSource` is [above](#custom-datasource-eg-datahike). `Mutable` has one method, `mutate!`, which the [Quick Start](#with-atom-source-in-memory) shows. `Collection` and `wrap-mutable` implement it.
-
-### Wireable
-
-Wire serialization protocol for Transit/EDN encoding. Converts custom types to plain Clojure data for HTTP transport.
+If nobody can write, use `read-only`:
 
 ```clojure
-(defprotocol Wireable
-  (->wire [this] "Convert to serializable Clojure data."))
+(def public-posts (coll/read-only posts))
 ```
 
-Collections serialize to vectors. Custom types implement their own conversion:
+If it depends on the user, use `wrap-mutable`. The reads stay the same, but each `mutate!` calls a function that you write, with the collection, the query and the value. Here, a user can only change their own posts:
 
 ```clojure
-;; a lookup that cannot list its items serializes as nil
-(reify coll/Wireable
-  (->wire [_] nil))
-```
-
-### TxSource
-
-`transact!` runs a batch of writes: all of them or none. It returns the snapshot after them. `snapshot` returns the current state. `atom-source` implements it.
-
-```clojure
-(def src (coll/atom-source))
-
-(coll/transact! src
-  [{:op :create :data {:title "Post 1"}}
-   {:op :create :data {:title "Post 2"}}
-   {:op :update :query {:id 1} :data {:title "Updated"}}
-   {:op :delete :query {:id 2}}])
-;=> {1 {:title "Updated", :id 1}}
-```
-
-## Errors
-
-A wrapper refuses a read or a write by returning an error value in place of the data. `error` makes one. `error?` checks for one. A plain `:error` key is data.
-
-```clojure
-(coll/error :forbidden "Not yours") ;=> {::coll/error {:type :forbidden :message "Not yours"}}
-```
-
-## Write keys
-
-A write key `[query value]` holds the arguments of `mutate!`. `run-key` runs it: `mutate!` on a `Mutable` collection, a `:not-found` error on nil, a `:forbidden` error on any other. An update or a delete that matches no item is a `:not-found` error too. It passes any other key to `get`, which only reads.
-
-```clojure
-(def items (coll/collection (coll/atom-source)))
-
-(coll/run-key items [nil {:name "Alice"}])     ;=> {:name "Alice", :id 1}
-(coll/run-key items [{:id 1} {:name "Bob"}])   ;=> {:name "Bob", :id 1}
-(coll/run-key items {:id 1})                   ;=> {:name "Bob", :id 1}, as get
-(coll/run-key items [{:id 1} nil])             ;=> true
-
-(coll/run-key (coll/read-only items) [{:id 1} nil])
-;=> {::coll/error {:type :forbidden :message "Collection is read-only"}}
-```
-
-`write-key?` checks for a write key. `write-op` names its write: `:create`, `:update` or `:delete`.
-
-## Wrappers
-
-### read-only
-
-Reads go to the inner collection. Writes are not possible:
-
-```clojure
-(def public (coll/read-only posts))
-
-(seq public)                ; reads posts
-(get public {:post/id 1})   ; reads posts
-(coll/mutate! public nil {:title "New"})
-;; throws: the wrapper does not implement Mutable
-```
-
-### wrap-mutable
-
-Each write calls your function with the inner collection, the query and the value. Reads go to the inner collection:
-
-```clojure
-(def restricted
+(defn posts-of [user]
   (coll/wrap-mutable posts
-    (fn [inner query value]
+    (fn [posts query value]
       (cond
-        ;; CREATE: inject author
-        (and (nil? query) (some? value))
-        (coll/mutate! inner nil (assoc value :author current-user))
+        (nil? query)
+        (coll/mutate! posts nil (assoc value :author user))
 
-        ;; UPDATE/DELETE: check ownership
-        (some? query)
-        (if (owns? current-user query)
-          (coll/mutate! inner query value)
-          (coll/error :forbidden "Not yours"))))))
+        (= user (:author (get posts query)))
+        (coll/mutate! posts query value)
 
-(seq restricted)                                ; reads posts
-(get restricted {:post/id 1})                   ; reads posts
-(coll/mutate! restricted nil {:title "New"})    ; calls the function
+        :else
+        (coll/error :forbidden "Not your post")))))
+
+(coll/mutate! (posts-of "Saruman") {:id 1} {:title "Mine now"})
+;=> {::coll/error {:type :forbidden, :message "Not your post"}}
 ```
 
-### lookup
+## Values that are not a list
 
-A map you can read but not list, where some fields are cheap and some cost a query:
+Some values are not a list of items, such as the profile of a user. For these, you do not need a `DataSource`: put the values in a map, and give it to `lookup`. If a value needs a query, put it in a `delay`, and the query only runs if somebody reads this value:
 
 ```clojure
-(def info (coll/lookup {:id     42
-                        :name   "Alice"
-                        :stats  (delay (expensive-db-query conn 42))}))  ; lazy
+(def me
+  (coll/lookup {:name       "Gandalf"
+                :post-count (delay (count posts))}))
 
-(:id info)          ;=> 42
-(:stats info)       ; runs expensive-db-query, once
-(coll/->wire info)  ;=> {:id 42, :name "Alice", :stats {...}}
+(:name me)       ;=> "Gandalf"
+(:post-count me) ;=> 2
 ```
 
-`get` and `->wire` deref a delay. They share it, so the query runs at most once.
+## Next step
 
-`lookup` takes keys of any type, from a fixed map. To compute the value from the key, such as a post's history from `{:post/id 3}`, `reify` `ILookup` and `Wireable`:
-
-```clojure
-(defn history-lookup [conn]
-  (reify
-    clojure.lang.ILookup
-    (valAt [_ query]
-      (when-let [id (:post/id query)]
-        (post-history @conn id)))
-    (valAt [this q nf] (or (.valAt this q) nf))
-
-    coll/Wireable
-    (->wire [_] nil)))   ; cannot be enumerated, so it serializes as nil
-```
-
-## Collection Options
-
-```clojure
-(coll/collection data-source
-  {:id-key  :post/id                ; primary key field (default :id)
-   :indexes #{#{:post/id}           ; the key sets a query may use
-              #{:post/author}}})    ; allows (get coll {:post/author "alice"})
-```
-
-`get` throws on a key that is not a map, and on a query that holds no index and no `id-key`.
-
-## Public API
-
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `collection` | `[src]` or `[src opts]` | A Collection over a DataSource |
-| `atom-source` | `[]` or `[opts]` | An atom-backed DataSource and TxSource |
-| `read-only` | `[coll]` | `coll` without writes |
-| `wrap-mutable` | `[coll mutate-fn]` | `coll` with `mutate-fn` for writes |
-| `run-key` | `[coll k]` | `mutate!` for a write key, `get` for any other key |
-| `write-key?` | `[k]` | True for a write key `[query value]` |
-| `write-op` | `[query value]` | `:create`, `:update`, `:delete`, or nil for nil nil |
-| `error` | `[type message]` | Error value a wrapper returns to refuse a read or a write |
-| `error?` | `[v]` | True for an `error` value |
-| `lookup` | `[field-map]` | An ILookup and Wireable over a map, which derefs delays |
-| `mutate!` | `[coll query value]` | Protocol: create/update/delete |
-| `->wire` | `[x]` | Protocol: convert to serializable data |
-| `transact!` | `[src mutations]` | Protocol: atomic batch mutations |
-| `snapshot` | `[src]` | Protocol: get immutable state snapshot |
-
-### atom-source options
-
-```clojure
-{:id-key  :id       ; primary key field (default :id)
- :initial [...]}    ; initial data as a vector or an {id item} map
-```
+To use your collections from a browser or another service, have a look at [remote](../remote).
 
 ## Development
 
-Run from the repository root:
-
 ```bash
-bb rct collection     # Run RCT tests only
-bb test collection    # Run RCT tests (same as bb rct)
-bb dev collection     # Start REPL
-bb cljs-test collection   # Run the clojure.test suite on node
-bb cljr-test collection   # Run the RCT suite on ClojureCLR (needs cljr)
+bb test collection   # run the tests
+bb dev collection    # start a REPL
 ```

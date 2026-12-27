@@ -32,6 +32,59 @@ components it touches, and the label matches the commit scope:
 
 - `comp:<component>` for each of: `pattern`, `collection`, `remote`, `sync`, `flybot-site`, `kanban`, `pull-playground`
 
+## Development
+
+### Prerequisites
+
+[devenv](https://devenv.sh) provides the whole toolchain, pinned, on macOS and Linux:
+
+```bash
+devenv shell    # JDK 21, Clojure CLI, Babashka, Node.js, cljr
+devenv test     # every suite CI runs: bb test, bb cljr-test, bb cljs-test
+```
+
+CI runs the same environment. Without devenv, install them yourself:
+
+- [Babashka](https://github.com/babashka/babashka) (for task running)
+- [Clojure CLI](https://clojure.org/guides/install_clojure) 1.11+
+- Java 11+
+- [`cljr`](https://github.com/clojure/clr.core.cli) (optional, ClojureCLR tests, see [ClojureCLR](#clojureclr))
+- [Node.js](https://nodejs.org) (optional, ClojureScript tests)
+
+### Tasks
+
+All tasks are run from the repository root.
+
+| Task | Description |
+|------|-------------|
+| `bb list` | List all components |
+| `bb test [component]` | Run the Kaocha suites: Rich Comment Tests (RCT), in the source files, and integration tests |
+| `bb rct [component]` | Run the RCT only, for fast feedback |
+| `bb cljr-test [component]` | Run every suite on ClojureCLR (needs `cljr`) |
+| `bb cljs-test [component]` | Run the ClojureScript suites on node (components with a `cljs-test` task) |
+| `bb dev <component>` | Start REPL with dev config |
+| `bb nrepl <component>` | Start nREPL server |
+| `bb clean [component]` | Clean build artifacts |
+| `bb serve <component>` | Serve static UI (if component supports it) |
+| `bb server <component>` | Start backend server (if component supports it) |
+
+Without `[component]`, a task runs for all of them.
+
+### ClojureCLR
+
+`pattern` and `collection` run on [ClojureCLR](https://github.com/clojure/clojure-clr). devenv provides `cljr`; without it, install it with the .NET 10 SDK (8 also works):
+
+```bash
+dotnet tool install --global Clojure.Main --version 1.12.6
+dotnet tool install --global Clojure.Cljr --version 0.1.0-beta1
+```
+
+```bash
+bb cljr-test [component]   # generate the RCT test file, run every suite on ClojureCLR
+```
+
+`cljr` reads each component's `deps-clr.edn`. [rct-clr](https://github.com/flybot-sg/rct-clr) turns the RCT blocks under `src` into a `clojure.test` file in `test-clr/` (generated, not committed). Malli has no CLR port, so RCT blocks that need it live under `test/`. `remote` and `sync` do not run on ClojureCLR.
+
 ## Pull requests
 
 Pull requests target `main`. Branch from it, named `<issue-number>-<short-description>`, e.g. `16-validate-mutation-input`.
@@ -64,7 +117,7 @@ Run the local gate first. CI runs the same checks in the same [devenv](https://d
 devenv test
 ```
 
-That runs `bb test` (JVM), `bb cljr-test` (ClojureCLR) and `bb cljs-test` (node). Without devenv, run those three with the toolchain listed in the README's prerequisites.
+That runs `bb test` (JVM), `bb cljr-test` (ClojureCLR) and `bb cljs-test` (node). Without devenv, run those three with the toolchain listed under [Prerequisites](#prerequisites).
 
 ## Commits
 

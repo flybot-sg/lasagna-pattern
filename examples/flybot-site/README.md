@@ -1,137 +1,90 @@
 # Flybot Site
 
-Live at [flybot.sg](https://www.flybot.sg) — public company blog with employee-authored content.
+This is the code of [flybot.sg](https://www.flybot.sg), the website of our company, where the employees write the blog posts. It is also the biggest example of what you can do with Lasagna Pattern: the browser reads and writes everything with patterns, on one endpoint.
 
-## Rationale
+| Library | What the site does with it |
+|---|---|
+| [collection](../../collection) | Puts the posts, the users and the roles of [Datahike](https://github.com/replikativ/datahike) behind collections, so a member can only edit their own posts |
+| [remote](../../remote) | Serves the API to the browser, and checks every pattern with a schema |
+| [pattern](../../pattern) | Is what `remote` uses to match the patterns |
 
-This is an **example application** demonstrating how the pull pattern toolbox can be used in real-world web development. It shows:
+## Run it on your machine
 
-- **Pattern-based API** - Role-scoped CRUD using pull patterns
-- **Lazy collections** - Datahike wrapped as `ILookup` collections
-- **Ownership wrappers** - Members can only edit their own posts
-- **Full-stack Clojure** - Same patterns work client and server side
-
-## How Components Are Used
-
-| Component | Usage in flybot-site |
-|-----------|---------------------|
-| [pattern](../../pattern) | Pattern matching for API queries and mutations |
-| [collection](../../collection) | DataSource protocol for posts/users with ownership wrappers |
-| [remote](../../remote) | HTTP API handler that processes pull patterns from the frontend |
-
-## Quick Start
-
-All commands are run from the **repository root** (see [root README](../../README.md) for full task list):
+You need [Babashka](https://github.com/babashka/babashka), Clojure and Node. From the root of the repository, start a REPL:
 
 ```bash
-bb dev examples/flybot-site    # Start nREPL (includes shadow-cljs support)
+bb dev examples/flybot-site
 ```
 
-Install JS dependencies once. Every `bb` task that builds the frontend (`dev`, `watch`, `serve`, `deploy`) vendors the self-hosted mermaid bundle itself:
+Then start the server:
 
-```bash
-cd examples/flybot-site && npm install
-```
-
-In REPL:
 ```clojure
-(user/start!)  ; Start server on port 8080 (dev mode with auto-login)
+(user/start!)
+```
 
-;; For frontend hot reload:
-(require '[shadow.cljs.devtools.server :as shadow-server])
-(require '[shadow.cljs.devtools.api :as shadow])
+The database is in memory, with some example posts, and you are logged in as Alice, who has all the roles.
+
+For the frontend, start shadow-cljs in the same REPL, and open http://localhost:3000:
+
+```clojure
+(require '[shadow.cljs.devtools.server :as shadow-server]
+         '[shadow.cljs.devtools.api :as shadow])
+
 (shadow-server/start!)
-(shadow/watch :app)  ; Frontend at http://localhost:3000
+(shadow/watch :app)
 ```
 
-## System Lifecycle
+## The API
 
-The system uses [fun-map](https://github.com/robertluo/fun-map) for dependency injection. See `dev/user.clj` for convenient functions to start/stop the system with different configurations:
+Each role is a key at the top of the API:
+
+| Role | Who has it | What it can do |
+|---|---|---|
+| `:guest` | Everybody | Read the posts |
+| `:member` | An employee who is logged in | Write their own posts |
+| `:admin` | A member chosen by an owner | Write any post |
+| `:owner` | The emails in `BLOG_OWNER_EMAILS` | Manage the users and their roles |
+
+You can try it in the REPL:
 
 ```clojure
-;; dev/user.clj provides:
-(start!)                    ; Default dev mode (auto-login, in-memory DB)
-(start! {:mode :dev-oauth}) ; Dev mode with real OAuth2 flow
-(sys/stop!)                 ; Stop the system
+(require '[sg.flybot.lasagna.remote.client :as client])
+
+(def pull (client/connect "http://localhost:8080/api"))
+
+;; read a post
+(pull '{:guest {:posts {{:post/id 1} ?post}}})
+
+;; create a post
+(pull '{:member {:posts {[nil {:post/title "New" :post/content "Hi"}] {:post/id ?id}}}})
+
+;; list the users
+(pull '{:owner {:users ?users}})
 ```
 
-The `dev-cfg` map in `user.clj` shows all available configuration options.
+## Where to look in the code
+
+Everything is in `src/sg/flybot/flybot_site`:
+
+- `server/system/api.clj` is the API, with the roles and the schema. Start with this one.
+- `server/system/db/post.cljc` is the `DataSource` of the posts.
+- `server/system.clj` starts the database and the server.
+- `ui/core.cljc` sends the patterns from the browser.
 
 ## Configuration
 
-Environment variables (see `.env.example`):
+On your machine, you do not need any. For production, all the environment variables are in [.env.example](./.env.example).
 
-| Variable | Description |
-|----------|-------------|
-| `SERVER_PORT` | HTTP port (default: 8080) |
-| `DATAHIKE_BACKEND` | `:mem`, `:file`, or `:s3` |
-| `GOOGLE_CLIENT_ID` | OAuth client ID |
-| `BLOG_OWNER_EMAILS` | Comma-separated owner emails |
-| `BLOG_ALLOWED_ORIGINS` | Comma-separated origins allowed to call `/api` from a browser; empty means none. Prod needs `https://pattern.flybot.sg` |
-
-## Role-Based API
-
-| Role | Who | Resources |
-|------|-----|-----------|
-| `:guest` | Anyone | `:posts` read-only |
-| `:member` | Logged-in employee | `:posts` CRUD on own posts, `:posts/history`, `:me`, `:me/profile` |
-| `:admin` | Granted by an owner | `:posts` CRUD on any post |
-| `:owner` | `BLOG_OWNER_EMAILS` | `:users`, `:users/roles` |
-
-On first login a user is granted `:member`, or all three roles when the email is in `BLOG_OWNER_EMAILS`. Roles are cached in the session cookie, so a grant or revoke applies at that user's next login.
-
-Patterns use role as top-level key:
-
-```clojure
-'{:guest {:posts ?all}}                                                     ; List posts (public)
-'{:guest {:posts {{:post/id 1} ?post}}}                                     ; Read post (public)
-'{:member {:posts {[nil {:post/title "New" :post/content "Hi"}] ?post}}}    ; Create (member)
-'{:member {:posts {[{:post/id 1} {:post/title "X"}] ?post}}}                ; Update own (member)
-'{:member {:posts/history {{:post/id 1} ?versions}}}                        ; Post history (member)
-'{:member {:me ?user}}                                                      ; Current user (member)
-'{:member {:me/profile ?profile}}                                           ; Own profile (member)
-'{:admin {:posts {[{:post/id 1} nil] ?_}}}                                  ; Delete any (admin)
-'{:owner {:users ?all}}                                                     ; List users (owner)
-'{:owner {:users/roles {[nil {:user/id "u1" :role/name :admin}] ?_}}}       ; Grant a role (owner)
-'{:owner {:users/roles {[{:user/id "u1" :role/name :admin} nil] ?_}}}       ; Revoke a role (owner)
-```
-
-The API schema declares each role's writes, so a write it refuses never runs.
-
-## Architecture
-
-```
-src/sg/flybot/flybot_site/
-├── server/
-│   ├── system.clj       # fun-map DI system
-│   └── system/
-│       ├── api.clj      # API handler (uses remote + pattern)
-│       ├── auth.clj     # OAuth + roles
-│       ├── db.clj       # Datahike collections (uses collection)
-│       └── cfg.cljc     # Config schema (Malli)
-└── ui/
-    ├── core.cljs        # Entry point + dispatch
-    ├── state.cljc       # Pure state functions
-    └── views.cljc       # Replicant hiccup
-```
-
-## Development
+## Tests
 
 ```bash
-bb rct examples/flybot-site    # Run RCT tests only
-bb test examples/flybot-site   # Run full Kaocha suite (RCT + integration tests)
+bb test examples/flybot-site
 ```
-
-This component has both RCT tests in source files and integration tests in `test/`.
 
 ## Deployment
 
-From the repo root:
+Change the version in `resources/version.edn`, merge it, then run this. The CI does the rest:
 
 ```bash
 bb tag examples/flybot-site
 ```
-
-Reads `resources/version.edn`, creates a `flybot-site-v<version>` tag, and pushes it. CI builds the container via `bb deploy` and pushes to ECR. App Runner picks up the `latest` tag automatically.
-
-Bump `resources/version.edn` before tagging.
