@@ -3,8 +3,7 @@
    CLR."
   (:require
    [clojure.test :refer [deftest is testing]]
-   [sg.flybot.lasagna.collection :as coll]
-   [sg.flybot.lasagna.collection.malli :refer [wire-form]]))
+   [sg.flybot.lasagna.collection :as coll]))
 
 (def alice {:id 1 :name "Alice"})
 (def bob {:id 2 :name "Bob"})
@@ -43,6 +42,3 @@
     (doseq [c [(users) (coll/lookup {:id 1})]]
       (is (= [nil {:name "Eve"}]
              (coll/run-key (coll/wrap-mutable c (fn [_ q v] [q v])) [nil {:name "Eve"}]))))))
-
-(deftest wire-form-test
-  (is (= [:re "a+"] (wire-form [:re #"a+"]))))

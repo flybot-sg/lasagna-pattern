@@ -31,11 +31,9 @@
   (:require
    [sg.flybot.flybot-site.server.system.db :as db]
    [sg.flybot.lasagna.collection :as coll]
-   [sg.flybot.lasagna.collection.malli :as coll-malli]
-   [sg.flybot.lasagna.pattern.malli]
+   [sg.flybot.lasagna.pattern.malli :as pm]
    [flybot.oie.authz :as oie-authz]
    [flybot.oie.core :as oie]
-   [malli.core :as m]
    [malli.util :as mu]))
 
 ;;=============================================================================
@@ -44,45 +42,41 @@
 
 (def ^:private public-author-schema
   "Schema for post author visible to guests (no PII)."
-  (m/schema
-   [:map {:doc "Public author info"}
-    [:user/name {:doc "Display name"} :string]
-    [:user/slug {:doc "URL-safe identifier"} :string]
-    [:user/picture {:doc "Profile picture URL"} :string]]))
+  [:map {:doc "Public author info"}
+   [:user/name {:doc "Display name"} :string]
+   [:user/slug {:doc "URL-safe identifier"} :string]
+   [:user/picture {:doc "Profile picture URL"} :string]])
 
 (def ^:private author-schema
   "Schema for post author visible to authenticated users (no Google ID)."
-  (m/schema
-   [:map {:doc "Author info"}
-    [:user/email {:doc "User email"} :string]
-    [:user/name {:doc "Display name"} :string]
-    [:user/slug {:doc "URL-safe identifier"} :string]
-    [:user/picture {:doc "Profile picture URL"} :string]]))
+  [:map {:doc "Author info"}
+   [:user/email {:doc "User email"} :string]
+   [:user/name {:doc "Display name"} :string]
+   [:user/slug {:doc "URL-safe identifier"} :string]
+   [:user/picture {:doc "Profile picture URL"} :string]])
 
 (def user-schema
   "Schema for a user (full, owner-only)."
-  (m/schema
-   [:map {:doc "User account"}
-    [:user/id {:doc "Google user ID"} :string]
-    [:user/email {:doc "User email"} :string]
-    [:user/name {:doc "Display name"} :string]
-    [:user/slug {:doc "URL-safe identifier"} :string]
-    [:user/picture {:doc "Profile picture URL"} :string]
-    [:user/roles {:doc "Granted role names"} [:set :keyword]]]))
+  [:map {:doc "User account"}
+   [:user/id {:doc "Google user ID"} :string]
+   [:user/email {:doc "User email"} :string]
+   [:user/name {:doc "Display name"} :string]
+   [:user/slug {:doc "URL-safe identifier"} :string]
+   [:user/picture {:doc "Profile picture URL"} :string]
+   [:user/roles {:doc "Granted role names"} [:set :keyword]]])
 
 (def post-schema
   "Schema for a single post."
-  (m/schema
-   [:map {:doc "Blog post"}
-    [:post/id {:doc "Unique identifier"} :int]
-    [:post/title {:doc "Post title"} :string]
-    [:post/content {:doc "Markdown content"} :string]
-    [:post/author {:doc "Author (user reference)" :optional true} [:maybe author-schema]]
-    [:post/tags {:doc "List of tags"} [:vector :string]]
-    [:post/pages {:doc "Page memberships" :optional true} [:vector :string]]
-    [:post/featured? {:doc "Featured post" :optional true} :boolean]
-    [:post/created-at {:doc "Creation timestamp"} :any]
-    [:post/updated-at {:doc "Last update timestamp"} :any]]))
+  [:map {:doc "Blog post"}
+   [:post/id {:doc "Unique identifier"} :int]
+   [:post/title {:doc "Post title"} :string]
+   [:post/content {:doc "Markdown content"} :string]
+   [:post/author {:doc "Author (user reference)" :optional true} [:maybe author-schema]]
+   [:post/tags {:doc "List of tags"} [:vector :string]]
+   [:post/pages {:doc "Page memberships" :optional true} [:vector :string]]
+   [:post/featured? {:doc "Featured post" :optional true} :boolean]
+   [:post/created-at {:doc "Creation timestamp"} :any]
+   [:post/updated-at {:doc "Last update timestamp"} :any]])
 
 (def ^:private post-key
   "One post by id."
@@ -96,14 +90,9 @@
   "Schema for a historical version of a post (no author email)."
   (mu/merge
    guest-post-schema
-   (m/schema
-    [:map {:doc "Historical version"}
-     [:version/tx {:doc "Transaction ID"} :int]
-     [:version/timestamp {:doc "When this version was created"} :any]])))
-
-(def ^:private guest-posts-schema
-  "Schema for guest posts collection."
-  (m/schema [:vector {:ilookup post-key} guest-post-schema]))
+   [:map {:doc "Historical version"}
+    [:version/tx {:doc "Transaction ID"} :int]
+    [:version/timestamp {:doc "When this version was created"} :any]]))
 
 (def ^:private writable-post-keys
   "Fields a client may set through the API. Server-generated fields
@@ -125,80 +114,70 @@
   "Keys a role may read and write posts with. Same for :member and :admin:
    the two differ in *which* posts they may touch (ownership, enforced by
    member-posts), not in which fields they may set."
-  (coll-malli/key-schema
-   {:read   post-key
-    :create post-create-input
-    :update [post-key post-update-input]
-    :delete post-key}))
+  [:orn
+   [:read post-key]
+   [:create [:tuple :nil post-create-input]]
+   [:update [:tuple post-key post-update-input]]
+   [:delete [:tuple post-key :nil]]])
 
 (def ^:private posts-schema
   "Schema for posts a role reads and writes with `post-keys`."
-  (m/schema [:vector {:ilookup post-keys} post-schema]))
-
-(def ^:private role-name-schema
-  "The roles this API can grant. Anything else is a typo, not a role."
-  (m/schema [:enum :member :admin :owner]))
+  [:or [:vector post-schema] [:map-of post-keys post-schema]])
 
 (def ^:private role-grant-input
   "Input schema for granting a role (CREATE on :users/roles)."
-  (m/schema [:map {:closed true}
-             [:user/id :string]
-             [:role/name role-name-schema]]))
+  [:map {:closed true}
+   [:user/id :string]
+   [:role/name [:enum :member :admin :owner]]])
 
 (def ^:private role-keys
-  "Keys of :users/roles: grant is CREATE, revoke is DELETE of the same map."
-  (coll-malli/key-schema
-   {:read   [:map {:closed true} [:user/id :string]]
-    :create role-grant-input
-    :delete role-grant-input}))
+  "Write keys of :users/roles: grant is CREATE, revoke is DELETE of the same map."
+  [:orn
+   [:create [:tuple :nil role-grant-input]]
+   [:delete [:tuple role-grant-input :nil]]])
 
 (def ^:private role-schema
   "A role in :users/roles."
   [:map [:role/name :keyword]])
 
-(def ^:private history-schema
-  "Schema for post history lookup."
-  (m/schema [:map-of post-key [:vector version-schema]]))
-
 (def ^:private me-schema
   "Schema for current user info."
-  (m/schema [:map
-             [:email :string]
-             [:name :string]
-             [:picture :string]
-             [:slug {:optional true} [:maybe :string]]
-             [:roles [:set :keyword]]]))
-
-(def ^:private role-detail-schema
-  "Schema for a role with grant date."
-  (m/schema [:map
-             [:role/name :keyword]
-             [:role/granted-at :any]]))
+  [:map
+   [:email :string]
+   [:name :string]
+   [:picture :string]
+   [:slug {:optional true} [:maybe :string]]
+   [:roles [:set :keyword]]])
 
 (def ^:private profile-schema
   "Schema for user profile data."
-  (m/schema [:map
-             [:post-count :int]
-             [:revision-count :int]
-             [:roles [:vector role-detail-schema]]]))
+  [:map
+   [:post-count :int]
+   [:revision-count :int]
+   [:roles [:vector [:map
+                     [:role/name :keyword]
+                     [:role/granted-at :any]]]]])
 
 (def schema
   "Public API schema. remote refuses a pattern on a key it does not declare,
    and drops from each response the fields it does not declare.
    Role-as-top-level structure - each role key contains its accessible resources."
-  {:guest (m/schema [:map
-                     [:posts guest-posts-schema]])
-   :member (m/schema [:maybe [:map
-                              [:posts posts-schema]
-                              [:posts/history history-schema]
-                              [:me me-schema]
-                              [:me/profile profile-schema]]])
-   :admin (m/schema [:maybe [:map
-                             [:posts posts-schema]]])
-   :owner (m/schema [:maybe [:map
-                             [:users [:vector user-schema]]
-                             [:users/roles [:map-of role-keys
-                                            [:or [:vector role-schema] role-schema]]]]])})
+  (pm/schema
+   [:map
+    [:guest [:map
+             [:posts [:or [:vector guest-post-schema] [:map-of post-key guest-post-schema]]]]]
+    [:member [:maybe [:map
+                      [:posts posts-schema]
+                      [:posts/history [:map-of post-key [:vector version-schema]]]
+                      [:me me-schema]
+                      [:me/profile profile-schema]]]]
+    [:admin [:maybe [:map
+                     [:posts posts-schema]]]]
+    [:owner [:maybe [:map
+                     [:users [:vector user-schema]]
+                     [:users/roles [:or
+                                    [:map-of [:map {:closed true} [:user/id :string]] [:vector role-schema]]
+                                    [:map-of role-keys role-schema]]]]]]]))
 
 (def ^:private sample-data
   "Handcrafted sample data for GET /api/_schema introspection.
@@ -286,10 +265,10 @@
 
 ^:rct/test
 (comment
-  (require '[sg.flybot.lasagna.pattern.impl :as impl])
+  (require '[malli.core :as m] '[sg.flybot.lasagna.pattern.impl :as impl]
+           '[sg.flybot.lasagna.pattern.schema :as schema])
 
-  (m/validate [:map [:guest (:guest schema)] [:member (:member schema)]]
-              sample-data) ;=> true
+  (m/validate (mu/select-keys (schema/form schema) [:guest :member]) sample-data) ;=> true
 
   (:vars ((impl/compile-pattern '{:guest {:posts {{:post/id 1} ?p}}} {:schema schema})
           (impl/vmr {:guest {:posts {{:post/id 1} :hit}}})))

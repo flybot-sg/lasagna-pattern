@@ -3,18 +3,21 @@
   #?(:clj
      (:require
       [clojure.test :refer [deftest is testing]]
-      [sg.flybot.lasagna.pattern :as p :refer [match-fn rule apply-rules failure? get-schema-info]]
-      [sg.flybot.lasagna.pattern.malli]
+      [sg.flybot.lasagna.pattern :as p :refer [match-fn rule apply-rules failure?]]
+      [sg.flybot.lasagna.pattern.malli :as pm]
+      [sg.flybot.lasagna.pattern.schema :as schema :refer [seq-of]]
       [malli.core :as m])
      :cljr
      (:require
       [clojure.test :refer [deftest is testing]]
-      [sg.flybot.lasagna.pattern :as p :refer [match-fn rule apply-rules failure? get-schema-info]])
+      [sg.flybot.lasagna.pattern :as p :refer [match-fn rule apply-rules failure?]]
+      [sg.flybot.lasagna.pattern.schema :as schema :refer [seq-of]])
      :cljs
      (:require
       [clojure.test :refer [deftest is testing]]
-      [sg.flybot.lasagna.pattern :as p :refer [apply-rules failure? get-schema-info]]
-      [sg.flybot.lasagna.pattern.malli]
+      [sg.flybot.lasagna.pattern :as p :refer [apply-rules failure?]]
+      [sg.flybot.lasagna.pattern.malli :as pm]
+      [sg.flybot.lasagna.pattern.schema :as schema :refer [seq-of]]
       [malli.core :as m]))
   #?(:cljs (:require-macros [sg.flybot.lasagna.pattern :refer [match-fn rule]])))
 
@@ -141,13 +144,51 @@
 #?(:cljr nil
    :default
    (deftest malli-schema-test
-     (testing "malli schema info extraction"
-       (let [schema (m/schema [:map [:name :string] [:age :int]])
-             info (get-schema-info schema)]
-         (is (= :map (:type info)))
-         (is (= #{:name :age} (:valid-keys info)))))
+     (testing "a recursive schema checks and trims at each depth"
+       (let [node   [:map [:n :int] [:kids [:vector [:ref ::node]]]]
+             schema (pm/schema [:schema {:registry {::node node}} ::node])]
+         (is (= {:n 1 :kids [{:n 2 :kids []}]}
+                ((match-fn ?t ?t {:schema schema}) {:n 1 :z 0 :kids [{:n 2 :z 0 :kids []}]})))
+         (is (failure? ((match-fn {:kids [{:kids [{:z ?z}]}]} ?z {:schema schema}) {})))))
 
-     (testing "malli nested schema"
-       (let [schema (m/schema [:vector :string])
-             info (get-schema-info schema)]
-         (is (= :seq (:type info)))))))
+     (testing "so does one that recurs through :orn and :catn"
+       (let [schema (pm/schema [:schema {:registry {::tag [:orn
+                                                           [:node [:catn [:name :keyword] [:body [:* [:schema [:ref ::tag]]]]]]
+                                                           [:leaf :string]]}}
+                                ::tag])]
+         (is (= [:a [:b "x"]] ((match-fn ?t ?t {:schema schema}) [:a [:b "x"]])))))
+
+     (testing "so does one that recurs through an :or of lists"
+       (let [schema (pm/schema [:schema {:registry {::n [:or [:vector :int] [:vector [:ref ::n]]]}} ::n])]
+         (is (= [[1] [[2]]] ((match-fn ?t ?t {:schema schema}) [[1] [[2]]])))))
+
+     (testing "the :form holds a regex as its source"
+       (is (= [:re "a+"] (schema/form (pm/schema [:re #"a+"])))))
+
+     (testing "an invalid Malli form throws at pm/schema"
+       (is (thrown? #?(:clj Exception :cljs js/Error) (pm/schema [:vecctor :int]))))))
+
+(deftest schema-without-malli-test
+  (testing "seq-of trims each element, checks a pattern, and refuses an edit, and a wrong schema at once"
+    (let [schema {:posts (seq-of {:id :number})}]
+      (is (= [{:id 1}] ((match-fn {:posts ?p} ?p {:schema schema}) {:posts [{:id 1 :password "pw"}]})))
+      (is (failure? ((match-fn {:posts [{:password ?p}]} ?p {:schema schema}) {:posts [{:password "pw"}]})))
+      (is (thrown? #?(:cljs js/Error :default Exception) (update-in schema [:posts 0] dissoc :id)))
+      (is (thrown-with-msg? #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) #"Not a schema"
+                            (seq-of [:number])))))
+  (testing ":symbol is a leaf"
+    (is (= 'x ((match-fn {:s ?s} ?s {:schema {:s :symbol}}) {:s 'x})))))
+
+(deftest schema-edit-test
+  (is (thrown? #?(:cljs js/Error :default Exception)
+               (dissoc #?(:cljr (schema/->Schema (schema/get-schema-info {:a :any})) :default (pm/schema [:map [:a :any]])) :a))))
+
+(deftest refused-schema-test
+  (doseq [schema [[:map [:name :string]]
+                  {:posts [:or [:vector :any] [:map-of :any :any]]}
+                  {:posts [{:id :number}]}
+                  {:status #{:on :off}}
+                  {:name :strnig}
+                  #?@(:cljr [] :default [(m/schema [:map [:name :string]]) {:guest (m/schema :map)}])]]
+    (is (thrown-with-msg? #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) #"pm/schema"
+                          (match-fn {} :ran {:schema schema})))))

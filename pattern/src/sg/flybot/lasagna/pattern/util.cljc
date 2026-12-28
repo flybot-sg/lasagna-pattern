@@ -46,6 +46,13 @@
   (contains-variables? 42) ;=> false
   )
 
+(defn regex?
+  "Returns true if x is a regex pattern"
+  [x]
+  #?(:clj (instance? java.util.regex.Pattern x)
+     :cljr (instance? System.Text.RegularExpressions.Regex x)
+     :cljs (regexp? x)))
+
 (defmacro vars->
   "Create a fn that destructures vars map.
    (vars-> [sym child] (mvar sym child))

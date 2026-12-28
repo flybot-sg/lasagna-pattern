@@ -62,39 +62,29 @@ Writes in one request run in no fixed order. Send writes that depend on each oth
 
 ## Schema
 
-`GET /_schema` returns `{:schema s}` with the api-fn's `:schema` as data (a function in it, such as a `:fn` check, is the symbol `fn`), and `:sample` when the api-fn gives one. It answers 404 when there is no schema.
+`GET /_schema` returns `{:schema s}` with the api-fn's `:schema` as data (a function in it, such as a `:fn` check, is the symbol `fn`), and `:sample` when the api-fn gives one. It answers 404 when there is no schema. To declare one, see [Schema](../README.md#schema) in the README.
 
-Malli properties, such as `:doc`, go to the client with the schema. Remote reads only `:ilookup`. Add any other property your clients need.
+Malli properties, such as `:doc`, go to the client with the schema. Add any property your clients need.
 
 ```clojure
 (def api-schema
-  {:user  (m/schema [:map {:doc "Current user"}
-                     [:name {:doc "Display name"} :string]])
-   :posts (m/schema [:vector {:ilookup true :doc "Blog posts"} post-schema])})
+  (pm/schema
+   [:map
+    [:user {:doc "Current user"}
+     [:map [:name {:doc "Display name"} :string]]]
+    [:posts {:doc "Blog posts"}
+     [:or
+      [:vector post-schema]
+      [:map-of post-keys post-schema]]]]))
 ```
 
-`:ilookup` on a `:vector` or `:sequential` allows a lookup by key, such as `{{:id 1} ?post}`. Without it, such a pattern fails to compile. `true` takes any map as key, so a write under it is `:schema-violation`. With a key schema in place of `true`, e.g. `{:ilookup [:map {:closed true} [:id :int]]}`, `{{:id "1"} ?post}` fails with `:invalid-pattern`, and `{{:slug "a"} ?post}` with `:schema-violation`. `[:map-of <key-schema> <value-schema>]` does the same.
+A refused key gets one of two errors. With a `:map-of` whose keys are `[:orn [:read [:map {:closed true} [:id :int]]] [:create [:tuple :nil [:map {:closed true} [:title :string]]]]]`:
 
-The root schema can be a plain map, as above, so middleware can `assoc` keys to it. Give each value as an `m/schema`. No rule knows a raw form such as `[:vector post-schema]`, so a pattern under it fails or binds nil. Metadata on the root map does not reach the client.
-
-### Schema Wire Format
-
-Malli schemas serialize naturally to Transit and EDN:
-
-| Wire Format | Malli Type | Meaning |
-|-------------|------------|---------|
-| `:string` | `:string` | String value |
-| `:int`, `:double` | `:int`, `:double` | Numeric values |
-| `:keyword` | `:keyword` | Keyword value |
-| `:boolean` | `:boolean` | Boolean value |
-| `:any` | `:any` | Any value |
-| `[:vector schema]` | `:vector` | Sequence of schema |
-| `[:map [:k schema] ...]` | `:map` | Map with typed keys |
-| `[:or ...]` | `:or` | Union of schemas |
-| `[:enum ...]` | `:enum` | Enum (set of allowed values) |
-| `[:maybe schema]` | `:maybe` | Optional/nullable |
-
-Documentation properties are inline with each field entry. Clients that don't need documentation can ignore the properties maps.
+| Pattern | Error |
+|---|---|
+| `{{:id "1"} ?post}`, `{[nil {:title 1}] ?post}` | `:invalid-pattern`, a wrong value |
+| `{{:slug "a"} ?post}`, `{[nil {:title "a" :x 1}] ?post}` | `:schema-violation`, a field no key declares |
+| `{[{:id 1} nil] ?post}` | `:schema-violation`, a write no key declares |
 
 ## Grammar
 

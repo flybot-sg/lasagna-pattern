@@ -4,12 +4,13 @@
    ## Server Quick Start
 
    ```clojure
-   (require '[sg.flybot.lasagna.remote :as remote])
+   (require '[sg.flybot.lasagna.remote :as remote]
+            '[sg.flybot.lasagna.pattern.malli :as pm])
 
    ;; Define API as a function: request → {:data ... :schema ...}
    (defn my-api [ring-request]
      {:data {:user {:name \"Alice\" :age 30}}
-      :schema {:user {:name :string :age :number}}})
+      :schema (pm/schema [:map [:user [:map [:name :string] [:age :int]]]])})
 
    ;; Create Ring handler
    (def handler (remote/make-handler my-api))
@@ -57,7 +58,7 @@
   "Create a Ring handler for pull-based API.
 
    Arguments:
-   - api-fn: Function (ring-request) → {:data lazy-map, :schema schema-map, :errors errors-config}
+   - api-fn: Function (ring-request) → {:data lazy-map, :schema schema, :errors errors-config}
 
    A `coll/error` value the pattern meets fails its path. The api-fn
    returns :errors config to map an error :type of your own to a status:

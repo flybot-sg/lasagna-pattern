@@ -32,7 +32,7 @@ posts                                                             ; no restricti
 [sg.flybot/lasagna-collection "RELEASE"]
 ```
 
-The only required dependency is `org.clojure/clojure`. Add `metosin/malli` to use [`key-schema`](#key-schema). The core namespace runs on [ClojureCLR](https://github.com/clojure/clojure-clr). Malli has no CLR port, so `key-schema` and `sample` do not.
+The only dependency is `org.clojure/clojure`. It runs on [ClojureCLR](https://github.com/clojure/clojure-clr) too.
 
 ## Quick Start
 
@@ -189,45 +189,6 @@ Each write calls your function with the inner collection, the query and the valu
 (coll/mutate! restricted nil {:title "New"})    ; calls the function
 ```
 
-### key-schema
-
-`key-schema` returns the Malli schema of the keys that a pattern may use on a collection. Requires `metosin/malli`. It takes a map with a schema per operation, and an operation the map leaves out is refused:
-
-```clojure
-(require '[sg.flybot.lasagna.collection.malli :as coll-malli])
-
-(def PostQuery  [:map {:closed true} [:post/id :int]])
-(def PostCreate [:map {:closed true} [:title :string] [:content :string]])
-(def PostUpdate [:map {:closed true} [:title {:optional true} :string]
-                                     [:content {:optional true} :string]])
-
-(def PostKey
-  (coll-malli/key-schema
-    {:read   PostQuery                ; {:post/id 1}
-     :create PostCreate               ; [nil {:title "New" :content "..."}]
-     :update [PostQuery PostUpdate]   ; [{:post/id 1} {:title "Updated"}]
-     :delete PostQuery}))             ; [{:post/id 1} nil]
-
-;; the schema has a branch per operation
-[:multi {:dispatch ...}
- [:read   PostQuery]
- [:create [:tuple :nil PostCreate]]
- [:update [:tuple PostQuery PostUpdate]]
- [:delete [:tuple PostQuery :nil]]]
-```
-
-`[:vector Post]` is the schema of a list of posts. Its `:ilookup` property adds the keys it also takes, so the reads and writes of a pattern are checked before they run:
-
-```clojure
-[:vector {:ilookup PostKey} Post]
-```
-
-`:closed` refuses a field the map does not declare. `PostKey` and `Post` are separate. A field only `PostKey` declares, such as a password, is written and never read back. A field only `Post` declares is read-only.
-
-### wire-form
-
-`wire-form` turns a Malli schema into data that a client can compile. On CLJ, a loaded `collection.malli` also makes each Malli schema `Wireable`, so `remote` can serve it. On CLJS, call `wire-form`.
-
 ### lookup
 
 A map you can read but not list, where some fields are cheap and some cost a query:
@@ -278,7 +239,6 @@ A map you can read but not list, where some fields are cheap and some cost a que
 | `atom-source` | `[]` or `[opts]` | An atom-backed DataSource and TxSource |
 | `read-only` | `[coll]` | `coll` without writes |
 | `wrap-mutable` | `[coll mutate-fn]` | `coll` with `mutate-fn` for writes |
-| `key-schema` | `[schemas]` | Malli schema of the keys `run-key` takes, from a schema per operation (`sg.flybot.lasagna.collection.malli`) |
 | `run-key` | `[coll k]` | `mutate!` for a write key, `get` for any other key |
 | `write-key?` | `[k]` | True for a write key `[query value]` |
 | `write-op` | `[query value]` | `:create`, `:update`, `:delete`, or nil for nil nil |

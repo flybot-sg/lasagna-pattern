@@ -5,16 +5,12 @@
                      ;; bb gen-clr-rct
                      sg.flybot/rct-clr {:mvn/version "0.1.2"}
                      nrepl/nrepl {:mvn/version "1.5.2"}
-                     cider/cider-nrepl {:mvn/version "0.58.0"}
-                     ;; Optional: Malli for sg.flybot.lasagna.collection.malli and sample
-                     metosin/malli {:mvn/version "0.20.0"}}}
-  :rct {:extra-paths ["test"]
-        :exec-fn com.mjdowney.rich-comment-tests.test-runner/run-tests-in-file-tree!
-        :exec-args {:dirs #{"src" "test"}}}
+                     cider/cider-nrepl {:mvn/version "0.58.0"}}}
+  :rct {:exec-fn com.mjdowney.rich-comment-tests.test-runner/run-tests-in-file-tree!
+        :exec-args {:dirs #{"src"}}}
   ;; bb cljs-test: shadow-cljs compiles test/ to a node test runner
   :cljs {:extra-paths ["test"]
-         :extra-deps {thheller/shadow-cljs {:mvn/version "3.3.5"}
-                      metosin/malli {:mvn/version "0.20.0"}}}
+         :extra-deps {thheller/shadow-cljs {:mvn/version "3.3.5"}}}
   :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.12"}
                  slipset/deps-deploy {:mvn/version "0.2.2"}}
           :ns-default build}}}

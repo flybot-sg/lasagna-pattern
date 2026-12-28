@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `GET /_schema` sends one Malli form, `[:map [:member ...]]`. It sent a map of role to schema - [#86](https://github.com/flybot-sg/lasagna-pattern/issues/86).
 - The API and the UI use write keys. The API schema declares the writes of projects, members and connectors, so a write it refuses, such as deleting a project, never runs - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 
 ### Fixed

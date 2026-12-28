@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `GET /_schema` sends one Malli form, `[:map [:guest ...] [:member ...] [:admin ...] [:owner ...]]`. It sent a map of role to schema - [#86](https://github.com/flybot-sg/lasagna-pattern/issues/86).
 - The API schema declares `:user/roles`, which the owner's user list returns - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
 - The API and the UI use write keys. The API schema declares the writes of posts and `:users/roles`, so a write it refuses never runs, and the UI says that the action or field is not allowed - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 

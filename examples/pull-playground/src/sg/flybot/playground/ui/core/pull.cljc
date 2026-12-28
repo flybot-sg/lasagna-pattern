@@ -39,25 +39,6 @@
 ;; Resolve
 ;;=============================================================================
 
-(defn- role-map->schema
-  "Wrap a role-keyed schema map into a single Malli hiccup form.
-   {:guest [:map ...] :member [:maybe ...]} → [:map [:guest [:map ...]] [:member [:maybe ...]]]"
-  [m]
-  (when (map? m)
-    (into [:map] (map (fn [[k v]] [k v])) m)))
-
-^:rct/test
-(comment
-  ;; wraps role-keyed map into [:map ...] form
-  (let [result (role-map->schema {:guest [:map [:posts :any]]
-                                  :member [:maybe [:map [:me :any]]]})]
-    [(first result) (set (rest result))])
-  ;=> [:map #{[:guest [:map [:posts :any]]] [:member [:maybe [:map [:me :any]]]]}]
-
-  (role-map->schema nil)
-  ;=> nil
-  )
-
 (defn resolve-pull
   "Resolve a named pull operation to {:pattern ... :then ...}.
    :pattern is data (already parsed). :then receives response, returns effect map.
@@ -68,7 +49,7 @@
     (case (:mode db)
       :remote
       {:fetch (str (:server-url db) "/_schema")
-       :then (fn [r] {:db #(db/set-remote-init % (update r :schema role-map->schema))})}
+       :then (fn [r] {:db #(db/set-remote-init % r)})}
 
       ;; :sandbox (default)
       {:pattern (assoc read-all-pattern :schema '?s)
@@ -95,12 +76,6 @@
     :data
     {:pattern read-all-pattern
      :then (fn [r] {:db #(db/set-data % (vars->data r))})}
-
-    :schema
-    {:pattern '{:schema ?s}
-     :then (fn [r]
-             (let [schema-data (get r 's)]
-               {:db #(db/set-schema % (:schema schema-data))}))}
 
     :seed
     {:pattern '{:seed {[nil {}] ?_}}

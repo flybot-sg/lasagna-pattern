@@ -7,8 +7,7 @@
    - Parinfer integration for auto-balancing"
   (:require [sg.flybot.playground.ui.core.views.edn-editor-interactive.editor :as edn]
             [parinferish.core :as paren]
-            [clojure.string :as str]
-            [malli.core :as m]))
+            [clojure.string :as str]))
 
 ;;=============================================================================
 ;; Parinfer Processing
@@ -49,79 +48,8 @@
   (set! (.-selectionEnd textarea) pos))
 
 ;;=============================================================================
-;; Autocomplete Helpers - Malli Schema Support
+;; Autocomplete Helpers
 ;;=============================================================================
-
-(def ^:private schema-cache (atom {}))
-
-(defn- ->malli-schema
-  "Convert schema form to Malli schema. Memoized to avoid repeated parsing."
-  [schema-form]
-  (if-let [cached (get @schema-cache schema-form)]
-    cached
-    (try
-      (let [schema (m/schema schema-form)]
-        (swap! schema-cache assoc schema-form schema)
-        schema)
-      (catch :default _ nil))))
-
-(defn- malli-map-keys
-  "Get all keyword keys from a Malli map schema."
-  [schema]
-  (when (and schema (= :map (m/type schema)))
-    (->> (m/entries schema)
-         (map first)
-         (filter keyword?)
-         set)))
-
-(defn- malli-get-child
-  "Get the child schema for a key in a Malli map schema.
-   Malli entries can be [key schema] or [key props schema]."
-  [schema key]
-  (when (and schema (= :map (m/type schema)))
-    (some (fn [entry]
-            (when (= (first entry) key)
-              (last entry)))  ; schema is always last element
-          (m/entries schema))))
-
-(defn- unwrap-schema
-  "Unwrap Malli schema wrappers and collection types to get inner map schema.
-   Handles :malli.core/val wrappers and :vector/:sequential collections."
-  [schema]
-  (when schema
-    (let [t (m/type schema)]
-      (case t
-        ;; Malli wraps entry values in :malli.core/val
-        :malli.core/val
-        (recur (first (m/children schema)))
-        ;; Collection types - unwrap to inner schema
-        (:vector :sequential :set :seqable)
-        (recur (first (m/children schema)))
-        ;; Return as-is for maps and other types
-        schema))))
-
-(defn- get-schema-at-path
-  "Navigate Malli schema to get the sub-schema at given path."
-  [schema-form path]
-  (when-let [schema (->malli-schema schema-form)]
-    (reduce
-     (fn [s key]
-       (when s
-         (some-> (malli-get-child s key)
-                 unwrap-schema)))
-     schema
-     path)))
-
-(defn- get-keys-at-path
-  "Get available keyword keys at a path in the schema."
-  [schema-form path]
-  (if (empty? path)
-    ;; Root level - get keys from the root schema
-    (when-let [schema (->malli-schema schema-form)]
-      (malli-map-keys schema))
-    ;; Nested path - navigate to the sub-schema
-    (when-let [sub-schema (get-schema-at-path schema-form path)]
-      (malli-map-keys sub-schema))))
 
 (defn get-caret-coordinates
   "Get approximate pixel coordinates for cursor in textarea."
@@ -150,9 +78,7 @@
         cursor-pos (.-selectionStart textarea)]
     (when-let [{:keys [prefix start-pos]} (edn/get-current-keyword-prefix text cursor-pos)]
       (let [path (edn/extract-context-path text start-pos)
-            schema-keys (get-keys-at-path schema path)
-            completions (when schema-keys
-                          (vec (edn/filter-completions schema-keys prefix)))]
+            completions (vec (edn/filter-completions (edn/keys-at-path schema path) prefix))]
         (when (seq completions)
           (let [{:keys [x y]} (get-caret-coordinates textarea)]
             {:completions completions

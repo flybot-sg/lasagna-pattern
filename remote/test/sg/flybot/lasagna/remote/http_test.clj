@@ -5,8 +5,7 @@
    [malli.core :as m]
    [ring.adapter.jetty :as jetty]
    [sg.flybot.lasagna.collection :as coll]
-   [sg.flybot.lasagna.collection.malli :as coll-malli]
-   [sg.flybot.lasagna.pattern.malli]
+   [sg.flybot.lasagna.pattern.malli :as pm]
    [sg.flybot.lasagna.remote :as remote]
    [sg.flybot.lasagna.remote.client :as client]
    [sg.flybot.lasagna.remote.format :as format]
@@ -101,11 +100,11 @@
       (is (= 200 (:status resp)))))
   (testing "a schema in the properties of another goes out as its form"
     (let [handler (http/make-handler
-                   (constantly {:schema (m/schema [:vector {:ilookup (m/schema [:map [:id :int]])} :map])}))
+                   (constantly {:schema (pm/schema [:vector {:key (m/schema [:map [:id :int]])} :map])}))
           resp    (handler {:request-method :get
                             :uri "/api/_schema"
                             :headers {"accept" "application/transit+json"}})]
-      (is (= [:vector {:ilookup [:map [:id :int]]} :map] (:schema (decode-body resp)))))))
+      (is (= [:vector {:key [:map [:id :int]]} :map] (:schema (decode-body resp)))))))
 
 (deftest method-not-allowed-test
   (testing "GET /api returns 405"
@@ -238,14 +237,14 @@
   (let [items   (coll/collection (coll/atom-source {:initial [{:id 1 :name "Alice" :age 30}]}))
         handler (http/make-handler (fn [_req]
                                      {:data   {:items items}
-                                      :schema {:items [{:id :number :name :string}]}}))]
+                                      :schema {:items (pm/schema [:vector [:map [:id :int] [:name :string]]])}}))]
     (testing "A read returns only the declared keys of a bound collection"
       (is (= [{:id 1 :name "Alice"}]
              (get (decode-body (handler (pull-request '{:items ?all}))) 'all))))
     (testing "A write returns only the declared keys of the entity"
       (let [handler (http/make-handler (fn [_req]
                                          {:data   {:items items}
-                                          :schema {:items [:map-of :any {:id :number :name :string}]}}))]
+                                          :schema {:items (pm/schema [:map-of :any [:map [:id :int] [:name :string]]])}}))]
         (is (= {:name "Carol"}
                (-> (handler (pull-request '{:items {[nil {:name "Carol" :age 40}] ?c}}))
                    decode-body
@@ -256,12 +255,12 @@
   (let [users  (coll/collection (coll/atom-source {:initial [{:id 1 :name "Ann" :email "ann@x" :password "old"}]}))
         query  [:map {:closed true} [:id :int]]
         value  [:map {:closed true} [:name {:optional true} :string] [:password {:optional true} :string]]
-        keys   (coll-malli/key-schema {:read query :update [query value]})
-        schema (fn [entity] [:map [:users [:vector {:ilookup keys} entity]]])
+        keys   [:orn [:read query] [:update [:tuple query value]]]
+        schema (fn [entity] [:map [:users [:or [:vector entity] [:map-of keys entity]]]])
         api    (constantly
                 {:data   {:member {:users users} :admin {:users users}}
-                 :schema {:member (m/schema (schema [:map [:id :int] [:name :string]]))
-                          :admin  (m/schema (schema [:map [:id :int] [:name :string] [:email :string]]))}})
+                 :schema {:member (pm/schema (schema [:map [:id :int] [:name :string]]))
+                          :admin  (pm/schema (schema [:map [:id :int] [:name :string] [:email :string]]))}})
         pull   (partial remote/execute api)]
     (testing "A field the writes declare and the entity does not is stored, and never read back"
       (is (= '{u {:id 1 :name "Ann"}} (pull '{:member {:users {[{:id 1} {:password "new"}] ?u}}})))
@@ -280,30 +279,34 @@
       (is (= '{m [{:id 1 :name "Ann"}] a [{:id 1 :name "Ann" :email "ann@x"}]}
              (pull '{:member {:users ?m} :admin {:users ?a}}))))))
 
-(deftest ilookup-true-takes-reads-only-test
+(deftest map-key-schema-takes-reads-only-test
   (let [items (coll/collection (coll/atom-source {:initial [{:id 1}]}))
-        pull  (fn [ilookup ptn]
+        post  [:map [:id :int]]
+        pull  (fn [k ptn]
                 (remote/execute (constantly {:data   {:items items}
-                                             :schema (m/schema [:map [:items [:vector {:ilookup ilookup} [:map [:id :int]]]]])})
+                                             :schema (pm/schema [:map [:items [:or [:vector post] [:map-of k post]]]])})
                                 ptn))]
-    (is (= '{i {:id 1}} (pull true '{:items {{:id 1} ?i}})))
-    (is (= [:schema-violation] (map :code (:errors (pull true '{:items {[{:id 1} nil] ?_}})))))
+    (is (= '{i {:id 1}} (pull :map '{:items {{:id 1} ?i}})))
+    (is (= [:schema-violation] (map :code (:errors (pull :map '{:items {[{:id 1} nil] ?_}})))))
     (is (= 1 (count items)))
     (testing ":any takes any key, a write included"
       (is (= '{ok true} (pull :any '{:items {[{:id 1} nil] ?ok}}))))))
+
+(deftest recursive-sequence-next-to-a-write-test
+  (let [items  (coll/collection (coll/atom-source))
+        schema (pm/schema [:map
+                           [:items [:map-of [:tuple :nil [:map [:n :int]]] [:map [:id :int]]]]
+                           [:html [:schema {:registry {::node [:catn [:tag :keyword] [:children [:* [:schema [:ref ::node]]]]]}}
+                                   [:ref ::node]]]])]
+    (is (= '{id 1 html [:a [:b]]}
+           (remote/execute (constantly {:data {:items items :html [:a [:b]]} :schema schema})
+                           '{:items {[nil {:n 1}] {:id ?id}} :html ?html})))))
 
 (deftest missing-param-runs-nothing-test
   (let [items (coll/collection (coll/atom-source {:initial [{:id 1}]}))]
     (is (= {:errors [{:code :invalid-pattern :reason "No value for $name"}]}
            (remote/execute (constantly {:data {:items items}}) '{:items {[nil {:name $name}] ?_}} {:params {:nam "A"}})))
     (is (= 1 (count items)))))
-
-(deftest served-key-schema-compiles-test
-  (testing "A client compiles the key schema a server serves"
-    (let [handler (http/make-handler
-                   (constantly {:schema (m/schema [:map-of (coll-malli/key-schema {:read :map :create :map}) :any])}))
-          served  (:schema (decode-body (handler {:request-method :get :uri "/api/_schema" :headers {}})))]
-      (is (= [true false] (map #(m/validate served {% 1}) [[nil {:a 1}] 5]))))))
 
 (deftest read-failure-without-errors-config-422-test
   (testing "Read failure without :errors config returns 422 (generic match-failure)"
