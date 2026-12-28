@@ -763,13 +763,22 @@
   ;=> [[1] [1 2]]
   )
 
-(defn- empty-like
-  "An empty collection of the kind of `coll`: a map for a record, a vector for
-   a map entry or another collection that has no empty one."
-  [coll]
-  (if (record? coll)
-    {}
-    (or (empty coll) [])))
+(defn- like
+  "`items` in a collection of the kind of `coll`: a map for a record, a vector
+   for a map entry or another collection that has no empty one, and for a map
+   when an item is no entry any more."
+  [coll items]
+  (let [e (if (record? coll) {} (or (empty coll) []))]
+    (cond
+      ;; into would reverse a list
+      (list? e) (apply list items)
+      (and (map? e) (not-every? #(and (vector? %) (= 2 (count %))) items)) (vec items)
+      :else (into e items))))
+
+^:rct/test
+(comment
+  (map #(like {:a 1} %) [[[:a 2]] ["b"] [{:k :a} {:k :b}]]) ;=> [{:a 2} ["b"] [{:k :a} {:k :b}]]
+  )
 
 (defn mseq
   "a matcher matches a sequence by its `sub-matchers`"
@@ -794,15 +803,10 @@
                                  (assoc mr :val initial-z) children)]
                      (if (failure? result)
                        result
-                       ;; Preserve original collection type using empty + into
                        (vapply result (fn [z]
                                         (let [matched (zip-root* z)]
                                           (if (and (coll? original) (seqable? matched) (not (string? matched)))
-                                            (let [e (empty-like original)]
-                                              ;; Lists need reverse since conj prepends
-                                              (if (list? e)
-                                                (apply list matched)
-                                                (into e matched)))
+                                            (like original matched)
                                             matched)))))))))
              ::under children)))
 
@@ -2228,6 +2232,12 @@
   ((juxt :val :vars) ((compile-pattern '{:name ?n} {:schema {:name :string}})
                       (vmr {:name "A" :age 30})))
   ;=> [{:name "A"} '{n "A"}]
+
+  ;; a list pattern on a map gives a vector when :default replaces an entry
+  ((juxt :val :vars) ((compile-pattern '[(?x :default 0) ?_*]
+                                       {:schema (schema/union-of [{:a :number} (schema/seq-of (schema/union-of [:number {:a :number}]))])})
+                      (vmr {:a 1})))
+  ;=> '[[0] {x 0}]
 
   ;; an invalid pattern fails with :schema for an undeclared key, else :pattern
   (map #(:matcher-type ((compile-pattern % {:schema {:name :string}}) (vmr {})))
