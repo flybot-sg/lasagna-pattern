@@ -52,7 +52,8 @@
            :then    (fn [r] {:db #(db/post-detail-fetched % r)})}))
 
       :create-post
-      {:pattern {:member {:posts {[nil (db/form->post-data db)] '?post}}}
+      {:pattern {(if (db/admin-or-owner? db) :admin :member)
+                 {:posts {[nil (db/form->post-data db)] '?post}}}
        :then    (fn [r] {:db #(db/post-created % (get r 'post))
                          :history :push
                          :toast {:type :success :title "Post saved"}})}

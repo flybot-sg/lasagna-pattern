@@ -198,11 +198,10 @@
 
 (defn- parse-tags
   [s]
-  (when (and (string? s) (seq s))
-    (->> (str/split s #",")
-         (map str/trim)
-         (remove empty?)
-         vec)))
+  (->> (str/split s #",")
+       (map str/trim)
+       (remove empty?)
+       vec))
 
 (defn strip-frontmatter
   "Remove YAML/TOML frontmatter (--- or ***) from markdown content."
@@ -237,13 +236,6 @@
   (if (seq tags)
     (str/join ", " tags)
     ""))
-
-(defn form->post-data [{:keys [form]}]
-  (cond-> {:post/title (:title form)
-           :post/content (demote-headings (:content form))
-           :post/featured? (boolean (:featured? form))}
-    (seq (:tags form)) (assoc :post/tags (parse-tags (:tags form)))
-    (seq (:pages form)) (assoc :post/pages (vec (:pages form)))))
 
 (defn logged-in?
   [{:keys [user]}]
@@ -300,6 +292,24 @@
 (comment
   (admin-or-owner? {:user {:roles #{:admin}}}) ;=> true
   (admin-or-owner? {:user {:roles #{:member}}}) ;=> false
+  )
+
+(defn form->post-data
+  "The fields of the form that the user may set."
+  [{:keys [form] :as db}]
+  (cond-> {:post/title (:title form)
+           :post/content (demote-headings (:content form))
+           :post/tags (parse-tags (:tags form))}
+    (admin-or-owner? db) (assoc :post/featured? (boolean (:featured? form))
+                                :post/pages (vec (:pages form)))))
+
+^:rct/test
+(comment
+  (let [form {:title "T" :content "c" :tags "a, b" :pages #{"Home"} :featured? true}]
+    (map #(form->post-data {:form form :user {:roles %}}) [#{:member} #{:member :admin}]))
+  ;=>
+  [{:post/title "T" :post/content "c" :post/tags ["a" "b"]}
+   {:post/title "T" :post/content "c" :post/tags ["a" "b"] :post/featured? true :post/pages ["Home"]}]
   )
 
 ;;=============================================================================

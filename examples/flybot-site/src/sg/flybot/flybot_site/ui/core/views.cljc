@@ -634,6 +634,7 @@
 (defalias post-form-view [{::keys [db dispatch!]}]
   (let [{:keys [form error view selected-id]} db
         editing? (= view :edit)
+        admin? (db/admin-or-owner? db)
         ;; Unique key per view+post ensures editor remounts on navigation
         editor-key (if editing? (str "edit-" selected-id) "new")]
     [:div.post-form
@@ -648,27 +649,29 @@
       [:label "Title"]
       [:input {:type "text" :value (:title form)
                :on {:input #(dispatch! {:db (fn [db] (db/update-form db :title (.. % -target -value)))})}}]]
-     [:div.form-group
-      [:label "Pages"]
-      [:div.checkbox-group
-       (for [p db/page-order]
-         [:label.checkbox-label {:replicant/key p}
-          [:input {:type "checkbox"
-                   :checked (contains? (:pages form) p)
-                   :on {:change #(dispatch! {:db (fn [db] (db/toggle-form-page db p))})}}]
-          p])]]
+     (when admin?
+       [:div.form-group
+        [:label "Pages"]
+        [:div.checkbox-group
+         (for [p db/page-order]
+           [:label.checkbox-label {:replicant/key p}
+            [:input {:type "checkbox"
+                     :checked (contains? (:pages form) p)
+                     :on {:change #(dispatch! {:db (fn [db] (db/toggle-form-page db p))})}}]
+            p])]])
      [:div.form-group
       [:label "Tags"]
       [:input {:type "text"
                :value (:tags form)
                :placeholder "clojure, web (comma-separated)"
                :on {:input #(dispatch! {:db (fn [db] (db/update-form db :tags (.. % -target -value)))})}}]]
-     [:div.form-group
-      [:label.checkbox-label
-       [:input {:type "checkbox"
-                :checked (:featured? form)
-                :on {:change #(dispatch! {:db (fn [db] (db/update-form db :featured? (.. % -target -checked)))})}}]
-       "Featured (hero post on page)"]]
+     (when admin?
+       [:div.form-group
+        [:label.checkbox-label
+         [:input {:type "checkbox"
+                  :checked (:featured? form)
+                  :on {:change #(dispatch! {:db (fn [db] (db/update-form db :featured? (.. % -target -checked)))})}}]
+         "Featured (hero post on page)"]])
      [:div.form-group
       [:label "Content"]
       (markdown-editor (:content form) dispatch! editor-key)]

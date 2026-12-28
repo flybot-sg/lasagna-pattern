@@ -45,6 +45,8 @@
    [datahike-s3.core] ; registers :s3 backend
    [sg.flybot.flybot-site.server.system.auth :as auth]
    [sg.flybot.flybot-site.server.system.s3 :as s3]
+   [flybot.oie.authz :as oie-authz]
+   [flybot.oie.core :as oie]
    [flybot.oie.session :as oie-session]
    [sg.flybot.lasagna.remote :as remote]
    [com.brunobonacci.mulog :as mu]
@@ -243,28 +245,77 @@
                 (resp/status 500)
                 (resp/content-type "text/html"))))))))
 
+(defn- ex->error
+  "The wire error of `remote` for an exception of the API, which is logged unless
+   it is a refusal."
+  [e _]
+  (let [error (remote/default-ex->error e)]
+    (when (= :execution-error (:code error))
+      (mu/log ::api-exception :exception e))
+    error))
+
+(def ^:private max-upload-bytes (* 5 1024 1024))
+
+(defn- upload-response [status k v]
+  (-> (resp/response (str "{\"" (name k) "\":\"" v "\"}"))
+      (resp/status status)
+      (resp/content-type "application/json")))
+
 (defn- wrap-upload-route
-  "Handle image uploads at /api/upload.
+  "Handle image uploads of members at /api/upload.
 
    Uses S3 if configured, otherwise falls back to local filesystem."
   [handler upload-handler]
-  (fn [request]
-    (if (and (= :post (:request-method request))
-             (= "/api/upload" (:uri request)))
-      (if-let [file (get-in request [:params "image"])]
-        (try
-          (let [result (upload-handler (:tempfile file) (:filename file))]
-            (-> (resp/response (str "{\"url\":\"" (:url result) "\"}"))
-                (resp/content-type "application/json")))
-          (catch Exception e
-            (mu/log ::upload-error :error (ex-message e))
-            (-> (resp/response "{\"error\":\"Upload failed\"}")
-                (resp/status 500)
-                (resp/content-type "application/json"))))
-        (-> (resp/response "{\"error\":\"No image provided\"}")
-            (resp/status 400)
-            (resp/content-type "application/json")))
-      (handler request))))
+  (let [upload (wrap-multipart-params
+                (fn [request]
+                  (let [^java.io.File file (get-in request [:params "image" :tempfile])]
+                    (cond
+                      (nil? file)
+                      (upload-response 400 :error "No image provided")
+
+                      (< max-upload-bytes (.length file))
+                      (upload-response 413 :error "The image is larger than 5 MB")
+
+                      :else
+                      (try
+                        (if-let [{:keys [url]} (upload-handler file)]
+                          (upload-response 200 :url url)
+                          (upload-response 415 :error "Not a png, jpg, gif or webp image"))
+                        (catch Exception e
+                          (mu/log ::upload-error :error (ex-message e))
+                          (upload-response 500 :error "Upload failed")))))))]
+    (fn [request]
+      (cond
+        (not (and (= :post (:request-method request))
+                  (= "/api/upload" (:uri request))))
+        (handler request)
+
+        (oie-authz/has-role? (oie/get-identity request) :member)
+        (upload request)
+
+        :else
+        (upload-response 403 :error "Log in to upload an image")))))
+
+^:rct/test
+(comment
+  (defn upload-as
+    "The status of an upload of `content` by a user with `roles`."
+    [roles part content]
+    (let [body (str "--b\r\nContent-Disposition: form-data; name=\"" part "\"; filename=\"a.js\"\r\n\r\n" content "\r\n--b--\r\n")
+          app  (wrap-upload-route (constantly {:status :other}) (s3/make-upload-handler {:type :local :dir "/tmp/test-uploads"}))]
+      (app {:request-method :post :uri "/api/upload" ::oie/identity {:roles roles}
+            :headers {"content-type" "multipart/form-data; boundary=b"} :body (io/input-stream (.getBytes body "ISO-8859-1"))})))
+
+  ;; a member gives an image, and the server names it
+  (upload-as #{:member} "image" "GIF89a") ;=>> {:status 200 :body #"\{\"url\":\"/uploads/[-0-9a-f]+\.gif\"\}"}
+
+  ;; a guest, no image, another type and a file that is too large
+  (map :status [(upload-as nil "image" "GIF89a") (upload-as #{:member} "other" "GIF89a") (upload-as #{:member} "image" "alert(1)")
+                (upload-as #{:member} "image" (apply str "GIF89a" (repeat max-upload-bytes "a")))])
+  ;=> [403 400 415 413]
+
+  (map :status [((wrap-upload-route (constantly {:status :other}) nil) {:request-method :get :uri "/api/upload"})]) ;=> [:other]
+  )
 
 (defn- wrap-dev-user
   "Inject fake session for dev mode.
@@ -433,9 +484,8 @@
                  wrap-content-type
                  (wrap-cache-control css-ver)
                  wrap-not-modified
-                 (remote/wrap-api api-fn {:path "/api"})
+                 (remote/wrap-api api-fn {:path "/api" :ex->error ex->error})
                  (wrap-upload-route upload-handler)
-                 wrap-multipart-params
                  auth/wrap-authenticate
                  (auth/wrap-logout-route {})
                  (auth/wrap-oauth2 profiles)
