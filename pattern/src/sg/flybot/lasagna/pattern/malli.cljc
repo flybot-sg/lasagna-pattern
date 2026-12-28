@@ -86,8 +86,8 @@
 (defn- make-info
   "The info of Malli schema `s`, which is no reference. The first call of
    `:child-schema` for a child makes its info with `->info`, so `s` can be
-   recursive."
-  [->info s]
+   recursive. `(key-schema k)` replaces the key schema `k` of a :map-of."
+  [->info key-schema s]
   (let [t (m/type s)]
     (case t
       :map
@@ -105,7 +105,7 @@
             union? #(#{:or :orn} (m/type (m/deref-all %)))]
         (schema/info {:type :map
                       :child-schema (each ->info v)
-                      :key-error (schema/any-key-error (map key-error-fn (flatten-schema union? k)))}))
+                      :key-error (schema/any-key-error (map key-error-fn (flatten-schema union? (key-schema k))))}))
       :maybe (->info (first (m/children s)))
       (:or :orn) (schema/union-of (map ->info (alternatives s)))
       :multi (schema/tagged-info s (map ->info (alternatives s)) (picker ->info s))
@@ -119,13 +119,14 @@
 
 (defn- ->info
   "The info of Malli schema `s`. Atom `named` keeps those of the schemas that a
-   name refers to, by the name and the registry where it has its meaning."
-  [named s]
+   name refers to, by the name and the registry where it has its meaning.
+   `key-schema` is the one of `make-info`."
+  [named key-schema s]
   (if (m/-ref-schema? s)
     (let [id   (when-let [ref (m/-ref s)] [ref (mr/-schemas (m/-registry (m/options s)))])
-          info (or (get @named id) (->info named (m/deref s)))]
+          info (or (get @named id) (->info named key-schema (m/deref s)))]
       (if id (get (swap! named #(merge {id info} %)) id) info))
-    (make-info #(->info named %) s)))
+    (make-info #(->info named key-schema %) key-schema s)))
 
 (defn- plain-form
   "Schema `s` as plain data: an :orn for each :multi that dispatches with a
@@ -141,9 +142,16 @@
                       :else v)))
                 s))
 
+(defn ^:no-doc schema-with
+  "The `schema` of `?schema`, where `(key-schema k)` replaces each key schema
+   `k` of a :map-of."
+  [key-schema ?schema]
+  (let [s (m/schema ?schema)]
+    (schema/->Schema (assoc (->info (atom {}) key-schema s) :form (plain-form s) ::schema s))))
+
 (defn schema
   "Makes the `:schema` option from `?schema`, a Malli form such as
-   [:map [:name :string]] or an m/schema. Throws for an invalid form."
+   [:map [:name :string]] or an m/schema. Throws for an invalid form. Its info
+   holds the m/schema under ::schema."
   [?schema]
-  (let [s (m/schema ?schema)]
-    (schema/->Schema (assoc (->info (atom {}) s) :form (plain-form s)))))
+  (schema-with identity ?schema))

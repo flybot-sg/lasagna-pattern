@@ -266,7 +266,7 @@ When one key gives a list and another gives an item, use a `:map-of` for each:
 ;                :problem "a client can send fields that this schema does not declare, and the collection receives them"}]}
 ```
 
-Compare `:allowed` with the expected value in a test: it fails when a change of the schema allows a new write. A correct schema can have warnings.
+Compare `:allowed` with the expected value in a test: it fails when a change of the schema allows a new list or a new write. A correct schema can have warnings.
 
 ## Security
 

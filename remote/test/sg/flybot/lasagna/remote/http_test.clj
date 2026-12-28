@@ -307,6 +307,10 @@
   (let [by-id    [:map {:closed true} [:id :int]]
         input    [:map {:closed true} [:title :string]]
         post     [:map [:id :int] [:title :string]]
+        n        [:map [:n :int]]
+        custom   {:registry (merge (m/default-schemas)
+                                   {:app/id    (m/-simple-schema {:type :app/id :pred int?})
+                                    :app/query (m/-simple-schema {:type :app/query :pred :id})})}
         requests '{:list   ?r
                    :read   {{:id 1} ?r}
                    :create {[nil {:title "B"}] ?r}
@@ -346,16 +350,22 @@
                          [:and [:map-of by-id post] [:map-of :any post]]
                          [:and [:map-of [:or by-id [:tuple by-id :nil]] post] [:map-of [:tuple :any :any] post]]
                          [:and [:or [:vector post] [:map-of by-id post]] 'vector?]
-                         [:and [:or [:vector post] [:map-of by-id post]] [:vector :any]]]]
+                         [:and [:or [:vector post] [:map-of by-id post]] [:vector :any]]
+                         [:and [:map-of [:tuple by-id :nil] post] n]
+                         [:and [:or n [:vector post]] [:map-of :any post]]
+                         [:and [:maybe n] [:map-of :any post]]
+                         [:or [:and n [:map-of by-id post]] [:vector post]]
+                         (m/schema [:map-of [:tuple :app/query :nil] [:map [:id :app/id]]] custom)]]
                [[:posts] [:map [:posts posts]]])
              (let [posts [:map [:type {:optional true} :keyword] [:posts [:map-of :any post]]]]
                [[[:org :posts] [:map [:org posts]]]
                 [[:org :posts] [:map [:org [:multi {:dispatch :type} [:a posts]]]]]
+                [[:org :posts] [:map [:org [:multi {:dispatch #(:type %)} [:a posts]]]]]
                 [[:orgs :* :posts] [:map [:orgs [:vector posts]]]]
                 [[:by-id :* :posts] [:map [:by-id [:map-of by-id posts]]]]]))]
       (testing (pr-str schema)
         (is (= (set (for [[op request] requests :when (runs? schema (places path) op request)] op))
-               (get-in (rm/scan (pm/schema schema)) [:allowed path] #{:list})))))))
+               (get-in (rm/scan (pm/schema schema)) [:allowed path])))))))
 
 (deftest missing-param-runs-nothing-test
   (let [items (coll/collection (coll/atom-source {:initial [{:id 1}]}))]
