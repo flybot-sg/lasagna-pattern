@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `:forbidden` is 403 and `:invalid-mutation` 422 when `:codes` does not name them. They were 500 - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A pattern or a param nested deeper than 100 levels is `:invalid-pattern` (422). It was `:execution-error` (500) - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A query the collection cannot answer, such as one with no index, is `:invalid-query` (422). It was `:execution-error` (500). `default-ex->error` returns the `coll/error` an exception holds in its `ex-data` - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- The client no longer gets the message of an exception: `default-ex->error` and an `:encode-error` give the fixed reason `Internal server error`. Log the exception in `:ex->error`, which now also gets one that a response throws while it is encoded. Without `:ex->error`, a warning with the message goes to stderr.
 
 ### Removed
 

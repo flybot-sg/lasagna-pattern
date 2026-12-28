@@ -68,8 +68,9 @@
    Options:
    - :path      - Base path for API (default \"/api\")
    - :ex->error - (fn [throwable {:pattern p :context ring-request}]) →
-                  {:code _ :reason _}; default `default-ex->error`;
-                  must not throw.
+                  {:code _ :reason _}; default `default-ex->error`, which
+                  hides the exception, and a warning on stderr. The place to
+                  log it. Must not throw.
    - :formats   - `remote.format/Format`s to speak (default
                   `(remote.format/formats {:strict? false})`)
 
@@ -123,7 +124,8 @@
              :context   map    ; passed to api-fn
              :ex->error fn}    ; (fn [throwable {:pattern p :context ctx}]) →
                                ; {:code _ :reason _}; default
-                               ; `default-ex->error`; must not throw
+                               ; `default-ex->error` and a warning on stderr;
+                               ; must not throw
 
    Returns vars map on success, {:errors [...]} on failure. On a partial
    success, the vars map holds the errors in its metadata, under ::errors.
@@ -139,8 +141,9 @@
   ([api-fn pattern opts] (http/execute api-fn pattern opts)))
 
 (defn default-ex->error
-  "Exception → {:code :execution-error :reason <message>}.
-   Default for :ex->error; compose with it to log then delegate."
+  "Exception → an :execution-error with a fixed text, or the wire error of its
+   ex-data when that is a coll/error.
+   Compose with it in :ex->error to log then delegate."
   ([e] (http/default-ex->error e))
   ([e context] (http/default-ex->error e context)))
 

@@ -87,6 +87,15 @@
            (mu/log ::unhandled-exception :error (ex-message e) :uri (:uri request))
            {:status 500 :headers {"Content-Type" "text/plain"} :body "Internal server error"}))))
 
+(defn- ex->error
+  "The wire error of `remote` for an exception of the API, which is logged unless
+   it is a refusal."
+  [e _]
+  (let [error (remote/default-ex->error e)]
+    (when (= :execution-error (:code error))
+      (mu/log ::api-exception :exception e))
+    error))
+
 (defn- index-html []
   (let [js (or (some-> (io/resource "public/js/manifest.edn") slurp read-string
                        (->> (filter #(= :main (:module-id %))) first :output-name))
@@ -241,7 +250,7 @@
                  (wrap-resource "public")
                  wrap-content-type
                  wrap-not-modified
-                 (remote/wrap-api api-fn {:path "/api"})
+                 (remote/wrap-api api-fn {:path "/api" :ex->error ex->error})
                  (sse/wrap-sync (:server sync) {:path "/sync" :client-id ksync/client-id})
                  auth/wrap-authenticate
                  ;; a session that ends closes its sync connections
