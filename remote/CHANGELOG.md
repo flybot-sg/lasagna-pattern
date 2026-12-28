@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `make-handler` and `wrap-api` take `:formats`, e.g. to speak CBOR or to use `:handlers`. A response that cannot be encoded is an `:encode-error`: 500, or 200 when a write ran.
 - `remote.client/connect` takes `:handlers`, and a `remote.format/Format` as its `:format`. `http/encode` and `http/decode` accept them too.
 - `scan` in `sg.flybot.lasagna.remote.malli`, with `metosin/malli` on the classpath (JVM): what a schema lets a client do at each path, `:list`, `:read`, `:create`, `:update` or `:delete`, and warnings about what is too open, such as a sent map that is not `:closed` - [#89](https://github.com/flybot-sg/lasagna-pattern/issues/89).
+- A match that takes more than `sandbox/max-steps` steps is a 422 `:invalid-pattern`.
 
 ### Changed
 

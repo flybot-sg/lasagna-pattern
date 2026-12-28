@@ -349,18 +349,22 @@
 
 (defn- compile-opts
   "compile-pattern options: sandboxed unless `opts` give :resolve and
-   :eval-fn, with coll/error values opaque."
-  [opts schema]
-  (cond-> {:resolve (or (:resolve opts) sandbox/safe-resolve)
-           :eval-fn (or (:eval-fn opts) sandbox/safe-eval)
-           :opaque  coll/error?}
+   :eval-fn, with a limit on steps that the `parts` of the request share, and
+   coll/error values opaque."
+  [opts schema parts]
+  (cond-> {:resolve   (or (:resolve opts) sandbox/safe-resolve)
+           :eval-fn   (or (:eval-fn opts) sandbox/safe-eval)
+           :max-steps (quot sandbox/max-steps parts)
+           :opaque    coll/error?}
     schema (assoc :schema schema)))
 
 ^:rct/test
 (comment
   ;; the caller's :resolve and :eval-fn replace the sandbox's
-  (select-keys (compile-opts {:resolve :r :eval-fn :e} nil) [:resolve :eval-fn])
+  (select-keys (compile-opts {:resolve :r :eval-fn :e} nil 1) [:resolve :eval-fn])
   ;=> {:resolve :r :eval-fn :e}
+
+  (:max-steps (compile-opts nil nil 4)) ;=> 250000
   )
 
 (defn- add-failure
@@ -454,9 +458,9 @@
       (throw (ex-info (str ":errors takes only :codes, got " (pr-str ks)) {:keys ks})))
     (-> (if (misplaced-write pattern)
           (failure (error :invalid-pattern "A write must be the only key of a map nested from the root"))
-          (let [copts  (compile-opts opts schema)
-                writes (mapv (fn [[path rb]] [path (pattern/compile-pattern (assoc-in {} path rb) copts)])
-                             (read-backs pattern))
+          (let [backs  (read-backs pattern)
+                copts  (compile-opts opts schema (inc (count backs)))
+                writes (mapv (fn [[path rb]] [path (pattern/compile-pattern (assoc-in {} path rb) copts)]) backs)
                 reads  (pattern/compile-pattern (without-writes pattern) copts)]
             (if-let [f (some pattern/compile-failure (cons reads (map peek writes)))]
               (failure (match-failure->error f))
@@ -504,6 +508,11 @@
   ;=>
   [{:code :invalid-pattern :reason "Predicate not allowed in sandboxed patterns"}
    {:code :invalid-pattern :reason "Pattern too deeply nested"}]
+
+  ;; and a match that takes too many steps
+  (with-redefs [sandbox/max-steps 100]
+    (execute (fn [_] {:data {:xs (range 40)}}) '{:xs [?a* ?b* :end]}))
+  ;=> {:errors [{:code :invalid-pattern :reason "The match takes too many steps"}]}
 
   (require '[malli.core :as m])
   (def denied (coll/error :forbidden "No"))

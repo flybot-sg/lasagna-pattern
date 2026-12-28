@@ -60,6 +60,7 @@
 
 (defmacro match-fn
   "Create a pattern-matching function. Returns body result on match, MatchFailure on failure.
+   The pattern compiles each time this form runs, so make the function once, e.g. with def.
 
    Pattern syntax:
      ?x       - Bind to symbol x

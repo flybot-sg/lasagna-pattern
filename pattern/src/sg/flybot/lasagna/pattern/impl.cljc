@@ -125,18 +125,18 @@
   [v]
   (fail "a test met an opaque value" :opaque v))
 
-(defrecord ValMatchResult [val vars opaque]
+(defrecord ValMatchResult [val vars opaque failures]
   IMatchResult
   (-fapply [this f]
     (let [v (f this)]
       (if (failure? v)
         v
-        (ValMatchResult. v vars opaque))))
+        (ValMatchResult. v vars opaque failures))))
   (-bind [this sym v]
     (cond
       ;; new binding
       (not (contains? vars sym))
-      (ValMatchResult. val (assoc vars sym v) opaque)
+      (ValMatchResult. val (assoc vars sym v) opaque failures)
       ;; unification succeeds - same value
       (= (get vars sym) v)
       this
@@ -179,7 +179,7 @@
   ([val]
    (vmr val {}))
   ([val vars]
-   (ValMatchResult. val vars nil)))
+   (ValMatchResult. val vars nil nil)))
 
 (defn merge-vars
   "Merge the variables and opaque values of `other` into `mr`, enforcing
@@ -574,16 +574,35 @@
   ;=> [true true true false false false]
   )
 
+(def ^:private ^:dynamic *steps*
+  "A volatile of the steps the match may still take, from the :max-steps
+   option of compile-pattern, or nil for no limit."
+  nil)
+
+(defn- step!
+  "Count one step of the match. Throw when it may take no more."
+  []
+  (when-let [steps *steps*]
+    (when (neg? (vswap! steps dec))
+      (throw (ex-info "The match takes too many steps" {::steps steps})))))
+
+(defn- index-of
+  "The position of zipper `z` in its sequence."
+  [z]
+  (or (::index (meta z)) (count (zip/lefts z))))
+
 (defn zip-advance
   "Advance zipper to next sibling. Returns end-marker if no more siblings.
    Unlike zip/next, this does NOT descend into nested sequences.
    The end marker preserves the tree root for later reconstruction."
   [z]
-  (if-let [right (zip/right z)]
-    right
-    ;; No more siblings - create end marker that preserves the tree
-    ;; Store the root in metadata so zip/root equivalent can be retrieved
-    (with-meta [nil :end] {::zip-root (zip/root z)})))
+  (step!)
+  (let [index (inc (index-of z))]
+    (if-let [right (zip/right z)]
+      (vary-meta right assoc ::index index)
+      ;; No more siblings - create end marker that preserves the tree
+      ;; Store the root in metadata so zip/root equivalent can be retrieved
+      (with-meta [nil :end] {::zip-root (zip/root z) ::index index}))))
 
 ^:rct/test
 (comment
@@ -592,6 +611,9 @@
   (let [z (zip-advance (-> (zip/vector-zip [1]) zip/down))]
     [z (::zip-root (meta z))])
   ;=> [[nil :end] [1]]
+
+  ;; each keeps its position
+  (map index-of (take 3 (iterate zip-advance (-> (zip/vector-zip [1 2]) zip/down)))) ;=> [0 1 2]
   )
 
 (defn- match-element
@@ -600,14 +622,13 @@
    hold the index of the element."
   [zmr child v next-zip]
   (let [zip (:val zmr)
-        index #(count (if (zip/end? zip) (::zip-root (meta zip)) (zip/lefts zip)))
         result (child (assoc (without-opaque zmr) :val v))
         merged (if (failure? result)
                  result
                  (-> zmr
                      (assoc :val (next-zip (:val result)))
-                     (merge-vars (cond-> result (:opaque result) (nest-opaque (index))))))]
-    (cond-> merged (failure? merged) (nest-failure (index)))))
+                     (merge-vars (cond-> result (:opaque result) (nest-opaque (index-of zip))))))]
+    (cond-> merged (failure? merged) (nest-failure (index-of zip)))))
 
 (defn mzone
   "A sub-matcher means a single value matches by the `child` matcher"
@@ -640,6 +661,40 @@
   ;; fails at the end, and on a value that is not a zipper
   [((mzone wildcard) (vmr [nil :end])) ((mzone wildcard) (vmr '(1 2)))]
   ;=>> [{:reason "unexpected end of sequence"} failure?]
+  )
+
+(defn- remember-failures
+  "`nxt`, the matchers after a part of variable length. Where it failed, it
+   does not run again for the same values of its variables. Keeps the last
+   failure of each position only, which bounds the memory a match takes."
+  [nxt]
+  (let [syms (::vars (meta nxt))]
+    (with-meta
+      (fn [{:keys [val vars failures] :as zmr}]
+        (step!)
+        (let [k [nxt (index-of val)]
+              [seen failure] (some-> failures deref (get k))
+              same? #(and (= (contains? seen %) (contains? vars %))
+                          (identical? (get seen %) (get vars %)))]
+          (if (and failure (every? same? syms))
+            failure
+            (let [result (nxt zmr)]
+              (when (and failures (failure? result))
+                (vswap! failures assoc k [vars result]))
+              result))))
+      (meta nxt))))
+
+^:rct/test
+(comment
+  ;; runs again at another position or for another value of its variable
+  (let [runs (atom 0)
+        nxt  (remember-failures (mzone (mvar 'a (mpred (fn [_] (swap! runs inc) false)))))
+        z    (-> (zip/vector-zip [1 2]) zip/down)
+        zmr  (assoc (vmr z) :failures (volatile! {}))]
+    (run! nxt [zmr zmr (assoc zmr :val (zip-advance z)) (assoc zmr :vars '{b 1})
+               (assoc zmr :vars '{a nil}) (assoc zmr :vars '{a 1})])
+    [@runs (count @(:failures zmr))])
+  ;=> [4 2]
   )
 
 (defn- optional [x] (some-> x meta ::optional))
@@ -722,30 +777,28 @@
   )
 
 (defn mzoption
-  "a sub-matcher matches to `child` optionally. With no element, `missing`,
-   when there is one, matches nil."
+  "a sub-matcher matches to `child` optionally, and takes the element when it
+   can. With no element, `missing`, when there is one, matches nil."
   ([child]
-   (mzoption child false))
-  ([child lazy?]
-   (mzoption child lazy? nil))
-  ([child lazy? missing]
+   (mzoption child nil))
+  ([child missing]
    (matcher :subseq
             child
             ::under [child]
             ::optional (fn [c nxt]
-                         (let [m1 (mzsubseq (cons (mzone c) nxt) nil)
-                               m0 (mzsubseq (cond->> nxt missing (cons (mzmissing missing))) nil)]
-                           (mor (if lazy? [m0 m1] [m1 m0])))))))
+                         (remember-failures
+                          (mor [(mzsubseq (cons (mzone c) nxt) nil)
+                                (mzsubseq (cond->> nxt missing (cons (mzmissing missing))) nil)]))))))
 
 ^:rct/test
 (comment
-  ;; greedy takes the element when it can, lazy only when it must
-  (map #(:vars ((mseq [(mzoption (mvar 'a wildcard) %) (mzfilter any? {:sym 'r})]) (vmr [1])))
-       [false true])
-  ;=> '[{a 1 r []} {r [1]}]
+  ;; leaves the element to the matchers after it only when they need it
+  (map #(:vars ((mseq [(mzoption (mvar 'a wildcard)) % mterm]) (vmr [1])))
+       [(mzfilter any? {:sym 'r}) (mzone (mvar 'r wildcard))])
+  ;=> '[{a 1 r []} {r 1}]
 
   ;; with no element, missing matches nil
-  (:vars ((mseq [(mzoption (mvar 'a wildcard) false (mvar 'a (msub (constantly 0)))) mterm]) (vmr [])))
+  (:vars ((mseq [(mzoption (mvar 'a wildcard) (mvar 'a (msub (constantly 0)))) mterm]) (vmr [])))
   ;=> '{a 0}
   )
 
@@ -800,14 +853,15 @@
                                      (if (failure? child-result)
                                        (reduced child-result)
                                        child-result)))
-                                 (assoc mr :val initial-z) children)]
+                                 (assoc mr :val initial-z :failures (volatile! {})) children)]
                      (if (failure? result)
                        result
-                       (vapply result (fn [z]
-                                        (let [matched (zip-root* z)]
-                                          (if (and (coll? original) (seqable? matched) (not (string? matched)))
-                                            (like original matched)
-                                            matched)))))))))
+                       (vapply (assoc result :failures nil)
+                               (fn [z]
+                                 (let [matched (zip-root* z)]
+                                   (if (and (coll? original) (seqable? matched) (not (string? matched)))
+                                     (like original matched)
+                                     matched)))))))))
              ::under children)))
 
 ^:rct/test
@@ -819,7 +873,7 @@
 
   ;; a map entry gives a vector, a record a map
   (map #(:val ((mseq [(mzone wildcard)]) (vmr %))) [(first {:a 1}) (vmr 1)])
-  ;=> [[:a 1] {:val 1 :vars {} :opaque nil}]
+  ;=> [[:a 1] {:val 1 :vars {} :opaque nil :failures nil}]
 
   ;; a seqable that is not a collection, such as a string, gives a seq
   (:val ((mseq [(mzone wildcard) mterm]) (vmr "a"))) ;=> [\a]
@@ -848,37 +902,30 @@
 
 (defn- try-match-elements
   "Try to match elements from zipper using child matcher.
-   Returns [items final-zipper opaques] where items are matched elements,
-   and opaques maps an item's index to the opaque values it met, by their
-   path in the sequence."
+   Returns [items positions opaques] where items are matched elements,
+   positions the zippers at each and after the last, and opaques maps an
+   item's index to the opaque values it met, by their path in the sequence."
   [child zmr max-len]
-  (loop [z (:val zmr)
-         items []
+  (loop [items []
+         positions [(:val zmr)]
          opaques {}]
-    (cond
-      ;; Hit max limit
-      (and max-len (>= (count items) max-len))
-      [items z opaques]
-      ;; End of sequence
-      (zip/end? z)
-      [items z opaques]
-      ;; Try to match
-      :else
-      (let [node (zip/node z)
-            result (child (assoc (without-opaque zmr) :val node))]
-        (if (failure? result)
-          [items z opaques]
-          (recur (zip-advance z)
-                 (conj items (:val result))
-                 (cond-> opaques
-                   (:opaque result) (assoc (count items) (:opaque (nest-opaque result (count (zip/lefts z))))))))))))
+    (let [z (peek positions)
+          result (when-not (or (and max-len (>= (count items) max-len)) (zip/end? z))
+                   (child (assoc (without-opaque zmr) :val (zip/node z))))]
+      (if (or (nil? result) (failure? result))
+        [items positions opaques]
+        (recur (conj items (:val result))
+               (conj positions (zip-advance z))
+               (cond-> opaques
+                 (:opaque result) (assoc (count items) (:opaque (nest-opaque result (index-of z))))))))))
 
 ^:rct/test
 (comment
   ;; stops at max-len, at an element child refuses, or at the end
   (let [zmr (vmr (-> (zip/vector-zip [2 4 5]) zip/down))]
-    (map #(first (try-match-elements (mpred even?) zmr %)) [1 nil]))
-  ;=> [[2] [2 4]]
+    (map #(let [[items positions] (try-match-elements (mpred even?) zmr %)] [items (map zip/node positions)])
+         [1 nil]))
+  ;=> [[[2] [2 4]] [[2 4] [2 4 5]]]
   (first (try-match-elements wildcard (vmr (-> (zip/vector-zip [1 2]) zip/down)) nil)) ;=> [1 2]
 
   ;; with the opaque values of each element, at its position
@@ -890,32 +937,32 @@
 (defn- try-lengths
   "Try matching at different lengths in order, returns first success or failure.
    `lengths` is a seq of lengths to try (e.g., (range min max) or (range max min -1)).
-   `opaques` maps the index of an item to the opaque values it met."
-  [zmr items opaques lengths nxt-matcher sym]
-  (let [start-z (:val zmr)]
-    (loop [[len & more] lengths]
-      (if (nil? len)
-        (fail "no length worked" :subseq items)
-        (let [z-at-len (nth (iterate zip-advance start-z) len)
-              attempt (nxt-matcher (assoc zmr :val z-at-len))]
-          (if (failure? attempt)
-            (recur more)
-            (let [met (apply merge (keep (fn [[i o]] (when (< i len) o)) opaques))]
-              (cond-> (merge-vars zmr (cond-> attempt met (update :opaque merge met)))
-                sym (-bind sym (unknown-or met (take len items)))))))))))
+   `items`, `positions` and `opaques` are what try-match-elements returns."
+  [zmr [items positions opaques] lengths nxt-matcher sym]
+  (loop [[len & more] lengths]
+    (if (nil? len)
+      (fail "no length worked" :subseq items)
+      (let [attempt (nxt-matcher (assoc zmr :val (nth positions len)))]
+        (if (failure? attempt)
+          (recur more)
+          (let [met (apply merge (keep (fn [[i o]] (when (< i len) o)) opaques))]
+            (cond-> (merge-vars zmr (cond-> attempt met (update :opaque merge met)))
+              sym (-bind sym (unknown-or met (take len items))))))))))
 
 ^:rct/test
 (comment
   ;; the first length after which the rest matches, its items bound to sym
   (let [zmr (vmr (-> (zip/vector-zip [1 2 3]) zip/down))
-        nxt (mzsubseq [(mzone (mval 3)) mterm] nil)]
-    [(try-lengths zmr [1 2 3] {} [0 1 2] nxt 'a) (try-lengths zmr [1 2 3] {} [0 1] nxt 'a)])
+        nxt (mzsubseq [(mzone (mval 3)) mterm] nil)
+        found (try-match-elements wildcard zmr nil)]
+    [(try-lengths zmr found [0 1 2] nxt 'a) (try-lengths zmr found [0 1] nxt 'a)])
   ;=>> [{:vars {'a [1 2]}} failure?]
 
   ;; binds an Unknown when one of those items holds an opaque value
   (let [zmr (vmr (-> (zip/vector-zip [1 2 3]) zip/down))
         nxt (mzsubseq [(mzone (mval 3)) mterm] nil)
-        r (try-lengths zmr [1 2 3] {1 {[1] :e}} [2] nxt 'a)]
+        found (assoc (try-match-elements wildcard zmr nil) 2 {1 {[1] :e}})
+        r (try-lengths zmr found [2] nxt 'a)]
     [(unknown? ((:vars r) 'a)) (:opaque r)])
   ;=> [true {[1] :e}]
   )
@@ -932,11 +979,11 @@
        ;; Dynamic matching - determine length at runtime based on actual sequence
        (vary-meta zc assoc
                   ::optional (fn [_c nxt]
-                               (let [nxt-matcher (mzsubseq nxt nil)]
+                               (let [nxt-matcher (remember-failures (mzsubseq nxt nil))]
                                  (matcher :subseq
                                           (fn [zmr]
                                             ;; Collect all matching elements up to max-len (nil = unbounded)
-                                            (let [[items _final-z opaques] (try-match-elements child zmr max-len)
+                                            (let [[items :as found] (try-match-elements child zmr max-len)
                                                   item-count (count items)]
                                               (if (< item-count min-len)
                                                 (fail (str "need at least " min-len " elements, got " item-count) :subseq items)
@@ -944,7 +991,7 @@
                                                 (let [lengths (if greedy?
                                                                 (range item-count (dec min-len) -1)
                                                                 (range min-len (inc item-count)))]
-                                                  (try-lengths zmr items opaques lengths nxt-matcher sym)))))
+                                                  (try-lengths zmr found lengths nxt-matcher sym)))))
                                           ::under (cons zc nxt)
                                           ::binds sym))))
        ;; Fixed length - match exactly min-len elements
@@ -985,7 +1032,7 @@
                      sym (-bind sym (unknown-or met filtered)))
                    (let [node (zip/node z)]
                      (if (and opaque (opaque node))
-                       (recur (zip-advance z) filtered (assoc met [(count (zip/lefts z))] node))
+                       (recur (zip-advance z) filtered (assoc met [(index-of z)] node))
                        (recur (zip-advance z) (cond-> filtered (pred node) (conj node)) met))))))
              ::binds sym)))
 
@@ -1015,7 +1062,7 @@
                    (let [node (zip/node z)]
                      (cond
                        (and opaque (opaque node))
-                       (assoc (opaque-failure node) :path [(count (zip/lefts z))])
+                       (assoc (opaque-failure node) :path [(index-of z)])
 
                        (pred node)
                        ;; Found it - create a fake end-zipper where zip/root returns the found value
@@ -1315,7 +1362,7 @@
   (mzsubseq [(mzone (mvar 'child (mpred value-matcher?)))
              (mzoption (mvar 'missing (mpred value-matcher?)))]
             nil)
-  (vars-> [child missing] (mzoption child false missing))
+  (vars-> [child missing] (mzoption child missing))
   {:subseq? true})
 
 (defn- repeat-options
@@ -2160,6 +2207,20 @@
    core-form-rewrite
    set-rewrite])
 
+(defn- limit-steps
+  "`m`, failing with :pattern when a match takes more than `max-steps`."
+  [m max-steps]
+  (with-meta
+    (fn [mr]
+      (let [steps (volatile! max-steps)]
+        (try
+          (binding [*steps* steps] (m mr))
+          (catch #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) e
+            (if (identical? steps (::steps (ex-data e)))
+              (fail (ex-message e) :pattern nil)
+              (throw e))))))
+    (meta m)))
+
 (defn compile-pattern
   "Compile a pattern through two phases:
    1. Rewrite: Transform syntax sugar to core (? :type ...) patterns
@@ -2176,6 +2237,8 @@
                 :opaque holds the value by its path. A test of one fails
                 with :opaque, as do a test of an Unknown and :not of a match
                 that met one. :or takes any match over that failure.
+     :max-steps - the steps through sequences a match may take. One that
+                needs more fails with :pattern.
    The :resolve and :eval-fn options enable:
    - Sandboxed evaluation for security (e.g., using SCI)
    - CLJS compatibility (provide SCI's resolve/eval)
@@ -2193,7 +2256,7 @@
                       {:resolve sci/resolve :eval-fn sci/eval})"
   ([ptn]
    (compile-pattern ptn nil))
-  ([ptn {:keys [rules only schema resolve eval-fn opaque]}]
+  ([ptn {:keys [rules only schema resolve eval-fn opaque max-steps]}]
    (let [schema (some-> schema schema/get-schema-info)]
      (try
        (let [rewritten (cond
@@ -2209,7 +2272,9 @@
            (let [m (core->matcher checked)]
              (when-not (value-matcher? m)
                (throw (ex-info (str "Not a pattern: " (pr-str ptn)) {:pattern ptn})))
-             (cond-> m schema (schema/wrap-with-schema-filter schema failure?)))))
+             (cond-> m
+               schema    (schema/wrap-with-schema-filter schema failure?)
+               max-steps (limit-steps max-steps)))))
        (catch #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) e
          (let [f (fail (ex-message e) (if (::schema/undeclared (ex-data e)) :schema :pattern) nil)]
            (with-meta (constantly f) {::compile-failure f})))))))
@@ -2259,6 +2324,10 @@
   (map #(:matcher-type ((compile-pattern % {:schema {:name :string}}) (vmr {})))
        ['{:age ?a} '[?n]])
   ;=> [:schema :pattern]
+
+  ;; :max-steps stops a match that tries too many lengths, under :not too
+  (map #(:reason ((compile-pattern % {:max-steps 60}) (vmr (range 40)))) '[[?a ?r*] (? :not [?a ?r*]) [?a ?_ :end]])
+  ;=> ["The match takes too many steps" "The match takes too many steps" "Predicate fail"]
 
   ;; a literal is no pattern on its own
   (map #(:reason (compile-failure (compile-pattern %))) [nil "a"])
