@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
 ### Changed
 
 - `GET /_schema` sends one Malli form, `[:map [:guest ...] [:member ...] [:admin ...] [:owner ...]]`. It sent a map of role to schema - [#86](https://github.com/flybot-sg/lasagna-pattern/issues/86).
