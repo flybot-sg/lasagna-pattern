@@ -48,6 +48,14 @@
 ;; Icons
 ;;=============================================================================
 
+(defn- info-hint
+  "A circle that shows `text` on hover and on focus."
+  [text]
+  [:span.info-hint {:tabindex 0
+                    :data-tooltip text
+                    :on {:click #(.stopPropagation %)}}
+   "i"])
+
 (defn- sun-icon []
   [:svg {:width "16" :height "16" :viewBox "0 0 24 24" :fill "none" :stroke "currentColor" :stroke-width "2"}
    [:circle {:cx "12" :cy "12" :r "5"}]
@@ -155,7 +163,7 @@
         [:div.remote-sections
          [:div.editor-section.url-section
           [:label "Server URL"
-           [:span.info-hint {:data-tooltip "Connects to a pull-compatible server. flybot.sg is guest-only (read, no mutations)."} "i"]]
+           (info-hint "Connects to a pull-compatible server. flybot.sg is guest-only (read, no mutations).")]
           [:div.url-row
            [:input {:type "text"
                     :value server-url
@@ -267,8 +275,7 @@
                                              :active-tab :pattern)
                                       db/clear-result))})}}
         (:name example)
-        [:span.info-hint {:data-tooltip (:description example)
-                          :on {:click #(.stopPropagation %)}} "i"]])]]])
+        (info-hint (:description example))])]]])
 
 ;;=============================================================================
 ;; Footer

@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Malli `:map-of` whose key schema is an `:or` or an `:orn` refuses a key with the reason of the alternative it is closest to, e.g. `Invalid key: [nil {:n ["should be a string"]}]`. A vector key with a nil where no alternative takes one, or a value where they take a nil, is `:schema`: `Key not in schema` - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - The reason of an undeclared key says what is undeclared in it, e.g. `Key not in schema: {:x ["disallowed key"]}`. A reason names a key only when it is a name or a number, as a lookup key holds data - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A map key that holds a variable, such as `{{:id ?id} ?user}`, fails to compile with matcher type `:pattern`. The matcher looked the key up as it is, so the variable never bound - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- `?x?` outside a sequence, such as `{:a ?x?}`, fails to compile with matcher type `:pattern`. It used to match as `{:a ?x}`. Write `{:a ?x}`, which binds nil when the key is missing - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
 
 ### Removed
 
@@ -48,10 +49,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A core form with an argument it does not take, such as `(? :not :admin :owner)`, `(? :or ?x even?)` or `(? :repeat (? :any) :mx 3)`, fails as `:pattern`. It ignored that argument - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
-- A pattern that lost a part of itself fails as `:pattern`: a key twice in `(? :map ...)`, a variable under `(? :repeat ...)`, `:take` with `:skip`, `:skip` on a variable that binds, a `:take` or `:skip` value that is no count, a symbol as the function of `(? :sub ...)`, `(? :update ...)`, `(? :filter ...)` or `(? :first ...)`, a list such as `(? or 1 2)`, and `?x*` or `?x?` outside a sequence - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
+- A pattern that lost a part of itself fails as `:pattern`: a key twice in `(? :map ...)`, a variable under `(? :repeat ...)`, `:take` with `:skip`, `:skip` on a variable that binds, a `:take` or `:skip` value that is no count, a symbol as the function of `(? :sub ...)`, `(? :update ...)`, `(? :filter ...)` or `(? :first ...)`, a list such as `(? or 1 2)`, and `?x*` outside a sequence - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
 - A part of a sequence, such as `?x*` or `(? :term)`, as a step of `(? :-> ...)` fails as `:pattern`. The next step got an internal value - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
 - A sequence pattern matches a map entry or a record, e.g. `[[?k ?v]]` on `{:a 1}`. It threw - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
 - `:when` and `:default` on `?x*`, `?x+` and `?x?` apply to each element, e.g. `[(?x* :when odd?)]`. They dropped the quantifier, so the variable matched exactly one element - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
+- `:default` on `?x?` applies when the element is missing: `[?a (?b? :default 0)]` on `[1]` binds `b` to 0. It bound nothing. The options after `:default` apply to the default, and the ones before it do not run. `$` holds no element for it - [#87](https://github.com/flybot-sg/lasagna-pattern/issues/87).
+- `(? :var ?_ 1)` and `(? :case ?_ :a 1)` fail with a reason that says they need a name - [#87](https://github.com/flybot-sg/lasagna-pattern/issues/87).
+- `(?x+ :take 0)` fails with a reason about `:take`. It named `:repeat`, which is not in the pattern - [#87](https://github.com/flybot-sg/lasagna-pattern/issues/87).
 - `(? :seq ...)` takes any pattern or plain value as an element, as a vector does. `(? :seq ?x)` bound an internal value - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
 - With a `:schema`, `(? :sub :secret)` read a key the schema does not declare, from a map under a leaf or under a union with a leaf such as `[:or :string [:map [:name :string]]]`. `(? :sub f)` now needs a function there, else the pattern fails as `:pattern` - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - With a `:schema`, a variable bound at two places, such as `{:a ?x :b ?x}`, compares what the schema declares at both. A difference in a field the schema does not declare failed the match, so a client could test that field - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).

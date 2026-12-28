@@ -594,6 +594,21 @@
   ;=> [[nil :end] [1]]
   )
 
+(defn- match-element
+  "`zmr` after `child` matched `v`, the element at its zipper, with the zipper
+   `next-zip` returns for the value of `child`. A failure and an opaque value
+   hold the index of the element."
+  [zmr child v next-zip]
+  (let [zip (:val zmr)
+        index #(count (if (zip/end? zip) (::zip-root (meta zip)) (zip/lefts zip)))
+        result (child (assoc (without-opaque zmr) :val v))
+        merged (if (failure? result)
+                 result
+                 (-> zmr
+                     (assoc :val (next-zip (:val result)))
+                     (merge-vars (cond-> result (:opaque result) (nest-opaque (index))))))]
+    (cond-> merged (failure? merged) (nest-failure (index)))))
+
 (defn mzone
   "A sub-matcher means a single value matches by the `child` matcher"
   [child]
@@ -608,17 +623,9 @@
                  (fail "unexpected end of sequence" :subseq nil)
 
                  :else
-                 (let [node (zip/node zip)
-                       index #(count (zip/lefts zip))
-                       result (child (assoc (without-opaque zmr) :val node))
-                       merged (if (failure? result)
-                                result
-                                (let [nv (:val result)
-                                      z' (if (= node nv) zip (zip/replace zip nv))]
-                                  (-> zmr
-                                      (assoc :val (zip-advance z'))
-                                      (merge-vars (cond-> result (:opaque result) (nest-opaque (index)))))))]
-                   (cond-> merged (failure? merged) (nest-failure (index)))))))
+                 (let [node (zip/node zip)]
+                   (match-element zmr child node
+                                  #(zip-advance (if (= node %) zip (zip/replace zip %))))))))
            ::under [child]))
 
 ^:rct/test
@@ -696,17 +703,38 @@
   ;=> [1 :a]
   )
 
+(defn- mzmissing
+  "A sub-matcher that matches no element, and runs `child` on nil in its place."
+  [child]
+  (matcher :subseq
+           (fn [zmr]
+             (match-element zmr child nil (constantly (:val zmr))))
+           ::under [child]))
+
+^:rct/test
+(comment
+  ;; binds what child makes of nil and stays at its element, or fails there
+  (let [z (-> (zip/vector-zip [3]) zip/down)
+        m (mzmissing (mvar 'a (mchain [(msub (constantly 0)) (mpred even?)])))]
+    [(= z (:val (m (vmr z)))) (:vars (m (vmr z)))
+     (:path ((mzmissing (mpred some?)) (vmr (zip-advance z))))])
+  ;=> '[true {a 0} [1]]
+  )
+
 (defn mzoption
-  "a sub-matcher matches to `child` optionally"
+  "a sub-matcher matches to `child` optionally. With no element, `missing`,
+   when there is one, matches nil."
   ([child]
    (mzoption child false))
   ([child lazy?]
+   (mzoption child lazy? nil))
+  ([child lazy? missing]
    (matcher :subseq
             child
             ::under [child]
             ::optional (fn [c nxt]
                          (let [m1 (mzsubseq (cons (mzone c) nxt) nil)
-                               m0 (mzsubseq nxt nil)]
+                               m0 (mzsubseq (cond->> nxt missing (cons (mzmissing missing))) nil)]
                            (mor (if lazy? [m0 m1] [m1 m0])))))))
 
 ^:rct/test
@@ -715,6 +743,10 @@
   (map #(:vars ((mseq [(mzoption (mvar 'a wildcard) %) (mzfilter any? {:sym 'r})]) (vmr [1])))
        [false true])
   ;=> '[{a 1 r []} {r [1]}]
+
+  ;; with no element, missing matches nil
+  (:vars ((mseq [(mzoption (mvar 'a wildcard) false (mvar 'a (msub (constantly 0)))) mterm]) (vmr [])))
+  ;=> '{a 0}
   )
 
 (defn- zip-root*
@@ -1275,9 +1307,11 @@
   (vars-> [child] (mzone child))
   {:subseq? true})
 
-(defmatcher :optional "(? :optional <matcher>)"
-  (mzone (mvar 'child (mpred value-matcher?)))
-  (vars-> [child] (mzoption child))
+(defmatcher :optional "(? :optional <matcher> [<matcher with no element>])"
+  (mzsubseq [(mzone (mvar 'child (mpred value-matcher?)))
+             (mzoption (mvar 'missing (mpred value-matcher?)))]
+            nil)
+  (vars-> [child missing] (mzoption child false missing))
   {:subseq? true})
 
 (defn- repeat-options
@@ -1702,7 +1736,8 @@
 (defn core-form-rewrite
   "Rewrite the arguments of :or, :not, :case and :var: a plain value where
    they take a pattern, and ?x where they take a symbol. Wraps those of :seq
-   as a vector does.
+   as a vector does. Throws on ?_ or a quantified variable where they take a
+   symbol.
    Returns nil if not applicable."
   [x]
   (when (core-pattern? x)
@@ -1717,6 +1752,8 @@
                                             (mapcat (fn [[k & m]] (cons k (map wrap-literal m)))
                                                     (partition-all 2 (if named? more args))))
                          args)]
+      (when (and (#{:var :case} t) (core-pattern? a) (not named?))
+        (throw (ex-info (str t " needs a name, such as ?x") {:form x})))
       (when (not= args new-args)
         (list* '? t new-args)))))
 
@@ -1736,6 +1773,10 @@
   ;; :case without a symbol, and one that lacks a pattern, which fails to compile
   (map core-form-rewrite '[(? :case :a 1) (? :case t :a 1 :b)])
   ;=> '[(? :case :a (? :val 1)) (? :case t :a (? :val 1) :b)]
+
+  ;; a variable that is no name
+  (rewrite-pattern '(? :var ?_ 1) [matching-var-rewrite core-form-rewrite])
+  ;throws=>> {:error/message ":var needs a name, such as ?x"}
 
   ;; nil when there is nothing to rewrite, and for another form
   (map core-form-rewrite '[(? :or (? :any)) (? :any) (? :val 1) [1]]) ;=> [nil nil nil nil]
@@ -1921,7 +1962,9 @@
                              (fn [n {:keys [inner var-sym min-len optional?]}]
                                (when optional?
                                  (throw (ex-info ":take does not go with ?x?, write (?x* :take N)" {:option :take})))
-                               (repeat-pattern inner (or min-len 0) (check-count :take n) var-sym true)))
+                               (when (< (check-count :take n) (or min-len 0))
+                                 (throw (ex-info (str ":take on ?x+ needs at least " min-len ", got " n) {:option :take :value n})))
+                               (repeat-pattern inner (or min-len 0) n var-sym true)))
 
 ^:rct/test
 (comment
@@ -1931,6 +1974,7 @@
   ;; what does not go with them
   ((@structural-option-handlers* :take) "3" {:inner '(? :any)}) ;throws=>> {:error/data {:option :take :value "3"}}
   ((@structural-option-handlers* :take) 3 {:optional? true}) ;throws=>> {:error/data {:option :take}}
+  ((@structural-option-handlers* :take) 0 {:min-len 1}) ;throws=>> {:error/message ":take on ?x+ needs at least 1, got 0"}
   ((@structural-option-handlers* :skip) 3 {:var-sym 'x}) ;throws=>> {:error/data {:option :skip}}
   )
 
@@ -2020,7 +2064,8 @@
 (defn extended-var-rewrite
   "Rewrite extended var forms (?var :opt val ...) to patterns.
    Chain options (:when, :default) apply to the value, for ?x* and ?x+ to each
-   element. At most one structural option (:take, :skip) then repeats it.
+   element. With no element, ?x? starts at its :default. At most one structural
+   option (:take, :skip) then repeats it.
    Throws on an unknown option or one with no value.
    Returns nil if not applicable."
   [form]
@@ -2028,15 +2073,18 @@
     (when-let [ctx (parse-var-context (first form))]
       (let [{structural true chain false} (group-by (comp structural-option? first) (var-option-pairs (rest form)))
             {:keys [var-sym inner optional? min-len max-len greedy?] :as ctx} (update ctx :inner apply-chain-options chain)
-            [[k v] & more] structural]
+            [[k v] & more] structural
+            bound     #(cond->> % var-sym (list '? :var var-sym))
+            defaulted (drop-while #(not= :default (first %)) chain)]
         (when more
           (throw (ex-info (str "Options " (pr-str (map first structural)) " do not go together") {:options structural})))
         (cond
-          k       ((get @structural-option-handlers* k) v ctx)
-          min-len (repeat-pattern inner min-len max-len var-sym greedy?)
-          :else   (cond->> inner
-                    var-sym   (list '? :var var-sym)
-                    optional? (list '? :optional)))))))
+          k         ((get @structural-option-handlers* k) v ctx)
+          min-len   (repeat-pattern inner min-len max-len var-sym greedy?)
+          optional? (apply list '? :optional (bound inner)
+                           (when (seq defaulted)
+                             [(bound (apply-chain-options '(? :any) defaulted))]))
+          :else     (bound inner))))))
 
 ^:rct/test
 (comment
@@ -2049,6 +2097,10 @@
   '[(? :optional (? :var a (? :-> (? :any) (? :pred odd?))))
     (? :repeat (? :-> (? :any) (? :pred odd?)) :min 1 :max nil :as a)
     (? :repeat (? :-> (? :any) (? :pred odd?)) :min 0 :max 3 :as a :greedy)]
+
+  ;; ?x? with a :default: with no element, the options before it do not run
+  (map #((compile-pattern %) (vmr [])) '[[(?a? :when odd? :default 2)] [(?a? :default 2 :when odd?)]])
+  ;=>> [{:val [] :vars {'a 2}} failure?]
 
   ;; no var to bind
   (extended-var-rewrite '(?_ :skip 2)) ;=> '(? :repeat (? :any) :min 2 :max 2)
@@ -2339,7 +2391,7 @@
 
    Variable options:
      (?x :when pred)    - Constrained match
-     (?x :default val)  - Default on failure
+     (?x :default val)  - Default for nil, and for the missing element of ?x?
      NOTE: on ?x* and ?x+ they apply to each element, and the first one that
            fails :when ends the run. To validate the collection, use body:
            (when (pred ?x) ?x)

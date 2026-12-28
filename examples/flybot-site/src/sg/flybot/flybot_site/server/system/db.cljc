@@ -393,8 +393,8 @@ You describe the *shape of data* you need:
 |---------|--------------------|--------------------|
 | `?x`    | Bind value to `x`  | `{:name ?x}`       |
 | `?_`    | Wildcard           | `{:id ?_}`         |
-| `?x?`   | Optional (0-1)     | `{:nick ?nick?}`   |
-| `?x*`   | Zero or more       | `{:tags ?tags*}`   |
+| `?x?`   | Optional (0-1)     | `[?name ?nick?]`   |
+| `?x*`   | Zero or more       | `{:tags [?tags*]}` |
 
 > Let the pattern engine do the work."})
 

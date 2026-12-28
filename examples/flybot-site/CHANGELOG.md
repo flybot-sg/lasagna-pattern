@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A member sees the edit button on the cards of their own posts. The check read the author's email, which the post list does not carry - [#67](https://github.com/flybot-sg/lasagna-pattern/issues/67).
+- The sample post about pull patterns shows `?x?` and `?x*` in a sequence. Its examples did not compile - [#87](https://github.com/flybot-sg/lasagna-pattern/issues/87).
 
 ## [0.4.6] - 2026-09-25
 

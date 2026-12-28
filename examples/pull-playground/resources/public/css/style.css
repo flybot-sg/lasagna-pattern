@@ -537,8 +537,11 @@ body {
   vertical-align: middle;
 }
 
-.info-hint:hover::after {
+.info-hint:is(:hover, :focus)::after {
   content: attr(data-tooltip);
+}
+
+.info-hint::after {
   position: absolute;
   top: calc(100% + 0.5rem);
   left: 0;
@@ -564,22 +567,40 @@ body {
   color: white;
 }
 
-/* fixed, so the scrolling list does not clip it */
-@supports (position-area: left) {
-  .example-list li:hover { anchor-name: --example; }
+/* below its row, as wide as the row */
+.example-list li {
+  position: relative;
+}
 
-  .example-list .info-hint:hover::after {
+.example-list .info-hint {
+  position: static;
+}
+
+.example-list .info-hint::after {
+  top: 100%;
+  right: 0;
+  width: auto;
+}
+
+/* beside its row, fixed, so the scrolling list does not clip it */
+@supports (position-area: left) and (anchor-scope: --example) {
+  .example-list li {
+    anchor-name: --example;
+    anchor-scope: --example;
+  }
+
+  .example-list .info-hint::after {
     position: fixed;
     position-anchor: --example;
     position-area: left;
     position-try-fallbacks: bottom, top;
-    top: auto;
-    left: auto;
+    inset: auto;
+    width: 260px;
     margin: 0.25rem;
   }
 }
 
-[data-theme="dark"] .info-hint:hover::after {
+[data-theme="dark"] .info-hint::after {
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
 }
 
