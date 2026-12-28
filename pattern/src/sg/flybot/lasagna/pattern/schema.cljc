@@ -113,7 +113,7 @@
   (map #(kind {:type %}) [:map :seq :string]) ;=> [:map :seq :leaf]
   )
 
-(defn- key-problem
+(defn ^:no-doc key-problem
   "Why map or seq `info` refuses key `k`, as `:key-error` says, or nil."
   [{:keys [valid-keys key-error]} k]
   (or (when key-error (key-error k))
