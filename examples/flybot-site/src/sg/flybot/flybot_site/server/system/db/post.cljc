@@ -6,7 +6,6 @@
   (:require
    [datahike.api :as d]
    [sg.flybot.lasagna.collection :as coll]
-   [sg.flybot.flybot-site.server.system.db.markdown :as markdown]
    [com.brunobonacci.mulog :as mu]))
 
 ;;=============================================================================
@@ -106,7 +105,7 @@
   (create! [_ data]
     (try
       (let [ts (now)
-            entity (merge (prepare-post-for-db (markdown/extract-frontmatter data))
+            entity (merge (prepare-post-for-db data)
                           {:post/id (next-id conn)
                            :post/created-at ts
                            :post/updated-at ts})]
@@ -123,15 +122,14 @@
   (update! [this query data]
     (try
       (when-let [post (coll/fetch this query)]
-        (let [updates (merge (prepare-post-for-db (markdown/extract-frontmatter data))
+        (let [updates (merge (prepare-post-for-db data)
                              {:post/id (:post/id post)
                               :post/updated-at (now)})
               eid (d/q '[:find ?e . :in $ ?id :where [?e :post/id ?id]]
                        @conn (:post/id post))
               ;; Retract old cardinality-many values so updates replace (not accumulate)
-              retractions (concat
-                           (for [t (:post/tags post)] [:db/retract eid :post/tags t])
-                           (for [p (:post/pages post)] [:db/retract eid :post/pages p]))]
+              retractions (for [k [:post/tags :post/pages], v (when (contains? updates k) (k post))]
+                            [:db/retract eid k v])]
           (d/transact conn (into (vec retractions) [updates]))
           (when (:post/featured? updates)
             (unfeature-siblings! conn (:post/id post)
@@ -286,6 +284,11 @@
                        :post/featured? true :post/pages ["About"]})
   (:post/featured? (get p {:post/id 3})) ;=> true
   (:post/featured? (get p {:post/id 4})) ;=> true
+
+  ;; An update replaces the tags and pages it names, and only these
+  (map #(select-keys (coll/mutate! p {:post/id 4} %) [:post/tags :post/pages])
+       [{:post/tags ["a" "b"]} {:post/tags ["b"]} {:post/title "T"} {:post/tags [] :post/pages []}])
+  ;=> [{:post/tags ["a" "b"] :post/pages ["About"]} {:post/tags ["b"] :post/pages ["About"]} {:post/tags ["b"] :post/pages ["About"]} {}]
 
   ;; Delete
   (coll/mutate! p {:post/id 1} nil) ;=> true

@@ -9,6 +9,8 @@ Releases before 0.3.0 predate this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
 ### Changed
 
 - Remote mode reads the served schema as one Malli form, such as `[:map [:users ...]]`. A map of role to schema gives no completion - [#86](https://github.com/flybot-sg/lasagna-pattern/issues/86).

@@ -30,10 +30,12 @@
    See remote/docs/SPECIFICATION.md for wire protocol."
   (:require
    [sg.flybot.flybot-site.server.system.db :as db]
+   [sg.flybot.flybot-site.server.system.db.markdown :as markdown]
    [sg.flybot.lasagna.collection :as coll]
    [sg.flybot.lasagna.pattern.malli :as pm]
    [flybot.oie.authz :as oie-authz]
    [flybot.oie.core :as oie]
+   [malli.core :as m]
    [malli.util :as mu]))
 
 ;;=============================================================================
@@ -94,35 +96,35 @@
     [:version/tx {:doc "Transaction ID"} :int]
     [:version/timestamp {:doc "When this version was created"} :any]]))
 
-(def ^:private writable-post-keys
-  "Fields a client may set through the API. Server-generated fields
-   (:post/id, :post/author, timestamps) are excluded."
-  [:post/title :post/content :post/tags :post/pages :post/featured?])
-
-(def ^:private post-update-input
-  "Input schema for post UPDATE: any subset of writable fields, nothing else."
+(defn- post-update-input
+  "Input schema for post UPDATE: any subset of `fields`, nothing else."
+  [fields]
   (-> post-schema
-      (mu/select-keys writable-post-keys)
+      (mu/select-keys fields)
       mu/optional-keys
       mu/closed-schema))
 
-(def ^:private post-create-input
-  "Input schema for post CREATE: title and content required."
-  (mu/required-keys post-update-input [:post/title :post/content]))
+(def ^:private member-post-input
+  "Fields a member may set. :post/id, :post/author and the timestamps come from
+   the server."
+  (post-update-input [:post/title :post/content :post/tags]))
 
-(def ^:private post-keys
-  "Keys a role may read and write posts with. Same for :member and :admin:
-   the two differ in *which* posts they may touch (ownership, enforced by
-   member-posts), not in which fields they may set."
-  [:orn
-   [:read post-key]
-   [:create [:tuple :nil post-create-input]]
-   [:update [:tuple post-key post-update-input]]
-   [:delete [:tuple post-key :nil]]])
+(def ^:private admin-post-input
+  "Fields an admin may set: where a post shows, too."
+  (post-update-input [:post/title :post/content :post/tags :post/pages :post/featured?]))
 
-(def ^:private posts-schema
-  "Schema for posts a role reads and writes with `post-keys`."
-  [:or [:vector post-schema] [:map-of post-keys post-schema]])
+(defn- posts-schema
+  "Schema for posts a role reads, and writes with the fields of `input`."
+  [input]
+  [:or
+   [:vector post-schema]
+   [:map-of
+    [:orn
+     [:read post-key]
+     [:create [:tuple :nil (mu/required-keys input [:post/title :post/content])]]
+     [:update [:tuple post-key input]]
+     [:delete [:tuple post-key :nil]]]
+    post-schema]])
 
 (def ^:private role-grant-input
   "Input schema for granting a role (CREATE on :users/roles)."
@@ -167,12 +169,12 @@
     [:guest [:map
              [:posts [:or [:vector guest-post-schema] [:map-of post-key guest-post-schema]]]]]
     [:member [:maybe [:map
-                      [:posts posts-schema]
+                      [:posts (posts-schema member-post-input)]
                       [:posts/history [:map-of post-key [:vector version-schema]]]
                       [:me me-schema]
                       [:me/profile profile-schema]]]]
     [:admin [:maybe [:map
-                     [:posts posts-schema]]]]
+                     [:posts (posts-schema admin-post-input)]]]]
     [:owner [:maybe [:map
                      [:users [:vector user-schema]]
                      [:users/roles [:or
@@ -265,7 +267,7 @@
 
 ^:rct/test
 (comment
-  (require '[malli.core :as m] '[sg.flybot.lasagna.pattern.impl :as impl]
+  (require '[sg.flybot.lasagna.pattern.impl :as impl]
            '[sg.flybot.lasagna.pattern.schema :as schema])
 
   (m/validate (mu/select-keys (schema/form schema) [:guest :member]) sample-data) ;=> true
@@ -342,16 +344,27 @@
   (when-let [post (get posts query)]
     (= (post-author-email post) user-email)))
 
-(defn- member-posts
-  "Posts a member writes as author: a create sets :post/author to
-   `user-id`, an update or a delete needs a post `user-email` wrote."
-  [posts user-id user-email]
+(defn- client-posts
+  "Posts a client writes: a create sets :post/author to `user-id`, and the
+   frontmatter of the content gives tags only."
+  [posts user-id]
   (coll/wrap-mutable posts
                      (fn [posts query value]
-                       (cond
-                         (nil? query) (coll/mutate! posts nil (assoc value :post/author user-id))
-                         (owns-post? posts user-email query) (coll/mutate! posts query value)
-                         :else (coll/error :forbidden "You don't own this post")))))
+                       (let [value (some-> value markdown/extract-frontmatter)]
+                         (cond
+                           (not (m/validate [:maybe admin-post-input] value))
+                           (coll/error :invalid-mutation "The tags in the content must be a list of text")
+                           (nil? query) (coll/mutate! posts nil (assoc value :post/author user-id))
+                           :else (coll/mutate! posts query value))))))
+
+(defn- member-posts
+  "Posts a member writes: an update or a delete needs a post `user-email` wrote."
+  [posts user-email]
+  (coll/wrap-mutable posts
+                     (fn [posts query value]
+                       (if (or (nil? query) (owns-post? posts user-email query))
+                         (coll/mutate! posts query value)
+                         (coll/error :forbidden "You don't own this post")))))
 
 (defn- roles-lookup
   "Each user's roles, read by {:user/id ..}. A create of
@@ -427,7 +440,8 @@
         roles       (roles-lookup conn)]
     (fn [ring-request]
       (let [ident   (oie/get-identity ring-request)
-            user-id (:user-id ident)]
+            user-id (:user-id ident)
+            written (client-posts posts user-id)]
 
         {:data
          {;; Guest: always available (read-only posts only)
@@ -435,14 +449,14 @@
 
           ;; Member: ILookups — DB calls only when pattern accesses them
           :member (with-role ident :member
-                    {:posts (member-posts posts user-id (:user-email ident))
+                    {:posts (member-posts written (:user-email ident))
                      :posts/history history
                      :me (me-lookup conn ident)
                      :me/profile (profile-lookup conn user-id)})
 
           ;; Admin: CRUD any post
           :admin (with-role ident :admin
-                   {:posts posts})
+                   {:posts written})
 
           ;; Owner: user management + role grant/revoke
           :owner (with-role ident :owner
@@ -487,6 +501,22 @@
                                       '{:post/title ?t}}}})
    (code (pull #{:member} '{:member {:posts {[{:post/id 1} {:post/title "Hacked"}] ?p}}}))]
   ;=> ['{t "T2"} :forbidden]
+
+  ;; the content gives tags, never an author
+  (map #(pull #{:member :admin} {% {:posts {[nil {:post/title "T" :post/content "---\nauthor: sample-bob\ntags: [a]\n---\nc"}]
+                                            '{:post/content ?c :post/tags ?t :post/author {:user/email ?e}}}}})
+       [:member :admin])
+  ;=> ['{c "c" t ["a"] e "m@test.com"} '{c "c" t ["a"] e "m@test.com"}]
+  (code (pull #{:member} '{:member {:posts {[nil {:post/title "T" :post/content "---\ntags: [1]\n---\nc"}] ?p}}})) ;=> :invalid-mutation
+
+  ;; only an admin sets where a post shows, and an update by its author keeps it
+  (let [id    (select-keys created [:post/id])
+        write (fn [role value] (pull #{:member :admin} {role {:posts {[id value] '{:post/pages ?p :post/featured? ?f}}}}))]
+    [(code (write :member {:post/pages ["Home"]}))
+     (code (write :member {:post/featured? true}))
+     (write :admin {:post/pages ["Home"] :post/featured? true})
+     (write :member {:post/title "T3"})])
+  ;=> [:schema-violation :schema-violation '{p ["Home"] f true} '{p ["Home"] f true}]
 
   ;; a client cannot set a field the server sets, nor a field to a wrong value
   (map #(code (pull #{:admin} {:admin {:posts {[{:post/id 1} %] '?p}}}))

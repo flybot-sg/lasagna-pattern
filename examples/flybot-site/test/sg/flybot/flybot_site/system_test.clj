@@ -296,22 +296,25 @@
                                {:post/title "Admin Override"})]
       (is (= "Admin Override" (:post/title result)) "Admin can update any post"))))
 
-(deftest upload-handler-test
-  (testing "Local upload handler works"
-    (let [upload-handler (::system/upload-handler *sys*)
-          temp-file (java.io.File/createTempFile "test" ".png")]
-      (try
-        (spit temp-file "fake image data")
-        (let [{:keys [url]} (upload-handler temp-file "test.png")]
-          (is (string? url))
-          (is (re-matches #"/uploads/.*\.png" url)))
-        (finally
-          (.delete temp-file))))))
+(deftest upload-test
+  (testing "a member uploads an image, and nothing else"
+    (are [status url content] (let [resp (http/post (str "http://localhost:" test-port "/api/upload")
+                                                    {:multipart [{:name "image" :content (.getBytes ^String content "ISO-8859-1") :filename "a.js"}]
+                                                     :throw-exceptions false})]
+                                (and (= status (:status resp)) (re-find url (:body resp))))
+      200 #"\"/uploads/[-0-9a-f]+\.png\"" "\u0089PNG\r\n\u001a\ndata"
+      415 #"Not a png"                    "alert(1)")))
 
 (deftest error-handling-test
   (testing "A key the schema does not declare is a 403 schema-violation"
     (let [{:keys [status]} (api-request '{:invalid-key ?x})]
-      (is (= 403 status)))))
+      (is (= 403 status))))
+
+  (testing "The text of an exception does not reach the client"
+    (with-redefs [db/count-user-posts (fn [& _] (throw (ex-info "SECRET" {})))]
+      (is (= {:status 500
+              :body {:errors [{:code :execution-error :reason "Internal server error"}]}}
+             (update-in (api-request '{:member {:me/profile {:post-count ?n}}}) [:body :errors 0] dissoc :path))))))
 
 (deftest write-validation-test
   (let [refused (fn [pattern]

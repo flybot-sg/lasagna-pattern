@@ -125,7 +125,9 @@
                       subscription and changes are answered `:unavailable`
                       and sent again until the tree builds (see `sync`).
       - `:on-error` — fn of `[exception request]`, called when `:data`
-                      throws, e.g. to log it (default: nothing). It may be
+                      throws or a message to the client cannot be encoded,
+                      e.g. to log it (default: a warning on stderr for the
+                      message, as the registry reports `:data`). It may be
                       called more than once for one failure: the tree is
                       built inside a `swap!`, which can retry.
       - `:accept`   — as for `server/start`
@@ -137,21 +139,27 @@
                       registry's
 
       Subscription ids in the registry are `[client-id sub]`."
-     [{:keys [registry data accept formats handlers on-error] :or {on-error (fn [_ _])}}]
+     [{:keys [registry data accept formats handlers on-error]}]
      (assert (fn? data) "start needs a :data function of the request")
      (let [formats (formats-of "start" formats handlers)
            clients (atom {}) ; client-id -> {:channel :request}, held here only
            channel #(get-in @clients [% :channel])
+           report  (fn [e request]
+                     (try (on-error e request) (catch Exception _ nil)))
            send    (fn [{id :sub :as msg}]
                      (when (and (vector? id) (= 2 (count id)))
-                       (when-let [ch (channel (first id))]
+                       (when-let [{ch :channel request :request} (get @clients (first id))]
                          (let [msg (assoc msg :sub (second id))]
                            (try (transport/send! ch msg)
                                 ;; e.g. a value with no handler: the client
                                 ;; hears of it, nothing else fails
                                 (catch Exception e
+                                  (if on-error
+                                    (report e request)
+                                    (binding [*out* *err*]
+                                      (println "remote.sync: a message cannot be encoded, give :on-error to log it -" (ex-message e))))
                                   (transport/send! ch {:type :error :sub (:sub msg)
-                                                       :error {:type :encode :message (ex-message e)}})))))))
+                                                       :error {:type :encode :message "Internal server error"}})))))))
            inner   (server/start (cond-> {:registry registry :send send}
                                    accept (assoc :accept accept)))
            ;; the subscriber's data: rebuilt from the request on every run.
@@ -163,7 +171,7 @@
              (fn []
                (try (data request)
                     (catch Exception e
-                      (try (on-error e request) (catch Exception _ nil))
+                      (when on-error (report e request))
                       (throw e)))))]
        (reify
          server/Server
@@ -314,6 +322,24 @@
   (transport/received! flaky "f" {:type :subscribe :sub :mine :pattern '{:who ?w}})
   (-> @(:sent f) peek :error :type) ;=> :unavailable
   @errors ;=> [["db down" "f"]]
+
+  ;; a message that cannot be encoded: the server gets the exception, and the
+  ;; client an error that does not say what it was
+  (for [hook [nil (fn [e req] (swap! errors conj [(ex-message e) (:who req)]))]
+        :let [sent (atom [])
+              out  (java.io.StringWriter.)
+              srv  (start {:registry (sync/registry) :data (constantly {:n 1}) :on-error hook})]]
+    (binding [*err* out]
+      (transport/opened! srv "f" {:who "f"} (reify transport/Channel
+                                              (send! [_ msg] (if (:result msg) (throw (ex-info "no handler" {})) (swap! sent conj msg)))
+                                              (close! [_ _])
+                                              (wire-format [_] (format/edn))))
+      (transport/received! srv "f" {:type :subscribe :sub :mine :pattern '{:n ?n}})
+      [@sent (str out) (peek @errors)]))
+  ;=>
+  [[[{:type :error :sub :mine :error {:type :encode :message "Internal server error"}}]
+    "remote.sync: a message cannot be encoded, give :on-error to log it - no handler\n" ["db down" "f"]]
+   [[{:type :error :sub :mine :error {:type :encode :message "Internal server error"}}] "" ["no handler" "f"]]]
 
   ;; :formats must have one
   (start {:registry (sync/registry) :data (constantly {}) :formats []}) ;throws=>> #:error{:message #"at least one format"}

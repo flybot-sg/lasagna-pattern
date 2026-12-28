@@ -145,24 +145,47 @@
     (error (or type :unknown) (or message "Unknown error") path)))
 
 (defn default-ex->error
-  "Exception → {:code :execution-error :reason <message>}, or the wire error
-   of its ex-data when that is a coll/error.
-   Default for :ex->error; compose with it to log then delegate."
+  "Exception → an :execution-error with a fixed text, or the wire error of its
+   ex-data when that is a coll/error.
+   Compose with it in :ex->error to log then delegate."
   ([e] (default-ex->error e nil))
   ([e _]
    (if (coll/error? (ex-data e))
      (refusal->error (ex-data e) nil)
-     (error :execution-error (ex-message e)))))
+     (error :execution-error "Internal server error"))))
 
 ^:rct/test
 (comment
-  ;; the message of the exception, as an :execution-error
+  ;; the message of the exception stays on the server
   (default-ex->error (ex-info "boom" {}))
-  ;=> {:code :execution-error :reason "boom"}
+  ;=> {:code :execution-error :reason "Internal server error"}
 
   ;; a coll/error the exception carries
   (default-ex->error (ex-info "No index" (coll/error :invalid-query "No index")))
   ;=> {:code :invalid-query :reason "No index"}
+  )
+
+(defn- print-ex->error
+  "The :ex->error of an app that gives none: `default-ex->error`, with a warning
+   on stderr (the console in ClojureScript) for an exception it hides."
+  [e context]
+  (when-not (coll/error? (ex-data e))
+    (let [message (or (ex-message e) (str e))]
+      #?(:cljs (js/console.warn "remote: exception, give :ex->error to log it -" message)
+         :default (binding [*out* *err*]
+                    (println "remote: exception, give :ex->error to log it -" message)))))
+  (default-ex->error e context))
+
+^:rct/test
+(comment
+  ;; prints an exception, not a refusal
+  (for [e [(ex-info "boom" {}) (NullPointerException.) (ex-info "No index" (coll/error :invalid-query "No index"))]
+        :let [out (java.io.StringWriter.)]]
+    [(:code (binding [*err* out] (print-ex->error e nil))) (str out)])
+  ;=>
+  [[:execution-error "remote: exception, give :ex->error to log it - boom\n"]
+   [:execution-error "remote: exception, give :ex->error to log it - java.lang.NullPointerException\n"]
+   [:invalid-query ""]]
   )
 
 (defn- success? [response]
@@ -234,18 +257,19 @@
 (defn- respond
   "The Ring response with `status` and `response` encoded in `fmt`. A
    response that does not encode (e.g. a value a strict format has no
-   handler for) becomes an `:encode-error`: 500, or 200 when a write ran."
-  [status response fmt]
-  (let [[status body]
-        ;; recovered here: the client gets an error it can read, not a bare 500
-        (try [status (format/encode-bytes fmt response)]
-             (catch #?(:clj Throwable :cljs :default) e
-               [(if (::wrote? (meta response)) 200 500)
-                (format/encode-bytes fmt (failure (error :encode-error
-                                                         (str "Failed to encode the response: " (ex-message e)))))]))]
-    {:status  status
-     :headers {"Content-Type" (format/media-type fmt)}
-     :body    #?(:clj (ByteArrayInputStream. body) :cljs body)}))
+   handler for) becomes an `:encode-error` with the reason of `ex->error`: 500,
+   or 200 when a write ran."
+  ([status response fmt] (respond status response fmt default-ex->error))
+  ([status response fmt ex->error]
+   (let [[status body]
+         ;; recovered here: the client gets an error it can read, not a bare 500
+         (try [status (format/encode-bytes fmt response)]
+              (catch #?(:clj Throwable :cljs :default) e
+                [(if (::wrote? (meta response)) 200 500)
+                 (format/encode-bytes fmt (failure (assoc (ex->error e) :code :encode-error)))]))]
+     {:status  status
+      :headers {"Content-Type" (format/media-type fmt)}
+      :body    #?(:clj (ByteArrayInputStream. body) :cljs body)})))
 
 (defn- misplaced-write
   "A write key of `pattern` that is not the only key of a map nested from
@@ -349,18 +373,22 @@
 
 (defn- compile-opts
   "compile-pattern options: sandboxed unless `opts` give :resolve and
-   :eval-fn, with coll/error values opaque."
-  [opts schema]
-  (cond-> {:resolve (or (:resolve opts) sandbox/safe-resolve)
-           :eval-fn (or (:eval-fn opts) sandbox/safe-eval)
-           :opaque  coll/error?}
+   :eval-fn, with a limit on steps that the `parts` of the request share, and
+   coll/error values opaque."
+  [opts schema parts]
+  (cond-> {:resolve   (or (:resolve opts) sandbox/safe-resolve)
+           :eval-fn   (or (:eval-fn opts) sandbox/safe-eval)
+           :max-steps (quot sandbox/max-steps parts)
+           :opaque    coll/error?}
     schema (assoc :schema schema)))
 
 ^:rct/test
 (comment
   ;; the caller's :resolve and :eval-fn replace the sandbox's
-  (select-keys (compile-opts {:resolve :r :eval-fn :e} nil) [:resolve :eval-fn])
+  (select-keys (compile-opts {:resolve :r :eval-fn :e} nil 1) [:resolve :eval-fn])
   ;=> {:resolve :r :eval-fn :e}
+
+  (:max-steps (compile-opts nil nil 4)) ;=> 250000
   )
 
 (defn- add-failure
@@ -454,9 +482,9 @@
       (throw (ex-info (str ":errors takes only :codes, got " (pr-str ks)) {:keys ks})))
     (-> (if (misplaced-write pattern)
           (failure (error :invalid-pattern "A write must be the only key of a map nested from the root"))
-          (let [copts  (compile-opts opts schema)
-                writes (mapv (fn [[path rb]] [path (pattern/compile-pattern (assoc-in {} path rb) copts)])
-                             (read-backs pattern))
+          (let [backs  (read-backs pattern)
+                copts  (compile-opts opts schema (inc (count backs)))
+                writes (mapv (fn [[path rb]] [path (pattern/compile-pattern (assoc-in {} path rb) copts)]) backs)
                 reads  (pattern/compile-pattern (without-writes pattern) copts)]
             (if-let [f (some pattern/compile-failure (cons reads (map peek writes)))]
               (failure (match-failure->error f))
@@ -480,11 +508,12 @@
              :context   map    ; passed to api-fn (default: {})
              :ex->error fn}    ; (fn [throwable {:pattern p :context ctx}]) →
                                ; {:code _ :reason _}; default
-                               ; `default-ex->error`; must not throw"
+                               ; `default-ex->error` and a warning on stderr;
+                               ; must not throw"
   ([api-fn pattern] (execute api-fn pattern {}))
   ([api-fn pattern opts]
    (let [ctx       (or (:context opts) {})
-         ex->error #((or (:ex->error opts) default-ex->error) % {:pattern pattern :context ctx})]
+         ex->error #((or (:ex->error opts) print-ex->error) % {:pattern pattern :context ctx})]
      (try
        ;; first, as each step after it recurs into the pattern
        (if (some sandbox/too-deep? [pattern (:params opts)])
@@ -504,6 +533,11 @@
   ;=>
   [{:code :invalid-pattern :reason "Predicate not allowed in sandboxed patterns"}
    {:code :invalid-pattern :reason "Pattern too deeply nested"}]
+
+  ;; and a match that takes too many steps
+  (with-redefs [sandbox/max-steps 100]
+    (execute (fn [_] {:data {:xs (range 40)}}) '{:xs [?a* ?b* :end]}))
+  ;=> {:errors [{:code :invalid-pattern :reason "The match takes too many steps"}]}
 
   (require '[malli.core :as m])
   (def denied (coll/error :forbidden "No"))
@@ -550,7 +584,7 @@
   (let [boom (coll/wrap-mutable (coll/collection (coll/atom-source)) (fn [_ _ _] (throw (ex-info "disk full" {}))))
         r    (execute (serving {:items boom :n 1}) '{:items {[nil {:name "X"}] ?r} :n ?n})]
     [r (partial-errors r)])
-  ;=> ['{n 1} [{:code :execution-error :reason "disk full" :path [:items]}]]
+  ;=> ['{n 1} [{:code :execution-error :reason "Internal server error" :path [:items]}]]
 
   ;; a read-back that does not match fails its path only: the write ran
   (let [items (coll/collection (coll/atom-source))
@@ -572,15 +606,15 @@
                       '{:items {[nil {:name "X"}] {:id ?id}} :w {[nil {:a 1}] {:x ?x}} :boom {:x ?y}})]
     [r (partial-errors r)])
   ;=>
-  ['{id 1} [{:code :execution-error :reason "down" :path [:w]}
-            {:code :execution-error :reason "down"}]]
+  ['{id 1} [{:code :execution-error :reason "Internal server error" :path [:w]}
+            {:code :execution-error :reason "Internal server error"}]]
 
   ;; as does a lazy value that throws once realized, or the path of a write
   (let [boom  (coll/lookup {:x (delay (throw (ex-info "down" {})))})
         r     (execute (serving {:items (coll/collection (coll/atom-source)) :posts (coll/collection (coll/atom-source)) :boom boom})
                        '{:items {[nil {:name "X"}] {:id ?id}} :posts {{:slug "a"} {[nil {:n 1}] ?w}} :boom ?b})]
     [r (map (juxt :reason :path) (partial-errors r))])
-  ;=> ['{id 1} [["No index for query" [:posts {:slug "a"}]] ["down" nil]]]
+  ;=> ['{id 1} [["No index for query" [:posts {:slug "a"}]] ["Internal server error" nil]]]
 
   ;; and an Error, which is no Exception
   (let [r (execute (serving {:items (coll/collection (coll/atom-source)) :me (coll/lookup {:x (delay (assert false "no"))})})
@@ -610,6 +644,23 @@
      (count items)])
   ;=>> [[{:code :schema-violation}] 0]
 
+  ;; as does a lookup or a write by a field that the key schema does not list, right or wrong
+  (let [items  (coll/collection (coll/atom-source {:initial [{:id 1 :pw "s"}]}))
+        by-id  [:map [:id :int]]
+        schema (pm/schema [:map [:items [:map-of [:or by-id [:tuple by-id :nil]] by-id]]])]
+    [(set (for [pw ["s" "x"], k [{:id 1 :pw pw} [{:id 1 :pw pw} nil]]]
+            (map :code (:errors (execute (constantly {:data {:items items} :schema schema}) {:items {k '?r}})))))
+     (count items)])
+  ;=> [#{[:schema-violation]} 1]
+
+  ;; a create with such a field runs only when the schema of the item hides nothing
+  (for [item [[:map [:title :string]] :any]
+        :let [items  (coll/collection (coll/atom-source))
+              schema (pm/schema [:map [:items [:map-of [:tuple :nil [:map [:title :string]]] item]]])]]
+    [(map :code (:errors (execute (constantly {:data {:items items} :schema schema}) '{:items {[nil {:title "b" :extra 1}] ?r}})))
+     (coll/realize items)])
+  ;=> [[[:schema-violation] []] [[] [{:id 1 :title "b" :extra 1}]]]
+
   ;; as does a write under a schema that picks its branch from the value
   (let [items (coll/collection (coll/atom-source))
         org   [:multi {:dispatch :type} [:a [:map [:items [:map-of :any :any]]]] [:b [:map [:n :int]]]]]
@@ -619,11 +670,12 @@
   ;=>> [[{:code :invalid-pattern :path [:org :items]}] 0]
 
   ;; a Malli schema without pm/schema fails every request, and no write runs
+  (def shown {:ex->error (fn [e _] {:code :execution-error :reason (ex-message e)})})
   (let [items (coll/collection (coll/atom-source {:initial [{:id 1}]}))
         raw   [:or [:vector :any] [:map-of [:tuple :nil [:map [:n :int]]] :any]]]
     [(set (for [schema  [{:items raw} [:map [:items raw]] (m/schema [:map [:items raw]])]
                 pattern '[{:items {[{:id 1} nil] ?r}} {:items {[nil {:n "x"}] ?r}} {:items ?all}]
-                {:keys [code reason]} (:errors (execute (constantly {:data {:items items} :schema schema}) pattern))]
+                {:keys [code reason]} (:errors (execute (constantly {:data {:items items} :schema schema}) pattern shown))]
             [code (boolean (re-find #"pm/schema" reason))]))
      (coll/realize items)])
   ;=> [#{[:execution-error true]} [{:id 1}]]
@@ -631,7 +683,7 @@
   ;; so does a :schema without a value. No :schema key checks nothing
   (let [items (coll/collection (coll/atom-source {:initial [{:id 1}]}))]
     [(for [schema [nil false]]
-       (:errors (execute (constantly {:data {:items items} :schema schema}) '{:items {[{:id 1} nil] ?r}})))
+       (:errors (execute (constantly {:data {:items items} :schema schema}) '{:items {[{:id 1} nil] ?r}} shown)))
      (count items)
      (execute (constantly {:data {:items items}}) '{:items {[{:id 1} nil] ?r}})])
   ;=>>
@@ -639,7 +691,7 @@
 
   ;; as does an unknown key in :errors
   (let [items (coll/collection (coll/atom-source))]
-    [(:errors (execute (constantly {:data {:items items} :errors {:detect :error}}) '{:items {[nil {:name "X"}] ?r}}))
+    [(:errors (execute (constantly {:data {:items items} :errors {:detect :error}}) '{:items {[nil {:name "X"}] ?r}} shown))
      (count items)])
   ;=> [[{:code :execution-error :reason ":errors takes only :codes, got (:detect)"}] 0]
 
@@ -710,19 +762,21 @@
         errs (partial-errors response)
         wire-response (cond-> response
                         (seq errs) (assoc :errors errs))]
-    (respond (response->http-status response error-codes) wire-response res-fmt)))
+    (respond (response->http-status response error-codes) wire-response res-fmt
+             #(ex->error % {:pattern (:pattern req) :context ring-request}))))
 
 (defn- handle-schema [fs api-fn ring-request ex->error]
   (let [res-fmt (negotiate-format fs (get-in ring-request [:headers "accept"]))
-        {:keys [schema sample] :as api} (api-fn ring-request)
+        ex->error #(ex->error % {:context ring-request})
         response (try
-                   (if (schema-of api)
-                     (coll/realize (cond-> {:schema (schema/form schema)}
-                                     sample (assoc :sample sample)))
-                     (failure (error :not-found "No schema available")))
+                   (let [{:keys [schema sample] :as api} (api-fn ring-request)]
+                     (if (schema-of api)
+                       (coll/realize (cond-> {:schema (schema/form schema)}
+                                       sample (assoc :sample sample)))
+                       (failure (error :not-found "No schema available"))))
                    (catch #?(:clj Throwable :cljs :default) e
-                     (failure ((or ex->error default-ex->error) e {:context ring-request}))))]
-    (respond (response->http-status response) response res-fmt)))
+                     (failure (ex->error e))))]
+    (respond (response->http-status response) response res-fmt ex->error)))
 
 (defn- handle-not-found [fs ring-request]
   (respond 404 (failure (error :not-found "Not found"))
@@ -749,8 +803,9 @@
    Options:
    - :path      - Base path (default \"/api\")
    - :ex->error - (fn [throwable {:pattern p :context ring-request}]) →
-                  {:code _ :reason _}; default `default-ex->error`;
-                  must not throw. A GET of the schema has no :pattern.
+                  {:code _ :reason _}; default `default-ex->error`, which
+                  hides the exception, and a warning on stderr. The place to
+                  log it. Must not throw. A GET of the schema has no :pattern.
    - :formats   - the `remote.format/Format`s it speaks, by Content-Type
                   and Accept; the first when a request names none of them
                   (default `(remote.format/formats {:strict? false})`)"
@@ -759,7 +814,8 @@
    (when (and (some? formats) (empty? formats))
      (throw (ex-info "make-handler needs at least one format in :formats" {:formats formats})))
    (let [schema-path (str path "/_schema")
-         fs          (vec (or formats default-formats))]
+         fs          (vec (or formats default-formats))
+         ex->error   (or ex->error print-ex->error)]
      (fn [request]
        (let [uri (:uri request)
              method (:request-method request)]
@@ -795,14 +851,17 @@
     [(:status resp) (ex-message e) (:uri (:context hctx))])
   ;=> [500 "Service unavailable" "/api"]
 
-  ;; a response a format cannot encode: an :encode-error the client can read
-  (let [api     (fn [_] {:data {:at (java.time.LocalDate/of 2026 12 3)}})
-        handler (make-handler api {:formats [(format/edn)]})
-        resp    (handler {:request-method :post :uri "/api"
-                          :headers {"content-type" "application/edn"}
-                          :body (encode {:pattern '{:at ?at}} :edn)})]
-    [(:status resp) (-> (decode (:body resp) :edn) :errors first :code)])
-  ;=> [500 :encode-error]
+  ;; a response a format cannot encode: an :encode-error with the reason of the hook
+  (for [hook [nil (fn [e hctx] {:code :x :reason [(ex-message e) (:pattern hctx)]})]
+        :let [api     (fn [_] {:data {:at (java.time.LocalDate/of 2026 12 3)}})
+              handler (make-handler api {:formats [(format/edn)] :ex->error hook})
+              resp    (handler {:request-method :post :uri "/api"
+                                :headers {"content-type" "application/edn"}
+                                :body (encode {:pattern '{:at ?at}} :edn)})]]
+    [(:status resp) (:errors (decode (:body resp) :edn))])
+  ;=>
+  [[500 [{:code :encode-error :reason "Internal server error"}]]
+   [500 [{:code :encode-error :reason ["No handler for java.time.LocalDate" '{:at ?at}]}]]]
 
   ;; 200 when a write ran: a 500 would tell the client to send it again
   (let [api     (fn [_] {:data {:items (coll/collection (coll/atom-source)) :at (java.time.LocalDate/of 2026 12 3)}})
@@ -816,6 +875,13 @@
   ;; :formats must have one
   (make-handler (fn [_] {}) {:formats []})
   ;throws=>> #:error{:message #"at least one format"}
+
+  ;; also for the schema
+  (let [seen (atom nil)
+        resp ((make-handler test-crashing-api-fn {:ex->error (fn [e hctx] (reset! seen [(ex-message e) (:uri (:context hctx))]) (default-ex->error e))})
+              {:request-method :get :uri "/api/_schema" :headers {"accept" "application/edn"}})]
+    [(:status resp) (decode (:body resp) :edn) @seen])
+  ;=> [500 {:errors [{:code :execution-error :reason "Internal server error"}]} ["Service unavailable" "/api/_schema"]]
 
   ;; throwing hook escapes the handler, not mislabeled :decode-error 400
   (let [handler (make-handler test-crashing-api-fn

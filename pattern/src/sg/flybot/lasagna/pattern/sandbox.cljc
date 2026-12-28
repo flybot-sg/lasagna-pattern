@@ -19,7 +19,7 @@
    ```
 
    `check-depth!` guards against deeply nested patterns that would exhaust
-   the stack.")
+   the stack, and `max-steps` limits the work of one match.")
 
 (def safe-predicates
   "Whitelisted predicates for sandboxed patterns: type and value checks only,
@@ -75,11 +75,16 @@
   (throw (ex-info "Code evaluation not allowed in sandboxed patterns"
                   {:form form})))
 
+(def max-steps
+  "The `:max-steps` of `opts`."
+  1000000)
+
 (def opts
   "Compile options that sandbox a pattern: merge into the options passed to
    `compile-pattern`."
   {:resolve safe-resolve
-   :eval-fn safe-eval})
+   :eval-fn safe-eval
+   :max-steps max-steps})
 
 (def max-depth
   "Default maximum nesting depth for `check-depth!`."

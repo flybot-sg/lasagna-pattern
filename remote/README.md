@@ -141,7 +141,7 @@ Without a schema, a client can read and write everything in `:data`. So for a pu
    :schema schema})
 ```
 
-Everything that is not in the schema is refused. Here nobody can delete a post, because there is no line for it. Do not forget `:closed` on what the client sends, otherwise it can add its own fields.
+Everything that is not in the schema is refused. Here nobody can delete a post, because there is no line for it. Do not forget `:closed` on what the client sends. Without it, the client can add its own fields when the schema of the item hides nothing, such as `:map` or `:any`.
 
 ### Check a schema
 

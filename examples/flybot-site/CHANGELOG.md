@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
 ### Changed
 
 - `GET /_schema` sends one Malli form, `[:map [:guest ...] [:member ...] [:admin ...] [:owner ...]]`. It sent a map of role to schema - [#86](https://github.com/flybot-sg/lasagna-pattern/issues/86).
@@ -15,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The author of a post is the user who creates it. An `author:` line in the content set another user as the author. `tags:` in the content must be a list of text.
+- Only an admin sets the pages of a post and whether it is featured. The form shows these fields to an admin only.
+- An update keeps the tags and pages that it does not name. Restoring a version removed them.
+- An exception of the API gives the client a fixed text. The log has the exception.
+- `/api/upload` takes an image from a logged-in member only: a png, jpg, gif or webp of 5 MB at most. The server reads the type from the first bytes and names the file.
 - A member sees the edit button on the cards of their own posts. The check read the author's email, which the post list does not carry - [#67](https://github.com/flybot-sg/lasagna-pattern/issues/67).
 - The sample post about pull patterns shows `?x?` and `?x*` in a sequence. Its examples did not compile - [#87](https://github.com/flybot-sg/lasagna-pattern/issues/87).
 
