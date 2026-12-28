@@ -76,6 +76,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Data in a pattern stays as written: the value of a variable's option such as `:default`, `(? :val ...)`, a predicate and a `:case` key. `{:a (?x :default [])}` bound `x` to `(? :seq (? :term))`, and a `:case` key such as `{}` bound its symbol to a function. A rule of the `:rules` option no longer applies in an option's value - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - With a `:schema`, a test of a whole value, such as `(? :val {:a 1})` or `(? :pred empty?)`, sees only what the schema declares. Under a union with a leaf such as `[:or :string [:map [:a :int]]]`, it saw every key, so a client could test the others. A `(? :-> ...)` that starts with a matcher of seq elements, such as `(? :one ...)`, is refused there - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A symbol that starts with `?` but is no variable, such as `?x!` or `?x?*`, fails to compile with matcher type `:pattern`, as does a `:default` or a `:case` key that holds a variable. Such a symbol matched as a plain value - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
+- A list pattern on a map gives a vector when it changes an entry to another kind of value. It threw - [#100](https://github.com/flybot-sg/lasagna-pattern/issues/100).
 
 ## [0.1.4] - 2026-09-25
 
