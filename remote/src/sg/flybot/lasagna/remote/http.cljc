@@ -610,6 +610,23 @@
      (count items)])
   ;=>> [[{:code :schema-violation}] 0]
 
+  ;; as does a lookup or a write by a field that the key schema does not list, right or wrong
+  (let [items  (coll/collection (coll/atom-source {:initial [{:id 1 :pw "s"}]}))
+        by-id  [:map [:id :int]]
+        schema (pm/schema [:map [:items [:map-of [:or by-id [:tuple by-id :nil]] by-id]]])]
+    [(set (for [pw ["s" "x"], k [{:id 1 :pw pw} [{:id 1 :pw pw} nil]]]
+            (map :code (:errors (execute (constantly {:data {:items items} :schema schema}) {:items {k '?r}})))))
+     (count items)])
+  ;=> [#{[:schema-violation]} 1]
+
+  ;; a create with such a field runs only when the schema of the item hides nothing
+  (for [item [[:map [:title :string]] :any]
+        :let [items  (coll/collection (coll/atom-source))
+              schema (pm/schema [:map [:items [:map-of [:tuple :nil [:map [:title :string]]] item]]])]]
+    [(map :code (:errors (execute (constantly {:data {:items items} :schema schema}) '{:items {[nil {:title "b" :extra 1}] ?r}})))
+     (coll/realize items)])
+  ;=> [[[:schema-violation] []] [[] [{:id 1 :title "b" :extra 1}]]]
+
   ;; as does a write under a schema that picks its branch from the value
   (let [items (coll/collection (coll/atom-source))
         org   [:multi {:dispatch :type} [:a [:map [:items [:map-of :any :any]]]] [:b [:map [:n :int]]]]]

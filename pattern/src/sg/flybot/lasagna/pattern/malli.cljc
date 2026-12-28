@@ -121,6 +121,7 @@
             union? #(#{:or :orn} (m/type (m/deref-all %)))]
         (schema/info {:type :map
                       :child-schema (each ->info v)
+                      :key-schema (each ->info k)
                       :key-error (schema/any-key-error (map key-error-fn (flatten-schema union? (key-schema k))))}))
       :maybe (->info (first (m/children s)))
       (:or :orn) (schema/union-of (map ->info (alternatives s)))
@@ -176,6 +177,10 @@
 (defn schema
   "Makes the `:schema` option from `?schema`, a Malli form such as
    [:map [:name :string]] or an m/schema. Throws for an invalid form. Its info
-   holds the m/schema under ::schema."
+   holds the m/schema under ::schema.
+
+   List the fields of a map that is the key of a :map-of, as in
+   [:map-of [:map [:id :int]] post]. Under :map or :any, a client can guess a
+   hidden field of a value by a lookup with that field."
   [?schema]
   (schema-with identity ?schema))

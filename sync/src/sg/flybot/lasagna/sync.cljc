@@ -180,7 +180,7 @@
     (let [r (matcher (impl/vmr d))]
       (if (impl/failure? r)
         (error :match-failure (:reason r) (:path r))
-        {:result (plain realize (:vars r))}))
+        {:result (impl/restrict-vars (plain realize (:vars r)) r)}))
     (catch #?(:clj Exception :cljs :default) e
       (error :exception (ex-message* e)))))
 
@@ -222,6 +222,10 @@
   ;; seqable collection objects become vectors too
   (run '{:xs ?xs} {:xs (reify clojure.lang.Seqable (seq [_] (list 1 2)))})
   ;=> {:result '{xs [1 2]}}
+
+  ;; and show only what a schema declares
+  (run '{:xs ?xs} {:xs (reify clojure.lang.Seqable (seq [_] (list {:id 1 :pw "pw"})))} {:schema {:xs (schema/seq-of {:id :number})}})
+  ;=> {:result '{xs [{:id 1}]}}
 
   ;; :realize transforms nodes before they are made plain
   (run '{:a ?a} {:a 1} {:realize #(if (number? %) (* 10 %) %)}) ;=> {:result '{a 10}}
@@ -730,7 +734,9 @@
    - `:history` — an empty `History`, e.g. `(memory-history)`, copied for
                   each subscription; lets a reconnecting client catch up
                   (default none: reconnecting means a snapshot)
-   - the options of `run`
+   - the options of `run`. A `:schema` trims what a `:view` subscription is
+     sent. A `:replica` one is sent what its own tree shows, so leave hidden
+     fields out of that tree.
 
    For `:replica` subscriptions:
    - `:replica` — the server's `Replica`, e.g. `(lww/replica {:actor

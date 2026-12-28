@@ -143,12 +143,13 @@
             [path ops]))))
 
 (defn- takes-more?
-  "Whether a value of `s` can have a key that `s` does not name. Of a :map with
-   a schema for its other keys, that schema tells."
-  [s]
+  "Whether a value of `s`, in the key of an item, can have a key that `s` does
+   not name. When the item hides something, as `hidden` tells, a :map takes
+   no such key. Of a :map with a schema for its other keys, that schema tells."
+  [s hidden]
   (or (open? s)
       (= :map-of (m/type s))
-      (and (= :map (m/type s)) (not (:closed (m/properties s))) (not (m/default-schema s)))))
+      (and (= :map (m/type s)) (not hidden) (not (:closed (m/properties s))) (not (m/default-schema s)))))
 
 (defn- mixed-paths
   "The paths with a :map-of in a branch of :multi `s`, where another branch has
@@ -174,7 +175,10 @@
    (when (open? schema)
      [{:path path :form (form schema) :problem "every field passes"}])
    (case (m/type schema)
-     :map-of (for [{s :schema} (nodes (first (m/children schema))) :when (takes-more? s)]
+     :map-of (for [[k item] [(m/children schema)]
+                   :let [hidden (ps/hides? (pm/schema item))]
+                   {s :schema} (nodes k)
+                   :when (takes-more? s hidden)]
                {:path path :form (form s) :problem "a client can send fields that this schema does not declare, and the collection receives them"})
      :multi  (for [p (mixed-paths schema)]
                {:path (into path p) :form (form schema) :problem "the branches of the :multi differ here: a lookup reads the fields of all"})
@@ -281,12 +285,20 @@
           [:h [:map [:id :int] [::m/default :any]]]])
   ;=> '[[[:a] :map] [[:b] any?] [[:c] :map] [[:d] vector?] [[:h] :any]]
 
-  ;; a sent map that is not closed, a check of no field, a map of any key, at any depth
+  ;; a sent map that is not closed, when the item hides nothing
+  (for [item [:map post]]
+    (map #(map second (found [:map-of % item]))
+         [by-id [:map [:id :int]] [:tuple :nil [:map {:close true} [:title :string]]] [:map [:id :int] [::m/default by-id]]]))
+  ;=>
+  [[[:map] [[:map [:id :int]] :map] [[:map {:close true} [:title :string]] :map] [:map]]
+   [[] [] [] []]]
+
+  ;; a check of no field, a map of any key, at any depth
   (map (comp #(map second %) found posts)
-       [by-id [:map [:id :int]] [:tuple :nil [:map {:close true} [:title :string]]] [:tuple by-id [:and input [:fn some?]]]
+       [[:tuple by-id [:and input [:fn some?]]]
         [:tuple :nil [:map {:closed true} [:meta [:vector :any]] [:extra [:map-of :keyword :string]]]]
-        [:map [:id :int] [::m/default by-id]] [:map {:closed true} [:id :int] [::m/default :map]]])
-  ;=> [[] [[:map [:id :int]]] [[:map {:close true} [:title :string]]] [] [:any [:map-of :keyword :string]] [] [:map]]
+        [:map {:closed true} [:id :int] [::m/default :map]]])
+  ;=> [[] [:any [:map-of :keyword :string]] [:map]]
 
   ;; a :map-of in a :multi, when another branch has something else there
   (defn org [b] [:map [:org [:multi {:dispatch :type} [:a [:map [:posts [:map-of by-id post]]]] [:b b]]]])

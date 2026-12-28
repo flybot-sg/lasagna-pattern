@@ -82,6 +82,10 @@
   (:reason ((compile-pattern '{:history {{:id 1} {:bogus ?x}}} {:schema by-id}) (vmr {})))
   ;=> "Key :bogus not in schema"
 
+  ;; a key takes only the fields that its schema lists, :closed or not
+  (:reason ((compile-pattern '{{:id 1 :pw "s"} ?v} {:schema (pm/schema [:map-of [:map [:id :int]] [:map [:title :string]]])}) (vmr {})))
+  ;=> "Key not in schema: {:pw [\"disallowed key\"]}"
+
   ;; a key schema by form: a wrong value is :pattern, an undeclared map key or
   ;; a form with no branch is :schema
   (def by-form (pm/schema [:map [:xs (items [:multi {:dispatch map?} [true [:map {:closed true} [:id :int]]]] :any)]]))

@@ -1459,8 +1459,18 @@
   (vars-> [f]
           (matcher :update
                    (fn [mr]
-                     (assoc mr :val (f (:val mr))))))
+                     (let [v (f (:val mr))]
+                       (if (reduced? v)
+                         (fail @v :update nil)
+                         (assoc mr :val v))))))
   {:pattern-arg? (constantly false)})
+
+^:rct/test
+(comment
+  ;; the result of f, or a failure when f gives a reduced reason
+  (map (core->matcher (list '? :update #(if (neg? %) (reduced "negative") (inc %)))) [(vmr 1) (vmr -1)])
+  ;=>> [{:val 2} {:reason "negative"}]
+  )
 
 (defmatcher :regex "(? :regex <pattern>)"
   (mzone (mvar 'pattern (mpred regex?)))
@@ -2238,6 +2248,12 @@
                                        {:schema (schema/union-of [{:a :number} (schema/seq-of (schema/union-of [:number {:a :number}]))])})
                       (vmr {:a 1})))
   ;=> '[[0] {x 0}]
+
+  ;; the function of a :sub meets what its pattern reads of a lookup
+  (let [schema (schema/union-of [:string (schema/info {:type :map :child-schema (constantly :number)})])
+        lookup (reify clojure.lang.ILookup (valAt [_ _] 1) (valAt [_ _ _] 1))]
+    (:val ((compile-pattern (list '? :sub '(? :map :a (? :any)) identity) {:schema schema}) (vmr lookup))))
+  ;=> {:a 1}
 
   ;; an invalid pattern fails with :schema for an undeclared key, else :pattern
   (map #(:matcher-type ((compile-pattern % {:schema {:name :string}}) (vmr {})))

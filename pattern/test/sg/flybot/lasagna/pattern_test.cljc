@@ -179,6 +179,35 @@
   (testing ":symbol is a leaf"
     (is (= 'x ((match-fn {:s ?s} ?s {:schema {:s :symbol}}) {:s 'x})))))
 
+(deftest host-data-test
+  (let [row  {:id 1 :pw "pw"}
+        trim #(schema/filter-by-schema %2 %1)
+        user {:id :number}]
+    (testing "a list of the host is trimmed"
+      (is (= [{:id 1}] (trim (seq-of user) #?(:clj  (java.util.ArrayList. ^java.util.Collection [row])
+                                              :cljr (System.Collections.ArrayList. ^System.Collections.ICollection [row])
+                                              :cljs #js [row])))))
+    #?@(:cljs    [(testing "an object, a js/Map and an atom are dropped"
+                    (is (= [nil nil nil] (mapv #(trim user %) [#js {:id 1} (js/Map.) (atom row)]))))]
+        :default [(testing "a map of the host is trimmed"
+                    (is (= {:id 1} (trim user #?(:clj  (java.util.HashMap. ^java.util.Map row)
+                                                 :cljr (System.Collections.Hashtable. ^System.Collections.IDictionary row))))))])
+    #?(:clj (testing "a set stays a set, and an entry, an Optional, an iterator and a stream are dropped"
+              (is (= #{{:id 1}} (trim (seq-of user) (java.util.HashSet. ^java.util.Collection [row]))))
+              (is (= [nil nil nil nil] (map #(trim user %) [(first (java.util.HashMap. ^java.util.Map row)) (java.util.Optional/of row)
+                                                            (.iterator ^Iterable [row]) (.stream ^java.util.Collection [row])])))))
+    #?(:clj (testing "an object with an iterator is dropped, unless it is a source"
+              (is (= [nil true] (map #(some-> (trim user %) some?)
+                                     [(reify Iterable (iterator [_] (.iterator ^Iterable [row])))
+                                      (reify clojure.lang.Seqable (seq [_] (seq [row])) Iterable (iterator [_] (.iterator ^Iterable [row])))])))))
+    #?(:cljs    nil
+       :default (testing "a map of the host under an open map that the value picks is the same object"
+                  (let [v #?(:clj  (java.util.HashMap. ^java.util.Map row)
+                             :cljr (System.Collections.Hashtable. ^System.Collections.IDictionary row))]
+                    (is (identical? v (trim (schema/tagged-info :s [:map] (constantly :map)) v))))))
+    (testing "a value that is no collection passes"
+      (is (every? some? (map #(trim user %) [1 "a" #?(:cljs (js/Uint8Array. 1) :default (byte-array 1)) #inst "2020" #?(:clj (java.net.URI. "a") :cljr (Object.) :cljs (js/URL. "http://a"))]))))))
+
 (deftest schema-edit-test
   (is (thrown? #?(:cljs js/Error :default Exception)
                (dissoc #?(:cljr (schema/->Schema (schema/get-schema-info {:a :any})) :default (pm/schema [:map [:a :any]])) :a))))
