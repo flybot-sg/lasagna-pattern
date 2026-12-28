@@ -21,6 +21,7 @@ Releases before 0.3.0 predate this file.
 
 ### Fixed
 
+- Completion and tooltips work for the fields under an `:orn`, a `:multi`, an `:and` or an `:andn`. Completion shows the keys of each branch of a union, not only those of the first one - [#90](https://github.com/flybot-sg/lasagna-pattern/issues/90).
 - Remote mode shows the schema of a server that serves one Malli form, such as the backend here. It showed `nil`, with no completion - [#86](https://github.com/flybot-sg/lasagna-pattern/issues/86).
 - Completion and tooltips work under a `:maybe`, such as the `:member` role of flybot-site, and completion under a namespaced key, such as `:me/profile` - [#86](https://github.com/flybot-sg/lasagna-pattern/issues/86).
 - `bb serve` and `bb server` start the UI and the backend, as the README says. The playground had no such tasks - [#67](https://github.com/flybot-sg/lasagna-pattern/issues/67).

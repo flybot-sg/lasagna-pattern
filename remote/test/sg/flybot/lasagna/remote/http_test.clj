@@ -105,7 +105,15 @@
           resp    (handler {:request-method :get
                             :uri "/api/_schema"
                             :headers {"accept" "application/transit+json"}})]
-      (is (= [:vector {:key [:map [:id :int]]} :map] (:schema (decode-body resp)))))))
+      (is (= [:vector {:key [:map [:id :int]]} :map] (:schema (decode-body resp))))))
+  (testing "a schema that a pull refuses is a 500, no schema a 404"
+    (is (= [[500 :execution-error] [500 :execution-error] [404 :not-found]]
+           (for [api  [{:schema [:map [:id :int]]} {:schema nil} {}]
+                 :let [resp ((http/make-handler (constantly api))
+                             {:request-method :get
+                              :uri "/api/_schema"
+                              :headers {"accept" "application/transit+json"}})]]
+             [(:status resp) (-> (decode-body resp) :errors first :code)])))))
 
 (deftest method-not-allowed-test
   (testing "GET /api returns 405"

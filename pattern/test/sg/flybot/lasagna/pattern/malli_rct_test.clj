@@ -115,6 +115,10 @@
             (vmr {})))
   ;=> "Invalid key: [[\"should be an integer\"]]"
 
+  ;; a key that a function of the schema throws for is refused
+  (map #(:reason ((compile-pattern {% '?x} {:schema (pm/schema [:map-of 'pos? :any])}) (vmr {}))) [1 -1 "a"])
+  ;=> [nil "Key -1 not in schema" "Key not in schema"]
+
   ;; a :map key schema takes a map
   (map #(:matcher-type ((compile-pattern {:users {% '?u}} {:schema (pm/schema [:map [:users (items :map :any)]])})
                         (vmr {:users {}})))
@@ -229,6 +233,23 @@
          [[:catn [:x [:map [:a :int]]] [:y [:* [:map [:b :int]]]]] [{:a 1 :z 0} {:b 2 :z 0} {:b 3}]]])
   ;=> [[[1 2] [3]] [{:a 1} {:b 2} {:b 3}]]
 
+  ;; the schema under ::m/default is the one of the other keys only
+  (def with-default [:map [:id :int] [:user [:map [:name :string]]] [::m/default [:map-of :string [:map [:n :int]]]]])
+  (:val ((compile-pattern '?x {:schema (pm/schema with-default)})
+         (vmr {:id 1 :user {:name "A" :pw "s"} "x" {:n 1 :pw "s"} :pw "s"})))
+  ;=> {:id 1 :user {:name "A"} "x" {:n 1}}
+
+  ;; an :andn is an :and
+  (:val ((compile-pattern '?x {:schema (pm/schema [:andn [:a with-id] [:b :map] [:c [:map [:b :int]]]])}) (vmr {:id 1 :b 2 :pw "s"})))
+  ;=> {:id 1 :b 2}
+
+  ;; an :enum, a := and empty? keep a collection that they hold, and open no
+  ;; other in a union
+  (mapv (fn [[schema v]] (:val ((compile-pattern '?x {:schema (pm/schema schema)}) (vmr v))))
+        [[[:enum #{:a} #{:b}] #{:a}] [[:= [{:a 1}]] [{:a 1 :pw "s"}]] [[:enum :a {:a {:b 1}}] {:a {:b 1 :pw "s"}}]
+         ['empty? []] ['empty? {}] [[:or 'empty? [:enum [1]] [:vector with-id]] [{:id 1 :pw "s"}]] [[:or 'empty? with-id] {:id 1 :pw "s"}]])
+  ;=> [#{:a} [{:a 1}] {:a {:b 1}} [] {} [{:id 1}] {:id 1}]
+
   ;; an :enum or := has the type of its values, a leaf when they differ
   (map (comp :type schema/get-schema-info pm/schema) [[:enum :a :b] [:enum :a 1] [:= "x"] [:maybe [:= 1]]])
   ;=> [:keyword :leaf :string :number]
@@ -243,8 +264,12 @@
 (comment
   ;; the :form of a schema is plain data: a function, a regex, a schema in the
   ;; properties of another
-  (schema/form (pm/schema [:map {:in (m/schema :int)} [:a [:fn {:error/message "odd"} odd?]] [:b [:re #"a+"]]]))
-  ;=> '[:map {:in :int} [:a [:fn {:error/message "odd"} fn]] [:b [:re "a+"]]]
+  (schema/form (pm/schema [:map {:in (m/schema :int)} [:a [:fn {:error/message "odd"} odd?]] [:b [:re #"a+"]] [:c [:fn #'odd?]]]))
+  ;=> '[:map {:in :int} [:a [:fn {:error/message "odd"} fn]] [:b [:re "a+"]] [:c [:fn fn]]]
+
+  ;; the name of a var that holds a schema
+  (def UserId :int)
+  (schema/form (pm/schema [:map [:id #'UserId]])) ;=> [:map [:id `UserId]]
 
   ;; an :orn for a :multi whose :dispatch is a function only
   (map (comp schema/form pm/schema) [[:multi {:dispatch map? :doc "d"} [true :map]] [:multi {:dispatch :type} [:a :map]]])

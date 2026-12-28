@@ -218,12 +218,13 @@
              rest-elems)))))
 
 (defn- alternatives
-  "The schemas inside a list, a union, a :maybe or the values of a :map-of, or
-   nil for another form."
+  "The schemas inside a list, a union, an :and, a :maybe or the values of a
+   :map-of, or nil for another form."
   [schema-form]
   (when (vector? schema-form)
     (case (first schema-form)
-      (:vector :sequential :set :seqable :or :maybe) (remove map? (rest schema-form))
+      (:vector :sequential :set :seqable :or :and :maybe) (remove map? (rest schema-form))
+      (:orn :andn :multi) (map #(if (vector? %) (last %) %) (remove map? (rest schema-form)))
       :map-of [(last schema-form)]
       nil)))
 
@@ -309,15 +310,14 @@
 
 (defn keys-at-path
   "The keys a Malli hiccup schema declares at `path`, a path of map keys. In a
-   list or a union, those of its first schema."
+   list, a union or an :and, those of each of its schemas."
   [schema path]
-  (let [entries (fn [form]
-                  (malli-map-entries (last (take-while some? (iterate (comp first alternatives) form)))))]
+  (let [entries #(mapcat malli-map-entries (tree-seq alternatives alternatives %))]
     (->> path
-         (reduce (fn [form k]
-                   (some #(when (= k (first %)) (last %)) (entries form)))
-                 schema)
-         entries
+         (reduce (fn [forms k]
+                   (for [form forms, entry (entries form) :when (= k (first entry))] (last entry)))
+                 [schema])
+         (mapcat entries)
          (map first)
          set)))
 
@@ -331,6 +331,15 @@
   ;=> [#{:guest :member} #{:id} #{:history} #{:tx} #{} #{}]
 
   (keys-at-path nil [:a]) ;=> #{}
+
+  ;; in each branch
+  (let [schema [:map
+                [:orn [:orn {:doc "d"} [:x [:map [:a :int]]] [:y [:map [:b {:doc "B"} :int]]]]]
+                [:multi [:multi {:dispatch :t} [:x [:map [:k [:map [:c :int]]]]] [:y {:doc "d"} [:map [:k [:map [:d {:doc "D"} :int]]]]]]]
+                [:and [:and [:map [:e :int]] [:fn 'fn] [:map [:f {:doc "F"} :int]]]]]]
+    [(map #(keys-at-path schema %) [[:orn] [:multi :k] [:and]])
+     (map #(:doc (lookup-field-doc schema %)) [:b :d :f])])
+  ;=> [[#{:a :b} #{:c :d} #{:e :f}] ["B" "D" "F"]]
 
   ;; a bare key
   (let [schema [:map {:registry {::id :int}} ::id [:name {:doc "Name"} :string]]]

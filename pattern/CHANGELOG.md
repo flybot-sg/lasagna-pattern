@@ -48,6 +48,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The schema under `:malli.core/default` in a Malli `:map` is the one of the other keys: `[:map [:name :string] [:malli.core/default [:map-of :string :int]]]` keeps `{:name "n" "x" 1}` whole. It was read as a key with that name, so the other keys were dropped - [#90](https://github.com/flybot-sg/lasagna-pattern/issues/90).
+- Malli schemas that accept a map, a list or a set no longer drop it: `[:enum #{:a} #{:b}]`, `[:= #{:a}]`, an `:enum` of values of several kinds, `empty?`, `associative?`, `indexed?`, `ifn?`, `:not=` and `:function`. A collection in an `:enum` or a `:=` keeps only the keys and elements that the schema has there. `:not=`, `:function`, `associative?` and `ifn?` declare no fields, so every field passes, as under `:any` - [#90](https://github.com/flybot-sg/lasagna-pattern/issues/90).
+- A schema that declares the key `nil` or `false`, such as `[:map [nil :int]]`, keeps it. It was dropped - [#90](https://github.com/flybot-sg/lasagna-pattern/issues/90).
+- Malli `:andn` works as an `:and`. A map or a list under it was dropped - [#90](https://github.com/flybot-sg/lasagna-pattern/issues/90).
+- A key that a function of the key schema throws for, such as `"a"` with `pos?`, is refused: `Key not in schema`. It threw - [#90](https://github.com/flybot-sg/lasagna-pattern/issues/90).
+- The `form` of a schema has `fn` for a var that holds a function, such as in `[:fn #'valid?]`, and the name of any other var, such as `[:ref my.app/User]` for `[:ref #'User]`. The form held the var - [#90](https://github.com/flybot-sg/lasagna-pattern/issues/90).
 - A core form with an argument it does not take, such as `(? :not :admin :owner)`, `(? :or ?x even?)` or `(? :repeat (? :any) :mx 3)`, fails as `:pattern`. It ignored that argument - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
 - A pattern that lost a part of itself fails as `:pattern`: a key twice in `(? :map ...)`, a variable under `(? :repeat ...)`, `:take` with `:skip`, `:skip` on a variable that binds, a `:take` or `:skip` value that is no count, a symbol as the function of `(? :sub ...)`, `(? :update ...)`, `(? :filter ...)` or `(? :first ...)`, a list such as `(? or 1 2)`, and `?x*` outside a sequence - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
 - A part of a sequence, such as `?x*` or `(? :term)`, as a step of `(? :-> ...)` fails as `:pattern`. The next step got an internal value - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).

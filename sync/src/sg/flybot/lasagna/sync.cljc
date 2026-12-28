@@ -47,6 +47,7 @@
    [clojure.walk :as walk]
    [sg.flybot.lasagna.pattern.impl :as impl]
    [sg.flybot.lasagna.pattern.sandbox :as sandbox]
+   [sg.flybot.lasagna.pattern.schema :as schema]
    [sg.flybot.lasagna.sync.edn :as sync-edn]))
 
 ;;=============================================================================
@@ -112,20 +113,31 @@
 (def ^:private compile-opt-keys
   [:schema :resolve :eval-fn :rules :only])
 
+(defn- schema-error
+  "The `:invalid-schema` error map of `schema`, or nil when it is a schema or
+   nil."
+  [schema]
+  (try (some-> schema schema/get-schema-info)
+       nil
+       (catch #?(:clj Exception :cljs :default) e
+         (error :invalid-schema (ex-message* e)))))
+
 (defn- compile*
   "Compile `pattern`, sandboxed unless `opts` give their own `:resolve` /
-   `:eval-fn`. Returns `{:matcher f}` or an `:invalid-pattern` error map."
+   `:eval-fn`. Returns `{:matcher f}`, an `:invalid-schema` error map when the
+   `:schema` of `opts` is no schema, or an `:invalid-pattern` one."
   [pattern opts]
-  ;; a client's pattern is untrusted input: however it fails to compile, it
-  ;; is that subscription's :invalid-pattern, refused without harm
-  (try
-    (sandbox/check-depth! pattern)
-    (let [m (impl/compile-pattern pattern (merge sandbox/opts (select-keys opts compile-opt-keys)))]
-      (if-let [f (impl/compile-failure m)]
-        (error :invalid-pattern (:reason f))
-        {:matcher m}))
-    (catch #?(:clj Exception :cljs :default) e
-      (error :invalid-pattern (ex-message* e)))))
+  (or (schema-error (:schema opts))
+      ;; a client's pattern is untrusted input: however it fails to compile, it
+      ;; is that subscription's :invalid-pattern, refused without harm
+      (try
+        (sandbox/check-depth! pattern)
+        (let [m (impl/compile-pattern pattern (merge sandbox/opts (select-keys opts compile-opt-keys)))]
+          (if-let [f (impl/compile-failure m)]
+            (error :invalid-pattern (:reason f))
+            {:matcher m}))
+        (catch #?(:clj Exception :cljs :default) e
+          (error :invalid-pattern (ex-message* e))))))
 
 (defn- plain-node [node]
   (cond
@@ -222,6 +234,8 @@
   ;; failures are data
   (-> (run '{:a {:b ?b}} {:a 1}) :error :type) ;=> :match-failure
   (-> (run '{:a (? :nope)} {}) :error :type) ;=> :invalid-pattern
+  ;; a wrong :schema is not the fault of the pattern
+  (-> (run '{:a ?a} {:a 1} {:schema [:map [:a :int]]}) :error) ;=>> {:type :invalid-schema :message #"Not a schema.*"}
   ;; data that cannot be built is unavailable, never empty
   (-> (run '{:a ?a} (fn [] (throw (ex-info "boom" {})))) :error) ;=> {:type :unavailable :message "Data unavailable: boom"}
   )
