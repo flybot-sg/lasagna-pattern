@@ -25,6 +25,8 @@
    It then returns nil past the last position.
    `:resolve` (fn [value]) -> the info of `value`, for a union where the value
    picks its alternative, see `tagged-info`.
+   `:by-value?` (fn [key]) -> whether the schema of `key` depends on what
+   `:resolve` picks.
    `:form` the schema it was made from, as plain data."
   [m]
   (assoc m ::info true))
@@ -117,13 +119,21 @@
   "Why map or seq `info` refuses key `k`, as `:key-error` says, or nil."
   [{:keys [valid-keys key-error]} k]
   (or (when key-error (key-error k))
-      (when (and valid-keys (not (valid-keys k))) {::undeclared nil})))
+      (when (and valid-keys (not (contains? valid-keys k))) {::undeclared nil})))
 
 ^:rct/test
 (comment
   (map #(key-problem {:valid-keys #{:a :x} :key-error (fn [k] (when (= :x k) "bad"))} %) [:x :b :a])
   ;=> ["bad" {::undeclared nil} nil]
+
+  ;; nil and false are keys too
+  (map #(key-problem {:valid-keys #{nil false}} %) [nil false :a]) ;=> [nil nil {::undeclared nil}]
   )
+
+(defn ^:no-doc by-value?
+  "Whether the schema of key `k` in `info` depends on the value."
+  [{:keys [by-value?]} k]
+  (boolean (when by-value? (by-value? k))))
 
 (defn with-key
   "`what` followed by key `k` when it is a name or a number. Another key, such
@@ -281,7 +291,8 @@
     (if (next infos)
       (info (cond-> (combined infos)
               (some :resolve infos)
-              (assoc :resolve (fn [v]
+              (assoc :by-value? (fn [k] (some #(by-value? % k) infos))
+                     :resolve (fn [v]
                                 (let [infos (distinct (map #(info-of % v) infos))]
                                   (assoc (combined infos) :branches (into {} (map :branches) infos)))))))
       (first infos))))
@@ -316,6 +327,7 @@
    drops."
   [id schemas pick]
   (assoc (union-of schemas)
+         :by-value? (constantly true)
          :resolve (fn [v]
                     (if-let [s (or (get-in (meta v) [::branches id]) (pick v))]
                       (update (info-of s v) :branches assoc id s)
@@ -345,6 +357,53 @@
   ;=> [:map nil]
 
   (narrow {:type :map} :seq) ;=> {:type :map}
+  )
+
+(defn ^:no-doc with-other-keys
+  "Map info `info`, with info `others` for the map of the keys that `info` does
+   not declare."
+  [{:keys [valid-keys child-schema] :as info} others]
+  (let [own?    #(contains? valid-keys %)
+        combine (fn [other]
+                  (let [{:keys [type key-error] :as other-map} (narrow other :map)
+                        other-valid (:valid-keys other-map)
+                        other-child (:child-schema other-map (constantly :any))]
+                    (if (#{:map :any} type)
+                      (-> (dissoc info :valid-keys)
+                          (merge (if (and other-valid (not key-error))
+                                   {:valid-keys (into valid-keys other-valid)}
+                                   {:key-error #(when-not (own? %) (key-problem other-map %))}))
+                          (assoc :child-schema #((if (own? %) child-schema other-child) %)))
+                      info)))]
+    (cond-> (combine others)
+      (:resolve others)
+      (assoc :by-value? #(and (not (own? %)) (by-value? others %))
+             :resolve (fn [v]
+                        (let [resolved (info-of others (if (map? v) (apply dissoc v valid-keys) v))]
+                          (assoc (combine resolved) :branches (:branches resolved))))))))
+
+^:rct/test
+(comment
+  (defn keys-of [info] (map #(if (key-problem info %) :refused (:type (get-schema-info ((:child-schema info) %)))) [:a :b "s"]))
+  (def own (get-schema-info {:a :number}))
+
+  ;; the others declare their keys, check them, take any key, or are no map
+  (map #(keys-of (with-other-keys own (get-schema-info %)))
+       [{:a :string :b :string} (info {:type :map :key-error #(when-not (string? %) "no") :child-schema (constantly :string)})
+        :any (union-of [:string {:b :string}]) :string])
+  ;=> [[:number :string :refused] [:number :refused :string] [:number :any :any] [:number :string :refused] [:number :refused :refused]]
+
+  ;; the value picks the others by the keys that are not its own
+  (let [{:keys [resolve]} (with-other-keys own (tagged-info :s [{:b :string}] #(when-not (:a %) {:b :string})))]
+    (keys-of (resolve {:a 1 :b "x"})))
+  ;=> [:number :string :refused]
+
+  ;; a key of a union depends on the value when it does in one of its parts
+  (let [tagged (tagged-info :s [{:b :string}] (constantly nil))
+        mixed  (with-other-keys own tagged)]
+    (map (fn [schemas] (map #(by-value? (union-of schemas) %) [:a :b]))
+         [[mixed] [mixed {:a :string}] [mixed tagged]]))
+  ;=> [[false true] [false true] [true true]]
   )
 
 ;;=============================================================================

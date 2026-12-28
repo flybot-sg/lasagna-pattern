@@ -5,7 +5,11 @@
             [sg.flybot.lasagna.pattern.malli :as pm]
             [sg.flybot.lasagna.pattern.schema :as ps]))
 
-(def ^:private unions #{:or :orn :maybe :multi :and})
+(def ^:private intersections #{:and :andn})
+
+(def ^:private unions
+  "The types whose schemas describe the same data."
+  (into intersections [:or :orn :maybe :multi]))
 
 (defn- open?
   "Whether `s` declares no fields or items, so any pass."
@@ -14,17 +18,17 @@
     (and (not (unions (m/type s))) (#{:any :map :seq} type) (not child-schema))))
 
 (defn- children
-  "[step schema] of each schema under `s`. `step` is a key, :* for an item, or
-   nil for the same data."
+  "[steps schema] of each schema under `s`. `steps` is [key], [:*] for an item,
+   or [] for the same data, as for the other keys of a :map."
   [s]
   (let [t  (m/type s)
         cs (or (seq (map val (m/entries s))) (filter m/schema? (m/children s)))]
     (cond
-      (= :map t)    (m/entries s)
-      (= :map-of t) [[:* (second cs)]]
-      (unions t)    (map #(vector nil %) cs)
+      (= :map t)    (map (fn [[k child]] [(if (= ::m/default k) [] [k]) child]) (m/entries s))
+      (= :map-of t) [[[:*] (second cs)]]
+      (unions t)    (map #(vector [] %) cs)
       (open? s)     nil
-      :else         (map #(vector :* %) cs))))
+      :else         (map #(vector [:*] %) cs))))
 
 (defn- tree
   "{:path :schema :nodes} of `s`, where `:nodes` has the same for each schema
@@ -34,17 +38,17 @@
    (let [s (m/deref-all s), form (m/form s)]
      (when-not (seen form)
        {:path path :schema s
-        :nodes (keep (fn [[step child]]
-                       (tree child (cond-> path (some? step) (conj step)) (conj seen form)))
+        :nodes (keep (fn [[steps child]]
+                       (tree child (into path steps) (conj seen form)))
                      (children s))}))))
 
 (defn- nodes
-  "The nodes of the `tree` of `s`. Of an :and, those that are not open, or the
-   first one when all are."
+  "The nodes of the `tree` of `s`. Of an :and or :andn, those that are not
+   open, or the first one when all are."
   [s]
   (tree-seq :nodes
             (fn [{:keys [schema nodes]}]
-              (if (= :and (m/type schema))
+              (if (intersections (m/type schema))
                 (or (seq (remove (comp open? :schema) nodes)) (take 1 nodes))
                 nodes))
             (tree s)))
@@ -80,7 +84,7 @@
   [s]
   (let [s     (m/deref-all s)
         loose (if (unions (m/type s))
-                (m/schema (into [(if (= :and (m/type s)) :and :or)] (map (comp loosen-key second)) (children s)))
+                (m/schema (into [(if (intersections (m/type s)) :and :or)] (map (comp loosen-key second)) (children s)))
                 (loosen s))]
     (if (some (m/validator loose) (vals sample-keys))
       loose
@@ -93,11 +97,10 @@
     (when (#{kind :any} (:type part)) part)))
 
 (defn- place
-  "Where a pattern meets `schema`. No write runs under a list, nor under a
-   schema that picks its branch from the value."
+  "Where a pattern meets `schema`. No write runs under a list, nor under a key
+   whose schema depends on the value."
   [schema writes?]
-  (let [info (ps/get-schema-info schema)]
-    {:info info :writes? (and writes? (not (:resolve info)))}))
+  {:info (ps/get-schema-info schema) :writes? writes?})
 
 (defn- places-under
   "The places that `step`, a key or :*, leads to from a place. A write can go
@@ -111,7 +114,7 @@
            (when m
              (for [[op k] (if (= :* step) sample-keys {:read step})
                    :when (not (ps/key-problem m k))]
-               [((child-of m) k) (and writes? (= :read op))]))
+               [((child-of m) k) (and writes? (= :read op) (not (ps/by-value? info k)))]))
            (when (and l (= :* step))
              (map #(vector ((child-of l) %) false)
                   (if (:positional? l) (take-while (child-of l) (range)) [0]))))
@@ -122,9 +125,11 @@
   "What a client can do at a place."
   [{:keys [info writes?]}]
   (let [m   (part info :map)
-        ran (when m (for [[op k] sample-keys :when (not (ps/key-problem m k))] op))]
+        ran (when m (remove (fn [[_ k]] (ps/key-problem m k)) sample-keys))]
     (concat (when (part info :seq) [:list])
-            (if (and (empty? ran) (:key-error m)) [:read] (filter (if writes? any? #{:read}) ran)))))
+            (if (and (empty? ran) (:key-error m))
+              [:read]
+              (for [[op k] ran :when (or (= :read op) (and writes? (not (ps/by-value? info k))))] op)))))
 
 (defn- allowed
   "{path ops} of `s`, as the info that `remote` checks a pattern with tells."
@@ -138,11 +143,12 @@
             [path ops]))))
 
 (defn- takes-more?
-  "Whether a value of `s` can have a key that `s` does not name."
+  "Whether a value of `s` can have a key that `s` does not name. Of a :map with
+   a schema for its other keys, that schema tells."
   [s]
   (or (open? s)
       (= :map-of (m/type s))
-      (and (= :map (m/type s)) (not (:closed (m/properties s))))))
+      (and (= :map (m/type s)) (not (:closed (m/properties s))) (not (m/default-schema s)))))
 
 (defn- mixed-paths
   "The paths with a :map-of in a branch of :multi `s`, where another branch has
@@ -237,6 +243,20 @@
   (:allowed (scan (pm/schema [:and [:map-of [:tuple :int :int] :int] [:map-of [:vector :any] :int]])))
   ;=> {[] #{:read}}
 
+  ;; the other keys of a map are at its path, and an :andn is an :and
+  (:allowed (scan (pm/schema [:map [:a [:map [:n [:vector :int]] [::m/default [:map-of by-id post]]]]
+                              [:b [:andn [:x [:map-of [:andn [:k by-id]] :int]] [:y :map]]]])))
+  ;=> {[:a] #{:read} [:a :n] #{:list} [:a :* :tags] #{:list} [:b] #{:read}}
+
+  ;; a write runs under a key that the map declares, not under one that a :multi does
+  (let [others [::m/default [:multi {:dispatch :type} [:org [:map [:b [:map-of [:tuple :nil input] :int]]]]]]
+        api    [:map [:a [:map-of [:tuple :nil input] :int]] others]]
+    (map (comp :allowed scan pm/schema) [api [:maybe api] [:multi {:dispatch :type} [:org api]]]))
+  ;=> [{[:a] #{:create}} {[:a] #{:create}} {}]
+
+  ;; nil is a key too
+  (:allowed (scan (pm/schema [:map [nil [:vector :int]]]))) ;=> {[nil] #{:list}}
+
   ;; what a key schema takes, whatever its form
   (map #(get-in (scan (pm/schema [:map-of % post])) [:allowed []])
        [[:vector [:maybe by-id]] [:enum [nil {:title "a"}] {:id 1}] [:not :int] [:tuple :int :int]
@@ -257,14 +277,16 @@
 
   ;; every field passes
   (found [:map [:a [:or :map post]] [:b [:maybe 'any?]] [:c [:and :map [:fn map?]]] [:d 'vector?]
-          [:e [:and post [:fn map?]]] [:f [:map {:closed true}]]])
-  ;=> '[[[:a] :map] [[:b] any?] [[:c] :map] [[:d] vector?]]
+          [:e [:and post [:fn map?]]] [:f [:map {:closed true}]] [:g [:andn [:x post] [:y [:fn map?]]]]
+          [:h [:map [:id :int] [::m/default :any]]]])
+  ;=> '[[[:a] :map] [[:b] any?] [[:c] :map] [[:d] vector?] [[:h] :any]]
 
   ;; a sent map that is not closed, a check of no field, a map of any key, at any depth
   (map (comp #(map second %) found posts)
        [by-id [:map [:id :int]] [:tuple :nil [:map {:close true} [:title :string]]] [:tuple by-id [:and input [:fn some?]]]
-        [:tuple :nil [:map {:closed true} [:meta [:vector :any]] [:extra [:map-of :keyword :string]]]]])
-  ;=> [[] [[:map [:id :int]]] [[:map {:close true} [:title :string]]] [] [:any [:map-of :keyword :string]]]
+        [:tuple :nil [:map {:closed true} [:meta [:vector :any]] [:extra [:map-of :keyword :string]]]]
+        [:map [:id :int] [::m/default by-id]] [:map {:closed true} [:id :int] [::m/default :map]]])
+  ;=> [[] [[:map [:id :int]]] [[:map {:close true} [:title :string]]] [] [:any [:map-of :keyword :string]] [] [:map]]
 
   ;; a :map-of in a :multi, when another branch has something else there
   (defn org [b] [:map [:org [:multi {:dispatch :type} [:a [:map [:posts [:map-of by-id post]]]] [:b b]]]])

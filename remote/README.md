@@ -145,7 +145,7 @@ Everything that is not in the schema is refused. Here nobody can delete a post, 
 
 ### Check a schema
 
-`scan` tells you what a client can do with your schema, and warns you if something looks too open. We advise you to use it in a test:
+`scan` tells you what a client can do with your schema, and warns you if something looks too open. We advise you to use it in a test. The test fails when a change of the schema opens a new list or a new write:
 
 ```clojure
 (require '[sg.flybot.lasagna.remote.malli :refer [scan]])

@@ -48,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Malli schemas no longer drop a map, a list or a set that they accept: `:enum`, `:=`, `:not=`, `:andn`, `:function`, `:malli.core/default`, `empty?`, `associative?`, `indexed?`, `ifn?` and a `nil` key. `:not=`, `:function`, `associative?` and `ifn?` let every field pass - [#90](https://github.com/flybot-sg/lasagna-pattern/issues/90).
+- A lookup key that the key schema cannot check, such as `"a"` with `pos?`, is refused. It threw - [#90](https://github.com/flybot-sg/lasagna-pattern/issues/90).
 - A core form with an argument it does not take, such as `(? :not :admin :owner)`, `(? :or ?x even?)` or `(? :repeat (? :any) :mx 3)`, fails as `:pattern`. It ignored that argument - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
 - A pattern that lost a part of itself fails as `:pattern`: a key twice in `(? :map ...)`, a variable under `(? :repeat ...)`, `:take` with `:skip`, `:skip` on a variable that binds, a `:take` or `:skip` value that is no count, a symbol as the function of `(? :sub ...)`, `(? :update ...)`, `(? :filter ...)` or `(? :first ...)`, a list such as `(? or 1 2)`, and `?x*` outside a sequence - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).
 - A part of a sequence, such as `?x*` or `(? :term)`, as a step of `(? :-> ...)` fails as `:pattern`. The next step got an internal value - [#80](https://github.com/flybot-sg/lasagna-pattern/issues/80).

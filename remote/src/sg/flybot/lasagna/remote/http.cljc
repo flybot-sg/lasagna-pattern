@@ -311,22 +311,23 @@
   )
 
 (defn- branch-by-value?
-  "True when a schema on `path` in `schema`, above the last key's value, picks
-   its branch from the value, as a Malli :multi does. The raw data of a write
-   is not checked against that branch, and its read-back holds no tag."
+  "True when the schema of a key on `path` in `schema` depends on the value, as
+   under a Malli :multi. The raw data of a write is not checked against the
+   branch of the value, and its read-back holds no tag."
   [schema path]
   (loop [s schema, [k & ks] path]
-    (let [{:keys [resolve] :as info} (schema/get-schema-info s)
-          {:keys [child-schema]}     (schema/narrow info :map)]
+    (let [info                   (schema/get-schema-info s)
+          {:keys [child-schema]} (schema/narrow info :map)]
       (cond
-        resolve true
+        (schema/by-value? info k) true
         (and ks child-schema) (recur (child-schema k) ks)
         :else false))))
 
 ^:rct/test
 (comment
   (require '[sg.flybot.lasagna.pattern.malli :as pm])
-  ;; at the root, on the way, or in a union on the way; not below the write
+  ;; at the root, on the way, or in a union on the way; not below the write,
+  ;; nor for a key that the map itself declares
   (let [items  (fn [post] [:or [:vector post] [:map-of :any post]])
         tagged [:multi {:dispatch :type} [:a [:map [:items (items :any)]]]]
         path   [:org :items [nil {}]]]
@@ -336,8 +337,9 @@
           [[:map [:org [:or :string tagged]]] path]
           [[:or :string [:map [:org tagged]]] path]
           [[:map [:org [:map [:items (items tagged)]]]] path]
+          [[:map [:org [:map [:items (items :any)] [:malli.core/default tagged]]]] path]
           [:any path]]))
-  ;=> [true true true true false false]
+  ;=> [true true true true false false false]
   )
 
 (defn- partial-errors
@@ -432,14 +434,22 @@
         wrote? (vary-meta assoc ::wrote? true)
         (seq errs) (vary-meta assoc :sg.flybot.lasagna.remote/errors errs)))))
 
+(defn- schema-of
+  "The info of the :schema of `api`, or nil when it has no such key. Throws when
+   it is no schema."
+  [{:keys [schema] :as api}]
+  (when (contains? api :schema)
+    (when-not schema
+      (throw (ex-info ":schema has no value. Give a schema, or remove the key to check nothing" {})))
+    (schema/get-schema-info schema)))
+
 (defn- execute-pattern
   "Compiles each write of `pattern` with its read-back, and its reads, then
    runs them. Runs nothing when a write key is misplaced or a part does not
    compile."
   [api-fn ctx pattern opts ex->error]
-  (let [{:keys [data schema errors] :as api} (api-fn ctx)]
-    (when (and (contains? api :schema) (not schema))
-      (throw (ex-info ":schema has no value. Give a schema, or remove the key to check nothing" {})))
+  (let [{:keys [data errors] :as api} (api-fn ctx)
+        schema (schema-of api)]
     (when-let [ks (seq (remove #{:codes} (keys errors)))]
       (throw (ex-info (str ":errors takes only :codes, got " (pr-str ks)) {:keys ks})))
     (-> (if (misplaced-write pattern)
@@ -702,14 +712,17 @@
                         (seq errs) (assoc :errors errs))]
     (respond (response->http-status response error-codes) wire-response res-fmt)))
 
-(defn- handle-schema [fs api-fn ring-request]
+(defn- handle-schema [fs api-fn ring-request ex->error]
   (let [res-fmt (negotiate-format fs (get-in ring-request [:headers "accept"]))
-        {:keys [schema sample]} (api-fn ring-request)
-        response (if schema
-                   (coll/realize (cond-> {:schema (schema/form schema)}
-                                   sample (assoc :sample sample)))
-                   (failure (error :not-found "No schema available")))]
-    (respond (if (success? response) 200 404) response res-fmt)))
+        {:keys [schema sample] :as api} (api-fn ring-request)
+        response (try
+                   (if (schema-of api)
+                     (coll/realize (cond-> {:schema (schema/form schema)}
+                                     sample (assoc :sample sample)))
+                     (failure (error :not-found "No schema available")))
+                   (catch #?(:clj Throwable :cljs :default) e
+                     (failure ((or ex->error default-ex->error) e {:context ring-request}))))]
+    (respond (response->http-status response) response res-fmt)))
 
 (defn- handle-not-found [fs ring-request]
   (respond 404 (failure (error :not-found "Not found"))
@@ -737,7 +750,7 @@
    - :path      - Base path (default \"/api\")
    - :ex->error - (fn [throwable {:pattern p :context ring-request}]) →
                   {:code _ :reason _}; default `default-ex->error`;
-                  must not throw.
+                  must not throw. A GET of the schema has no :pattern.
    - :formats   - the `remote.format/Format`s it speaks, by Content-Type
                   and Accept; the first when a request names none of them
                   (default `(remote.format/formats {:strict? false})`)"
@@ -755,7 +768,7 @@
            (handle-pull fs api-fn request ex->error)
 
            (and (= uri schema-path) (= method :get))
-           (handle-schema fs api-fn request)
+           (handle-schema fs api-fn request ex->error)
 
            (= uri path)
            (handle-method-not-allowed fs "POST" request)

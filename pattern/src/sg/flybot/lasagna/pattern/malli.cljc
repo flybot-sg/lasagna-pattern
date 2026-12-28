@@ -19,18 +19,24 @@
    :symbol :symbol, :qualified-symbol :symbol
    :boolean :boolean, :true :boolean, :false :boolean
    :re :string
-   'map? :map, 'vector? :seq, 'sequential? :seq, 'seq? :seq, 'list? :seq, 'set? :seq
-   :any :any, :some :any, :not :any, :fn :any, :=> :any, :-> :any
-   'any? :any, 'some? :any, 'coll? :any, 'seqable? :any})
+   'map? :map, 'vector? :seq, 'sequential? :seq, 'seq? :seq, 'list? :seq, 'set? :seq, 'indexed? :seq
+   :any :any, :some :any, :not :any, :not= :any, :fn :any, :=> :any, :-> :any, :function :any
+   'any? :any, 'some? :any, 'coll? :any, 'seqable? :any, 'associative? :any, 'ifn? :any})
 
-(defn- values-type
-  "The info `:type` that all of `vs` have, or :leaf when they differ."
-  [vs]
-  (let [ts (set (map #(cond (map? %) :map, (sequential? %) :seq, (string? %) :string
-                            (keyword? %) :keyword, (symbol? %) :symbol, (number? %) :number
-                            (boolean? %) :boolean, :else :leaf)
-                     vs))]
-    (if (= 1 (count ts)) (first ts) :leaf)))
+(defn- value-schema
+  "The schema of value `v` of an :enum: the keys or elements that `v` has, and
+   no other."
+  [v]
+  (cond
+    (map? v)     (into {} (map (fn [[k x]] [k (value-schema x)])) v)
+    (coll? v)    (let [element (schema/union-of (map value-schema v))]
+                   (schema/info {:type :seq :positional? true :child-schema #(when (< % (count v)) element)}))
+    (string? v)  :string
+    (keyword? v) :keyword
+    (symbol? v)  :symbol
+    (number? v)  :number
+    (boolean? v) :boolean
+    :else        (schema/info {:type :leaf})))
 
 (defn- form-error?
   "Whether `error` is about the form of `k` and not about a value in it: `k` has
@@ -44,19 +50,25 @@
 
 (defn- key-error-fn
   "The :key-error of Malli schema `key-schema`. A key of another form is
-   undeclared, and so is one with a map key that `key-schema` does not declare."
+   undeclared, and so is one with a map key that `key-schema` does not declare,
+   or one that a function of `key-schema` throws for, as pos? does for \"a\"."
   [key-schema]
-  (let [explain (delay (m/explainer key-schema))]
+  (let [explainer (delay (m/explainer key-schema))]
     (fn [k]
-      (when-let [{:keys [errors] :as explanation} (@explain k)]
-        (let [extra (filter #(= ::m/extra-key (:type %)) errors)]
-          (cond
-            (seq extra)                      {::schema/undeclared (me/humanize (assoc explanation :errors extra))}
-            (some #(form-error? k %) errors) {::schema/undeclared nil}
-            :else                            (me/humanize explanation)))))))
+      (let [explain     @explainer
+            explanation (try (explain k) (catch #?(:cljs :default :default Exception) _ ::thrown))
+            errors      (:errors explanation)
+            extra       (filter #(= ::m/extra-key (:type %)) errors)]
+        (cond
+          (nil? explanation)               nil
+          (seq extra)                      {::schema/undeclared (me/humanize (assoc explanation :errors extra))}
+          (or (= ::thrown explanation)
+              (some #(form-error? k %) errors)) {::schema/undeclared nil}
+          :else                            (me/humanize explanation))))))
 
 (defn- alternatives
-  "The schemas under `s`, without the names of an :orn, :catn, :altn or :multi."
+  "The schemas under `s`, without the names of an :orn, :andn, :catn, :altn or
+   :multi."
   [s]
   (cond->> (m/children s) (m/entries s) (map last)))
 
@@ -91,10 +103,14 @@
   (let [t (m/type s)]
     (case t
       :map
-      (let [children (into {} (map (fn [e] [(first e) (delay (->info (last e)))])) (m/entries s))]
-        (schema/info (cond-> {:type :map}
-                       (or (seq children) (:closed (m/properties s)))
-                       (assoc :child-schema #(some-> (get children %) deref) :valid-keys (set (keys children))))))
+      (let [entries  (into {} (map (fn [e] [(first e) (delay (->info (last e)))])) (m/entries s))
+            children (dissoc entries ::m/default)
+            info     (schema/info (cond-> {:type :map}
+                                    (or (seq entries) (:closed (m/properties s)))
+                                    (assoc :child-schema #(some-> (get children %) deref) :valid-keys (set (keys children)))))]
+        (if-let [others (get entries ::m/default)]
+          (schema/with-other-keys info @others)
+          info))
       :tuple
       (let [children (mapv #(delay (->info %)) (m/children s))]
         (schema/info {:type :seq :positional? true :child-schema #(some-> (get children %) deref)}))
@@ -109,8 +125,9 @@
       :maybe (->info (first (m/children s)))
       (:or :orn) (schema/union-of (map ->info (alternatives s)))
       :multi (schema/tagged-info s (map ->info (alternatives s)) (picker ->info s))
-      :and (schema/all-of (map ->info (m/children s)))
-      (:enum :=) (schema/info {:type (values-type (m/children s))})
+      (:and :andn) (schema/all-of (map ->info (alternatives s)))
+      (:enum :=) (schema/union-of (map value-schema (m/children s)))
+      empty? (schema/union-of (map value-schema [nil {} []]))
       ;; a :schema or a :ref in a sequence schema is one element
       (if (m/-regex-op? s)
         (let [element (delay (schema/union-of (map ->info (flatten-schema m/-regex-op? s))))]
@@ -128,16 +145,23 @@
       (if id (get (swap! named #(merge {id info} %)) id) info))
     (make-info #(->info named key-schema %) key-schema s)))
 
+(defn- function?
+  "Whether `v` is a function or a var, and not data that can be called."
+  [v]
+  (and (ifn? v) (not (ident? v)) (not (coll? v))))
+
 (defn- plain-form
   "Schema `s` as plain data: an :orn for each :multi that dispatches with a
-   function, the source string of each regex, and `fn` for any other function."
+   function, the source string of each regex, `fn` for any other function, and
+   the name of a var that holds none, such as a schema."
   [s]
   (walk/prewalk (fn [v]
                   (let [v (if (m/schema? v) (m/form v) v)]
                     (cond
-                      (and (vector? v) (= :multi (first v)) (fn? (:dispatch (second v))))
+                      (and (vector? v) (= :multi (first v)) (function? (:dispatch (second v))))
                       (into [:orn (dissoc (second v) :dispatch)] (drop 2 v))
-                      (fn? v) 'fn
+                      (and (var? v) (not (function? @v))) (symbol v)
+                      (function? v) 'fn
                       (regex? v) #?(:cljs (.-source v) :default (str v))
                       :else v)))
                 s))

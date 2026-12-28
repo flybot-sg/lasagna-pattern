@@ -126,6 +126,8 @@ With a [Malli](https://github.com/metosin/malli) schema, you choose what a patte
 
 The password is not in the schema, so it never comes out.
 
+Write a map as a `:map` or a `:map-of`, not as a `:seqable` or an `:every`. Put a `:map` beside a custom type that checks a map, such as `[:and [:map [:id :int]] :app/row]`. Otherwise the map reads as nil.
+
 If you want to accept patterns from a client, use [remote](../remote). It checks them with your schema, and runs them in a sandbox.
 
 ## Rewrite rules
