@@ -772,12 +772,12 @@
     (cond
       ;; into would reverse a list
       (list? e) (apply list items)
-      (and (map? e) (not-every? #(or (nil? %) (map? %) (and (vector? %) (= 2 (count %)))) items)) (vec items)
+      (and (map? e) (not-every? #(and (vector? %) (= 2 (count %))) items)) (vec items)
       :else (into e items))))
 
 ^:rct/test
 (comment
-  (map #(like {:a 1} %) [[[:a 2]] ["b"]]) ;=> [{:a 2} ["b"]]
+  (map #(like {:a 1} %) [[[:a 2]] ["b"] [{:k :a} {:k :b}]]) ;=> [{:a 2} ["b"] [{:k :a} {:k :b}]]
   )
 
 (defn mseq
@@ -2232,6 +2232,12 @@
   ((juxt :val :vars) ((compile-pattern '{:name ?n} {:schema {:name :string}})
                       (vmr {:name "A" :age 30})))
   ;=> [{:name "A"} '{n "A"}]
+
+  ;; a list pattern on a map gives a vector when :default replaces an entry
+  ((juxt :val :vars) ((compile-pattern '[(?x :default 0) ?_*]
+                                       {:schema (schema/union-of [{:a :number} (schema/seq-of (schema/union-of [:number {:a :number}]))])})
+                      (vmr {:a 1})))
+  ;=> '[[0] {x 0}]
 
   ;; an invalid pattern fails with :schema for an undeclared key, else :pattern
   (map #(:matcher-type ((compile-pattern % {:schema {:name :string}}) (vmr {})))
