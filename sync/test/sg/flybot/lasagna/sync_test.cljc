@@ -647,6 +647,19 @@
       (is (= [[:error :unavailable]]
              (types (second (sync/subscribe reg0 :v {:pattern '{:member {:posts ?all}} :data tree}))))))))
 
+(deftest exception-in-match-test
+  (testing "the hook gets what a match throws, with the subscription, and the client a fixed text"
+    (let [reports (atom [])
+          boom    (fn [_] (throw (ex-info "boom" {})))
+          reg     (sync/registry {:replica        (replica "server")
+                                  :resolve        (constantly boom)
+                                  :on-unavailable (fn [e ctx] (swap! reports conj [(ex-message e) ctx]))})
+          sub     {:pattern '{:a (?a :when bad?)} :data {:a 1}}]
+      (is (= {:type :exception :message "Internal server error"}
+             (-> (sync/subscribe reg :v sub) second first :error)))
+      (sync/subscribe reg :r (assoc sub :mode :replica))
+      (is (= [["boom" {:sub :v}] ["boom" {:sub :r}]] @reports)))))
+
 (deftest unavailable-source-test
   ;; issue #52: a registry :source that cannot be read stops no notify; the
   ;; canonical state waits there, and so do its readers, until it can be read

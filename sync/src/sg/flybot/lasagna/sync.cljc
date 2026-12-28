@@ -76,15 +76,22 @@
        (catch #?(:clj Exception :cljs :default) e
          (throw (if (::unreadable (ex-data e))
                   e
-                  (ex-info (str "Data unavailable: " (ex-message* e)) {::unreadable true} e))))))
+                  (ex-info "Data unavailable" {::unreadable true} e))))))
 
 (defn- report-unavailable
   "The default `:on-unavailable` of a registry: a warning on stderr (the
    console in ClojureScript)."
   [e context]
-  #?(:cljs (js/console.warn "sync: data unavailable" (pr-str context) (ex-message* e))
+  #?(:cljs (js/console.warn "sync: exception" (pr-str context) (ex-message* e))
      :default (binding [*out* *err*]
-                (println "sync: data unavailable" (pr-str context) "-" (ex-message* e)))))
+                (println "sync: exception" (pr-str context) "-" (ex-message* e)))))
+
+(defn- report
+  "Call the `:on-unavailable` fn of `opts`, when there is one. What it throws is
+   dropped."
+  [opts e context]
+  (when-let [f (:on-unavailable opts)]
+    (try (f e context) (catch #?(:clj Exception :cljs :default) _ nil))))
 
 (defn- attempt
   "`(f)`, or `[::unavailable error]` when a data tree failed in it (see
@@ -97,9 +104,8 @@
   (try (f)
        (catch #?(:clj Exception :cljs :default) e
          (if (::unreadable (ex-data e))
-           (do (when-let [report (:on-unavailable opts)]
-                 (when-let [cause (ex-cause e)]
-                   (try (report cause context) (catch #?(:clj Exception :cljs :default) _ nil))))
+           (do (when-let [cause (ex-cause e)]
+                 (report opts cause context))
                [::unavailable (:error (error :unavailable (ex-message e)))])
            (throw e)))))
 
@@ -165,7 +171,7 @@
 
 (defn- evaluate
   "Run a compiled matcher. Returns `{:result vars}` or an error map."
-  [matcher data {:keys [realize] :or {realize identity} :as opts}]
+  [matcher data opts]
   ;; running a pattern runs your data source and the pattern's predicates;
   ;; a failure there is this subscription's :exception, so that it cannot
   ;; stop the other subscriptions re-run by the same notify. A tree that
@@ -173,16 +179,17 @@
   (let [d (attempt opts (::context opts) #(from-tree (fn [] (data-of data))))]
     (if (unavailable? d)
       {:error (second d)}
-      (evaluate* matcher d realize))))
+      (evaluate* matcher d opts))))
 
-(defn- evaluate* [matcher d realize]
+(defn- evaluate* [matcher d {:keys [realize] :or {realize identity} :as opts}]
   (try
     (let [r (matcher (impl/vmr d))]
       (if (impl/failure? r)
         (error :match-failure (:reason r) (:path r))
         {:result (impl/restrict-vars (plain realize (:vars r)) r)}))
     (catch #?(:clj Exception :cljs :default) e
-      (error :exception (ex-message* e)))))
+      (report opts e (::context opts))
+      (error :exception "Internal server error"))))
 
 (defn run
   "Run `pattern` against `data` and return its variable bindings as plain
@@ -200,7 +207,9 @@
      Patterns are sandboxed by default, as in `remote`: only the
      predicates in `sg.flybot.lasagna.pattern.sandbox/safe-predicates`, no code
      evaluation, and a nesting limit. Pass your own (e.g.
-     `sandbox/resolver`) to allow more for trusted patterns."
+     `sandbox/resolver`) to allow more for trusted patterns.
+   - `:on-unavailable` — fn of `[exception nil]`, called when the data or the
+     match throws. The `:message` of the error does not say what was thrown."
   ([pattern data]
    (run pattern data {}))
   ([pattern data opts]
@@ -240,8 +249,17 @@
   (-> (run '{:a (? :nope)} {}) :error :type) ;=> :invalid-pattern
   ;; a wrong :schema is not the fault of the pattern
   (-> (run '{:a ?a} {:a 1} {:schema [:map [:a :int]]}) :error) ;=>> {:type :invalid-schema :message #"Not a schema.*"}
-  ;; data that cannot be built is unavailable, never empty
-  (-> (run '{:a ?a} (fn [] (throw (ex-info "boom" {})))) :error) ;=> {:type :unavailable :message "Data unavailable: boom"}
+
+  ;; data that cannot be built is unavailable, never empty, and data can also
+  ;; throw in the match: only the hook gets the exception
+  (let [seen (atom [])
+        boom (fn [] (throw (ex-info "boom" {})))]
+    [(mapv #(:error (run '{:a [?a]} % {:on-unavailable (fn [e context] (swap! seen conj [(ex-message e) context]))}))
+           [boom {:a (map (fn [_] (boom)) [1])}])
+     @seen])
+  ;=>
+  [[{:type :unavailable :message "Data unavailable"} {:type :exception :message "Internal server error"}]
+   [["boom" nil] ["boom" nil]]]
   )
 
 ;;=============================================================================
@@ -764,8 +782,9 @@
                   the same as the transport's; resume digests use them
 
    - `:on-unavailable` — fn of `[exception context]`, called when a data
-                  tree throws while sync reads it, e.g. to log it (default:
-                  a warning on stderr). `context` is `{:sub id}`, the subscription being
+                  tree throws while sync reads it, or a pattern while it
+                  runs, e.g. to log it: the client is not told what was
+                  thrown (default: a warning on stderr). `context` is `{:sub id}`, the subscription being
                   served (its tree, or the source read for it), or
                   `{:source paths}`. May be called more than once for one
                   failure, e.g. when the registry is updated in a `swap!`
@@ -1218,7 +1237,7 @@
         {:keys [matcher] :as compiled} (when-not resumed (compile* pattern opts))
         ;; a :replica pattern runs on the client; an invalid one fails the
         ;; same way on any data, so try it once on none
-        checked (when (and matcher (= :replica mode)) (evaluate matcher {} opts))
+        checked (when (and matcher (= :replica mode)) (evaluate matcher {} (assoc opts ::context {:sub id})))
         reg     (if resumed reg (update reg ::subs dissoc id))]
     (cond
       resumed

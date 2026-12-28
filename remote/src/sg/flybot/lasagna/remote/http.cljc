@@ -767,13 +767,13 @@
 
 (defn- handle-schema [fs api-fn ring-request ex->error]
   (let [res-fmt (negotiate-format fs (get-in ring-request [:headers "accept"]))
-        {:keys [schema sample] :as api} (api-fn ring-request)
         ex->error #(ex->error % {:context ring-request})
         response (try
-                   (if (schema-of api)
-                     (coll/realize (cond-> {:schema (schema/form schema)}
-                                     sample (assoc :sample sample)))
-                     (failure (error :not-found "No schema available")))
+                   (let [{:keys [schema sample] :as api} (api-fn ring-request)]
+                     (if (schema-of api)
+                       (coll/realize (cond-> {:schema (schema/form schema)}
+                                       sample (assoc :sample sample)))
+                       (failure (error :not-found "No schema available"))))
                    (catch #?(:clj Throwable :cljs :default) e
                      (failure (ex->error e))))]
     (respond (response->http-status response) response res-fmt ex->error)))
@@ -875,6 +875,13 @@
   ;; :formats must have one
   (make-handler (fn [_] {}) {:formats []})
   ;throws=>> #:error{:message #"at least one format"}
+
+  ;; also for the schema
+  (let [seen (atom nil)
+        resp ((make-handler test-crashing-api-fn {:ex->error (fn [e hctx] (reset! seen [(ex-message e) (:uri (:context hctx))]) (default-ex->error e))})
+              {:request-method :get :uri "/api/_schema" :headers {"accept" "application/edn"}})]
+    [(:status resp) (decode (:body resp) :edn) @seen])
+  ;=> [500 {:errors [{:code :execution-error :reason "Internal server error"}]} ["Service unavailable" "/api/_schema"]]
 
   ;; throwing hook escapes the handler, not mislabeled :decode-error 400
   (let [handler (make-handler test-crashing-api-fn
