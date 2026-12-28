@@ -2549,6 +2549,10 @@
   ;; binds $ to the matched value, here trimmed by the schema
   ((match-fn {:a ?x} [$ ?x] {:schema {:a :number}}) {:a 1 :b 2}) ;=> [{:a 1} 1]
 
+  ;; a condition on a map gets only what the schema declares, and a default may replace a map
+  ((match-fn (?x :when #(= {:a 1} %)) ?x {:schema {:a :number}}) {:a 1 :b 2}) ;=> {:a 1}
+  ((match-fn {:m (?m :default {:a 0 :b 0})} ?m {:schema {:m {:a :number}}}) {:m nil}) ;=> {:a 0}
+
   ;; a quantified var binds under its name
   ((match-fn [?a ?_ ?rest*] [?a ?rest]) [1 2 3 4]) ;=> [1 [3 4]]
 

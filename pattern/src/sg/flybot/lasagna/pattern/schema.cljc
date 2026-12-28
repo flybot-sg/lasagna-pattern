@@ -794,13 +794,12 @@
   "Whether a pattern of `ptn-type` may meet a value `info` describes."
   [{:keys [type parts]} ptn-type]
   (or (subseq-pattern-types ptn-type)
-      (#{:or :not :case} ptn-type)
+      (#{:or :not :case :var :val :pred :any :-> :sub} ptn-type)
       (case type
         :any true
-        :map (#{:map :var :any} ptn-type)
-        :seq (#{:seq :var :any} ptn-type)
+        (:map :seq) (= type ptn-type)
         :union (some #(accepts? % ptn-type) (vals parts))
-        (#{:var :val :pred :any :regex :-> :sub} ptn-type))))
+        (= :regex ptn-type))))
 
 ^:rct/test
 (comment
@@ -808,14 +807,14 @@
   (map (fn [[t info]] (boolean (accepts? info t)))
        [[:one {:type :string}] [:seq {:type :any}] [:map {:type :map}] [:seq {:type :seq}]
         [:map {:type :union :parts {:map {:type :map}}}]
-        [:var {:type :string}] [:or {:type :map}]])
-  ;=> [true true true true true true true]
+        [:regex {:type :string}] [:pred {:type :map}] [:val {:type :map}]])
+  ;=> [true true true true true true true true]
 
   ;; and what it refuses
   (map (fn [[t info]] (boolean (accepts? info t)))
        [[:seq {:type :map}] [:map {:type :seq}] [:seq {:type :union :parts {:map {:type :map}}}]
-        [:map {:type :string}]])
-  ;=> [false false false false]
+        [:map {:type :string}] [:regex {:type :map}]])
+  ;=> [false false false false false]
   )
 
 (defn- mark-var
