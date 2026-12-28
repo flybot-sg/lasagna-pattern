@@ -311,22 +311,23 @@
   )
 
 (defn- branch-by-value?
-  "True when a schema on `path` in `schema`, above the last key's value, picks
-   its branch from the value, as a Malli :multi does. The raw data of a write
-   is not checked against that branch, and its read-back holds no tag."
+  "True when the schema of a key on `path` in `schema` depends on the value, as
+   under a Malli :multi. The raw data of a write is not checked against the
+   branch of the value, and its read-back holds no tag."
   [schema path]
   (loop [s schema, [k & ks] path]
-    (let [{:keys [resolve] :as info} (schema/get-schema-info s)
-          {:keys [child-schema]}     (schema/narrow info :map)]
+    (let [info                   (schema/get-schema-info s)
+          {:keys [child-schema]} (schema/narrow info :map)]
       (cond
-        resolve true
+        (schema/by-value? info k) true
         (and ks child-schema) (recur (child-schema k) ks)
         :else false))))
 
 ^:rct/test
 (comment
   (require '[sg.flybot.lasagna.pattern.malli :as pm])
-  ;; at the root, on the way, or in a union on the way; not below the write
+  ;; at the root, on the way, or in a union on the way; not below the write,
+  ;; nor for a key that the map itself declares
   (let [items  (fn [post] [:or [:vector post] [:map-of :any post]])
         tagged [:multi {:dispatch :type} [:a [:map [:items (items :any)]]]]
         path   [:org :items [nil {}]]]
@@ -336,8 +337,9 @@
           [[:map [:org [:or :string tagged]]] path]
           [[:or :string [:map [:org tagged]]] path]
           [[:map [:org [:map [:items (items tagged)]]]] path]
+          [[:map [:org [:map [:items (items :any)] [:malli.core/default tagged]]]] path]
           [:any path]]))
-  ;=> [true true true true false false]
+  ;=> [true true true true false false false]
   )
 
 (defn- partial-errors

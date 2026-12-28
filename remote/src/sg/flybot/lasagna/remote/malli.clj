@@ -97,11 +97,10 @@
     (when (#{kind :any} (:type part)) part)))
 
 (defn- place
-  "Where a pattern meets `schema`. No write runs under a list, nor under a
-   schema that picks its branch from the value."
+  "Where a pattern meets `schema`. No write runs under a list, nor under a key
+   whose schema depends on the value."
   [schema writes?]
-  (let [info (ps/get-schema-info schema)]
-    {:info info :writes? (and writes? (not (:resolve info)))}))
+  {:info (ps/get-schema-info schema) :writes? writes?})
 
 (defn- places-under
   "The places that `step`, a key or :*, leads to from a place. A write can go
@@ -115,7 +114,7 @@
            (when m
              (for [[op k] (if (= :* step) sample-keys {:read step})
                    :when (not (ps/key-problem m k))]
-               [((child-of m) k) (and writes? (= :read op))]))
+               [((child-of m) k) (and writes? (= :read op) (not (ps/by-value? info k)))]))
            (when (and l (= :* step))
              (map #(vector ((child-of l) %) false)
                   (if (:positional? l) (take-while (child-of l) (range)) [0]))))
@@ -126,9 +125,11 @@
   "What a client can do at a place."
   [{:keys [info writes?]}]
   (let [m   (part info :map)
-        ran (when m (for [[op k] sample-keys :when (not (ps/key-problem m k))] op))]
+        ran (when m (remove (fn [[_ k]] (ps/key-problem m k)) sample-keys))]
     (concat (when (part info :seq) [:list])
-            (if (and (empty? ran) (:key-error m)) [:read] (filter (if writes? any? #{:read}) ran)))))
+            (if (and (empty? ran) (:key-error m))
+              [:read]
+              (for [[op k] ran :when (or (= :read op) (and writes? (not (ps/by-value? info k))))] op)))))
 
 (defn- allowed
   "{path ops} of `s`, as the info that `remote` checks a pattern with tells."
@@ -246,6 +247,12 @@
   (:allowed (scan (pm/schema [:map [:a [:map [:n [:vector :int]] [::m/default [:map-of by-id post]]]]
                               [:b [:andn [:x [:map-of [:andn [:k by-id]] :int]] [:y :map]]]])))
   ;=> {[:a] #{:read} [:a :n] #{:list} [:a :* :tags] #{:list} [:b] #{:read}}
+
+  ;; a write runs under a key that the map declares, not under one that a :multi does
+  (let [others [::m/default [:multi {:dispatch :type} [:org [:map [:b [:map-of [:tuple :nil input] :int]]]]]]
+        api    [:map [:a [:map-of [:tuple :nil input] :int]] others]]
+    (map (comp :allowed scan pm/schema) [api [:maybe api] [:multi {:dispatch :type} [:org api]]]))
+  ;=> [{[:a] #{:create}} {[:a] #{:create}} {}]
 
   ;; nil is a key too
   (:allowed (scan (pm/schema [:map [nil [:vector :int]]]))) ;=> {[nil] #{:list}}

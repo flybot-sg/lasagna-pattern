@@ -50,9 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `GET /_schema` answers 500 for a `:schema` that a pull refuses, such as a Malli form without `pm/schema`, or a `:schema` with no value. It answered 200 or 404 while every pull failed. The error goes through `:ex->error` - [#90](https://github.com/flybot-sg/lasagna-pattern/issues/90).
-- `GET /_schema` serves a schema that holds a var, such as `[:fn #'valid?]`. It answered 500 - [#90](https://github.com/flybot-sg/lasagna-pattern/issues/90).
-- A lookup key that is no number is a 403 `:schema-violation` when the key schema is `pos?`, `neg?` or `zero?`. It was a 500 - [#90](https://github.com/flybot-sg/lasagna-pattern/issues/90).
+- `GET /_schema` answers 500 for a schema that a pull refuses, and serves a schema that holds a var - [#90](https://github.com/flybot-sg/lasagna-pattern/issues/90).
 - Under a Malli `:multi` schema, a client could read or test a field that only another branch declares. It reads as nil - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - An error in a `[:tuple ...]` read as nil when the pattern had a variable-length element, such as `[?a ?r*]`. The response reports it - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
 - A sandbox predicate on a value it does not take, such as `pos?` on a string, is a 422 `:match-failure`, and a request with no pattern or a literal one a 422 `:invalid-pattern`. A predicate or a literal pattern gave 500, with the message of the exception. A predicate that an app adds still gives `:execution-error` (500) when it throws - [#70](https://github.com/flybot-sg/lasagna-pattern/issues/70).
