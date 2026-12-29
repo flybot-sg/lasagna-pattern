@@ -43,224 +43,9 @@
    ```
 
    Messages are data, and sending them is the caller's job."
-  (:require
-   [clojure.walk :as walk]
-   [sg.flybot.lasagna.pattern.impl :as impl]
-   [sg.flybot.lasagna.pattern.sandbox :as sandbox]
-   [sg.flybot.lasagna.pattern.schema :as schema]
-   [sg.flybot.lasagna.sync.edn :as sync-edn]))
-
-;;=============================================================================
-;; Errors
-;;=============================================================================
-
-(defn- error
-  "Error as data, shaped like `collection` errors."
-  ([type message]
-   (error type message nil))
-  ([type message path]
-   {:error (cond-> {:type type :message message}
-             (some? path) (assoc :path path))}))
-
-(defn- ex-message* [e]
-  #?(:clj (or (ex-message e) (str (class e)))
-     :cljs (or (ex-message e) (str e))))
-
-(defn- from-tree
-  "`(f)`, which builds or reads a data tree: a subscriber's, or the
-   registry's `:source`. What it throws is rethrown tagged as the tree's
-   failure, for `attempt`: a lazy tree, e.g. one querying a database as it
-   is read, can fail at any read."
-  [f]
-  (try (f)
-       (catch #?(:clj Exception :cljs :default) e
-         (throw (if (::unreadable (ex-data e))
-                  e
-                  (ex-info "Data unavailable" {::unreadable true} e))))))
-
-(defn- report-unavailable
-  "The default `:on-unavailable` of a registry: a warning on stderr (the
-   console in ClojureScript)."
-  [e context]
-  #?(:cljs (js/console.warn "sync: exception" (pr-str context) (ex-message* e))
-     :default (binding [*out* *err*]
-                (println "sync: exception" (pr-str context) "-" (ex-message* e)))))
-
-(defn- report
-  "Call the `:on-unavailable` fn of `opts`, when there is one. What it throws is
-   dropped."
-  [opts e context]
-  (when-let [f (:on-unavailable opts)]
-    (try (f e context) (catch #?(:clj Exception :cljs :default) _ nil))))
-
-(defn- attempt
-  "`(f)`, or `[::unavailable error]` when a data tree failed in it (see
-   `from-tree`), e.g. its database failed. That is never taken for a tree
-   that shows nothing: an empty snapshot would wipe the client, and its
-   pending changes would be refused as forbidden. The failure goes to the
-   `:on-unavailable` fn of `opts`, with `context`. Anything else `f`
-   throws, e.g. a bug in sync's own code, is rethrown."
-  [opts context f]
-  (try (f)
-       (catch #?(:clj Exception :cljs :default) e
-         (if (::unreadable (ex-data e))
-           (do (when-let [cause (ex-cause e)]
-                 (report opts cause context))
-               [::unavailable (:error (error :unavailable (ex-message e)))])
-           (throw e)))))
-
-(defn- unavailable? [x]
-  (and (vector? x) (= ::unavailable (first x))))
-
-;;=============================================================================
-;; Running patterns
-;;=============================================================================
-
-(def ^:private compile-opt-keys
-  [:schema :resolve :eval-fn :rules :only])
-
-(defn- schema-error
-  "The `:invalid-schema` error map of `schema`, or nil when it is a schema or
-   nil."
-  [schema]
-  (try (some-> schema schema/get-schema-info)
-       nil
-       (catch #?(:clj Exception :cljs :default) e
-         (error :invalid-schema (ex-message* e)))))
-
-(defn- compile*
-  "Compile `pattern`, sandboxed unless `opts` give their own `:resolve` /
-   `:eval-fn`. Returns `{:matcher f}`, an `:invalid-schema` error map when the
-   `:schema` of `opts` is no schema, or an `:invalid-pattern` one."
-  [pattern opts]
-  (or (schema-error (:schema opts))
-      ;; a client's pattern is untrusted input: however it fails to compile, it
-      ;; is that subscription's :invalid-pattern, refused without harm
-      (try
-        (sandbox/check-depth! pattern)
-        (let [m (impl/compile-pattern pattern (merge sandbox/opts (select-keys opts compile-opt-keys)))]
-          (if-let [f (impl/compile-failure m)]
-            (error :invalid-pattern (:reason f))
-            {:matcher m}))
-        (catch #?(:clj Exception :cljs :default) e
-          (error :invalid-pattern (ex-message* e))))))
-
-(defn- plain-node [node]
-  (cond
-    (or (nil? node) (map? node) (vector? node) (set? node) (string? node)) node
-    (or (seq? node) (sequential? node))                                   (vec (seq node))
-    ;; a collection object, e.g. a lasagna collection bound to a variable
-    (and (coll? node) (seqable? node))                                    (vec (seq node))
-    #?(:clj (instance? clojure.lang.Seqable node) :cljs (satisfies? ISeqable node)) (vec (seq node))
-    :else node))
-
-(defn- plain
-  "Turn a result into plain data so it can be diffed and sent: `realize` is
-   applied to every node first, then seqs, sequential values and seqable
-   collection objects become vectors."
-  [realize x]
-  (walk/prewalk (comp plain-node realize) x))
-
-(defn- data-of
-  "A subscriber's data is either the data itself or a no-arg function
-   returning it, called on every evaluation."
-  [data]
-  (if (fn? data) (data) data))
-
-(declare evaluate*)
-
-(defn- evaluate
-  "Run a compiled matcher. Returns `{:result vars}` or an error map."
-  [matcher data opts]
-  ;; running a pattern runs your data source and the pattern's predicates;
-  ;; a failure there is this subscription's :exception, so that it cannot
-  ;; stop the other subscriptions re-run by the same notify. A tree that
-  ;; cannot be built at all is :unavailable.
-  (let [d (attempt opts (::context opts) #(from-tree (fn [] (data-of data))))]
-    (if (unavailable? d)
-      {:error (second d)}
-      (evaluate* matcher d opts))))
-
-(defn- evaluate* [matcher d {:keys [realize] :or {realize identity} :as opts}]
-  (try
-    (let [r (matcher (impl/vmr d))]
-      (if (impl/failure? r)
-        (error :match-failure (:reason r) (:path r))
-        {:result (impl/restrict-vars (plain realize (:vars r)) r)}))
-    (catch #?(:clj Exception :cljs :default) e
-      (report opts e (::context opts))
-      (error :exception "Internal server error"))))
-
-(defn run
-  "Run `pattern` against `data` and return its variable bindings as plain
-   data: `{:result {'x ...}}`, or `{:error {:type :message :path?}}`.
-
-   `data` can be a no-arg function returning the data.
-
-   Options:
-   - `:realize` — fn applied to every node of the result before it is made
-                  plain, e.g. to turn a custom type into wire data (default
-                  `identity`). Seqs, sequential values and seqable
-                  collection objects then become vectors.
-   - `:schema`, `:rules`, `:only` — passed to the pattern compiler.
-   - `:resolve`, `:eval-fn` — symbol resolution for `:when` predicates.
-     Patterns are sandboxed by default, as in `remote`: only the
-     predicates in `sg.flybot.lasagna.pattern.sandbox/safe-predicates`, no code
-     evaluation, and a nesting limit. Pass your own (e.g.
-     `sandbox/resolver`) to allow more for trusted patterns.
-   - `:on-unavailable` — fn of `[exception nil]`, called when the data or the
-     match throws. The `:message` of the error does not say what was thrown."
-  ([pattern data]
-   (run pattern data {}))
-  ([pattern data opts]
-   (let [{:keys [matcher] :as compiled} (compile* pattern opts)]
-     (if matcher
-       (evaluate matcher data opts)
-       compiled))))
-
-^:rct/test
-(comment
-  (run '{:a ?a} {:a 1 :b 2}) ;=> {:result '{a 1}}
-
-  ;; seqs become vectors so results diff positionally
-  (run '{:xs [?first ?rest*]} {:xs '(1 2 3)}) ;=> {:result '{first 1 rest [2 3]}}
-
-  ;; data can be a function, called on every run
-  (run '{:a ?a} (fn [] {:a 42})) ;=> {:result '{a 42}}
-
-  ;; seqable collection objects become vectors too
-  (run '{:xs ?xs} {:xs (reify clojure.lang.Seqable (seq [_] (list 1 2)))})
-  ;=> {:result '{xs [1 2]}}
-
-  ;; and show only what a schema declares
-  (run '{:xs ?xs} {:xs (reify clojure.lang.Seqable (seq [_] (list {:id 1 :pw "pw"})))} {:schema {:xs (schema/seq-of {:id :number})}})
-  ;=> {:result '{xs [{:id 1}]}}
-
-  ;; :realize transforms nodes before they are made plain
-  (run '{:a ?a} {:a 1} {:realize #(if (number? %) (* 10 %) %)}) ;=> {:result '{a 10}}
-
-  ;; patterns are sandboxed: whitelisted predicates only
-  (run '{:a (?a :when even?)} {:a 2}) ;=> {:result '{a 2}}
-  (-> (run '{:a (?a :when slurp)} {:a "/etc/passwd"}) :error :type) ;=> :invalid-pattern
-  (-> (run (reduce (fn [p _] {:a p}) '?x (range 101)) {}) :error :message) ;=> "Pattern too deeply nested"
-
-  ;; failures are data
-  (-> (run '{:a {:b ?b}} {:a 1}) :error :type) ;=> :match-failure
-  (-> (run '{:a (? :nope)} {}) :error :type) ;=> :invalid-pattern
-  ;; a wrong :schema is not the fault of the pattern
-  (-> (run '{:a ?a} {:a 1} {:schema [:map [:a :int]]}) :error) ;=>> {:type :invalid-schema :message #"Not a schema.*"}
-
-  ;; data that cannot be built is unavailable, never empty, and data can also
-  ;; throw in the match: only the hook gets the exception
-  (let [seen (atom [])
-        boom (fn [] (throw (ex-info "boom" {})))]
-    [(mapv #(:error (run '{:a [?a]} % {:on-unavailable (fn [e context] (swap! seen conj [(ex-message e) context]))}))
-           [boom {:a (map (fn [_] (boom)) [1])}])
-     @seen])
-  ;=>
-  [[{:type :unavailable :message "Data unavailable"} {:type :exception :message "Internal server error"}]
-   [["boom" nil] ["boom" nil]]]
-  )
+  (:require [sg.flybot.lasagna.pattern.impl :as impl]
+            [sg.flybot.lasagna.sync.edn :as sync-edn]
+            [sg.flybot.lasagna.sync.evaluation :as evaluation]))
 
 ;;=============================================================================
 ;; Read-sets
@@ -434,12 +219,11 @@
 (defn shown-by
   "A `shown` fn for `restrict`: the value `tree` shows at a path, as plain
    data, with `realize` applied (default `identity`)."
-  ([tree]
-   (shown-by tree identity))
+  ([tree] (shown-by tree identity))
   ([tree realize]
    (fn [path not-found]
      (let [v (get-path tree path ::absent)]
-       (if (= ::absent v) not-found (plain realize v))))))
+       (if (= ::absent v) not-found (evaluation/plain realize v))))))
 
 (defn- var-symbol? [x]
   (and (symbol? x) (= \? (first (name x)))))
@@ -742,7 +526,6 @@
 ;;=============================================================================
 ;; Server: subscription registry
 ;;=============================================================================
-
 (defn registry
   "An empty subscription registry. A plain value; every operation returns
    `[registry messages]` and sending the messages is the caller's job.
@@ -789,12 +572,12 @@
                   `{:source paths}`. May be called more than once for one
                   failure, e.g. when the registry is updated in a `swap!`
                   that retries."
-  ([]
-   (registry {}))
+  ([] (registry {}))
   ([opts]
-   (let [opts (merge {:delta replace-delta :on-unavailable report-unavailable} opts)]
-     (cond-> {::opts opts
-              ::subs {}}
+   (let [opts (merge {:delta replace-delta
+                      :on-unavailable evaluation/report-unavailable}
+                     opts)]
+     (cond-> {::opts opts ::subs {}}
        (:replica opts) (assoc ::canonical (empty-state (:replica opts)))))))
 
 (defn subscriptions
@@ -833,26 +616,34 @@
    - result changed                     -> :push with a delta from the last
                                            sent result"
   [opts sub id {:keys [snapshot? origin]}]
-  (let [{:keys [result error]} (evaluate (:matcher sub) (:data sub) (assoc opts ::context {:sub id}))]
-    (cond
-      error
-      (if (= error (:error sub))
-        [sub nil]
-        [(assoc sub :error error) (error-msg id error)])
-
-      (or snapshot? (not (contains? sub :result)))
-      (let [sub (-> sub (dissoc :error) (assoc :result result) (update :version inc))]
-        [sub (snapshot-msg id sub)])
-
-      :else
-      (let [sub   (dissoc sub :error)
-            delta (diff (:delta opts) (:result sub) result)]
-        (if (nil? delta)
-          [sub nil]
-          (let [base (:version sub)
-                sub  (assoc sub :result result :version (inc base))]
-            [sub (cond-> {:type :push :sub id :base base :version (:version sub) :delta delta}
-                   (some? origin) (assoc :origin origin))]))))))
+  (let [{:keys [result error]} (evaluation/evaluate (:matcher sub)
+                                                    (:data sub)
+                                                    (assoc opts
+                                                      ::context {:sub id}))]
+    (cond error (if (= error (:error sub))
+                  [sub nil]
+                  [(assoc sub :error error) (error-msg id error)])
+          (or snapshot? (not (contains? sub :result)))
+            (let [sub (-> sub
+                          (dissoc :error)
+                          (assoc :result result)
+                          (update :version inc))]
+              [sub (snapshot-msg id sub)])
+          :else (let [sub (dissoc sub :error)
+                      delta (diff (:delta opts) (:result sub) result)]
+                  (if (nil? delta)
+                    [sub nil]
+                    (let [base (:version sub)
+                          sub (assoc sub
+                                :result result
+                                :version (inc base))]
+                      [sub
+                       (cond-> {:type :push
+                                :sub id
+                                :base base
+                                :version (:version sub)
+                                :delta delta}
+                         (some? origin) (assoc :origin origin))]))))))
 
 (defn- replica? [sub]
   (= :replica (:mode sub)))
@@ -860,7 +651,7 @@
 (defn- scoped
   "A subscriber's tree under its scope."
   [{:keys [data scope]}]
-  (from-tree #(get-path (data-of data) scope nil)))
+  (evaluation/from-tree #(get-path (evaluation/data-of data) scope nil)))
 
 (defn- assoc-path
   "Put `v` at `path`, through maps and other associative non-vectors (e.g.
@@ -895,21 +686,28 @@
    changed, `failed` the paths the source could not be read at (see
    `from-tree`), left as they are."
   [{:keys [replica source realize] :or {realize identity} :as opts} state paths]
-  (let [src (attempt opts {:source (set paths)} #(from-tree (fn [] (data-of source))))]
-    (if (unavailable? src)
+  (let [src (evaluation/attempt opts
+                                {:source (set paths)}
+                                #(evaluation/from-tree
+                                   (fn [] (evaluation/data-of source))))]
+    (if (evaluation/unavailable? src)
       [state nil (set paths)]
-      (let [read-at        (fn [path]
-                             (from-tree #(let [v (get-path src path ::absent)]
-                                           (if (= ::absent v) v (plain realize v)))))
-            [after failed] (reduce (fn [[data failed] path]
-                                     (let [v (attempt opts {:source #{path}} #(read-at path))]
-                                       (cond
-                                         (unavailable? v) [data (conj failed path)]
-                                         (= ::absent v)   [(remove-path data path) failed]
-                                         :else            [(assoc-path data path v) failed])))
-                                   [(as-data replica state) #{}]
-                                   paths)
-            delta          (local-delta replica state after (remove failed paths))]
+      (let [read-at (fn [path]
+                      (evaluation/from-tree
+                        #(let [v (get-path src path ::absent)]
+                           (if (= ::absent v) v (evaluation/plain realize v)))))
+            [after failed]
+              (reduce (fn [[data failed] path]
+                        (let [v (evaluation/attempt opts
+                                                    {:source #{path}}
+                                                    #(read-at path))]
+                          (cond (evaluation/unavailable? v) [data
+                                                             (conj failed path)]
+                                (= ::absent v) [(remove-path data path) failed]
+                                :else [(assoc-path data path v) failed])))
+                [(as-data replica state) #{}]
+                paths)
+            delta (local-delta replica state after (remove failed paths))]
         (if (empty? (delta-paths replica delta))
           [state nil failed]
           [(merge-delta replica state delta) delta failed])))))
@@ -920,7 +718,7 @@
    `from-tree`)."
   [opts tree]
   (let [shown (shown-by tree (or (:realize opts) identity))]
-    (fn [path not-found] (from-tree #(shown path not-found)))))
+    (fn [path not-found] (evaluation/from-tree #(shown path not-found)))))
 
 (defn- shown-for
   "The `shown` fn of a subscription's scoped tree."
@@ -932,28 +730,39 @@
    what each subscriber's own tree shows. Returns `[registry messages]`."
   [reg delta origin]
   (let [replica (:replica (::opts reg))
-        paths   (delta-paths replica delta)]
-    (reduce-kv (fn [[reg msgs] id sub]
-                 (if-not (and (replica? sub) (affected? (:reads sub) paths) (not (:missed? sub)))
-                   [reg msgs]
-                   (let [r (attempt (::opts reg) {:sub id} #(restrict replica delta (shown-for (::opts reg) sub) (:seen sub)))]
-                     (if (unavailable? r)
-                       ;; nothing pushed; the client is told, and subscribes
-                       ;; again: `resume` refuses a subscription that missed a
-                       ;; push, so it gets a snapshot once the tree is back
-                       [(assoc-in reg [::subs id :missed?] true)
-                        (into msgs (unavailable-msgs sub id (second r)))]
-                       (let [[d seen] r
-                             reg      (assoc-in reg [::subs id :seen] seen)]
-                         (if (empty? (delta-paths replica d))
-                           [reg msgs]
-                           (let [base (:version sub)
-                                 v    (inc base)]
-                             [(assoc-in reg [::subs id :version] v)
-                              (conj msgs (cond-> {:type :push :sub id :base base :version v :delta d}
-                                           (some? origin) (assoc :origin origin)))])))))))
-               [reg []]
-               (::subs reg))))
+        paths (delta-paths replica delta)]
+    (reduce-kv
+      (fn [[reg msgs] id sub]
+        (if-not (and (replica? sub)
+                     (affected? (:reads sub) paths)
+                     (not (:missed? sub)))
+          [reg msgs]
+          (let [r (evaluation/attempt (::opts reg)
+                                      {:sub id}
+                                      #(restrict replica
+                                                 delta
+                                                 (shown-for (::opts reg) sub)
+                                                 (:seen sub)))]
+            (if (evaluation/unavailable? r)
+              ;; nothing pushed; the client is told, and subscribes
+              ;; again: `resume` refuses a subscription that missed a
+              ;; push, so it gets a snapshot once the tree is back
+              [(assoc-in reg [::subs id :missed?] true)
+               (into msgs (unavailable-msgs sub id (second r)))]
+              (let [[d seen] r
+                    reg (assoc-in reg [::subs id :seen] seen)]
+                (if (empty? (delta-paths replica d))
+                  [reg msgs]
+                  (let [base (:version sub)
+                        v (inc base)]
+                    [(assoc-in reg [::subs id :version] v)
+                     (conj
+                       msgs
+                       (cond->
+                         {:type :push :sub id :base base :version v :delta d}
+                         (some? origin) (assoc :origin origin)))])))))))
+      [reg []]
+      (::subs reg))))
 
 (defn- behind?
   "Did the source fail to be read (see `read-source`) where subscription
@@ -1035,33 +844,54 @@
                ;; a detached one is checked by its digest when it resumes
                (if (or (not (:missed? sub)) (:retry? sub) (:detached-at sub))
                  [reg msgs]
-                 (let [r (attempt (::opts reg) {:sub id} #(replica-snapshot (update-in reg [::subs id :version] inc) id))]
-                   (if (unavailable? r)
+                 (let [r (evaluation/attempt
+                           (::opts reg)
+                           {:sub id}
+                           #(replica-snapshot
+                              (update-in reg [::subs id :version] inc)
+                              id))]
+                   (if (evaluation/unavailable? r)
                      [reg msgs]
                      (let [[reg snap] r]
-                       [(update-in reg [::subs id] dissoc :missed?) (conj msgs snap)])))))
+                       [(update-in reg [::subs id] dissoc :missed?)
+                        (conj msgs snap)])))))
              [reg msgs]
              (::subs reg)))
 
-(defn- subscribe-replica [reg id {:keys [pattern data scope retry]}]
+(defn- subscribe-replica
+  [reg id {:keys [pattern data scope retry]}]
   (let [opts (::opts reg)]
     (if-not (and (:replica opts) (contains? opts :source))
-      [reg [(error-msg id (:error (error :no-replica "The registry needs :replica and :source for :replica subscriptions")))]]
-      (let [rs          (reads pattern opts)
-            [reg msgs]  (read-source reg rs nil)
-            reg         (assoc-in reg [::subs id] (cond-> {:mode :replica :pattern pattern :data data
-                                                               :scope (vec scope) :reads rs :version 1}
-                                                        retry           (assoc :retry? true)
-                                                        (:history opts) (assoc :history (:history opts))))
-            r           (attempt (::opts reg) {:sub id} #(replica-snapshot reg id))]
-        (if (unavailable? r)
+      [reg
+       [(error-msg
+          id
+          (:error
+            (evaluation/error
+              :no-replica
+              "The registry needs :replica and :source for :replica subscriptions")))]]
+      (let [rs (reads pattern opts)
+            [reg msgs] (read-source reg rs nil)
+            reg (assoc-in reg
+                  [::subs id]
+                  (cond-> {:mode :replica
+                           :pattern pattern
+                           :data data
+                           :scope (vec scope)
+                           :reads rs
+                           :version 1}
+                    retry (assoc :retry? true)
+                    (:history opts) (assoc :history (:history opts))))
+            r (evaluation/attempt (::opts reg)
+                                  {:sub id}
+                                  #(replica-snapshot reg id))]
+        (if (evaluation/unavailable? r)
           ;; subscribed, with no snapshot sent: as if it missed a push. The
           ;; changes its client resends are answered :unavailable, not
           ;; refused as unknown, and its next subscribe gets a snapshot
           [(assoc-in reg [::subs id :missed?] true)
-           (into msgs (unavailable-msgs (get-in reg [::subs id]) id (second r)))]
-          (let [[reg snap] r]
-            [reg (conj msgs snap)]))))))
+           (into msgs
+                 (unavailable-msgs (get-in reg [::subs id]) id (second r)))]
+          (let [[reg snap] r] [reg (conj msgs snap)]))))))
 
 ;;-----------------------------------------------------------------------------
 ;; Digests
@@ -1135,19 +965,21 @@
    `sync.edn`), a value with a handler counts as its tagged form, so a
    value and its counterpart on the other platform digest the same. Not
    cryptographic."
-  ([x]
-   (digest x nil))
+  ([x] (digest x nil))
   ([x handlers]
-   (let [^String s (canon (cond-> (plain identity x)
+   (let [^String s (canon (cond-> (evaluation/plain identity x)
                             (seq handlers) (sync-edn/tagged handlers false)))
-        n         (count s)]
-    (loop [i 0 h1 2166136261 h2 0]
-      (if (< i n)
-        (let [c #?(:clj (int (.charAt s i)) :cljs (.charCodeAt s i))]
-          (recur (inc i)
-                 (mul32 (bit-xor h1 c) 16777619)   ; FNV-1a
-                 (u32 (+ (mul32 h2 31) c))))       ; polynomial
-        (str (u32 h1) "-" (u32 h2) "-" n))))))
+         n (count s)]
+     (loop [i 0
+            h1 2166136261
+            h2 0]
+       (if (< i n)
+         (let [c #?(:clj (int (.charAt s i))
+                    :cljs (.charCodeAt s i))]
+           (recur (inc i)
+                  (mul32 (bit-xor h1 c) 16777619) ; FNV-1a
+                  (u32 (+ (mul32 h2 31) c)))) ; polynomial
+         (str (u32 h1) "-" (u32 h2) "-" n))))))
 
 (defn- snapshot-digest
   "Digest of the data a `:replica` subscription would get in a snapshot now."
@@ -1186,17 +1018,22 @@
                (= pattern (:pattern sub))
                (= (or mode :view) (or (:mode sub) :view))
                (= (vec scope) (vec (:scope sub))))
-      (let [missed (cond
-                     (= version (:version sub)) []
-                     (:history sub)             (since (:history sub) version))]
+      (let [missed (cond (= version (:version sub)) []
+                         (:history sub) (since (:history sub) version))]
         (when (and missed
-                   (or (empty? missed) (= (:version sub) (:version (peek missed)))))
+                   (or (empty? missed)
+                       (= (:version sub) (:version (peek missed)))))
           ;; a digest of a tree that cannot be read now: no resume, and the
           ;; subscribe that follows tells the client it is unavailable
-          (let [d (when (replica? sub) (attempt (::opts reg) {:sub id} #(snapshot-digest reg (assoc sub :data data))))]
-            (when-not (unavailable? d)
-              (conj missed (cond-> {:type :resumed :sub id :version (:version sub)}
-                             (replica? sub) (assoc :digest d))))))))))
+          (let [d (when (replica? sub)
+                    (evaluation/attempt
+                      (::opts reg)
+                      {:sub id}
+                      #(snapshot-digest reg (assoc sub :data data))))]
+            (when-not (evaluation/unavailable? d)
+              (conj missed
+                    (cond-> {:type :resumed :sub id :version (:version sub)}
+                      (replica? sub) (assoc :digest d))))))))))
 
 (defn subscribe
   "Add subscription `id` and evaluate it once. Returns `[registry messages]`,
@@ -1232,47 +1069,52 @@
 
    An existing subscription with the same id is otherwise replaced."
   [reg id {:keys [pattern data mode retry] :as sub-opts}]
-  (let [opts    (::opts reg)
+  (let [opts (::opts reg)
         resumed (resume reg id sub-opts)
-        {:keys [matcher] :as compiled} (when-not resumed (compile* pattern opts))
+        {:keys [matcher] :as compiled} (when-not resumed
+                                         (evaluation/compile* pattern opts))
         ;; a :replica pattern runs on the client; an invalid one fails the
         ;; same way on any data, so try it once on none
-        checked (when (and matcher (= :replica mode)) (evaluate matcher {} (assoc opts ::context {:sub id})))
-        reg     (if resumed reg (update reg ::subs dissoc id))]
-    (cond
-      resumed
-      (let [reg (update-in reg [::subs id] #(-> % (assoc :data data :retry? (boolean retry)) (dissoc :detached-at)))
-            sub (get-in reg [::subs id])]
-        (if (replica? sub)
-          [reg resumed]
-          ;; a :view subscription follows its new tree at once: a push of
-          ;; the difference before :resumed, or an error after it
-          (let [[sub msg] (refresh opts sub id {})
-                reg       (assoc-in reg [::subs id] sub)
-                done      (assoc (peek resumed) :version (:version sub))]
-            (case (:type msg)
-              :push  (let [[reg _] (recorded [reg [msg]])]
-                       [reg (conj (pop resumed) msg done)])
-              :error [reg (conj (pop resumed) done msg)]
-              [reg resumed]))))
-
-      (not matcher)
-      [reg [(error-msg id (:error compiled))]]
-
-      (= :invalid-pattern (-> checked :error :type))
-      [reg [(error-msg id (:error checked))]]
-
-      (= :replica mode)
-      (recorded (subscribe-replica reg id sub-opts))
-
-      :else
-      (let [sub       (cond-> {:pattern pattern :data data :matcher matcher :version 0
-                               :reads (reads pattern opts)}
-                        (:history opts) (assoc :history (:history opts)))
-            [sub msg] (refresh opts sub id {})]
-        (if (= :invalid-pattern (get-in sub [:error :type]))
-          [reg [msg]]
-          [(assoc-in reg [::subs id] sub) [msg]])))))
+        checked
+          (when (and matcher (= :replica mode))
+            (evaluation/evaluate matcher {} (assoc opts ::context {:sub id})))
+        reg (if resumed reg (update reg ::subs dissoc id))]
+    (cond resumed (let [reg (update-in reg
+                                       [::subs id]
+                                       #(-> %
+                                            (assoc :data data
+                                                   :retry? (boolean retry))
+                                            (dissoc :detached-at)))
+                        sub (get-in reg [::subs id])]
+                    (if (replica? sub)
+                      [reg resumed]
+                      ;; a :view subscription follows its new tree at once: a push of
+                      ;; the difference before :resumed, or an error after it
+                      (let [[sub msg] (refresh opts sub id {})
+                            reg (assoc-in reg [::subs id] sub)
+                            done (assoc (peek resumed) :version (:version sub))]
+                        (case (:type msg)
+                          :push (let [[reg _] (recorded [reg [msg]])]
+                                  [reg (conj (pop resumed) msg done)])
+                          :error [reg (conj (pop resumed) done msg)]
+                          [reg resumed]))))
+          (not matcher) [reg [(error-msg id (:error compiled))]]
+          (= :invalid-pattern
+             (-> checked
+                 :error
+                 :type))
+            [reg [(error-msg id (:error checked))]]
+          (= :replica mode) (recorded (subscribe-replica reg id sub-opts))
+          :else (let [sub (cond-> {:pattern pattern
+                                   :data data
+                                   :matcher matcher
+                                   :version 0
+                                   :reads (reads pattern opts)}
+                            (:history opts) (assoc :history (:history opts)))
+                      [sub msg] (refresh opts sub id {})]
+                  (if (= :invalid-pattern (get-in sub [:error :type]))
+                    [reg [msg]]
+                    [(assoc-in reg [::subs id] sub) [msg]])))))
 
 (defn unsubscribe
   "Remove subscription `id`. Returns the registry."
@@ -1372,25 +1214,34 @@
            [reg m1] (resync* reg id opts)]
        [reg (into m0 m1)])))))
 
-(defn- resync* [reg id opts]
-   (let [reg (if (contains? opts :data)
-               (cond-> reg (get-in reg [::subs id]) (assoc-in [::subs id :data] (:data opts)))
-               reg)
-         sub (get-in reg [::subs id])]
-     (cond
-       (nil? sub)
-       [reg [(error-msg id (:error (error :unknown-subscription (str "No subscription " (pr-str id)))))]]
-
-       (replica? sub)
-       (let [r (attempt (::opts reg) {:sub id} #(replica-snapshot (update-in reg [::subs id :version] inc) id))]
-         (if (unavailable? r)
-           [(assoc-in reg [::subs id :missed?] true) (unavailable-msgs sub id (second r))]
-           (let [[reg snap] r]
-             [(update-in reg [::subs id] dissoc :missed?) [snap]])))
-
-       :else
-       (let [[sub msg] (refresh (::opts reg) sub id {:snapshot? true})]
-         [(assoc-in reg [::subs id] sub) [msg]]))))
+(defn- resync*
+  [reg id opts]
+  (let [reg (if (contains? opts :data)
+              (cond-> reg
+                (get-in reg [::subs id]) (assoc-in [::subs id :data]
+                                           (:data opts)))
+              reg)
+        sub (get-in reg [::subs id])]
+    (cond (nil? sub) [reg
+                      [(error-msg id
+                                  (:error (evaluation/error
+                                            :unknown-subscription
+                                            (str "No subscription "
+                                                 (pr-str id)))))]]
+          (replica? sub) (let [r (evaluation/attempt
+                                   (::opts reg)
+                                   {:sub id}
+                                   #(replica-snapshot
+                                      (update-in reg [::subs id :version] inc)
+                                      id))]
+                           (if (evaluation/unavailable? r)
+                             [(assoc-in reg [::subs id :missed?] true)
+                              (unavailable-msgs sub id (second r))]
+                             (let [[reg snap] r]
+                               [(update-in reg [::subs id] dissoc :missed?)
+                                [snap]])))
+          :else (let [[sub msg] (refresh (::opts reg) sub id {:snapshot? true})]
+                  [(assoc-in reg [::subs id] sub) [msg]]))))
 
 (defn resync-where
   "`resync` every subscription whose id satisfies `pred`, e.g. those of a
@@ -1450,63 +1301,72 @@
   (let [{:keys [replica check]} (::opts reg)
         sub (get-in reg [::subs id])]
     (cond
-      (nil? sub)
-      (error :unknown-subscription (str "No subscription " (pr-str id)))
-
+      (nil? sub) (evaluation/error :unknown-subscription
+                                   (str "No subscription " (pr-str id)))
       (not (replica? sub))
-      (error :not-replica (str "Subscription " (pr-str id) " is not a :replica subscription"))
-
+        (evaluation/error
+          :not-replica
+          (str "Subscription " (pr-str id) " is not a :replica subscription"))
       :else
-      (let [{verr :error actor :actor} (validate replica delta)]
-        (if-let [err (or verr (when check (check delta)))]
-          {:error err}
-          (let [state  (::canonical reg)
-                before (as-data replica state)
-                after  (as-data replica (merge-delta replica state delta))
-                paths  (delta-paths replica delta)
-                opts   (::opts reg)
-                tree   (delay (attempt opts {:sub id} #(scoped sub)))
-                source (delay (attempt opts {:sub id} #(from-tree (fn [] (data-of (:source opts))))))
-                ;; the checks read the tree and the source: one that cannot
-                ;; be read now makes the change :unavailable, not :forbidden
-                allowed (delay (attempt opts {:sub id}
-                                        #(every? (partial write-allowed? (tree-shown opts @tree) (tree-shown opts @source) after)
-                                                 paths)))]
-            (cond
-              (not-every? (fn [p] (some #(covers? % p before after) (:reads sub))) paths)
-              (error :forbidden "Change outside the subscription's read-set")
-
-              ;; `before` is the canonical state, behind where the source
-              ;; could not be read: `:paths` could come out empty, and the
-              ;; change be acked without being saved
-              (behind? reg sub)
-              (error :unavailable behind-message)
-
-              (unavailable? @tree)
-              {:error (second @tree)}
-
-              (unavailable? @source)
-              {:error (second @source)}
-
-              (unavailable? @allowed)
-              {:error (second @allowed)}
-
-              (not @allowed)
-              (error :forbidden "Change to what the subscriber's tree does not show as it is")
-
-              :else
-              (let [paths (filterv #(not= (get-path before % ::absent) (get-path after % ::absent))
-                                   paths)]
-                {:proposal {:sub       id
-                            :scope     (:scope sub)
-                            :change-id change-id
-                            :delta     delta
-                            :actor     actor
-                            :tree      @tree
-                            :paths     paths
-                            :removed   (filterv #(= ::absent (get-path after % ::absent)) paths)
-                            :before    before
-                            :after     after}}))))))))
+        (let [{verr :error actor :actor} (validate replica delta)]
+          (if-let [err (or verr (when check (check delta)))]
+            {:error err}
+            (let [state (::canonical reg)
+                  before (as-data replica state)
+                  after (as-data replica (merge-delta replica state delta))
+                  paths (delta-paths replica delta)
+                  opts (::opts reg)
+                  tree (delay (evaluation/attempt opts {:sub id} #(scoped sub)))
+                  source (delay (evaluation/attempt opts
+                                                    {:sub id}
+                                                    #(evaluation/from-tree
+                                                       (fn []
+                                                         (evaluation/data-of
+                                                           (:source opts))))))
+                  ;; the checks read the tree and the source: one that cannot
+                  ;; be read now makes the change :unavailable, not :forbidden
+                  allowed (delay (evaluation/attempt
+                                   opts
+                                   {:sub id}
+                                   #(every? (partial write-allowed?
+                                                     (tree-shown opts @tree)
+                                                     (tree-shown opts @source)
+                                                     after)
+                                            paths)))]
+              (cond
+                (not-every? (fn [p]
+                              (some #(covers? % p before after) (:reads sub)))
+                            paths)
+                  (evaluation/error
+                    :forbidden
+                    "Change outside the subscription's read-set")
+                ;; `before` is the canonical state, behind where the source
+                ;; could not be read: `:paths` could come out empty, and the
+                ;; change be acked without being saved
+                (behind? reg sub) (evaluation/error :unavailable behind-message)
+                (evaluation/unavailable? @tree) {:error (second @tree)}
+                (evaluation/unavailable? @source) {:error (second @source)}
+                (evaluation/unavailable? @allowed) {:error (second @allowed)}
+                (not @allowed)
+                  (evaluation/error
+                    :forbidden
+                    "Change to what the subscriber's tree does not show as it is")
+                :else (let [paths (filterv #(not= (get-path before % ::absent)
+                                                  (get-path after % ::absent))
+                                    paths)]
+                        {:proposal {:sub id
+                                    :scope (:scope sub)
+                                    :change-id change-id
+                                    :delta delta
+                                    :actor actor
+                                    :tree @tree
+                                    :paths paths
+                                    :removed
+                                      (filterv #(= ::absent
+                                                   (get-path after % ::absent))
+                                        paths)
+                                    :before before
+                                    :after after}}))))))))
 
 (defn commit
   "Apply an accepted proposal, after your accept function persisted it.
@@ -1557,16 +1417,27 @@
 
    A `:change` needs an accept step: use `propose` / `commit` / `reject`, or
    `sg.flybot.lasagna.sync.server`, which does that for you."
-  ([reg msg]
-   (handle reg msg {}))
-  ([reg {:keys [type sub pattern mode scope version retry] :as msg} {:keys [data]}]
+  ([reg msg] (handle reg msg {}))
+  ([reg {:keys [type sub pattern mode scope version retry] :as msg}
+    {:keys [data]}]
    (if-let [problem (message-problem msg)]
-     [reg [(error-msg sub (:error (error :bad-message problem)))]]
+     [reg [(error-msg sub (:error (evaluation/error :bad-message problem)))]]
      (case type
-     :subscribe   (subscribe reg sub {:pattern pattern :data data :mode mode :scope scope :version version :retry retry})
-     :unsubscribe [(unsubscribe reg sub) []]
-     :resync      (resync reg sub)
-     [reg [(error-msg sub (:error (error :unknown-message (str "Unknown message type " (pr-str type)))))]]))))
+       :subscribe (subscribe reg
+                             sub
+                             {:pattern pattern
+                              :data data
+                              :mode mode
+                              :scope scope
+                              :version version
+                              :retry retry})
+       :unsubscribe [(unsubscribe reg sub) []]
+       :resync (resync reg sub)
+       [reg
+        [(error-msg sub
+                    (:error (evaluation/error :unknown-message
+                                              (str "Unknown message type "
+                                                   (pr-str type)))))]]))))
 
 ;;=============================================================================
 ;; Client
@@ -1818,3 +1689,7 @@
   (:detached-at (get-in (first (subscribe d0 :f {:pattern '{:n ?n} :data #(deref feed) :version 4})) [::subs :f]))
   ;=> nil
   )
+
+(def run
+  "`sg.flybot.lasagna.sync.evaluation/run`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.evaluation/run)

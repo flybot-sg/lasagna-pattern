@@ -42,8 +42,8 @@
                     (listen! conn :mine render!)
                     (when online? (resubscribe! conn (fn [_])))))
    ```"
-  (:require
-   [sg.flybot.lasagna.sync :as sync]))
+  (:require [sg.flybot.lasagna.sync :as sync]
+            [sg.flybot.lasagna.sync.evaluation :as evaluation]))
 
 (defprotocol Connection
   "A connection, made by `connect`. It holds the client state; nothing
@@ -158,10 +158,10 @@
   (let [c (:client state)
         v (sync/view c id)
         {:keys [pattern mode]} (get-in state [:subs id])]
-    (cond
-      (nil? v)          nil
-      (= :replica mode) (sync/run pattern (sync/replica-data c id) (:run-opts state))
-      :else             {:result (:result v)})))
+    (cond (nil? v) nil
+          (= :replica mode)
+            (evaluation/run pattern (sync/replica-data c id) (:run-opts state))
+          :else {:result (:result v)})))
 
 (defn- deliver-changed!
   "Call the listener when the current result differs from the last one it
