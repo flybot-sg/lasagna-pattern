@@ -926,6 +926,20 @@
    :ticket/title "In ClojureScript match-fn and rule cannot be referred from sg.flybot.lasagna.pattern with a plain :require"
    :ticket/why "The namespace defines macros but has no (:require-macros ...) of itself, as impl and util have, so ClojureScript does not find them; the library's own CLJS test adds :require-macros by hand and the README does not mention it."}
 
+  {:ticket/id #uuid "3707c8e2-df8c-4b0e-bdb4-6452cf120d88"
+   :ticket/about [sg.flybot.lasagna.pattern.impl]
+   :ticket/number "found-4"
+   :ticket/repro "; in sg.flybot.lasagna.pattern.impl
+(let [m (compile-pattern '(? :or {:name ?n}) {:schema {:name :string}}) r ((compile-pattern (list '? :case 'k :user m :other '(? :any))) (vmr {:name \"ann\" :secret \"pw\"}))] [(failure? r) (:val r) (:vars r)])
+; must be [false {:name \"ann\"} '{n \"ann\" k :user}]"
+   :ticket/shown? false
+   :ticket/source "a mend"
+   :ticket/state :found
+   :ticket/title "mcase runs its branches through first-match, whose {::run #(start (nth matchers i) mr)} takes the ::start kept by the schema wrapper, so the schema filter is not run and :secret comes out"
+   :ticket/why "mcase runs its branches through first-match, whose {::run #(start (nth matchers i) mr)} takes the ::start kept by the schema wrapper, so the schema filter is not run and :secret comes out
+
+Found while another was mended."}
+
   {:ticket/id #uuid "39b5d92d-8bec-41fd-a970-6b807f3ab823"
    :ticket/about [sg.flybot.lasagna.sync/receive]
    :ticket/number "2-88"
@@ -2219,6 +2233,20 @@ Found while another was mended."}
    :ticket/title "An entity deleted and created again with the same counter or set value loses that attribute"
    :ticket/why "live-cell looks only at the cell's own path, not at the newer tombstone of the entity above it, so counter-cell and set-cell see no difference and write nothing, and the old cell stays removed; no later notify repairs it."}
 
+  {:ticket/id #uuid "9a95c545-6041-4721-aae5-e896cbefc44b"
+   :ticket/about [sg.flybot.lasagna.pattern.impl]
+   :ticket/number "found-5"
+   :ticket/repro "; in sg.flybot.lasagna.pattern.impl
+(let [m (compile-pattern '(? :or {:user {:name ?n}}) {:schema {:user {:name :string}}}) r ((compile-pattern {:data (list '? :or m '(? :any))}) (vmr {:data {:user {:name \"ann\" :secret \"pw\"} :admin true}}))] [(failure? r) (:val r) (:vars r)])
+; must be [false {:data {:user {:name \"ann\"}}} '{n \"ann\"}]"
+   :ticket/shown? false
+   :ticket/source "a mend"
+   :ticket/state :found
+   :ticket/title "start: ((::start (meta m) m) mr) bypasses the wrapper of wrap-with-schema-filter, which still has the ::start of the inner :or, so nested undeclared keys come out"
+   :ticket/why "start: ((::start (meta m) m) mr) bypasses the wrapper of wrap-with-schema-filter, which still has the ::start of the inner :or, so nested undeclared keys come out
+
+Found while another was mended."}
+
   {:ticket/id #uuid "9bde813b-ff00-4b69-b88f-766a835ec34a"
    :ticket/about [sg.flybot.lasagna.pattern.impl/match-fn]
    :ticket/number "1-18"
@@ -2500,6 +2528,20 @@ Found while another was mended."}
    :ticket/state :open
    :ticket/title "A change resent while its accept is still running is accepted a second time"
    :ticket/why "There is no record of change-ids in progress, and resubscribe! resends every pending change; the canonical state does not have the first one yet, so accept gets the same change again and a stored counter difference counts twice."}
+
+  {:ticket/id #uuid "a911879f-ba08-4957-98f0-cbbeb4af862e"
+   :ticket/about [sg.flybot.lasagna.pattern.impl]
+   :ticket/number "found-3"
+   :ticket/repro "; in sg.flybot.lasagna.pattern.impl
+(let [m (compile-pattern '(? :or {:a ?x}) {:schema {:a :number}}) r ((compile-pattern (list '? :or m)) (vmr {:a 1 :b 2}))] [(failure? r) (:val r) (:vars r)])
+; must be [false {:a 1} '{x 1}]"
+   :ticket/shown? false
+   :ticket/source "a mend"
+   :ticket/state :found
+   :ticket/title "compile-pattern: schema (schema/wrap-with-schema-filter schema failure?) also wraps the matcher, and only limit-steps drops ::start. With :schema and no :max-steps, start runs the ::start of the :or i"
+   :ticket/why "compile-pattern: schema (schema/wrap-with-schema-filter schema failure?) also wraps the matcher, and only limit-steps drops ::start. With :schema and no :max-steps, start runs the ::start of the :or inside the wrapper, so the result is not trimmed and :b comes out
+
+Found while another was mended."}
 
   {:ticket/id #uuid "ac494e0b-7770-4e16-8992-94cdd4791888"
    :ticket/about [sg.flybot.lasagna.pattern.schema/elements]

@@ -2294,18 +2294,41 @@
    set-rewrite])
 
 (defn- limit-steps
-  "`m`, failing with :pattern when a match takes more than `max-steps`."
+  "`m`, failing with :pattern when a match takes more than `max-steps`, also
+   where it runs inside another pattern: it has no ::start, which would run `m`
+   without the limit."
   [m max-steps]
-  (with-meta
-    (fn [mr]
-      (let [steps (volatile! max-steps)]
-        (try
-          (binding [*steps* steps] (m mr))
-          (catch #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) e
-            (if (identical? steps (::steps (ex-data e)))
-              (fail (ex-message e) :pattern nil)
-              (throw e))))))
-    (meta m)))
+  (with-meta (fn [mr]
+               (let [steps (volatile! max-steps)]
+                 (try (binding [*steps* steps] (m mr))
+                      (catch #?(:cljs ExceptionInfo
+                                :default clojure.lang.ExceptionInfo)
+                        e
+                        (if (identical? steps (::steps (ex-data e)))
+                          (fail (ex-message e) :pattern nil)
+                          (throw e))))))
+    (dissoc (meta m) ::start)))
+
+^:rct/test
+(comment
+  (= (let [m (compile-pattern '(? :or [?a ?r*]) {:max-steps 5})
+           r ((mor [m wildcard]) (vmr (vec (range 2000))))]
+       [(failure? r) (count (:vars r))])
+     [false 0])
+  ;=> true
+  (= (let [m (compile-pattern '(? :or [?a ?r*] [?a]) {:max-steps 5})
+           r ((compile-pattern (list '? :or m '(? :any)))
+               (vmr (vec (range 40))))]
+       [(failure? r) (:vars r)])
+     [false {}])
+  ;=> true
+  (= (let [m (compile-pattern '(? :or [?a ?r*] [?a]) {:max-steps 5})
+           r ((compile-pattern (list '? :case 'k :small m :other '(? :any)))
+               (vmr (vec (range 40))))]
+       [(failure? r) (:vars r)])
+     [false '{k :other}])
+  ;=> true
+)
 
 (defn- stack-exhausted?
   "Whether `e` itself, not a cause of it, is the platform's stack exhaustion."
