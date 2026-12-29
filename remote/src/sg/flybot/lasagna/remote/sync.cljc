@@ -54,16 +54,14 @@
    `resubscribe!`: subscriptions resume from the version they hold and
    pending changes are resent. Messages sent while it is closed are dropped;
    `resubscribe!` covers them."
-  (:require
-   [sg.flybot.lasagna.sync :as sync]
-   [sg.flybot.lasagna.sync.connection :as conn]
-   [sg.flybot.lasagna.remote.format :as format]
-   [sg.flybot.lasagna.remote.sync.transport :as transport]
-   #?(:clj [sg.flybot.lasagna.sync.server :as server])
-   #?(:clj [ring.util.codec :as ring-codec]))
-  #?(:clj
-     (:import
-      [java.util.concurrent CompletableFuture TimeUnit])))
+  (:require [sg.flybot.lasagna.sync :as sync]
+            [sg.flybot.lasagna.sync.connection :as conn]
+            [sg.flybot.lasagna.remote.format :as format]
+            [sg.flybot.lasagna.remote.sync.transport :as transport]
+            #?@(:clj [[sg.flybot.lasagna.sync.server :as server]
+                      [ring.util.codec :as ring-codec]])
+            [sg.flybot.lasagna.sync.server :as server])
+  #?(:clj (:import [java.util.concurrent CompletableFuture TimeUnit])))
 
 ;;=============================================================================
 ;; Server (CLJ)
@@ -97,6 +95,46 @@
     (throw (ex-info (str who " needs at least one format in :formats") {:formats formats})))
   (vec (or formats (format/formats {:handlers handlers}))))
 
+#?(:clj
+     (defn- answerable
+       "`accept`, throwing in its place an exception that whoever handles the
+      message can answer: its cause is what `accept` threw, and `::refuse!`
+      in its data is a fn rejecting the change, unless `accept` had
+      answered it. Where the answer itself could not be given (`cb` threw),
+      the exception is thrown as it is: the client has to connect and ask
+      again."
+       [accept]
+       (fn [proposal cb]
+         (let [answer (atom nil)] ; nil, :given or :failed
+           (try (accept proposal
+                        (fn [r]
+                          (reset! answer :given)
+                          (try (cb r)
+                               (catch Throwable e
+                                 (reset! answer :failed)
+                                 (throw e)))))
+                (catch Throwable e
+                  (throw (if (= :failed @answer)
+                           e
+                           (ex-info
+                             ":accept threw"
+                             {::refuse!
+                                (fn []
+                                  (when-not @answer
+                                    (cb {:error {:type :accept
+                                                 :message
+                                                   "Internal server error"}})))}
+                             e)))))))))
+
+#?(:clj
+     (defn- as-thrown
+       "Call `f`, for a caller in process: what an `answerable` accept threw
+      is thrown as it was."
+       [f]
+       (try (f)
+            (catch clojure.lang.ExceptionInfo e
+              (throw (if (::refuse! (ex-data e)) (ex-cause e) e))))))
+
 (defprotocol Clients
   "The connected clients of a server made by `start`."
   (clients [srv]
@@ -107,8 +145,8 @@
      request) unless it was closed for good."))
 
 #?(:clj
-   (defn start
-     "A sync server for remote clients. It is:
+     (defn start
+       "A sync server for remote clients. It is:
       - a `server/Server`: `server/notify!`, `server/expire!` and the rest
         work on it
       - a `Clients`: `clients`, `disconnect!`
@@ -125,12 +163,21 @@
                       subscription and changes are answered `:unavailable`
                       and sent again until the tree builds (see `sync`).
       - `:on-error` — fn of `[exception request]`, called when `:data`
-                      throws or a message to the client cannot be encoded,
-                      e.g. to log it (default: a warning on stderr for the
-                      message, as the registry reports `:data`). It may be
-                      called more than once for one failure: the tree is
-                      built inside a `swap!`, which can retry.
-      - `:accept`   — as for `server/start`
+                      throws, `:accept` throws (any `Throwable`) on a
+                      client's change, or a message to the client cannot be
+                      encoded, e.g. to log it (default: a warning on stderr
+                      for the last two, as the registry reports `:data`). It
+                      may be called more than once for one failure of
+                      `:data`: the tree is built inside a `swap!`, which can
+                      retry.
+      - `:accept`   — as for `server/start`, but when it throws on a change
+                      that came through a transport, the exception goes to
+                      `:on-error` and not to the transport, and the client
+                      is answered with a `:reject` whose `:error` has the
+                      `:type` `:accept` and does not say what it was: the
+                      change is rolled back and not sent again. If it had
+                      called `cb` before it threw, that answer stands. A
+                      caller of `server/receive!` gets the exception.
       - `:formats`  — the `remote.format/Format`s it speaks, preferred
                       first; each client's transport settles on one of them
                       (default `format/formats` with `:handlers`)
@@ -139,82 +186,115 @@
                       registry's
 
       Subscription ids in the registry are `[client-id sub]`."
-     [{:keys [registry data accept formats handlers on-error]}]
-     (assert (fn? data) "start needs a :data function of the request")
-     (let [formats (formats-of "start" formats handlers)
-           clients (atom {}) ; client-id -> {:channel :request}, held here only
-           channel #(get-in @clients [% :channel])
-           report  (fn [e request]
-                     (try (on-error e request) (catch Exception _ nil)))
-           send    (fn [{id :sub :as msg}]
-                     (when (and (vector? id) (= 2 (count id)))
-                       (when-let [{ch :channel request :request} (get @clients (first id))]
-                         (let [msg (assoc msg :sub (second id))]
-                           (try (transport/send! ch msg)
-                                ;; e.g. a value with no handler: the client
-                                ;; hears of it, nothing else fails
-                                (catch Exception e
-                                  (if on-error
-                                    (report e request)
-                                    (binding [*out* *err*]
-                                      (println "remote.sync: a message cannot be encoded, give :on-error to log it -" (ex-message e))))
-                                  (transport/send! ch {:type :error :sub (:sub msg)
-                                                       :error {:type :encode :message "Internal server error"}})))))))
-           inner   (server/start (cond-> {:registry registry :send send}
-                                   accept (assoc :accept accept)))
-           ;; the subscriber's data: rebuilt from the request on every run.
-           ;; A tree that fails to build is reported, then left to sync,
-           ;; which takes it as unavailable: never as one showing nothing,
-           ;; which would wipe the client and refuse its changes (#51)
-           data-thunk
-           (fn [request]
-             (fn []
-               (try (data request)
-                    (catch Exception e
-                      (when on-error (report e request))
-                      (throw e)))))]
-       (reify
-         server/Server
-         (registry [_] (server/registry inner))
-         (receive! [_ msg] (server/receive! inner msg))
-         (receive! [_ msg opts] (server/receive! inner msg opts))
-         (resync! [_ pred] (server/resync! inner pred))
-         (resync! [_ pred opts] (server/resync! inner pred opts))
-         (detach! [_ ids] (server/detach! inner ids))
-         (expire! [_ ttl] (server/expire! inner ttl))
-         (notify! [_] (server/notify! inner))
-         (notify! [_ opts] (server/notify! inner opts))
-
-         Clients
-         (clients [_] (update-vals @clients :request))
-         (disconnect! [_ cid]
-           (some-> (channel cid) (transport/close! "Disconnected by the server")))
-
-         transport/Hub
-         (formats [_] formats)
-         (opened! [_ cid request ch]
-           (let [[old _] (swap-vals! clients assoc cid {:channel ch :request request})]
-             ;; the same client on a new channel: the old one is done
-             (when-let [prev (get-in old [cid :channel])]
-               (when (not= prev ch)
-                 (transport/close! prev "Replaced by a new connection")))))
-         (received! [_ cid msg]
-           (if-let [{ch :channel request :request} (get @clients cid)]
-             ;; untrusted: what did not decode, or is not a message, is refused
-             (do (if-not (and (map? msg) (keyword? (:type msg)))
-                   (transport/send! ch {:type :error :sub (when (map? msg) (:sub msg))
-                                        :error {:type :bad-message :message "Not a sync message"}})
-                   ;; malformed fields are refused by sync's own message check
-                   (server/receive! inner
-                                    (assoc msg :sub [cid (:sub msg)])
-                                    (cond-> {}
-                                      (= :subscribe (:type msg)) (assoc :data (data-thunk request)))))
-                 true)
-             false))
-         (closed! [_ cid ch]
-           (let [[old _] (swap-vals! clients (fn [m] (if (= ch (get-in m [cid :channel])) (dissoc m cid) m)))]
-             (when (= ch (get-in old [cid :channel]))
-               (server/detach! inner (filter #(own? cid %) (sync/subscriptions (server/registry inner)))))))))))
+       [{:keys [registry data accept formats handlers on-error]}]
+       (assert (fn? data) "start needs a :data function of the request")
+       (let [formats (formats-of "start" formats handlers)
+             clients (atom {}) ; client-id -> {:channel :request}, held here only
+             channel #(get-in @clients [% :channel])
+             ;; without :on-error, a warning saying `what` happened; nil when
+             ;; another reports it
+             report (fn [e request what]
+                      (cond on-error (try (on-error e request)
+                                          (catch Exception _ nil))
+                            what (binding [*out* *err*]
+                                   (println (str "remote.sync: "
+                                                 what
+                                                 ", give :on-error to log it -")
+                                            (ex-message e)))))
+             send (fn [{id :sub :as msg}]
+                    (when (and (vector? id) (= 2 (count id)))
+                      (when-let [{ch :channel request :request}
+                                   (get @clients (first id))]
+                        (let [msg (assoc msg :sub (second id))]
+                          (try
+                            (transport/send! ch msg)
+                            ;; e.g. a value with no handler: the client
+                            ;; hears of it, nothing else fails
+                            (catch Exception e
+                              (report e request "a message cannot be encoded")
+                              (transport/send!
+                                ch
+                                {:type :error
+                                 :sub (:sub msg)
+                                 :error {:type :encode
+                                         :message
+                                           "Internal server error"}})))))))
+             inner (server/start (cond-> {:registry registry :send send}
+                                   accept (assoc :accept (answerable accept))))
+             ;; the subscriber's data: rebuilt from the request on every run.
+             ;; A tree that fails to build is reported, then left to sync,
+             ;; which takes it as unavailable: never as one showing nothing,
+             ;; which would wipe the client and refuse its changes (#51)
+             data-thunk
+               (fn [request]
+                 (fn []
+                   (try (data request)
+                        (catch Exception e (report e request nil) (throw e)))))]
+         (reify
+           server/Server
+             (registry [_] (server/registry inner))
+             (receive! [_ msg] (as-thrown #(server/receive! inner msg)))
+             (receive! [_ msg opts]
+               (as-thrown #(server/receive! inner msg opts)))
+             (resync! [_ pred] (server/resync! inner pred))
+             (resync! [_ pred opts] (server/resync! inner pred opts))
+             (detach! [_ ids] (server/detach! inner ids))
+             (expire! [_ ttl] (server/expire! inner ttl))
+             (notify! [_] (server/notify! inner))
+             (notify! [_ opts] (server/notify! inner opts))
+           Clients
+             (clients [_] (update-vals @clients :request))
+             (disconnect! [_ cid]
+               (some-> (channel cid)
+                       (transport/close! "Disconnected by the server")))
+           transport/Hub
+             (formats [_] formats)
+             (opened! [_ cid request ch]
+               (let [[old _] (swap-vals! clients
+                                         assoc
+                                         cid
+                                         {:channel ch :request request})]
+                 ;; the same client on a new channel: the old one is done
+                 (when-let [prev (get-in old [cid :channel])]
+                   (when (not= prev ch)
+                     (transport/close! prev "Replaced by a new connection")))))
+             (received! [_ cid msg]
+               (if-let [{ch :channel request :request} (get @clients cid)]
+                 ;; untrusted: what did not decode, or is not a message, is refused
+                 (do
+                   (if-not (and (map? msg) (keyword? (:type msg)))
+                     (transport/send! ch
+                                      {:type :error
+                                       :sub (when (map? msg) (:sub msg))
+                                       :error {:type :bad-message
+                                               :message "Not a sync message"}})
+                     ;; malformed fields are refused by sync's own message check
+                     (try (server/receive! inner
+                                           (assoc msg :sub [cid (:sub msg)])
+                                           (cond-> {}
+                                             (= :subscribe (:type msg))
+                                               (assoc :data
+                                                 (data-thunk request))))
+                          (catch clojure.lang.ExceptionInfo e
+                            (let [refuse! (::refuse! (ex-data e))]
+                              (when-not refuse! (throw e))
+                              ;; the client is answered whatever :on-error does
+                              (try (report (ex-cause e) request ":accept threw")
+                                   (catch Throwable _ nil))
+                              (refuse!)))))
+                   true)
+                 false))
+             (closed! [_ cid ch]
+               (let [[old _] (swap-vals! clients
+                                         (fn [m]
+                                           (if (= ch (get-in m [cid :channel]))
+                                             (dissoc m cid)
+                                             m)))]
+                 (when (= ch (get-in old [cid :channel]))
+                   (server/detach! inner
+                                   (filter #(own? cid %)
+                                     (sync/subscriptions (server/registry
+                                                           inner)))))))))))
 
 #?(:clj
    (defn resync!
@@ -344,6 +424,163 @@
   ;; :formats must have one
   (start {:registry (sync/registry) :data (constantly {}) :formats []}) ;throws=>> #:error{:message #"at least one format"}
   )
+
+^:rct/test
+(comment
+  (= (let [rep (fn [a]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a :collections {[:posts] :post/id}}))
+           db (atom [{:post/id 1 :title :a}])
+           q (atom [])
+           cbs (atom nil)
+           errors (atom [])
+           srv (start {:registry (sync/registry {:replica (rep "server")
+                                                 :source (fn [] {:posts @db})})
+                       :data (fn [_] {:posts @db})
+                       :on-error (fn [e _] (swap! errors conj (ex-message e)))
+                       :accept (fn [_ _] (throw (ex-info "constraint" {})))})
+           drain (fn []
+                   (while (seq @q)
+                     (let [f (first @q)]
+                       (swap! q subvec 1)
+                       (f))))
+           c (connect (reify
+                        transport/Transport
+                          (open! [_ _ _ m] (reset! cbs m)))
+                      {:replica (rep "c") :client-id "c"})]
+       (transport/opened! srv
+                          "c"
+                          {}
+                          (reify
+                            transport/Channel
+                              (send! [_ m]
+                                (swap! q conj (fn [] ((:on-message @cbs) m))))
+                              (close! [_ _])
+                              (wire-format [_] (format/edn))))
+       ((:on-open @cbs)
+         (reify
+           transport/Channel
+             (send! [_ m]
+               (swap! q conj
+                 (fn []
+                   (try (transport/received! srv "c" m)
+                        (catch Throwable _ nil)))))
+             (close! [_ _])
+             (wire-format [_] (format/edn))))
+       (drain)
+       (conn/subscribe! c :s '{:posts ?all} {:mode :replica} (fn [_]) (fn [_]))
+       (drain)
+       (conn/change! c
+                     :s
+                     (fn [t] (assoc-in t [:posts {:post/id 1} :title] :x))
+                     (fn [_]))
+       (drain)
+       {:reported (vec (distinct @errors))})
+     {:reported ["constraint"]})
+  ;=> true
+  (= (let [rep (fn [a]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a :collections {[:posts] :post/id}}))
+           wait (fn [f]
+                  (loop [n 250]
+                    (or (f) (when (pos? n) (Thread/sleep 20) (recur (dec n))))))
+           db (atom [{:post/id 1 :title :a}])
+           tried (atom 0)
+           answers (atom [])
+           subscribed (promise)
+           srv (start {:registry (sync/registry {:replica (rep "server")
+                                                 :source (fn [] {:posts @db})})
+                       :data (fn [_] {:posts @db})
+                       :accept (fn [_ _]
+                                 (swap! tried inc)
+                                 (throw (ex-info "constraint" {})))})
+           j ((requiring-resolve 'ring.adapter.jetty/run-jetty)
+               ((requiring-resolve 'sg.flybot.lasagna.remote.sync.sse/wrap-sync)
+                 (fn [_] {:status 404})
+                 srv
+                 {:heartbeat-ms 100})
+               {:port 0 :join? false})
+           c (connect
+               ((requiring-resolve 'sg.flybot.lasagna.remote.sync.sse/transport)
+                 (str "http://localhost:" (.getPort (.getURI j)) "/sync"))
+               {:replica (rep "c") :retry-ms [20 100]})]
+       (try (wait (fn [] (open? c)))
+            (conn/subscribe! c
+                             :s
+                             '{:posts ?all}
+                             {:mode :replica}
+                             (fn [_])
+                             (fn [r] (deliver subscribed r)))
+            (deref subscribed 5000 nil)
+            (conn/change! c
+                          :s
+                          (fn [t] (assoc-in t [:posts {:post/id 1} :title] :x))
+                          (fn [r] (swap! answers conj r)))
+            (wait (fn [] (or (seq @answers) (>= @tried 3))))
+            {:accept-asked-3-times-or-more (>= @tried 3)
+             :client-was-answered (boolean (seq @answers))
+             :server-has (mapv :title @db)}
+            (finally (close! c) (.stop j))))
+     {:accept-asked-3-times-or-more false
+      :client-was-answered true
+      :server-has [:a]})
+  ;=> true
+  (= (let [rep (fn [a]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a :collections {[:posts] :post/id}}))
+           db (atom [{:post/id 1 :title :a}])
+           q (atom [])
+           cbs (atom nil)
+           got (atom [])
+           thrown (atom [])
+           answers (atom [])
+           srv (start {:registry (sync/registry {:replica (rep "server")
+                                                 :source (fn [] {:posts @db})})
+                       :data (fn [_] {:posts @db})
+                       :on-error (fn [e _] (assert (instance? Exception e)) nil)
+                       :accept (fn [_ _]
+                                 (throw (AssertionError. "assertion failed")))})
+           drain (fn []
+                   (while (seq @q)
+                     (let [f (first @q)]
+                       (swap! q subvec 1)
+                       (f))))
+           c (connect (reify
+                        transport/Transport
+                          (open! [_ _ _ m] (reset! cbs m)))
+                      {:replica (rep "c") :client-id "c"})]
+       (transport/opened! srv
+                          "c"
+                          {}
+                          (reify
+                            transport/Channel
+                              (send! [_ m]
+                                (swap! got conj (:type m))
+                                (swap! q conj (fn [] ((:on-message @cbs) m))))
+                              (close! [_ _])
+                              (wire-format [_] (format/edn))))
+       ((:on-open @cbs)
+         (reify
+           transport/Channel
+             (send! [_ m]
+               (swap! q conj
+                 (fn []
+                   (try (transport/received! srv "c" m)
+                        (catch Throwable e (swap! thrown conj :thrown))))))
+             (close! [_ _])
+             (wire-format [_] (format/edn))))
+       (drain)
+       (conn/subscribe! c :s '{:posts ?all} {:mode :replica} (fn [_]) (fn [_]))
+       (drain)
+       (conn/change! c
+                     :s
+                     (fn [t] (assoc-in t [:posts {:post/id 1} :title] :x))
+                     (fn [r] (swap! answers conj (some? (:error r)))))
+       (drain)
+       {:thrown @thrown :sent-to-client @got :answers @answers})
+     {:thrown [] :sent-to-client [:snapshot :reject] :answers [true]})
+  ;=> true
+)
 
 ;;=============================================================================
 ;; Client (CLJ and CLJS)

@@ -225,6 +225,7 @@
 
   {:ticket/id #uuid "157f3266-1599-4675-ae34-5920fcb01b76"
    :ticket/about [sg.flybot.lasagna.remote.sync/start]
+   :ticket/fixed-by "oskrvylpznlutpmtowmynnrtxpwltnpp"
    :ticket/note "server/start documents that the exception goes to the caller of receive!; here that caller is remote, which does not handle it."
    :ticket/number "1-28"
    :ticket/repro ";; A change whose accept throws gets no :reject: the client reconnects and resends it for ever
@@ -263,7 +264,7 @@
 "
    :ticket/severity :high
    :ticket/shown? true
-   :ticket/state :open
+   :ticket/state :fixed
    :ticket/title "A change whose accept throws gets no :reject: the client reconnects and resends it for ever"
    :ticket/why "received! lets the exception go to the transport; over SSE the POST is a 500, which closes the client's channel, and resubscribe! sends the change again. The callback of change! is never called and no subscription of the client stays connected."}
 
