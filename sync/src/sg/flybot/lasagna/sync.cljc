@@ -157,65 +157,6 @@
 
 (declare same-walk?)
 
-(defn- same-elements?
-  "Sets `a` and `b`, of the same size: is each element of `a` the same
-   value as its own element of `b`? Elements one holds as the other does
-   (`contains?`) pair off at once; the rest, usually just byte arrays,
-   are matched one by one, greedily, which is enough since sameness is an
-   equivalence."
-  [a b]
-  (let [xs (remove #(contains? b %) a)
-        ys (filterv #(not (contains? a %)) b)]
-    (and (= (count xs) (count ys))
-         (loop [xs (seq xs) ys (transient ys)]
-           (if (nil? xs)
-             true
-             (let [x (first xs)
-                   n (count ys)
-                   i (loop [i 0]
-                       (cond (= i n)                    nil
-                             (same-walk? x (nth ys i))  i
-                             :else                      (recur (inc i))))]
-               ;; a match leaves by the last element taking its place
-               (and (some? i)
-                    (recur (next xs) (pop! (assoc! ys i (nth ys (dec n))))))))))))
-
-(defn- same-walk?
-  "`same-value?` in one walk: `=` only on what holds no collection."
-  [a b]
-  (cond
-    (identical? a b) true
-    (byte-array? a)  (and (byte-array? b) (same-bytes? a b))
-    (map? a)         (and (map? b) (= (count a) (count b))
-                          (or (not (or (record? a) (record? b))) (= (type a) (type b)))
-                          (reduce-kv (fn [_ k v]
-                                       (let [w (get b k ::absent)]
-                                         (if (and (not= ::absent w) (same-walk? v w)) true (reduced false))))
-                                     true a))
-    (set? a)         (and (set? b) (= (count a) (count b)) (same-elements? a b))
-    (sequential? a)  (and (sequential? b) (= (count a) (count b))
-                          (if (and (vector? a) (vector? b))
-                            (let [n (count a)]
-                              (loop [i 0]
-                                (or (= i n) (and (same-walk? (nth a i) (nth b i)) (recur (inc i))))))
-                            (loop [xs (seq a) ys (seq b)]
-                              (or (nil? xs) (and (same-walk? (first xs) (first ys)) (recur (next xs) (next ys)))))))
-    :else            (= a b)))
-
-(defn same-value?
-  "Are `a` and `b` the same value? `=`, except that byte arrays (`byte[]`
-   on the JVM; `Int8Array`, `Uint8Array` and `Uint8ClampedArray` in
-   JavaScript), anywhere in a map, set or sequential, compare by their
-   bytes: reading the same bytes again gives the same value.
-
-   Only values compare so: a byte array in a query segment or a key, e.g.
-   `{:file/hash <bytes>}`, still matches by identity. Use a string (hex,
-   base64) for an id or a lookup value."
-  [a b]
-  ;; `=` first: as fast as it is where the values are equal (the usual
-  ;; case), then one walk where it fails, never one per level
-  (or (= a b) (same-walk? a b)))
-
 (defn shown-by
   "A `shown` fn for `restrict`: the value `tree` shows at a path, as plain
    data, with `realize` applied (default `identity`)."
@@ -256,58 +197,10 @@
                       :else false)))
                 read))))
 
-(defn- allowed-at?
-  "`write-allowed?`'s rule, for `v`, the source's value at `path`."
-  [shown source after path v]
-  (if (not= ::absent v)
-    (let [s (shown path ::absent)]
-      (or (same-value? v s)
-          ;; the delete exception. A path ending in a query is taken to
-          ;; be an entity; sync does not know the replica's collections.
-          ;; That is safe because the entity must be gone from `after`:
-          ;; a tombstone that removes nothing (stamped in the past, in an
-          ;; undeclared collection, or followed by a re-create) leaves
-          ;; it there, and the strict rule above applies
-          (and (map? (peek path)) (map? s)
-               (= ::absent (get-path after path ::absent)))))
-    (let [deepest (loop [p (pop (vec path))]
-                    (if (or (empty? p) (not= ::absent (source p ::absent)))
-                      p
-                      (recur (pop p))))]
-      (or (empty? deepest) (not= ::absent (shown deepest ::absent))))))
-
 (def ^:private write-checks
   "How many times `write-allowed?` checks a path whose source keeps moving
    under it."
   5)
-
-(defn- write-allowed?
-  "May a subscriber change `path`? The rule for reads, applied to writes:
-   where the unrestricted source has a value at `path`, the subscriber's
-   tree must show exactly that value, so a write never replaces anything
-   the tree hides or shows differently. Both are read now (`shown` and
-   `source`, see `shown-by`), so they differ only where the role does,
-   not because a concurrent change is not committed yet. They are read
-   one after the other, though, and a change stored in between, e.g. by
-   another subscriber's accept, would make them differ: so a refusal
-   reads the source again, and when it is not what the check started
-   from, checks again, up to `write-checks` times. One exception:
-   an entity (a path ending in a query, e.g. `[:posts {:post/id 1}]`) the
-   tree shows may be removed (`after` has nothing there) even if the tree
-   hides some of its fields, since a delete reveals and writes nothing
-   hidden; whether this subscriber may delete it is for the accept
-   function. Where the source has nothing at `path` (a new entity or
-   attribute), the deepest part of `path` it has, the entity or
-   collection it goes in, must be shown; what may be created is then for
-   the accept function, e.g. through `wrap-mutable` collections in the
-   subscriber's tree."
-  [shown source after path]
-  (loop [n 1]
-    (let [v (source path ::absent)]
-      (or (allowed-at? shown source after path v)
-          (if (and (< n write-checks) (not (same-value? v (source path ::absent))))
-            (recur (inc n))
-            false)))))
 
 (defn affected?
   "Can a change at any of `changes` affect a pattern with read-set `rs`?
@@ -387,13 +280,6 @@
     (-diff [_ _ new] {:replace new})
     (-patch [_ _ delta] (:replace delta))
     (-combine [_ _ delta2] delta2)))
-
-(defn diff
-  "Delta turning `old` into `new` with `ViewDelta` `d`, or nil when they are
-   equal."
-  [d old new]
-  (when-not (same-value? old new)
-    (-diff d old new)))
 
 (defn patch
   "Apply `delta` to `old` with `ViewDelta` `d`. A nil delta changes nothing."
@@ -605,45 +491,6 @@
    holds no changes to lose."
   [sub id err]
   (if (:retry? sub) [(error-msg id err)] []))
-
-(defn- refresh
-  "Re-run a subscription. Returns `[sub message-or-nil]`.
-
-   - error, same as last time           -> no message
-   - error                              -> :error, last result kept
-   - no result sent yet, or `snapshot?` -> :snapshot
-   - result unchanged                   -> no message
-   - result changed                     -> :push with a delta from the last
-                                           sent result"
-  [opts sub id {:keys [snapshot? origin]}]
-  (let [{:keys [result error]} (evaluation/evaluate (:matcher sub)
-                                                    (:data sub)
-                                                    (assoc opts
-                                                      ::context {:sub id}))]
-    (cond error (if (= error (:error sub))
-                  [sub nil]
-                  [(assoc sub :error error) (error-msg id error)])
-          (or snapshot? (not (contains? sub :result)))
-            (let [sub (-> sub
-                          (dissoc :error)
-                          (assoc :result result)
-                          (update :version inc))]
-              [sub (snapshot-msg id sub)])
-          :else (let [sub (dissoc sub :error)
-                      delta (diff (:delta opts) (:result sub) result)]
-                  (if (nil? delta)
-                    [sub nil]
-                    (let [base (:version sub)
-                          sub (assoc sub
-                                :result result
-                                :version (inc base))]
-                      [sub
-                       (cond-> {:type :push
-                                :sub id
-                                :base base
-                                :version (:version sub)
-                                :delta delta}
-                         (some? origin) (assoc :origin origin))]))))))
 
 (defn- replica? [sub]
   (= :replica (:mode sub)))
@@ -1035,87 +882,6 @@
                     (cond-> {:type :resumed :sub id :version (:version sub)}
                       (replica? sub) (assoc :digest d))))))))))
 
-(defn subscribe
-  "Add subscription `id` and evaluate it once. Returns `[registry messages]`,
-   normally one `:snapshot`, or an `:error` when the pattern is invalid (the
-   subscription is then not added) or does not match yet.
-
-   Subscription:
-   - `:pattern` — the pattern
-   - `:data`    — the subscriber's own data tree, or a no-arg function
-                  returning it (e.g. rebuilding a role tree from a session).
-                  Structural authorization applies exactly as for a pull.
-   - `:mode`    — `:view` (default) or `:replica`
-   - `:scope`   — `:replica` only: the path in `:data` the subscription
-                  works in, e.g. `[:member]`. The pattern and all replica
-                  paths are relative to it, so every role shares the
-                  canonical layout of the registry's `:source`.
-
-   - `:version` — the version the client already holds, when it is
-                  reconnecting. If the subscription still exists with the
-                  same pattern, mode and scope, and its history reaches
-                  back, the client gets the pushes it missed and a
-                  `:resumed` message instead of a snapshot.
-   - `:retry`   — true when the client sends again a subscription or
-                  change answered `:unavailable`, as `sync.connection`
-                  does. A `:replica` subscription whose tree cannot be
-                  built is otherwise told nothing, and caught up with a
-                  snapshot once it can be (see #51).
-
-   A `:view` subscription is sent results and `ViewDelta`s. A `:replica`
-   subscription is sent the canonical replica state under its read-set,
-   then replica deltas, each cut down to what its own scoped tree shows;
-   the client runs the pattern locally.
-
-   An existing subscription with the same id is otherwise replaced."
-  [reg id {:keys [pattern data mode retry] :as sub-opts}]
-  (let [opts (::opts reg)
-        resumed (resume reg id sub-opts)
-        {:keys [matcher] :as compiled} (when-not resumed
-                                         (evaluation/compile* pattern opts))
-        ;; a :replica pattern runs on the client; an invalid one fails the
-        ;; same way on any data, so try it once on none
-        checked
-          (when (and matcher (= :replica mode))
-            (evaluation/evaluate matcher {} (assoc opts ::context {:sub id})))
-        reg (if resumed reg (update reg ::subs dissoc id))]
-    (cond resumed (let [reg (update-in reg
-                                       [::subs id]
-                                       #(-> %
-                                            (assoc :data data
-                                                   :retry? (boolean retry))
-                                            (dissoc :detached-at)))
-                        sub (get-in reg [::subs id])]
-                    (if (replica? sub)
-                      [reg resumed]
-                      ;; a :view subscription follows its new tree at once: a push of
-                      ;; the difference before :resumed, or an error after it
-                      (let [[sub msg] (refresh opts sub id {})
-                            reg (assoc-in reg [::subs id] sub)
-                            done (assoc (peek resumed) :version (:version sub))]
-                        (case (:type msg)
-                          :push (let [[reg _] (recorded [reg [msg]])]
-                                  [reg (conj (pop resumed) msg done)])
-                          :error [reg (conj (pop resumed) done msg)]
-                          [reg resumed]))))
-          (not matcher) [reg [(error-msg id (:error compiled))]]
-          (= :invalid-pattern
-             (-> checked
-                 :error
-                 :type))
-            [reg [(error-msg id (:error checked))]]
-          (= :replica mode) (recorded (subscribe-replica reg id sub-opts))
-          :else (let [sub (cond-> {:pattern pattern
-                                   :data data
-                                   :matcher matcher
-                                   :version 0
-                                   :reads (reads pattern opts)}
-                            (:history opts) (assoc :history (:history opts)))
-                      [sub msg] (refresh opts sub id {})]
-                  (if (= :invalid-pattern (get-in sub [:error :type]))
-                    [reg [msg]]
-                    [(assoc-in reg [::subs id] sub) [msg]])))))
-
 (defn unsubscribe
   "Remove subscription `id`. Returns the registry."
   [reg id]
@@ -1144,230 +910,6 @@
 
 (declare notify*)
 
-(defn notify
-  "Tell sync that data may have changed. Re-runs the subscriptions and returns
-   `[registry messages]`: a `:push` for each changed result, plus `:snapshot`
-   or `:error` messages where those apply.
-
-   Options:
-   - `:changes` — paths that changed, as for `affected?`, in the
-                  subscribers' trees (with `?_` for a role, say). Only
-                  subscriptions whose read-set they can affect are re-run;
-                  for `:replica` subscriptions, the source is re-read under
-                  their read-sets. Omitted or nil means unknown: everything
-                  is re-run. `[]` re-runs nothing, but reads the source
-                  again where it could not be read before (see
-                  `registry`'s `:source`), e.g. from a periodic task.
-   - `:origin`  — id of the change that caused this, copied into every push
-                  so the client that made it can recognise its own change."
-  ([reg]
-   (notify reg {}))
-  ([reg {:keys [changes origin]}]
-   (recorded (catch-up (notify* reg changes origin)))))
-
-(defn read-unread
-  "Read the registry's `:source` again where it could not be read before
-   (see `unread?`), and push what changed. Returns `[registry messages]`.
-   With `id`, only where subscription `id` reads, e.g. before a change of
-   its: a path that always fails is then not read again for everyone
-   else's changes."
-  ([reg]
-   (notify reg {:changes []}))
-  ([reg id]
-   (let [sub   (get-in reg [::subs id])
-         paths (when sub (filterv #(affected? (:reads sub) [%]) (::unread reg)))]
-     (recorded (catch-up (read-paths reg paths nil))))))
-
-(defn- notify* [reg changes origin]
-  (let [opts           (::opts reg)
-        [reg msgs]     (reduce-kv (fn [[reg msgs] id sub]
-                                    (if (or (replica? sub) (not (affected? (:reads sub) changes)))
-                                      [reg msgs]
-                                      (let [[sub msg] (refresh opts sub id {:origin origin})]
-                                        [(assoc-in reg [::subs id] sub) (cond-> msgs msg (conj msg))])))
-                                  [reg []]
-                                  (::subs reg))
-        ;; replica subscriptions: re-read the source under their read-sets
-        replica-paths  (into #{}
-                             (comp (filter replica?)
-                                   (filter #(affected? (map (partial into (:scope %)) (:reads %)) changes))
-                                   (mapcat :reads))
-                             (vals (::subs reg)))]
-    (let [[reg more] (read-source reg replica-paths origin)]
-      [reg (into msgs more)])))
-
-(declare resync*)
-
-(defn resync
-  "Send subscription `id` a fresh snapshot, e.g. after the client reports a
-   version mismatch. Returns `[registry messages]`.
-
-   Options:
-   - `:data` — a new data tree for the subscriber, e.g. after its role
-               changed (not needed when `:data` is a function)"
-  ([reg id]
-   (resync reg id {}))
-  ([reg id opts]
-   (recorded
-    (catch-up
-     (let [[reg m0] (read-source reg nil nil)
-           [reg m1] (resync* reg id opts)]
-       [reg (into m0 m1)])))))
-
-(defn- resync*
-  [reg id opts]
-  (let [reg (if (contains? opts :data)
-              (cond-> reg
-                (get-in reg [::subs id]) (assoc-in [::subs id :data]
-                                           (:data opts)))
-              reg)
-        sub (get-in reg [::subs id])]
-    (cond (nil? sub) [reg
-                      [(error-msg id
-                                  (:error (evaluation/error
-                                            :unknown-subscription
-                                            (str "No subscription "
-                                                 (pr-str id)))))]]
-          (replica? sub) (let [r (evaluation/attempt
-                                   (::opts reg)
-                                   {:sub id}
-                                   #(replica-snapshot
-                                      (update-in reg [::subs id :version] inc)
-                                      id))]
-                           (if (evaluation/unavailable? r)
-                             [(assoc-in reg [::subs id :missed?] true)
-                              (unavailable-msgs sub id (second r))]
-                             (let [[reg snap] r]
-                               [(update-in reg [::subs id] dissoc :missed?)
-                                [snap]])))
-          :else (let [[sub msg] (refresh (::opts reg) sub id {:snapshot? true})]
-                  [(assoc-in reg [::subs id] sub) [msg]]))))
-
-(defn resync-where
-  "`resync` every subscription whose id satisfies `pred`, e.g. those of a
-   session whose role changed. A `:replica` client replaces its state with
-   the snapshot, so it drops whatever its tree no longer shows. Returns
-   `[registry messages]`.
-
-   Options: as for `resync`; `:data` may also be a fn of the subscription
-   id returning its new tree."
-  ([reg pred]
-   (resync-where reg pred {}))
-  ([reg pred {:keys [data] :as opts}]
-   ;; the source is read once, not once per subscription
-   (recorded
-    (catch-up
-     (reduce (fn [[reg msgs] id]
-               (let [opts (if (fn? data) (assoc opts :data (data id)) opts)
-                     [reg more] (resync* reg id opts)]
-                 [reg (into msgs more)]))
-             (read-source reg nil nil)
-             (filter pred (keys (::subs reg))))))))
-
-(defn propose
-  "Prepare a change from a `:replica` client: `{:change-id :delta}` from
-   subscription `id`. Merges it into a copy of the canonical state and
-   returns `{:proposal p}` or `{:error e}`. Nothing changes yet: hand the
-   proposal to your accept function, then `commit` or `reject` it.
-
-   The proposal:
-   - `:sub`, `:scope`, `:change-id`, `:delta`
-   - `:actor`  — the replica actor the delta names. Unverified: any client
-                 can claim any actor, so tie it to the session in your
-                 accept function if it matters
-   - `:tree`   — the subscriber's own data tree under its scope; persist
-                 through it (e.g. its collections) so that your usual
-                 authorization applies to the write
-   - `:paths`  — canonical paths whose value the change actually alters
-                 (an edit that lost to a later one alters nothing)
-   - `:removed` — those of `:paths` the change removes. A path ending in a
-                 query, e.g. `[:posts {:post/id 1}]`, deletes that entity:
-                 delete it through `:tree`'s collection, so that your
-                 authorization decides whether this subscriber may
-   - `:before` / `:after` — canonical data before and after the change
-
-   Refused before your accept function sees them:
-   - `:invalid-delta` (or e.g. `:clock-drift`) — a delta the `Replica`'s
-     `validate` refuses: malformed cells, `?_` segments, cells at or above
-     a collection, and the like
-   - `:forbidden` — a path not at or below the subscription's read-set, or
-     one whose current value the subscriber's tree does not show exactly:
-     a field its role hides or redacts, anything of an entity it does not
-     see, a collection it filters. Deleting an entity it sees passes even
-     when its role hides some fields. A new entity or attribute under
-     something the tree shows passes; deciding about those, and anything
-     finer such as ownership, is for your accept function."
-  [reg id {:keys [change-id delta]}]
-  (let [{:keys [replica check]} (::opts reg)
-        sub (get-in reg [::subs id])]
-    (cond
-      (nil? sub) (evaluation/error :unknown-subscription
-                                   (str "No subscription " (pr-str id)))
-      (not (replica? sub))
-        (evaluation/error
-          :not-replica
-          (str "Subscription " (pr-str id) " is not a :replica subscription"))
-      :else
-        (let [{verr :error actor :actor} (validate replica delta)]
-          (if-let [err (or verr (when check (check delta)))]
-            {:error err}
-            (let [state (::canonical reg)
-                  before (as-data replica state)
-                  after (as-data replica (merge-delta replica state delta))
-                  paths (delta-paths replica delta)
-                  opts (::opts reg)
-                  tree (delay (evaluation/attempt opts {:sub id} #(scoped sub)))
-                  source (delay (evaluation/attempt opts
-                                                    {:sub id}
-                                                    #(evaluation/from-tree
-                                                       (fn []
-                                                         (evaluation/data-of
-                                                           (:source opts))))))
-                  ;; the checks read the tree and the source: one that cannot
-                  ;; be read now makes the change :unavailable, not :forbidden
-                  allowed (delay (evaluation/attempt
-                                   opts
-                                   {:sub id}
-                                   #(every? (partial write-allowed?
-                                                     (tree-shown opts @tree)
-                                                     (tree-shown opts @source)
-                                                     after)
-                                            paths)))]
-              (cond
-                (not-every? (fn [p]
-                              (some #(covers? % p before after) (:reads sub)))
-                            paths)
-                  (evaluation/error
-                    :forbidden
-                    "Change outside the subscription's read-set")
-                ;; `before` is the canonical state, behind where the source
-                ;; could not be read: `:paths` could come out empty, and the
-                ;; change be acked without being saved
-                (behind? reg sub) (evaluation/error :unavailable behind-message)
-                (evaluation/unavailable? @tree) {:error (second @tree)}
-                (evaluation/unavailable? @source) {:error (second @source)}
-                (evaluation/unavailable? @allowed) {:error (second @allowed)}
-                (not @allowed)
-                  (evaluation/error
-                    :forbidden
-                    "Change to what the subscriber's tree does not show as it is")
-                :else (let [paths (filterv #(not= (get-path before % ::absent)
-                                                  (get-path after % ::absent))
-                                    paths)]
-                        {:proposal {:sub id
-                                    :scope (:scope sub)
-                                    :change-id change-id
-                                    :delta delta
-                                    :actor actor
-                                    :tree @tree
-                                    :paths paths
-                                    :removed
-                                      (filterv #(= ::absent
-                                                   (get-path after % ::absent))
-                                        paths)
-                                    :before before
-                                    :after after}}))))))))
-
 (defn commit
   "Apply an accepted proposal, after your accept function persisted it.
    Merges its delta into the current canonical state (merging is
@@ -1392,52 +934,27 @@
     [reg [{:type :reject :sub sub :change-id change-id :error err}]]))
 
 (defn message-problem
-  "Why client message `msg` is malformed, or nil. `handle` refuses such a
-   message with a `:bad-message` error instead of failing on it; use it
-   for messages handled elsewhere, e.g. `:change`."
-  [{:keys [type mode scope version retry] :as msg}]
-  (cond
-    (not (map? msg))                              "a message is a map"
-    (not (keyword? type))                         ":type is a keyword"
-    (and (= :subscribe type) (not (contains? msg :pattern))) "a :subscribe has a :pattern"
-    (not (contains? #{nil :view :replica} mode))  ":mode is :view or :replica"
-    (not (or (nil? scope) (sequential? scope)))   ":scope is a vector of keys"
-    (not (or (nil? version) (int? version)))      ":version is an integer"
-    (not (contains? #{nil true false} retry))     ":retry is a boolean"
-    :else                                         nil))
-
-(defn handle
-  "Apply a message from a client. Returns `[registry messages]`.
-
-   Client messages:
-   - `{:type :subscribe :sub id :pattern p :mode m? :scope s? :version v? :retry r?}` — needs
-     `:data`, the subscriber's own data tree (or a no-arg fn returning it)
-   - `{:type :unsubscribe :sub id}`
-   - `{:type :resync :sub id}`
-
-   A `:change` needs an accept step: use `propose` / `commit` / `reject`, or
-   `sg.flybot.lasagna.sync.server`, which does that for you."
-  ([reg msg] (handle reg msg {}))
-  ([reg {:keys [type sub pattern mode scope version retry] :as msg}
-    {:keys [data]}]
-   (if-let [problem (message-problem msg)]
-     [reg [(error-msg sub (:error (evaluation/error :bad-message problem)))]]
-     (case type
-       :subscribe (subscribe reg
-                             sub
-                             {:pattern pattern
-                              :data data
-                              :mode mode
-                              :scope scope
-                              :version version
-                              :retry retry})
-       :unsubscribe [(unsubscribe reg sub) []]
-       :resync (resync reg sub)
-       [reg
-        [(error-msg sub
-                    (:error (evaluation/error :unknown-message
-                                              (str "Unknown message type "
-                                                   (pr-str type)))))]]))))
+  "Why client message `msg` is malformed, or nil. A message is a map:
+   anything else, including a list or other sequence of any length or
+   content, is malformed, and is never read as a map. `handle` refuses a
+   malformed message with a `:bad-message` error instead of failing on it;
+   use it for messages handled elsewhere, e.g. `:change`."
+  [msg]
+  (if-not (map? msg)
+    "a message is a map"
+    ;; only now: destructuring reads a sequence as key/value pairs, and
+    ;; throws on an odd number of them
+    (let [{:keys [type mode scope version retry]} msg]
+      (cond (not (keyword? type)) ":type is a keyword"
+            (and (= :subscribe type) (not (contains? msg :pattern)))
+              "a :subscribe has a :pattern"
+            (not (contains? #{nil :view :replica} mode))
+              ":mode is :view or :replica"
+            (not (or (nil? scope) (sequential? scope)))
+              ":scope is a vector of keys"
+            (not (or (nil? version) (int? version))) ":version is an integer"
+            (not (contains? #{nil true false} retry)) ":retry is a boolean"
+            :else nil))))
 
 ;;=============================================================================
 ;; Client
@@ -1693,3 +1210,512 @@
 (def run
   "`sg.flybot.lasagna.sync.evaluation/run`, which answers for it; here for those who call it here."
   sg.flybot.lasagna.sync.evaluation/run)
+
+(defn- same-elements?
+  "Sets `a` and `b`, of the same size: is each element of `a` the same
+   value as its own element of `b`? Elements one holds as the other does
+   (`contains?`) pair off at once; the rest, usually just byte arrays,
+   are matched one by one, greedily, which is enough since sameness is an
+   equivalence."
+  [a b]
+  (let [xs (remove #(contains? b %) a)
+        ys (filterv #(not (contains? a %)) b)]
+    (and (= (count xs) (count ys))
+         (loop [xs (seq xs) ys (transient ys)]
+           (if (nil? xs)
+             true
+             (let [x (first xs)
+                   n (count ys)
+                   i (loop [i 0]
+                       (cond (= i n)                    nil
+                             (same-walk? x (nth ys i))  i
+                             :else                      (recur (inc i))))]
+               ;; a match leaves by the last element taking its place
+               (and (some? i)
+                    (recur (next xs) (pop! (assoc! ys i (nth ys (dec n))))))))))))
+
+(defn- same-walk?
+  "`same-value?` in one walk: `=` only on what holds no collection."
+  [a b]
+  (cond
+    (identical? a b) true
+    (byte-array? a)  (and (byte-array? b) (same-bytes? a b))
+    (map? a)         (and (map? b) (= (count a) (count b))
+                          (or (not (or (record? a) (record? b))) (= (type a) (type b)))
+                          (reduce-kv (fn [_ k v]
+                                       (let [w (get b k ::absent)]
+                                         (if (and (not= ::absent w) (same-walk? v w)) true (reduced false))))
+                                     true a))
+    (set? a)         (and (set? b) (= (count a) (count b)) (same-elements? a b))
+    (sequential? a)  (and (sequential? b) (= (count a) (count b))
+                          (if (and (vector? a) (vector? b))
+                            (let [n (count a)]
+                              (loop [i 0]
+                                (or (= i n) (and (same-walk? (nth a i) (nth b i)) (recur (inc i))))))
+                            (loop [xs (seq a) ys (seq b)]
+                              (or (nil? xs) (and (same-walk? (first xs) (first ys)) (recur (next xs) (next ys)))))))
+    :else            (= a b)))
+
+(defn same-value?
+  "Are `a` and `b` the same value? `=`, except that byte arrays (`byte[]`
+   on the JVM; `Int8Array`, `Uint8Array` and `Uint8ClampedArray` in
+   JavaScript), anywhere in a map, set or sequential, compare by their
+   bytes: reading the same bytes again gives the same value.
+
+   Only values compare so: a byte array in a query segment or a key, e.g.
+   `{:file/hash <bytes>}`, still matches by identity. Use a string (hex,
+   base64) for an id or a lookup value."
+  [a b]
+  ;; `=` first: as fast as it is where the values are equal (the usual
+  ;; case), then one walk where it fails, never one per level
+  (or (= a b) (same-walk? a b)))
+
+(defn- allowed-at?
+  "`write-allowed?`'s rule, for `v`, the source's value at `path`."
+  [shown source after path v]
+  (if (not= ::absent v)
+    (let [s (shown path ::absent)]
+      (or (same-value? v s)
+          ;; the delete exception. A path ending in a query is taken to
+          ;; be an entity; sync does not know the replica's collections.
+          ;; That is safe because the entity must be gone from `after`:
+          ;; a tombstone that removes nothing (stamped in the past, in an
+          ;; undeclared collection, or followed by a re-create) leaves
+          ;; it there, and the strict rule above applies
+          (and (map? (peek path)) (map? s)
+               (= ::absent (get-path after path ::absent)))))
+    (let [deepest (loop [p (pop (vec path))]
+                    (if (or (empty? p) (not= ::absent (source p ::absent)))
+                      p
+                      (recur (pop p))))]
+      (or (empty? deepest) (not= ::absent (shown deepest ::absent))))))
+
+(defn- write-allowed?
+  "May a subscriber change `path`? The rule for reads, applied to writes:
+   where the unrestricted source has a value at `path`, the subscriber's
+   tree must show exactly that value, so a write never replaces anything
+   the tree hides or shows differently. Both are read now (`shown` and
+   `source`, see `shown-by`), so they differ only where the role does,
+   not because a concurrent change is not committed yet. They are read
+   one after the other, though, and a change stored in between, e.g. by
+   another subscriber's accept, would make them differ: so a refusal
+   reads the source again, and when it is not what the check started
+   from, checks again, up to `write-checks` times. One exception:
+   an entity (a path ending in a query, e.g. `[:posts {:post/id 1}]`) the
+   tree shows may be removed (`after` has nothing there) even if the tree
+   hides some of its fields, since a delete reveals and writes nothing
+   hidden; whether this subscriber may delete it is for the accept
+   function. Where the source has nothing at `path` (a new entity or
+   attribute), the deepest part of `path` it has, the entity or
+   collection it goes in, must be shown; what may be created is then for
+   the accept function, e.g. through `wrap-mutable` collections in the
+   subscriber's tree."
+  [shown source after path]
+  (loop [n 1]
+    (let [v (source path ::absent)]
+      (or (allowed-at? shown source after path v)
+          (if (and (< n write-checks) (not (same-value? v (source path ::absent))))
+            (recur (inc n))
+            false)))))
+
+(defn diff
+  "Delta turning `old` into `new` with `ViewDelta` `d`, or nil when they are
+   equal."
+  [d old new]
+  (when-not (same-value? old new)
+    (-diff d old new)))
+
+(defn- refresh
+  "Re-run a subscription. Returns `[sub message-or-nil]`.
+
+   - error, same as last time           -> no message
+   - error                              -> :error, last result kept
+   - no result sent yet, or `snapshot?` -> :snapshot
+   - result unchanged                   -> no message
+   - result changed                     -> :push with a delta from the last
+                                           sent result"
+  [opts sub id {:keys [snapshot? origin]}]
+  (let [{:keys [result error]} (evaluation/evaluate (:matcher sub)
+                                                    (:data sub)
+                                                    (assoc opts
+                                                      ::context {:sub id}))]
+    (cond error (if (= error (:error sub))
+                  [sub nil]
+                  [(assoc sub :error error) (error-msg id error)])
+          (or snapshot? (not (contains? sub :result)))
+            (let [sub (-> sub
+                          (dissoc :error)
+                          (assoc :result result)
+                          (update :version inc))]
+              [sub (snapshot-msg id sub)])
+          :else (let [sub (dissoc sub :error)
+                      delta (diff (:delta opts) (:result sub) result)]
+                  (if (nil? delta)
+                    [sub nil]
+                    (let [base (:version sub)
+                          sub (assoc sub
+                                :result result
+                                :version (inc base))]
+                      [sub
+                       (cond-> {:type :push
+                                :sub id
+                                :base base
+                                :version (:version sub)
+                                :delta delta}
+                         (some? origin) (assoc :origin origin))]))))))
+
+(defn subscribe
+  "Add subscription `id` and evaluate it once. Returns `[registry messages]`,
+   normally one `:snapshot`, or an `:error` when the pattern is invalid (the
+   subscription is then not added) or does not match yet.
+
+   Subscription:
+   - `:pattern` — the pattern
+   - `:data`    — the subscriber's own data tree, or a no-arg function
+                  returning it (e.g. rebuilding a role tree from a session).
+                  Structural authorization applies exactly as for a pull.
+   - `:mode`    — `:view` (default) or `:replica`
+   - `:scope`   — `:replica` only: the path in `:data` the subscription
+                  works in, e.g. `[:member]`. The pattern and all replica
+                  paths are relative to it, so every role shares the
+                  canonical layout of the registry's `:source`.
+
+   - `:version` — the version the client already holds, when it is
+                  reconnecting. If the subscription still exists with the
+                  same pattern, mode and scope, and its history reaches
+                  back, the client gets the pushes it missed and a
+                  `:resumed` message instead of a snapshot.
+   - `:retry`   — true when the client sends again a subscription or
+                  change answered `:unavailable`, as `sync.connection`
+                  does. A `:replica` subscription whose tree cannot be
+                  built is otherwise told nothing, and caught up with a
+                  snapshot once it can be (see #51).
+
+   A `:view` subscription is sent results and `ViewDelta`s. A `:replica`
+   subscription is sent the canonical replica state under its read-set,
+   then replica deltas, each cut down to what its own scoped tree shows;
+   the client runs the pattern locally.
+
+   An existing subscription with the same id is otherwise replaced."
+  [reg id {:keys [pattern data mode retry] :as sub-opts}]
+  (let [opts (::opts reg)
+        resumed (resume reg id sub-opts)
+        {:keys [matcher] :as compiled} (when-not resumed
+                                         (evaluation/compile* pattern opts))
+        ;; a :replica pattern runs on the client; an invalid one fails the
+        ;; same way on any data, so try it once on none
+        checked
+          (when (and matcher (= :replica mode))
+            (evaluation/evaluate matcher {} (assoc opts ::context {:sub id})))
+        reg (if resumed reg (update reg ::subs dissoc id))]
+    (cond resumed (let [reg (update-in reg
+                                       [::subs id]
+                                       #(-> %
+                                            (assoc :data data
+                                                   :retry? (boolean retry))
+                                            (dissoc :detached-at)))
+                        sub (get-in reg [::subs id])]
+                    (if (replica? sub)
+                      [reg resumed]
+                      ;; a :view subscription follows its new tree at once: a push of
+                      ;; the difference before :resumed, or an error after it
+                      (let [[sub msg] (refresh opts sub id {})
+                            reg (assoc-in reg [::subs id] sub)
+                            done (assoc (peek resumed) :version (:version sub))]
+                        (case (:type msg)
+                          :push (let [[reg _] (recorded [reg [msg]])]
+                                  [reg (conj (pop resumed) msg done)])
+                          :error [reg (conj (pop resumed) done msg)]
+                          [reg resumed]))))
+          (not matcher) [reg [(error-msg id (:error compiled))]]
+          (= :invalid-pattern
+             (-> checked
+                 :error
+                 :type))
+            [reg [(error-msg id (:error checked))]]
+          (= :replica mode) (recorded (subscribe-replica reg id sub-opts))
+          :else (let [sub (cond-> {:pattern pattern
+                                   :data data
+                                   :matcher matcher
+                                   :version 0
+                                   :reads (reads pattern opts)}
+                            (:history opts) (assoc :history (:history opts)))
+                      [sub msg] (refresh opts sub id {})]
+                  (if (= :invalid-pattern (get-in sub [:error :type]))
+                    [reg [msg]]
+                    [(assoc-in reg [::subs id] sub) [msg]])))))
+
+(defn- notify* [reg changes origin]
+  (let [opts           (::opts reg)
+        [reg msgs]     (reduce-kv (fn [[reg msgs] id sub]
+                                    (if (or (replica? sub) (not (affected? (:reads sub) changes)))
+                                      [reg msgs]
+                                      (let [[sub msg] (refresh opts sub id {:origin origin})]
+                                        [(assoc-in reg [::subs id] sub) (cond-> msgs msg (conj msg))])))
+                                  [reg []]
+                                  (::subs reg))
+        ;; replica subscriptions: re-read the source under their read-sets
+        replica-paths  (into #{}
+                             (comp (filter replica?)
+                                   (filter #(affected? (map (partial into (:scope %)) (:reads %)) changes))
+                                   (mapcat :reads))
+                             (vals (::subs reg)))]
+    (let [[reg more] (read-source reg replica-paths origin)]
+      [reg (into msgs more)])))
+
+(declare resync*)
+
+(defn notify
+  "Tell sync that data may have changed. Re-runs the subscriptions and returns
+   `[registry messages]`: a `:push` for each changed result, plus `:snapshot`
+   or `:error` messages where those apply.
+
+   Options:
+   - `:changes` — paths that changed, as for `affected?`, in the
+                  subscribers' trees (with `?_` for a role, say). Only
+                  subscriptions whose read-set they can affect are re-run;
+                  for `:replica` subscriptions, the source is re-read under
+                  their read-sets. Omitted or nil means unknown: everything
+                  is re-run. `[]` re-runs nothing, but reads the source
+                  again where it could not be read before (see
+                  `registry`'s `:source`), e.g. from a periodic task.
+   - `:origin`  — id of the change that caused this, copied into every push
+                  so the client that made it can recognise its own change."
+  ([reg]
+   (notify reg {}))
+  ([reg {:keys [changes origin]}]
+   (recorded (catch-up (notify* reg changes origin)))))
+
+(defn read-unread
+  "Read the registry's `:source` again where it could not be read before
+   (see `unread?`), and push what changed. Returns `[registry messages]`.
+   With `id`, only where subscription `id` reads, e.g. before a change of
+   its: a path that always fails is then not read again for everyone
+   else's changes."
+  ([reg]
+   (notify reg {:changes []}))
+  ([reg id]
+   (let [sub   (get-in reg [::subs id])
+         paths (when sub (filterv #(affected? (:reads sub) [%]) (::unread reg)))]
+     (recorded (catch-up (read-paths reg paths nil))))))
+
+(defn- resync*
+  [reg id opts]
+  (let [reg (if (contains? opts :data)
+              (cond-> reg
+                (get-in reg [::subs id]) (assoc-in [::subs id :data]
+                                           (:data opts)))
+              reg)
+        sub (get-in reg [::subs id])]
+    (cond (nil? sub) [reg
+                      [(error-msg id
+                                  (:error (evaluation/error
+                                            :unknown-subscription
+                                            (str "No subscription "
+                                                 (pr-str id)))))]]
+          (replica? sub) (let [r (evaluation/attempt
+                                   (::opts reg)
+                                   {:sub id}
+                                   #(replica-snapshot
+                                      (update-in reg [::subs id :version] inc)
+                                      id))]
+                           (if (evaluation/unavailable? r)
+                             [(assoc-in reg [::subs id :missed?] true)
+                              (unavailable-msgs sub id (second r))]
+                             (let [[reg snap] r]
+                               [(update-in reg [::subs id] dissoc :missed?)
+                                [snap]])))
+          :else (let [[sub msg] (refresh (::opts reg) sub id {:snapshot? true})]
+                  [(assoc-in reg [::subs id] sub) [msg]]))))
+
+(defn resync
+  "Send subscription `id` a fresh snapshot, e.g. after the client reports a
+   version mismatch. Returns `[registry messages]`.
+
+   Options:
+   - `:data` — a new data tree for the subscriber, e.g. after its role
+               changed (not needed when `:data` is a function)"
+  ([reg id]
+   (resync reg id {}))
+  ([reg id opts]
+   (recorded
+    (catch-up
+     (let [[reg m0] (read-source reg nil nil)
+           [reg m1] (resync* reg id opts)]
+       [reg (into m0 m1)])))))
+
+(defn resync-where
+  "`resync` every subscription whose id satisfies `pred`, e.g. those of a
+   session whose role changed. A `:replica` client replaces its state with
+   the snapshot, so it drops whatever its tree no longer shows. Returns
+   `[registry messages]`.
+
+   Options: as for `resync`; `:data` may also be a fn of the subscription
+   id returning its new tree."
+  ([reg pred]
+   (resync-where reg pred {}))
+  ([reg pred {:keys [data] :as opts}]
+   ;; the source is read once, not once per subscription
+   (recorded
+    (catch-up
+     (reduce (fn [[reg msgs] id]
+               (let [opts (if (fn? data) (assoc opts :data (data id)) opts)
+                     [reg more] (resync* reg id opts)]
+                 [reg (into msgs more)]))
+             (read-source reg nil nil)
+             (filter pred (keys (::subs reg))))))))
+
+(defn propose
+  "Prepare a change from a `:replica` client: `{:change-id :delta}` from
+   subscription `id`. Merges it into a copy of the canonical state and
+   returns `{:proposal p}` or `{:error e}`. Nothing changes yet: hand the
+   proposal to your accept function, then `commit` or `reject` it.
+
+   The proposal:
+   - `:sub`, `:scope`, `:change-id`, `:delta`
+   - `:actor`  — the replica actor the delta names. Unverified: any client
+                 can claim any actor, so tie it to the session in your
+                 accept function if it matters
+   - `:tree`   — the subscriber's own data tree under its scope; persist
+                 through it (e.g. its collections) so that your usual
+                 authorization applies to the write
+   - `:paths`  — canonical paths whose value the change actually alters
+                 (an edit that lost to a later one alters nothing)
+   - `:removed` — those of `:paths` the change removes. A path ending in a
+                 query, e.g. `[:posts {:post/id 1}]`, deletes that entity:
+                 delete it through `:tree`'s collection, so that your
+                 authorization decides whether this subscriber may
+   - `:before` / `:after` — canonical data before and after the change
+
+   Refused before your accept function sees them:
+   - `:invalid-delta` (or e.g. `:clock-drift`) — a delta the `Replica`'s
+     `validate` refuses: malformed cells, `?_` segments, cells at or above
+     a collection, and the like
+   - `:forbidden` — a path not at or below the subscription's read-set, or
+     one whose current value the subscriber's tree does not show exactly:
+     a field its role hides or redacts, anything of an entity it does not
+     see, a collection it filters. Deleting an entity it sees passes even
+     when its role hides some fields. A new entity or attribute under
+     something the tree shows passes; deciding about those, and anything
+     finer such as ownership, is for your accept function."
+  [reg id {:keys [change-id delta]}]
+  (let [{:keys [replica check]} (::opts reg)
+        sub (get-in reg [::subs id])]
+    (cond
+      (nil? sub) (evaluation/error :unknown-subscription
+                                   (str "No subscription " (pr-str id)))
+      (not (replica? sub))
+        (evaluation/error
+          :not-replica
+          (str "Subscription " (pr-str id) " is not a :replica subscription"))
+      :else
+        (let [{verr :error actor :actor} (validate replica delta)]
+          (if-let [err (or verr (when check (check delta)))]
+            {:error err}
+            (let [state (::canonical reg)
+                  before (as-data replica state)
+                  after (as-data replica (merge-delta replica state delta))
+                  paths (delta-paths replica delta)
+                  opts (::opts reg)
+                  tree (delay (evaluation/attempt opts {:sub id} #(scoped sub)))
+                  source (delay (evaluation/attempt opts
+                                                    {:sub id}
+                                                    #(evaluation/from-tree
+                                                       (fn []
+                                                         (evaluation/data-of
+                                                           (:source opts))))))
+                  ;; the checks read the tree and the source: one that cannot
+                  ;; be read now makes the change :unavailable, not :forbidden
+                  allowed (delay (evaluation/attempt
+                                   opts
+                                   {:sub id}
+                                   #(every? (partial write-allowed?
+                                                     (tree-shown opts @tree)
+                                                     (tree-shown opts @source)
+                                                     after)
+                                            paths)))]
+              (cond
+                (not-every? (fn [p]
+                              (some #(covers? % p before after) (:reads sub)))
+                            paths)
+                  (evaluation/error
+                    :forbidden
+                    "Change outside the subscription's read-set")
+                ;; `before` is the canonical state, behind where the source
+                ;; could not be read: `:paths` could come out empty, and the
+                ;; change be acked without being saved
+                (behind? reg sub) (evaluation/error :unavailable behind-message)
+                (evaluation/unavailable? @tree) {:error (second @tree)}
+                (evaluation/unavailable? @source) {:error (second @source)}
+                (evaluation/unavailable? @allowed) {:error (second @allowed)}
+                (not @allowed)
+                  (evaluation/error
+                    :forbidden
+                    "Change to what the subscriber's tree does not show as it is")
+                :else (let [paths (filterv #(not= (get-path before % ::absent)
+                                                  (get-path after % ::absent))
+                                    paths)]
+                        {:proposal {:sub id
+                                    :scope (:scope sub)
+                                    :change-id change-id
+                                    :delta delta
+                                    :actor actor
+                                    :tree @tree
+                                    :paths paths
+                                    :removed
+                                      (filterv #(= ::absent
+                                                   (get-path after % ::absent))
+                                        paths)
+                                    :before before
+                                    :after after}}))))))))
+
+(defn handle
+  "Apply a message from a client. Returns `[registry messages]`.
+
+   Client messages:
+   - `{:type :subscribe :sub id :pattern p :mode m? :scope s? :version v? :retry r?}` — needs
+     `:data`, the subscriber's own data tree (or a no-arg fn returning it)
+   - `{:type :unsubscribe :sub id}`
+   - `{:type :resync :sub id}`
+
+   A malformed message (see `message-problem`) leaves the registry
+   unchanged and is answered with a `:bad-message` error, whose `:sub` is
+   nil when the message is not a map.
+
+   A `:change` needs an accept step: use `propose` / `commit` / `reject`, or
+   `sg.flybot.lasagna.sync.server`, which does that for you."
+  ([reg msg] (handle reg msg {}))
+  ([reg msg {:keys [data]}]
+   (if-let [problem (message-problem msg)]
+     [reg
+      [(error-msg (when (map? msg) (:sub msg))
+                  (:error (sg.flybot.lasagna.sync.evaluation/error :bad-message
+                                                                   problem)))]]
+     (let [{:keys [type sub pattern mode scope version retry]} msg]
+       (case type
+         :subscribe (subscribe reg
+                               sub
+                               {:pattern pattern
+                                :data data
+                                :mode mode
+                                :scope scope
+                                :version version
+                                :retry retry})
+         :unsubscribe [(unsubscribe reg sub) []]
+         :resync (resync reg sub)
+         [reg
+          [(error-msg sub
+                      (:error (sg.flybot.lasagna.sync.evaluation/error
+                                :unknown-message
+                                (str "Unknown message type "
+                                     (pr-str type)))))]])))))
+
+^:rct/test
+(comment
+  (= (message-problem '()) "a message is a map")
+  ;=> true
+  (= (message-problem '(1 2 3)) "a message is a map")
+  ;=> true
+  (= (message-problem (range 101)) "a message is a map")
+  ;=> true
+)

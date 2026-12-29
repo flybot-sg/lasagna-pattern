@@ -75,13 +75,16 @@
       Server
         (registry [_] @reg)
         (receive! [this msg] (receive! this msg {}))
-        (receive! [_ {:keys [type sub change-id] :as msg} opts]
-          (if (not= :change type)
+        (receive! [_ msg opts]
+          ;; only a map can be a change; `sync/handle` answers all else,
+          ;; also what is no message at all
+          (if-not (and (map? msg) (= :change (:type msg)))
             (apply! #(sync/handle % msg opts))
             ;; a change is checked against the canonical state: read first
             ;; what the source could not be read at before, where its
             ;; subscription reads
-            (let [_ (when (sync/unread? @reg sub)
+            (let [{:keys [sub change-id]} msg
+                  _ (when (sync/unread? @reg sub)
                       (apply! #(sync/read-unread % sub)))
                   {:keys [proposal error]}
                     (if-let [problem (sync/message-problem msg)]
@@ -361,4 +364,17 @@
   [(get-in (sync/replica-data u1 :u1) [:items {:id 1} :likes])
    (get-in (sync/replica-data u2 :u2) [:items {:id 1} :likes])]
   ;=> [2 2]
+)
+
+^:rct/test
+(comment
+  (= (let [sent (atom [])
+           srv (start {:registry (sg.flybot.lasagna.sync/registry)
+                       :send (fn [m] (swap! sent conj m))})]
+       (receive! srv '(1 2 3))
+       @sent)
+     [{:type :error
+       :sub nil
+       :error {:type :bad-message :message "a message is a map"}}])
+  ;=> true
 )

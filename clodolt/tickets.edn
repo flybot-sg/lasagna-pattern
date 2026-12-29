@@ -11,6 +11,7 @@
   :ticket/shown? {:type :boolean}
   :ticket/state {:type [:enum :open :fixed :rejected] :required? true :merge [:furthest :open :rejected :fixed]}
   :ticket/title {:type :string :required? true}
+  :ticket/type {:type [:enum :fault :shape]}
   :ticket/why {:type :text}}
  :entities
  [{:ticket/id #uuid "05263ad4-fa1e-4bd7-9c61-c447464f2f81"
@@ -1008,6 +1009,14 @@
    :ticket/state :open
    :ticket/title "One nil or non-number at a :counter path in the source makes notify and subscribe throw for everyone"
    :ticket/why "counter-cell throws, and incorporate calls local-delta outside attempt, so the exception leaves notify for all subscriptions instead of being kept to that path, as an unreadable path is."}
+
+  {:ticket/id #uuid "3c1a6c88-685b-48f1-b3b0-93fc3f0d8077"
+   :ticket/about [sg.flybot.lasagna.sync.server/start sg.flybot.lasagna.sync/handle sg.flybot.lasagna.sync/message-problem]
+   :ticket/number "shape-1"
+   :ticket/state :open
+   :ticket/title "Whether a client message is well formed, and how a malformed one is answered, is decided in both sync and sync.server"
+   :ticket/type :shape
+   :ticket/why "receive! must read :type to pick out a :change before sync/handle has judged the message, so it has to know by itself that a message is a map. It also turns message-problem into a :bad-message error a second time, because handle answers a malformed :change with an :error, without the :change-id, where the client needs a :reject to end its pending change. Better in sync: one function that judges a message as it came and either gives the answer to send (:error, or :reject for a :change) or says it is well formed. handle and receive! would both start from it, and the server would keep only the accept step."}
 
   {:ticket/id #uuid "3c1ddf8b-780c-48fd-9fe8-000c598f5290"
    :ticket/about [sg.flybot.lasagna.sync.connection/subscribe*!]
@@ -3087,6 +3096,7 @@
 
   {:ticket/id #uuid "c94da0cb-4141-46ad-8ce6-68237fb86f8c"
    :ticket/about [sg.flybot.lasagna.sync/message-problem]
+   :ticket/fixed-by "tryupwpzzrozwzrwrtplxvokrqwvtpnw"
    :ticket/note "remote checks map? first, so only other transports are affected"
    :ticket/number "2-87"
    :ticket/repro "(ns chk.g87
@@ -3119,7 +3129,7 @@
 "
    :ticket/severity :low
    :ticket/shown? true
-   :ticket/state :open
+   :ticket/state :fixed
    :ticket/title "handle and message-problem throw on a list message instead of answering :bad-message"
    :ticket/why "Both destructure the message as a map before testing map?; destructuring a list with an odd number of elements throws, as in server/receive!."}
 
