@@ -3,6 +3,7 @@
 {:kind/name :tickets
  :kind/attributes
  {:ticket/about {:type [:ref :var/id :ns/id] :many? true}
+  :ticket/explains {:type [:ref :ticket/id] :many? true}
   :ticket/fixed-by {:type :string}
   :ticket/learnt {:type :string}
   :ticket/needs {:type :text}
@@ -18,7 +19,21 @@
   :ticket/type {:type [:enum :fault :shape]}
   :ticket/why {:type :text}}
  :entities
- [{:ticket/id #uuid "05263ad4-fa1e-4bd7-9c61-c447464f2f81"
+ [{:ticket/id #uuid "016a0d8d-73b2-48e3-984f-5440bad480fd"
+   :ticket/about [sg.flybot.lasagna.remote.sync/start sg.flybot.lasagna.sync.lww/cell-problem sg.flybot.lasagna.sync.lww/lookup sg.flybot.lasagna.sync/resync*]
+   :ticket/explains [{:ticket/id #uuid "224b5072-2f6c-4ed3-a425-751138930cb3"} {:ticket/id #uuid "6cfe3f68-b81c-4c92-8758-cf569220a716"} {:ticket/id #uuid "b3d0729d-8201-4855-880f-a525eb37e6c9"} {:ticket/id #uuid "f08456d9-fac1-45a2-8070-18ad78b3bf3f"}]
+   :ticket/number "shape-7"
+   :ticket/source "a search for goals"
+   :ticket/state :found
+   :ticket/title "Every request ends in one answer that names it"
+   :ticket/type :shape
+   :ticket/why "Every well-framed :subscribe, :resync or :change the server receives gets a non-nil answer carrying its subscription id, and its change-id if it has one, even when handling it or encoding the answer fails.
+
+Validation, lookup, resync and the encoding fallback each decide what the client hears when something goes wrong: some throw, one returns nil, and one drops the change-id, so the client waits or resends for ever. One request-to-reply part that keeps the request's identity until it is answered would turn each of these into a reply the client can act on.
+
+It explains: 2-73, A :reject that does not encode reaches the client as an :error without its :change-id, so the change stays pending for ever; 2-91, A change with an entity id of another type makes the server throw instead of answering; 2-99, A malformed :counter cell throws instead of being refused as :invalid-delta; 1-54, resync of a :view subscription still in the same error returns [nil] as its messages."}
+
+  {:ticket/id #uuid "05263ad4-fa1e-4bd7-9c61-c447464f2f81"
    :ticket/about [sg.flybot.lasagna.remote.http/default-formats]
    :ticket/number "1-24"
    :ticket/repro ";; With the default formats, an EDN response with an unhandled type is sent as 200 with #object text
@@ -671,6 +686,20 @@
    :ticket/state :open
    :ticket/title "resync of a :view subscription still in the same error returns [nil] as its messages"
    :ticket/why "refresh returns [sub nil] for a repeated error also with :snapshot?, and resync* wraps it without a check; :send is called with nil and the client that asked gets no answer."}
+
+  {:ticket/id #uuid "24cddf62-dfbf-47c0-97bf-0b99c235ac2c"
+   :ticket/about [sg.flybot.lasagna.sync.lww/diff-at sg.flybot.lasagna.sync.lww/path-problem sg.flybot.lasagna.sync.lww/put]
+   :ticket/explains [{:ticket/id #uuid "1b412283-73e9-4daa-9c32-df934a644658"} {:ticket/id #uuid "5d53d881-1b02-4f28-b812-4f9a8e12eafa"} {:ticket/id #uuid "fcc317e6-821f-4226-a7d5-87e3c18f4ec7"}]
+   :ticket/number "shape-4"
+   :ticket/source "a search for goals"
+   :ticket/state :found
+   :ticket/title "An entity has one address, its id"
+   :ticket/type :shape
+   :ticket/why "Every path that names an entity, by id or by any other query, is resolved to that entity's one id path before it is read, compared, stored or committed, and an entity whose id attribute differs from its path is never stored.
+
+Lookup by scanning for the attribute, the diff against the stored map, writing into the collection and validation of a change each decide for themselves which entity a query path means. They disagree when the query is not the id, or when the id is missing from the entity or differs from the path. One resolver from query path to entity id would know this for reads, diffs and changes alike.
+
+It explains: 1-45, A :replica subscription that reads by another key than the id puts a second copy of the entity in the canonical replica; 2-98, An entity whose id attribute differs from the id in its path is committed without accept; 2-92, A replica subscription to attributes through a non-id query throws \"Entity has no id\" out of subscribe."}
 
   {:ticket/id #uuid "28dfcaa9-f4d6-4f55-9ff0-845bb512cdfd"
    :ticket/about [sg.flybot.lasagna.remote.sync.ws/handler]
@@ -2171,6 +2200,20 @@ Found while another was mended."}
    :ticket/state :open
    :ticket/title "Reading [:posts] and one post in the same pass wipes the rest of the collection from the canonical state"
    :ticket/why "The value read at the collection is a vector; when a path below it follows in the set, assoc-path replaces the vector with an empty map, so all other entities get tombstones in the canonical state, and edits of them are then acked and lost."}
+
+  {:ticket/id #uuid "8e9b62a6-a548-49a5-bccf-b93702902625"
+   :ticket/about [sg.flybot.lasagna.sync.lww/replica sg.flybot.lasagna.sync/incorporate sg.flybot.lasagna.sync/push-replica sg.flybot.lasagna.sync/replica-snapshot]
+   :ticket/explains [{:ticket/id #uuid "9c86b132-15da-4bc0-8b54-52a9e66f8f4d"} {:ticket/id #uuid "dd39c1c0-bc5f-4cda-8a48-c7a482a6e7a6"} {:ticket/id #uuid "e3b46835-e229-4f98-aff8-27f36a87fc64"} {:ticket/id #uuid "e61f8283-b2cd-4ca1-b7b6-22e162c71ffa"} {:ticket/id #uuid "f9f4b25a-dc8f-4cce-a1d9-dbf9dc198b8f"}]
+   :ticket/number "shape-5"
+   :ticket/source "a search for goals"
+   :ticket/state :found
+   :ticket/title "One projection of the canonical state per subscriber"
+   :ticket/type :shape
+   :ticket/why "After every snapshot or push, a replica subscriber holds exactly the canonical state cut by its read-set, its tree and the registry's schema, with nothing missing, nothing extra and nothing left that is no longer shown.
+
+Snapshot, push, typed cells and removals each cut the data by their own rule: one uses the read-set, another only the tree, none the schema, and a push looks only at the current delta. One part that defines what a subscriber may hold, and sends the difference between the previous projection and the new one, would replace these separate decisions.
+
+It explains: 1-48, An entity that a data change makes visible is sent only in part, and one it hides stays on the client; 1-50, The registry's :schema never trims what a :replica subscription is sent; 2-85, Replica pushes include entities outside the subscription's read-set; 1-68, A redacted :counter or :set attribute is sent unredacted to a subscriber; 2-84, A replica subscription by a query keeps an entity that no longer matches the query."}
 
   {:ticket/id #uuid "8f945031-7249-4cdb-b9b3-01c9e1a7b49a"
    :ticket/about [sg.flybot.lasagna.pattern.impl/mmap]
@@ -3730,6 +3773,20 @@ The other parts are where they belong: sandbox judges the nesting of a pattern, 
    :ticket/state :open
    :ticket/title "A change with an entity id of another type makes the server throw instead of answering"
    :ticket/why "validate does not limit the type of an id, and get-path scans the merged collection in id order, so compare of a string and a number throws a ClassCastException out of receive!. The client gets no :reject and resends at each reconnect."}
+
+  {:ticket/id #uuid "f2dc894c-baef-4065-945e-95f12e2fc923"
+   :ticket/about [sg.flybot.lasagna.sync/receive sg.flybot.lasagna.sync/resume sg.flybot.lasagna.sync/subscribe]
+   :ticket/explains [{:ticket/id #uuid "39b5d92d-8bec-41fd-a970-6b807f3ab823"} {:ticket/id #uuid "5c5813e5-c84f-4b48-90f7-ec7d2b750a0f"} {:ticket/id #uuid "b25f3995-4c32-4d2c-913e-0b8ead518b7c"}]
+   :ticket/number "shape-6"
+   :ticket/source "a search for goals"
+   :ticket/state :found
+   :ticket/title "A view's version names its whole state, errors included"
+   :ticket/type :shape
+   :ticket/why "A :view client is told it is current only if the version it holds identifies the same subscription instance and the same state, result or error, that the server has now.
+
+Refresh, subscribe, resume and the client's receive each judge currentness from different parts: a bare number, the last result, or the last error. An error in between, a restarted numbering or a missed replay therefore passes for current. One versioned state, holding the instance, the number and the result or error, would settle it in a single comparison.
+
+It explains: 1-53, The retry of a :view subscription that is still unavailable is answered :resumed, so the client stops retrying and stays stale; 1-52, Versions restart at 1 for each new subscription, so a :view client can resume a different one and keep old data; 2-88, :resumed clears :stale? of a :view although the client holds an older version."}
 
   {:ticket/id #uuid "f8c8e2c2-96cc-41e9-a6fa-40e7b7f25e2d"
    :ticket/about [sg.flybot.lasagna.remote.sync.sse/stream]
