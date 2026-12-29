@@ -928,13 +928,14 @@
 
   {:ticket/id #uuid "3707c8e2-df8c-4b0e-bdb4-6452cf120d88"
    :ticket/about [sg.flybot.lasagna.pattern.impl]
+   :ticket/note "Data that the :schema does not declare does not come out: a pattern compiled with a :schema is refused inside another one, so its case fails to match, before and after the mends it was found with. Whether it should be refused there is not settled."
    :ticket/number "found-4"
    :ticket/repro "; in sg.flybot.lasagna.pattern.impl
 (let [m (compile-pattern '(? :or {:name ?n}) {:schema {:name :string}}) r ((compile-pattern (list '? :case 'k :user m :other '(? :any))) (vmr {:name \"ann\" :secret \"pw\"}))] [(failure? r) (:val r) (:vars r)])
 ; must be [false {:name \"ann\"} '{n \"ann\" k :user}]"
    :ticket/shown? false
    :ticket/source "a mend"
-   :ticket/state :found
+   :ticket/state :rejected
    :ticket/title "mcase runs its branches through first-match, whose {::run #(start (nth matchers i) mr)} takes the ::start kept by the schema wrapper, so the schema filter is not run and :secret comes out"
    :ticket/why "mcase runs its branches through first-match, whose {::run #(start (nth matchers i) mr)} takes the ::start kept by the schema wrapper, so the schema filter is not run and :secret comes out
 
@@ -1083,13 +1084,14 @@ Found while another was mended."}
 
   {:ticket/id #uuid "4487c8db-d982-45e0-b51b-b48746615fc3"
    :ticket/about [sg.flybot.lasagna.pattern.impl]
+   :ticket/note "Data that the :schema does not declare does not come out: a pattern compiled with a :schema is refused inside another one, so its case fails to match, before and after the mends it was found with. Whether it should be refused there is not settled."
    :ticket/number "found-1"
    :ticket/repro "; in sg.flybot.lasagna.pattern.impl
 (let [m (compile-pattern '(? :or {:a ?x} {:b ?x}) {:schema {:a :number :b :number}}) r ((compile-pattern (list '? :or m '(? :val 0))) (vmr {:a 1 :secret 2}))] [(:val r) (:vars r)])
 ; must be [{:a 1} '{x 1}]"
    :ticket/shown? false
    :ticket/source "the mend of shape-2"
-   :ticket/state :found
+   :ticket/state :rejected
    :ticket/title "The schema filter wraps the compiled matcher and keeps its metadata, ::start included. (start (nth matchers i) mr) in first-match then runs the unwrapped :or, so undeclared data is no longer trimmed."
    :ticket/why "The schema filter wraps the compiled matcher and keeps its metadata, ::start included. (start (nth matchers i) mr) in first-match then runs the unwrapped :or, so undeclared data is no longer trimmed.
 
@@ -1179,13 +1181,14 @@ Found while another was mended."}
 
   {:ticket/id #uuid "4e7ebad2-f986-4647-827b-ae8090dffb66"
    :ticket/about [sg.flybot.lasagna.pattern.impl]
+   :ticket/note "Data that the :schema does not declare does not come out: a pattern compiled with a :schema is refused inside another one, so its case fails to match, before and after the mends it was found with. Whether it should be refused there is not settled."
    :ticket/number "found-2"
    :ticket/repro "; in sg.flybot.lasagna.pattern.impl
 (let [inner (compile-pattern '(? :or {:name ?n}) {:schema {:name :string}}) r ((compile-pattern (list '? :or inner)) (vmr {:name \"A\" :age 30}))] [(:val r) (:vars r)])
 ; must be '[{:name \"A\"} {n \"A\"}]"
    :ticket/shown? false
    :ticket/source "the mend of shape-2"
-   :ticket/state :found
+   :ticket/state :rejected
    :ticket/title "The schema wrapper keeps the metadata of the matcher it wraps, ::start included. (start (nth matchers i) mr) in first-match then runs the unwrapped :or, and what the schema does not declare is no long"
    :ticket/why "The schema wrapper keeps the metadata of the matcher it wraps, ::start included. (start (nth matchers i) mr) in first-match then runs the unwrapped :or, and what the schema does not declare is no longer trimmed.
 
@@ -2235,13 +2238,14 @@ Found while another was mended."}
 
   {:ticket/id #uuid "9a95c545-6041-4721-aae5-e896cbefc44b"
    :ticket/about [sg.flybot.lasagna.pattern.impl]
+   :ticket/note "Data that the :schema does not declare does not come out: a pattern compiled with a :schema is refused inside another one, so its case fails to match, before and after the mends it was found with. Whether it should be refused there is not settled."
    :ticket/number "found-5"
    :ticket/repro "; in sg.flybot.lasagna.pattern.impl
 (let [m (compile-pattern '(? :or {:user {:name ?n}}) {:schema {:user {:name :string}}}) r ((compile-pattern {:data (list '? :or m '(? :any))}) (vmr {:data {:user {:name \"ann\" :secret \"pw\"} :admin true}}))] [(failure? r) (:val r) (:vars r)])
 ; must be [false {:data {:user {:name \"ann\"}}} '{n \"ann\"}]"
    :ticket/shown? false
    :ticket/source "a mend"
-   :ticket/state :found
+   :ticket/state :rejected
    :ticket/title "start: ((::start (meta m) m) mr) bypasses the wrapper of wrap-with-schema-filter, which still has the ::start of the inner :or, so nested undeclared keys come out"
    :ticket/why "start: ((::start (meta m) m) mr) bypasses the wrapper of wrap-with-schema-filter, which still has the ::start of the inner :or, so nested undeclared keys come out
 
@@ -2531,13 +2535,14 @@ Found while another was mended."}
 
   {:ticket/id #uuid "a911879f-ba08-4957-98f0-cbbeb4af862e"
    :ticket/about [sg.flybot.lasagna.pattern.impl]
+   :ticket/note "Data that the :schema does not declare does not come out: a pattern compiled with a :schema is refused inside another one, so its case fails to match, before and after the mends it was found with. Whether it should be refused there is not settled."
    :ticket/number "found-3"
    :ticket/repro "; in sg.flybot.lasagna.pattern.impl
 (let [m (compile-pattern '(? :or {:a ?x}) {:schema {:a :number}}) r ((compile-pattern (list '? :or m)) (vmr {:a 1 :b 2}))] [(failure? r) (:val r) (:vars r)])
 ; must be [false {:a 1} '{x 1}]"
    :ticket/shown? false
    :ticket/source "a mend"
-   :ticket/state :found
+   :ticket/state :rejected
    :ticket/title "compile-pattern: schema (schema/wrap-with-schema-filter schema failure?) also wraps the matcher, and only limit-steps drops ::start. With :schema and no :max-steps, start runs the ::start of the :or i"
    :ticket/why "compile-pattern: schema (schema/wrap-with-schema-filter schema failure?) also wraps the matcher, and only limit-steps drops ::start. With :schema and no :max-steps, start runs the ::start of the :or inside the wrapper, so the result is not trimmed and :b comes out
 
