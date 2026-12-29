@@ -92,20 +92,22 @@
 
 (defn too-deep?
   "Whether `pattern`, its map keys included, is nested deeper than `limit`
-   (default `max-depth`). Looks no deeper than `limit`."
-  ([pattern]
-   (too-deep? pattern max-depth))
+   (default `max-depth`). Looks no deeper than `limit`. Judges nesting alone: a
+   flat pattern is not too deep, whatever its length, though matching a very
+   long one can still exhaust the stack."
+  ([pattern] (too-deep? pattern max-depth))
   ([pattern limit]
    (and (coll? pattern)
         (or (<= limit 0)
-            (boolean (some #(too-deep? % (dec limit))
-                           (if (map? pattern) (mapcat identity pattern) pattern)))))))
+            (boolean
+              (some #(too-deep? % (dec limit))
+                    (if (map? pattern) (mapcat identity pattern) pattern)))))))
 
 (defn check-depth!
-  "Throw when `pattern` is nested deeper than `limit` (default `max-depth`).
-   Returns the pattern."
-  ([pattern]
-   (check-depth! pattern max-depth))
+  "Throw when `pattern` is nested deeper than `limit` (default `max-depth`), as
+   `too-deep?` judges it: by nesting alone, never by length. Returns the
+   pattern."
+  ([pattern] (check-depth! pattern max-depth))
   ([pattern limit]
    (when (too-deep? pattern limit)
      (throw (ex-info "Pattern too deeply nested" {:max-depth limit})))

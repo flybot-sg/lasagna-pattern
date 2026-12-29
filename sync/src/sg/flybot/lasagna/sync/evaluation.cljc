@@ -49,12 +49,30 @@
                 (println "sync: exception" (pr-str context)
                          "-" (ex-message* e)))))
 
+(defn- guard-failures
+  "`(f)`, with what it throws besides exceptions thrown as one, its cause the
+   original, so that the catches here take it as any other failure: e.g. stack
+   exhaustion, as the matcher nests a call per optional of a flat pattern, or a
+   failed assertion in a predicate or in lazy data. The message is fixed, as a
+   client may see it, and names only `what` failed, e.g. \"Pattern\". What is
+   about the process or the thread, e.g. being out of memory, passes.
+   ClojureScript needs nothing: `:default` catches all there."
+  [what f]
+  #?(:clj (try (f)
+               (catch Exception e (throw e))
+               (catch StackOverflowError e
+                 (throw (ex-info (str what " too large") {} e)))
+               (catch VirtualMachineError e (throw e))
+               (catch ThreadDeath e (throw e))
+               (catch Throwable e (throw (ex-info (str what " failed") {} e))))
+     :cljs (f)))
+
 (defn- report
   "Call the `:on-unavailable` fn of `opts`, when there is one. What it throws is
    dropped."
   [opts e context]
   (when-let [f (:on-unavailable opts)]
-    (try (f e context)
+    (try (guard-failures "Hook" (fn [] (f e context)))
          (catch #?(:clj Exception
                    :cljs :default)
            _
@@ -89,10 +107,12 @@
 
 (defn- schema-error
   "The `:invalid-schema` error map of `schema`, or nil when it is a schema or
-   nil."
+   nil. However checking it fails, it is no schema."
   [schema]
-  (try (some-> schema
-               schema/get-schema-info)
+  (try (guard-failures "Schema"
+                       (fn []
+                         (some-> schema
+                                 schema/get-schema-info)))
        nil
        (catch #?(:clj Exception
                  :cljs :default)
@@ -112,17 +132,21 @@
 (defn ^:no-doc compile*
   "Compile `pattern`, sandboxed unless `opts` give their own `:resolve` /
    `:eval-fn` (nil or false is not giving one). Returns `{:matcher f}`, an
-   `:invalid-schema` error map when the `:schema` of `opts` is no schema, or an
-   `:invalid-pattern` one."
+   `:invalid-schema` error map when the `:schema` of `opts` is no schema or
+   cannot be checked, or an `:invalid-pattern` one, however compiling fails
+   (see `guard-failures`)."
   [pattern opts]
   (or (schema-error (:schema opts))
       ;; a client's pattern is untrusted input: however it fails to compile, it
       ;; is that subscription's :invalid-pattern, refused without harm
-      (try (sandbox/check-depth! pattern)
-           (let [m (impl/compile-pattern pattern (compile-opts opts))]
-             (if-let [f (impl/compile-failure m)]
-               (error :invalid-pattern (:reason f))
-               {:matcher m}))
+      (try (guard-failures "Pattern"
+                           (fn []
+                             (sandbox/check-depth! pattern)
+                             (let [m (impl/compile-pattern pattern
+                                                           (compile-opts opts))]
+                               (if-let [f (impl/compile-failure m)]
+                                 (error :invalid-pattern (:reason f))
+                                 {:matcher m}))))
            (catch #?(:clj Exception
                      :cljs :default)
              e
@@ -173,10 +197,13 @@
 
 (defn- evaluate*
   [matcher d {:keys [realize] :or {realize identity} :as opts}]
-  (try (let [r (matcher (impl/vmr d))]
-         (if (impl/failure? r)
-           (error :match-failure (:reason r) (:path r))
-           {:result (impl/restrict-vars (plain realize (:vars r)) r)}))
+  (try (guard-failures
+         "Pattern"
+         (fn []
+           (let [r (matcher (impl/vmr d))]
+             (if (impl/failure? r)
+               (error :match-failure (:reason r) (:path r))
+               {:result (impl/restrict-vars (plain realize (:vars r)) r)}))))
        (catch #?(:clj Exception
                  :cljs :default)
          e
@@ -205,7 +232,16 @@
   "Run `pattern` against `data` and return its variable bindings as plain
    data: `{:result {'x ...}}`, or `{:error {:type :message :path?}}`.
 
-   `data` can be a no-arg function returning the data.
+   A failure of compiling the pattern, with its `:schema`, or of matching it is
+   always such an error, never thrown, whatever failed: e.g. an assertion in a
+   predicate or in lazy data, or the stack, which a pattern with very many
+   quantified items can exhaust, however flat it is, and so can a deeply nested
+   schema or data. Only what is about the JVM or the thread itself, e.g. being
+   out of memory, is still thrown.
+
+   `data` can be a no-arg function returning the data. An exception it throws
+   is an `:unavailable` error; on the JVM an `Error`, e.g. a failed assertion,
+   is thrown to the caller.
 
    Options:
    - `:realize` — fn applied to every node of the result before it is made
@@ -219,7 +255,9 @@
      evaluation, and a nesting limit. Pass your own (e.g.
      `sandbox/resolver`) to allow more for trusted patterns.
    - `:on-unavailable` — fn of `[exception nil]`, called when the data or the
-     match throws. The `:message` of the error does not say what was thrown."
+     match throws. The `:message` of the error does not say what was thrown.
+     On the JVM, what the match throws that is no `Exception`, e.g. a failed
+     assertion or stack exhaustion, comes as the cause of the exception."
   ([pattern data] (run pattern data {}))
   ([pattern data opts]
    (let [{:keys [matcher] :as compiled} (compile* pattern opts)]
@@ -279,3 +317,38 @@
   [[{:type :unavailable :message "Data unavailable"}
     {:type :exception :message "Internal server error"}]
    [["boom" nil] ["boom" nil]]])
+
+^:rct/test
+(comment
+  (= (let [r (try (run '{:xs [?a ?b]}
+                       {:xs (map (fn [x] (assert (pos? x)) x) [1 -2])})
+                  (catch Throwable t [:thrown (.getName (class t))]))]
+       (and (map? r)
+            (not (contains? r :result))
+            (keyword? (get-in r [:error :type]))
+            (string? (get-in r [:error :message]))))
+     true)
+  ;=> true
+  (= (let [s (nth (iterate (fn [s] {:a s}) :any) 20000)
+           r (try (run '{:a ?a} {:a 1} {:schema s})
+                  (catch Throwable t [:thrown (.getName (class t))]))]
+       (and (map? r)
+            (or (contains? r :result)
+                (and (keyword? (get-in r [:error :type]))
+                     (string? (get-in r [:error :message]))))))
+     true)
+  ;=> true
+  (= (let [r (try (run '{:a (?a :when small?)}
+                       {:a "x"}
+                       {:resolve
+                          (sandbox/resolver
+                            (assoc sandbox/safe-predicates
+                              'small? (fn [x] {:pre [(number? x)]} (< x 10))))})
+                  (catch Throwable t [:thrown (.getName (class t))]))]
+       (and (map? r)
+            (not (contains? r :result))
+            (keyword? (get-in r [:error :type]))
+            (string? (get-in r [:error :message]))))
+     true)
+  ;=> true
+)

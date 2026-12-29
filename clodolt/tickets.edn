@@ -2709,6 +2709,7 @@
 
   {:ticket/id #uuid "b2374bc8-410b-4a6d-9277-fa54efe2f770"
    :ticket/about [sg.flybot.lasagna.pattern.sandbox/too-deep?]
+   :ticket/fixed-by "ztxvuowtmooywzvylxlsrkspsvovuzvn"
    :ticket/number "1-19"
    :ticket/repro ";; A flat pattern of many quantified variables overflows the stack, past check-depth! and past sync's error handling
 ;; findings 41 — pattern/src/sg/flybot/lasagna/pattern/sandbox.cljc:88
@@ -2738,7 +2739,7 @@
 "
    :ticket/severity :high
    :ticket/shown? true
-   :ticket/state :open
+   :ticket/state :fixed
    :ticket/title "A flat pattern of many quantified variables overflows the stack, past check-depth! and past sync's error handling"
    :ticket/why "expand-optionals nests one matcher call per optional while too-deep? counts only nesting, and evaluate* catches Exception, not StackOverflowError; so one client's subscription makes every notify throw."}
 
@@ -3270,6 +3271,14 @@
    :ticket/state :open
    :ticket/title "match-fn with a :schema returns a collection bound to a variable untrimmed"
    :ticket/why "filter-by-schema passes a value that is not coll? as it is, also in the final trim; only the no-doc restrict-vars trims it later. The README promises that what is not in the schema never comes out, and tells to match on collections."}
+
+  {:ticket/id #uuid "d965be56-8899-436d-81cf-be446f80926a"
+   :ticket/about [sg.flybot.lasagna.pattern.impl/compile-pattern sg.flybot.lasagna.pattern.sandbox/check-depth! sg.flybot.lasagna.pattern.schema/get-schema-info sg.flybot.lasagna.remote.http/execute sg.flybot.lasagna.sync.evaluation/guard-failures]
+   :ticket/number "shape-2"
+   :ticket/state :open
+   :ticket/title "Each caller of the pattern compiler must know that compiling or matching can throw more than exceptions, stack exhaustion included"
+   :ticket/type :shape
+   :ticket/why "How deep a match nests is known only to pattern.impl, which makes one level of matcher calls per optional, and it is pattern.impl that calls the predicates and reads the lazy data that can fail an assertion. Walking a schema has the same limit in pattern.schema. The sandbox guards the stack by judging the nesting of the pattern, which covers none of this, so each runner of untrusted patterns has to decide for itself which throwables are the pattern's failure: sync.evaluation does so with this mend, and remote.http already answers a long flat pattern as :execution-error (case c8). It might better be decided once, in pattern.impl: compiling, its schema included, and matching would turn such errors into an ordinary failure or exception, and long runs of optionals could be matched without nesting calls. Then most of guard-failures could go, and the sandbox docstrings need not warn callers."}
 
   {:ticket/id #uuid "dd39c1c0-bc5f-4cda-8a48-c7a482a6e7a6"
    :ticket/about [sg.flybot.lasagna.sync.lww/replica]
