@@ -23,43 +23,23 @@
    and `sync/client`, whose resume digests compare values by their tagged
    form."
   (:refer-clojure :exclude [read])
-  (:require
-   [clojure.walk :as walk]
-   #?(:clj [clojure.edn :as edn]
-      :cljs [cljs.reader :as reader])))
-
-(defn- by-type [handlers]
-  (into {} (map (fn [[tag h]] [(:type h) (assoc h :tag tag)])) handlers))
-
-(defn- edn-value?
-  "Whether EDN can write `v` as it is (collections are checked element by
-   element)."
-  [v]
-  (or (nil? v) (boolean? v) (string? v) (char? v) (symbol? v) (keyword? v)
-      (number? v) (uuid? v) (tagged-literal? v)
-      #?(:clj (instance? java.util.Date v) :cljs (instance? js/Date v))
-      (and (coll? v) (not (record? v)))))
-
-(defn- type-name [v]
-  #?(:clj (.getName (class v)) :cljs (or (some-> v type .-name) (str (type v)))))
+  (:require #?(:clj [clojure.edn :as edn]
+               :cljs [cljs.reader :as reader])
+            sg.flybot.lasagna.tagged))
 
 (defn tagged
   "`x` with every value that has a handler replaced by its tagged literal,
    which prints as `#tag form`. With `strict?`, a value that is neither EDN
    nor handled throws; otherwise it is left as it is."
-  ([x handlers]
-   (tagged x handlers true))
+  ([x handlers] (tagged x handlers true))
   ([x handlers strict?]
-   (let [index (by-type handlers)]
-     (walk/prewalk
-      (fn [v]
-        (if-let [{:keys [tag write]} (get index (type v))]
-          (tagged-literal tag (write v))
-          (if (or (not strict?) (edn-value? v))
-            v
-            (throw (ex-info (str "No EDN handler for " (type-name v))
-                            {:type :no-edn-handler :value-type (type-name v)})))))
-      x))))
+   (sg.flybot.lasagna.tagged/tagged
+     x
+     handlers
+     (when strict?
+       (fn [type-name]
+         (throw (ex-info (str "No EDN handler for " type-name)
+                         {:type :no-edn-handler :value-type type-name})))))))
 
 (defn write
   "`x` as an EDN string. Options: `:handlers`."

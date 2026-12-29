@@ -36,17 +36,14 @@
    format, e.g. transit writes a record as a map. Decoding a tag with no
    handler always throws: what a peer sends is untrusted."
   (:refer-clojure :exclude [format])
-  (:require
-   [clojure.string :as str]
-   [clojure.walk :as walk]
-   [cognitect.transit :as transit]
-   #?(:clj [clojure.edn :as edn]
-      :cljs [cljs.reader :as reader]))
-  #?(:clj
-     (:import
-      [java.io ByteArrayInputStream ByteArrayOutputStream]
-      [clojure.lang TaggedLiteral]
-      [com.cognitect.transit DefaultReadHandler])))
+  (:require [clojure.string :as str]
+            [cognitect.transit :as transit]
+            #?(:clj [clojure.edn :as edn]
+               :cljs [cljs.reader :as reader])
+            sg.flybot.lasagna.tagged)
+  #?(:clj (:import [java.io ByteArrayInputStream ByteArrayOutputStream]
+                   [clojure.lang TaggedLiteral]
+                   [com.cognitect.transit DefaultReadHandler])))
 
 (defprotocol Format
   (id [f]
@@ -75,25 +72,6 @@
   (map token fs) ;=> ["transit+json" "edn" "transit+msgpack"]
   )
 
-;;=============================================================================
-;; Handlers
-;;=============================================================================
-
-(defn- plain?
-  "Whether `v` is data every format writes as it is (collections are
-   checked element by element)."
-  [v]
-  (or (nil? v) (boolean? v) (string? v) (char? v) (symbol? v) (keyword? v)
-      (number? v) (uuid? v) (tagged-literal? v)
-      #?(:clj (instance? java.util.Date v) :cljs (instance? js/Date v))
-      (and (coll? v) (not (record? v)))))
-
-(defn- type-name [v]
-  #?(:clj (.getName (class v)) :cljs (or (some-> v type .-name) (str (type v)))))
-
-(defn- by-type [handlers]
-  (into {} (map (fn [[tag h]] [(:type h) (assoc h :tag tag)])) handlers))
-
 (defn ^:no-doc tagged
   "`x` with every value that has a handler replaced by a tagged literal of
    its tag and `:write` form. With `strict?`, a value that is neither plain
@@ -101,16 +79,13 @@
   [x handlers strict?]
   (if (and (empty? handlers) (not strict?))
     x
-    (let [index (by-type handlers)]
-      (walk/prewalk
-       (fn [v]
-         (if-let [{:keys [tag write]} (get index (type v))]
-           (tagged-literal tag (write v))
-           (if (or (not strict?) (plain? v))
-             v
-             (throw (ex-info (str "No handler for " (type-name v))
-                             {:type :no-handler :value-type (type-name v)})))))
-       x))))
+    (sg.flybot.lasagna.tagged/tagged
+      x
+      handlers
+      (when strict?
+        (fn [type-name]
+          (throw (ex-info (str "No handler for " type-name)
+                          {:type :no-handler :value-type type-name})))))))
 
 ^:rct/test
 (comment
