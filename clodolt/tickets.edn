@@ -2206,7 +2206,7 @@ Found while another was mended."}
    :ticket/explains [{:ticket/id #uuid "9c86b132-15da-4bc0-8b54-52a9e66f8f4d"} {:ticket/id #uuid "dd39c1c0-bc5f-4cda-8a48-c7a482a6e7a6"} {:ticket/id #uuid "e3b46835-e229-4f98-aff8-27f36a87fc64"} {:ticket/id #uuid "e61f8283-b2cd-4ca1-b7b6-22e162c71ffa"} {:ticket/id #uuid "f9f4b25a-dc8f-4cce-a1d9-dbf9dc198b8f"}]
    :ticket/number "shape-5"
    :ticket/source "a search for goals"
-   :ticket/state :found
+   :ticket/state :open
    :ticket/title "One projection of the canonical state per subscriber"
    :ticket/type :shape
    :ticket/why "After every snapshot or push, a replica subscriber holds exactly the canonical state cut by its read-set, its tree and the registry's schema, with nothing missing, nothing extra and nothing left that is no longer shown.
