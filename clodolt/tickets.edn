@@ -3290,10 +3290,15 @@
 
   {:ticket/id #uuid "d965be56-8899-436d-81cf-be446f80926a"
    :ticket/about [sg.flybot.lasagna.pattern.impl/compile-pattern sg.flybot.lasagna.pattern.sandbox/check-depth! sg.flybot.lasagna.pattern.schema/get-schema-info sg.flybot.lasagna.remote.http/execute sg.flybot.lasagna.sync.evaluation/guard-failures]
+   :ticket/note "No move of code would help, says who was to reshape: The strain is real, but it comes from what pattern.impl does, not from where definitions live. The duty already has a natural owner: pattern.impl compiles, calls the schema check, runs the matchers and has the failure type. What is missing is behaviour there: compile-pattern and its matchers would have to turn stack exhaustion and failed assertions into a failure or an exception, and long runs of optionals would have to match without nesting calls. Both change what public names answer and throw, so they are a mend for another change, and it needs no new or different namespace.
+
+The one move at hand is guard-failures from sync.evaluation to pattern.sandbox or pattern.impl. It would not relieve the fault. Each caller would still have to know that compiling and matching throw more than exceptions, and remember to wrap them. sync.evaluation would remain its only user, because remote.http deliberately catches every Throwable around writes, reads and its api-fn, and using the guard there would change what it answers. The guard also serves sync's own :on-unavailable hook and its error messages, which are not the pattern library's concern. If pattern.impl is mended, most of guard-failures goes away, so moving it now would only publish a helper that is due to be removed.
+
+The other parts are where they belong: sandbox judges the nesting of a pattern, schema walks schemas, and sync.evaluation and remote.http each turn failures into their own error shape."
    :ticket/number "shape-2"
    :ticket/state :open
    :ticket/title "Each caller of the pattern compiler must know that compiling or matching can throw more than exceptions, stack exhaustion included"
-   :ticket/type :shape
+   :ticket/type :fault
    :ticket/why "How deep a match nests is known only to pattern.impl, which makes one level of matcher calls per optional, and it is pattern.impl that calls the predicates and reads the lazy data that can fail an assertion. Walking a schema has the same limit in pattern.schema. The sandbox guards the stack by judging the nesting of the pattern, which covers none of this, so each runner of untrusted patterns has to decide for itself which throwables are the pattern's failure: sync.evaluation does so with this mend, and remote.http already answers a long flat pattern as :execution-error (case c8). It might better be decided once, in pattern.impl: compiling, its schema included, and matching would turn such errors into an ordinary failure or exception, and long runs of optionals could be matched without nesting calls. Then most of guard-failures could go, and the sandbox docstrings need not warn callers."}
 
   {:ticket/id #uuid "dd39c1c0-bc5f-4cda-8a48-c7a482a6e7a6"
