@@ -1,0 +1,3 @@
+;; The platforms this project is for, kept by CloDolt with its code
+;; (docs/platform-tests.md).
+{:clj {:in ["collection" "examples/flybot-site" "examples/kanban" "examples/pull-playground" "pattern" "remote" "sync"]}}
