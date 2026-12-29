@@ -1986,6 +1986,7 @@
 
   {:ticket/id #uuid "8859316a-071c-4b8b-9142-594a5a1fe221"
    :ticket/about [sg.flybot.lasagna.sync.lww/path-problem]
+   :ticket/fixed-by "umprzqspsvnzzrtuplnmklklworvkrlx"
    :ticket/number "2-97"
    :ticket/repro "(ns chk.g97
   (:require [clojure.string :as str]
@@ -2032,7 +2033,7 @@
 "
    :ticket/severity :high
    :ticket/shown? true
-   :ticket/state :open
+   :ticket/state :fixed
    :ticket/title "A client can delete fields without the accept function through a path holding the internal ::cell key"
    :ticket/why "path-problem does not refuse the trie's own marker as a segment, so [.. :title ::cell :deleted] writes into the title's cell and makes it a tombstone. propose sees absent before and after, so it commits without accept, and the removal reaches the others."}
 

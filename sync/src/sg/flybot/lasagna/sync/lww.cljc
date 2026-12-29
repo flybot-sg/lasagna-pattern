@@ -548,21 +548,52 @@
   (and (vector? t) (= 2 (count t)) (hlc? (first t))))
 
 (defn- path-problem
-  "Why a client may not send a cell at `path`, or nil."
+  "Why a client may not send a cell at `path`, or nil. `::cell`, the trie's
+   own marker, is refused as a segment at any position, in a declared
+   collection or not: a path holding it would write into the cell above it.
+   An ordinary field named `cell` is fine."
   [collections path]
-  (cond
-    (not (vector? path))           "a path is a vector"
-    (empty? path)                  "no cell at the root"
-    (some var-segment? path)       "no ?_ or other variable segment in a change"
-    (some #(and (<= (count path) (count %)) (= path (subvec % 0 (count path)))) (keys collections))
-    "no cell at or above a collection"
-    :else
-    (some (fn [[c id-key]]
-            (when (and (< (count c) (count path)) (= c (subvec path 0 (count c))))
-              (let [seg (nth path (count c))]
-                (when-not (and (map? seg) (= [id-key] (keys seg)) (not (var-segment? (get seg id-key))))
-                  (str "an entity of " (pr-str c) " is addressed by " (pr-str {id-key '<id>}))))))
-          collections)))
+  (cond (not (vector? path)) "a path is a vector"
+        (empty? path) "no cell at the root"
+        (some var-segment? path) "no ?_ or other variable segment in a change"
+        (some #(and (<= (count path) (count %))
+                    (= path (subvec % 0 (count path))))
+              (keys collections))
+          "no cell at or above a collection"
+        :else (or (some (fn [[c id-key]]
+                          (when (and (< (count c) (count path))
+                                     (= c (subvec path 0 (count c))))
+                            (let [seg (nth path (count c))]
+                              (when-not (and (map? seg)
+                                             (= [id-key] (keys seg))
+                                             (not (var-segment? (get seg
+                                                                     id-key))))
+                                (str "an entity of " (pr-str c)
+                                     " is addressed by " (pr-str {id-key
+                                                                    '<id>}))))))
+                        collections)
+                  (when (some #(= ::cell %) path)
+                    "no internal ::cell marker in a path"))))
+
+^:rct/test
+(comment
+  (= (let [v (path-problem {} [:sg.flybot.lasagna.sync.lww/cell :deleted])]
+       (boolean (and ((fn [v] (and (string? v) (pos? (count v)))) v))))
+     true)
+  ;=> true
+  (= (let [v (path-problem {[:posts] :post/id}
+                           [:posts {:post/id 1} :title
+                            :sg.flybot.lasagna.sync.lww/cell])]
+       (boolean (and ((fn [v] (and (string? v) (pos? (count v)))) v))))
+     true)
+  ;=> true
+  (= (let [v (path-problem {[:posts] :post/id}
+                           [:settings :theme :colour
+                            :sg.flybot.lasagna.sync.lww/cell :value])]
+       (boolean (and ((fn [v] (and (string? v) (pos? (count v)))) v))))
+     true)
+  ;=> true
+)
 
 (defn- cell-problem
   "Why `cell` is not one a client may send at `path` (`entity?` when it is
