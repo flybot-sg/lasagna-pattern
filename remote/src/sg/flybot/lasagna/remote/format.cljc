@@ -309,13 +309,27 @@
   )
 
 (defn- media-range
-  "`\"application/edn;q=0.5\"` as `[\"application/edn\" 0.5]`."
+  "`\"application/edn;q=0.5\"` as `[\"application/edn\" 0.5]`. The type is
+   `\"\"`, which names no format, when `s` has none, e.g. `\";;\"`."
+  {:examples {[";;"] ["" 1.0]}}
   [s]
   (let [[mt & params] (map str/trim (str/split s #";"))
-        q (some (fn [p] (when-let [[_ v] (re-matches #"(?i)q\s*=\s*([0-9.]+)" p)]
-                          (parse-double v)))
+        q (some (fn [p]
+                  (when-let [[_ v] (re-matches #"(?i)q\s*=\s*([0-9.]+)" p)]
+                    (parse-double v)))
                 params)]
-    [(str/lower-case mt) (or q 1.0)]))
+    ;; split drops trailing empty strings: of ";;" it leaves nothing
+    [(str/lower-case (or mt "")) (or q 1.0)]))
+
+^:rct/test
+(comment
+  (= (by-media-type (formats) ";;") nil)
+  ;=> true
+  (= (some-> (negotiate (formats) ";")
+             id)
+     nil)
+  ;=> true
+)
 
 (defn by-media-type
   "The format of `fs` named by `content-type`, a header value that may have
