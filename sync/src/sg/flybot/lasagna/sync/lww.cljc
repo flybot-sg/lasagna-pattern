@@ -541,8 +541,51 @@
 (defn- var-segment? [x]
   (and (symbol? x) (= \? (first (name x)))))
 
-(defn- hlc? [h]
-  (and (vector? h) (= 2 (count h)) (every? #(and (int? %) (not (neg? %))) h)))
+(defn- hlc?
+  "Is `h` a timestamp a client may send, `[wall-ms counter]`: both
+   non-negative ints, the counter one that a clock counts up to? A clock goes
+   on to the next ms rather than past its largest counter (see
+   `sg.flybot.lasagna.sync.hlc/tick`), so a larger one is refused, whatever
+   the wall time: a replica's clock could not count on from it."
+  [h]
+  (and (vector? h)
+       (= 2 (count h))
+       (every? #(and (int? %) (not (neg? %))) h)
+       ;; asked of the clock itself, so that the limit is kept there alone
+       (let [c (peek h)]
+         (= [0 c] (sg.flybot.lasagna.sync.hlc/tick [0 (dec c)] 0)))))
+
+^:rct/test
+(comment
+  (= (hlc? [1000 9223372036854775807]) false)
+  ;=> true
+  (= (validate-delta {}
+                     {}
+                     60000
+                     (constantly 1700000000000)
+                     {[:title] {:value "a" :hlc [1700000000000 0] :actor "x"}})
+     {:actor "x"})
+  ;=> true
+  (= (let [v (validate-delta {}
+                             {}
+                             60000
+                             (constantly 1000)
+                             {[:title] {:value "a"
+                                        :hlc [1000 9223372036854775806]
+                                        :actor "x"}})]
+       (boolean
+         (and ((fn [v]
+                 (and (= :invalid-delta (get-in v [:error :type]))
+                      (string? (get-in v [:error :message]))
+                      (pos? (count (get-in v [:error :message])))))
+                v)
+              ((fn [v]
+                 (and (map? v) (some? (:error v)) (not (contains? v :actor))))
+                v)
+              ((fn [v] (some? (:error v))) v))))
+     true)
+  ;=> true
+)
 
 (defn- tag? [t]
   (and (vector? t) (= 2 (count t)) (hlc? (first t))))

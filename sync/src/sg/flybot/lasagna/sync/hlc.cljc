@@ -16,23 +16,40 @@
   #?(:clj (System/currentTimeMillis)
      :cljs (.now js/Date)))
 
+(def max-counter
+  "The largest counter a clock counts up to: 2^53-1, the last integer that is
+   exact in JavaScript. A clock that would count past it goes on to the next
+   ms instead."
+  9007199254740991)
+
+(defn- advance
+  "The next timestamp after `[t c]`: one more on the counter or, when that is
+   used up, the start of the next ms. A wall time of 2^53-1 ms or more is not
+   moved on, as it could overflow; there the counter keeps counting."
+  [[t c]]
+  ;; 2^53-1 is also the last wall time that is exact in JavaScript
+  (if (and (>= c max-counter) (< t max-counter)) [(inc t) 0] [t (inc c)]))
+
 (defn tick
-  "Timestamp for a local event after `clock`, at wall time `now`."
-  [[t c] now]
-  (if (> now t)
-    [now 0]
-    [t (inc c)]))
+  "Timestamp for a local event after `clock`, at wall time `now`.
+
+   The counter never goes above `max-counter` while the wall time is below
+   2^53-1 ms: where it would, the timestamp is the start of the next ms."
+  [[t _ :as clock] now]
+  (if (> now t) [now 0] (advance clock)))
 
 (defn observe
   "Clock after receiving `remote` at wall time `now`: later than both the
-   local clock and `remote`."
-  [[t c :as _clock] [rt rc :as _remote] now]
+   local clock and `remote`.
+
+   The counter never goes above `max-counter` while the wall time is below
+   2^53-1 ms: where it would, the clock is the start of the next ms."
+  [[t c :as clock] [rt rc :as remote] now]
   (let [t' (max t rt now)]
-    (cond
-      (= t' t rt) [t' (inc (max c rc))]
-      (= t' t)    [t' (inc c)]
-      (= t' rt)   [t' (inc rc)]
-      :else       [t' 0])))
+    (cond (= t' t rt) (advance [t' (max c rc)])
+          (= t' t) (advance clock)
+          (= t' rt) (advance remote)
+          :else [t' 0])))
 
 (defn later
   "The later of two timestamps."
