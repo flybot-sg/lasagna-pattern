@@ -542,18 +542,10 @@
   (and (symbol? x) (= \? (first (name x)))))
 
 (defn- hlc?
-  "Is `h` a timestamp a client may send, `[wall-ms counter]`: both
-   non-negative ints, the counter one that a clock counts up to? A clock goes
-   on to the next ms rather than past its largest counter (see
-   `sg.flybot.lasagna.sync.hlc/tick`), so a larger one is refused, whatever
-   the wall time: a replica's clock could not count on from it."
+  "Is `h` a timestamp a client may send? The clock decides, see
+   `sg.flybot.lasagna.sync.hlc/timestamp?`."
   [h]
-  (and (vector? h)
-       (= 2 (count h))
-       (every? #(and (int? %) (not (neg? %))) h)
-       ;; asked of the clock itself, so that the limit is kept there alone
-       (let [c (peek h)]
-         (= [0 c] (sg.flybot.lasagna.sync.hlc/tick [0 (dec c)] 0)))))
+  (sg.flybot.lasagna.sync.hlc/timestamp? h))
 
 ^:rct/test
 (comment

@@ -80,3 +80,15 @@
   (too-far? [10000 0] 1000 5000) ;=> true
   (too-far? [5000 0] 1000 5000) ;=> false
   )
+
+(defn timestamp?
+  "Is `x` a valid timestamp, `[wall-ms counter]`: both non-negative ints, the
+   counter at most `max-counter`? A clock goes on to the next ms rather than
+   past its largest counter (see `tick`), so a larger one is not valid,
+   whatever the wall time: a clock could not count on from it. The wall time
+   itself has no upper limit here; see `too-far?` for one relative to now."
+  [x]
+  (and (vector? x)
+       (= 2 (count x))
+       (every? #(and (int? %) (not (neg? %))) x)
+       (<= (peek x) max-counter)))
