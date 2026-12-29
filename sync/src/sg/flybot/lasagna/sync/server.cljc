@@ -70,44 +70,64 @@
   [{:keys [registry send accept] :or {accept (fn [_ cb] (cb {:result :ok}))}}]
   (assert (fn? send) "start needs a :send function")
   (let [reg (atom registry)
-        apply! (partial sg.flybot.lasagna.sync.server/apply! reg send)]
+        apply! (partial sg.flybot.lasagna.sync.server/apply! reg send)
+        ;; before a change is answered: read what the source could not be
+        ;; read at before, where the change's subscription reads
+        read-first!
+          (fn [sub]
+            (when (sg.flybot.lasagna.sync/unread? @reg sub)
+              (apply! (fn [r] (sg.flybot.lasagna.sync/read-unread r sub)))))]
     (reify
       Server
         (registry [_] @reg)
         (receive! [this msg] (receive! this msg {}))
         (receive! [_ msg opts]
-          ;; only a map can be a change; `sync/handle` answers all else,
-          ;; also what is no message at all
-          (if-not (and (map? msg) (= :change (:type msg)))
-            (apply! #(sync/handle % msg opts))
-            ;; a change is checked against the canonical state: read first
-            ;; what the source could not be read at before, where its
-            ;; subscription reads
-            (let [{:keys [sub change-id]} msg
-                  _ (when (sync/unread? @reg sub)
-                      (apply! #(sync/read-unread % sub)))
-                  {:keys [proposal error]}
-                    (if-let [problem (sync/message-problem msg)]
-                      {:error {:type :bad-message :message problem}}
-                      (sync/propose @reg sub msg))]
-              (cond error (apply! #(sync/reject %
-                                                {:sub sub :change-id change-id}
-                                                error))
-                    (empty? (:paths proposal)) (apply! #(sync/commit %
-                                                                     proposal))
-                    :else (accept proposal
-                                  (fn [{:keys [error]}]
-                                    (if error
-                                      (apply! #(sync/reject % proposal error))
-                                      (apply! #(sync/commit % proposal)))))))))
+          (let [refusal (sg.flybot.lasagna.sync/refusal msg :reject)]
+            (cond refusal (do (when (= :reject (:type refusal))
+                                (read-first! (:sub refusal)))
+                              (send refusal))
+                  (not= :change (:type msg))
+                    (apply! #(sg.flybot.lasagna.sync/handle % msg opts))
+                  ;; the accept step; a change is checked against the canonical
+                  ;; state
+                  :else (let [{:keys [sub change-id]} msg
+                              _ (read-first! sub)
+                              {:keys [proposal error]}
+                                (sg.flybot.lasagna.sync/propose @reg sub msg)]
+                          (cond error (apply! #(sg.flybot.lasagna.sync/reject
+                                                 %
+                                                 {:sub sub :change-id change-id}
+                                                 error))
+                                (empty? (:paths proposal))
+                                  (apply!
+                                    #(sg.flybot.lasagna.sync/commit % proposal))
+                                :else
+                                  (accept
+                                    proposal
+                                    (fn [{:keys [error]}]
+                                      (if error
+                                        (apply! #(sg.flybot.lasagna.sync/reject
+                                                   %
+                                                   proposal
+                                                   error))
+                                        (apply! #(sg.flybot.lasagna.sync/commit
+                                                   %
+                                                   proposal))))))))))
         (resync! [this pred] (resync! this pred {}))
-        (resync! [_ pred opts] (apply! #(sync/resync-where % pred opts)))
+        (resync! [_ pred opts]
+          (apply! #(sg.flybot.lasagna.sync/resync-where % pred opts)))
         (detach! [_ ids]
-          (let [now (hlc/now-ms)]
-            (swap! reg #(reduce (fn [r id] (sync/detach r id now)) % ids))))
-        (expire! [_ ttl] (swap! reg sync/expire (hlc/now-ms) ttl))
+          (let [now (sg.flybot.lasagna.sync.hlc/now-ms)]
+            (swap! reg #(reduce (fn [r id]
+                                  (sg.flybot.lasagna.sync/detach r id now))
+                          %
+                          ids))))
+        (expire! [_ ttl]
+          (swap! reg sg.flybot.lasagna.sync/expire
+            (sg.flybot.lasagna.sync.hlc/now-ms)
+            ttl))
         (notify! [this] (notify! this {}))
-        (notify! [_ opts] (apply! #(sync/notify % opts))))))
+        (notify! [_ opts] (apply! #(sg.flybot.lasagna.sync/notify % opts))))))
 
 ^:rct/test
 (comment

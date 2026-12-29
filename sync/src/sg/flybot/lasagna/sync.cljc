@@ -1211,6 +1211,24 @@
   "`sg.flybot.lasagna.sync.evaluation/run`, which answers for it; here for those who call it here."
   sg.flybot.lasagna.sync.evaluation/run)
 
+(defn refusal
+  "The answer to client message `msg`, judged as it came, when it is
+   malformed (see `message-problem`); nil when it is well formed. `msg` may
+   be anything, also what is no map.
+
+   The answer is a server message with a `:bad-message` error: an `:error`,
+   whose `:sub` is nil when `msg` is not a map. For a malformed `:change`,
+   `change-answer` says which: `:reject`, with the `:change-id`, so that the
+   client ends its pending change, where the caller has an accept step; or
+   `:error`, as for any other message, where it has none."
+  [msg change-answer]
+  (when-let [problem (message-problem msg)]
+    (let [err {:type :bad-message :message problem}
+          sub (when (map? msg) (:sub msg))]
+      (if (and (map? msg) (= :change (:type msg)) (= :reject change-answer))
+        {:type :reject :sub sub :change-id (:change-id msg) :error err}
+        (error-msg sub err)))))
+
 (defn- same-elements?
   "Sets `a` and `b`, of the same size: is each element of `a` the same
    value as its own element of `b`? Elements one holds as the other does
@@ -1678,19 +1696,16 @@
    - `{:type :unsubscribe :sub id}`
    - `{:type :resync :sub id}`
 
-   A malformed message (see `message-problem`) leaves the registry
-   unchanged and is answered with a `:bad-message` error, whose `:sub` is
-   nil when the message is not a map.
+   A malformed message (see `refusal`) leaves the registry unchanged and is
+   answered with a `:bad-message` error, whose `:sub` is nil when the
+   message is not a map.
 
    A `:change` needs an accept step: use `propose` / `commit` / `reject`, or
    `sg.flybot.lasagna.sync.server`, which does that for you."
   ([reg msg] (handle reg msg {}))
   ([reg msg {:keys [data]}]
-   (if-let [problem (message-problem msg)]
-     [reg
-      [(error-msg (when (map? msg) (:sub msg))
-                  (:error (sg.flybot.lasagna.sync.evaluation/error :bad-message
-                                                                   problem)))]]
+   (if-let [answer (refusal msg :error)]
+     [reg [answer]]
      (let [{:keys [type sub pattern mode scope version retry]} msg]
        (case type
          :subscribe (subscribe reg

@@ -1012,8 +1012,9 @@
 
   {:ticket/id #uuid "3c1a6c88-685b-48f1-b3b0-93fc3f0d8077"
    :ticket/about [sg.flybot.lasagna.sync.server/start sg.flybot.lasagna.sync/handle sg.flybot.lasagna.sync/message-problem]
+   :ticket/fixed-by "pwtrloqnnynmvoqtpwrnmxsrstsmvsup"
    :ticket/number "shape-1"
-   :ticket/state :open
+   :ticket/state :fixed
    :ticket/title "Whether a client message is well formed, and how a malformed one is answered, is decided in both sync and sync.server"
    :ticket/type :shape
    :ticket/why "receive! must read :type to pick out a :change before sync/handle has judged the message, so it has to know by itself that a message is a map. It also turns message-problem into a :bad-message error a second time, because handle answers a malformed :change with an :error, without the :change-id, where the client needs a :reject to end its pending change. Better in sync: one function that judges a message as it came and either gives the answer to send (:error, or :reject for a :change) or says it is well formed. handle and receive! would both start from it, and the server would keep only the accept step."}
