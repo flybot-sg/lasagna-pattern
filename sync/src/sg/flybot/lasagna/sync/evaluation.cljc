@@ -99,18 +99,27 @@
          e
          (error :invalid-schema (ex-message* e)))))
 
+(defn- compile-opts
+  "The pattern compiler's options from `opts`, over the sandbox's. A `:resolve`
+   or `:eval-fn` that is nil or false counts as not given, so the sandbox's own
+   stays in force for it."
+  [opts]
+  (merge sandbox/opts
+         (cond-> (select-keys opts compile-opt-keys)
+           (not (:resolve opts)) (dissoc :resolve)
+           (not (:eval-fn opts)) (dissoc :eval-fn))))
+
 (defn ^:no-doc compile*
   "Compile `pattern`, sandboxed unless `opts` give their own `:resolve` /
-   `:eval-fn`. Returns `{:matcher f}`, an `:invalid-schema` error map when the
-   `:schema` of `opts` is no schema, or an `:invalid-pattern` one."
+   `:eval-fn` (nil or false is not giving one). Returns `{:matcher f}`, an
+   `:invalid-schema` error map when the `:schema` of `opts` is no schema, or an
+   `:invalid-pattern` one."
   [pattern opts]
   (or (schema-error (:schema opts))
       ;; a client's pattern is untrusted input: however it fails to compile, it
       ;; is that subscription's :invalid-pattern, refused without harm
       (try (sandbox/check-depth! pattern)
-           (let [m (impl/compile-pattern
-                     pattern
-                     (merge sandbox/opts (select-keys opts compile-opt-keys)))]
+           (let [m (impl/compile-pattern pattern (compile-opts opts))]
              (if-let [f (impl/compile-failure m)]
                (error :invalid-pattern (:reason f))
                {:matcher m}))
@@ -118,6 +127,30 @@
                      :cljs :default)
              e
              (error :invalid-pattern (ex-message* e))))))
+
+^:rct/test
+(comment
+  (= (run '{:a (?a :when read-string)} {:a "1"} {:resolve nil})
+     {:error {:type :invalid-pattern
+              :message "Predicate not allowed in sandboxed patterns"}})
+  ;=> true
+  (= (get-in (run '{:a (?a :when small?)}
+                  {:a 3}
+                  {:resolve (sandbox/resolver (assoc sandbox/safe-predicates
+                                                'small? (fn [x] (< x 10))))
+                   :eval-fn nil})
+             [:result 'a])
+     3)
+  ;=> true
+  (= (get-in (run '{:xs ?xs}
+                  {:xs (reify
+                         clojure.lang.Seqable
+                           (seq [_] (list {:id 1 :pw "pw"})))}
+                  {:schema {:xs (schema/seq-of {:id :number})} :resolve nil})
+             [:result 'xs])
+     [{:id 1}])
+  ;=> true
+)
 
 (defn- plain-node
   [node]
