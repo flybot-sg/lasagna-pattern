@@ -2977,7 +2977,7 @@
    :ticket/about [sg.flybot.lasagna.sync.hlc/observe sg.flybot.lasagna.sync.hlc/tick sg.flybot.lasagna.sync.lww/hlc?]
    :ticket/number "shape-3"
    :ticket/source "the mend of 1-62"
-   :ticket/state :found
+   :ticket/state :open
    :ticket/title "What a valid timestamp is gets decided in lww, though only the clock in hlc knows which stamps it can issue and step past"
    :ticket/type :shape
    :ticket/why "hlc defines the form [wall-ms counter] and how far the counter goes, while lww/hlc? checks that form itself and has to probe tick to learn the limit. A predicate for a valid timestamp in sg.flybot.lasagna.sync.hlc, beside tick and observe, would keep form and limit in one place, and could also decide about wall times of 2^53-1 ms or more. lww would then only call it and turn a false into :invalid-delta."}
