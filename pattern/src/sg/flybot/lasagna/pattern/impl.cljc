@@ -253,25 +253,50 @@
   "The types of the sub-matchers whose :val is a zipper, not a value."
   #{:subseq :collect})
 
+(defn- finish
+  "The result of `step`: a result, or a suspension {::run (fn [] step), ::then
+   (fn [result] step)}. What is still to do is kept in a list, not on the
+   stack."
+  [step]
+  (loop [step step
+         thens ()]
+    (if-let [run (::run step)]
+      (recur (run) (conj thens (::then step)))
+      (if-let [f (peek thens)]
+        (recur (f step) (pop thens))
+        step))))
+
 (defn matcher
   "Create a matcher function with metadata tracking its type. `::under` names
    the matchers it runs, `::binds` a symbol it binds, and `::tests?` that it
-   tests the value. A matcher of a value made while `*opaque*` is bound does
+   tests the value. `::suspends?` tells that `f` returns a step, see `finish`.
+   A matcher of a value made while `*opaque*` is bound does
    not run on a value `*opaque*` flags. It fails with :opaque when it or a
    matcher under it tests. Else it binds an Unknown to each variable under
    it and records the value in :opaque at path []."
-  [mt f & {::keys [under binds] :as other}]
+  [mt f & {::keys [under binds suspends?] :as other}]
   (let [tests? (boolean (or (::tests? other) (some (comp ::tests? meta) under)))
-        syms (cond-> (into #{} (mapcat (comp ::vars meta)) under) binds (conj binds))]
-    (with-meta (if-let [opaque (when-not (zipper-matcher-types mt) *opaque*)]
-                 (fn [mr]
-                   (let [v (:val mr)]
-                     (cond
-                       (not (opaque v)) (f mr)
-                       tests? (opaque-failure v)
-                       :else (reduce #(-bind %1 %2 (->Unknown v)) (update mr :opaque assoc [] v) syms))))
-                 f)
-      (-> other (dissoc ::under ::binds) (assoc ::matcher-type mt ::tests? tests? ::vars syms)))))
+        ;; adds to the larger set, so that a long run shares its sets
+        syms (reduce (fn [a b]
+                       (if (< (count a) (count b)) (into b a) (into a b)))
+               (if binds #{binds} #{})
+               (map (comp ::vars meta) under))
+        run (if-let [opaque (when-not (zipper-matcher-types mt) *opaque*)]
+              (fn [mr]
+                (let [v (:val mr)]
+                  (cond (not (opaque v)) (f mr)
+                        tests? (opaque-failure v)
+                        :else (reduce #(-bind %1 %2 (->Unknown v))
+                                (update mr :opaque assoc [] v)
+                                syms))))
+              f)]
+    (with-meta (if suspends? (comp finish run) run)
+      (cond-> (-> other
+                  (dissoc ::under ::binds ::suspends?)
+                  (assoc ::matcher-type mt
+                         ::tests? tests?
+                         ::vars syms))
+        suspends? (assoc ::start run)))))
 
 ^:rct/test
 (comment
@@ -387,24 +412,38 @@
   ;=> '[{a false} {a true}]
   )
 
-;;## Alternatives
+(defn- start
+  "Run matcher `m` on `mr` up to its first suspension: a step, as `finish`
+   takes it."
+  [m mr]
+  ((::start (meta m) m) mr))
 
+;;## Alternatives
 (defn- first-match
   "[i result] of the first of `matchers` that matches `mr` and meets no
    opaque value, else of the first that matches. Else [nil failure], the
    first :opaque failure or else the deepest one, nil when there is no
-   matcher. Each matcher runs on `mr` without its opaque values."
-  [matchers mr]
-  (let [mr (without-opaque mr)]
-    (loop [i 0 opaque-match nil opaque-fail nil best-fail nil]
-      (if (< i (count matchers))
-        (let [result ((nth matchers i) mr)]
-          (cond
-            (= :opaque (:matcher-type result)) (recur (inc i) opaque-match (or opaque-fail result) best-fail)
-            (failure? result) (recur (inc i) opaque-match opaque-fail (deeper-failure best-fail result))
-            (:opaque result) (recur (inc i) (or opaque-match [i result]) opaque-fail best-fail)
-            :else [i result]))
-        (or opaque-match [nil (or opaque-fail best-fail)])))))
+   matcher. Each matcher runs on `mr` without its opaque values.
+   With `i` and what the matchers before it gave, the step from there on, for
+   an `mr` without opaque values."
+  ([matchers mr]
+   (finish (first-match matchers (without-opaque mr) 0 nil nil nil)))
+  ([matchers mr i opaque-match opaque-fail best-fail]
+   (if (< i (count matchers))
+     ;; suspends for each matcher, as there may be many
+     {::run #(start (nth matchers i) mr)
+      ::then
+        (fn [result]
+          (let [more (partial first-match matchers mr (inc i))]
+            (cond (= :opaque (:matcher-type result))
+                    (more opaque-match (or opaque-fail result) best-fail)
+                  (failure? result) (more opaque-match
+                                          opaque-fail
+                                          (deeper-failure best-fail result))
+                  (:opaque result)
+                    (more (or opaque-match [i result]) opaque-fail best-fail)
+                  :else [i result])))}
+     (or opaque-match [nil (or opaque-fail best-fail)]))))
 
 ^:rct/test
 (comment
@@ -431,10 +470,12 @@
   [matchers]
   (if (seq matchers)
     (let [matchers (vec matchers)]
-      (matcher :or
-               (fn [mr]
-                 (restore-opaque (second (first-match matchers mr)) (:opaque mr)))
-               ::under matchers))
+      (matcher
+        :or (fn [mr]
+              {::run #(first-match matchers (without-opaque mr) 0 nil nil nil)
+               ::then (fn [[_ result]] (restore-opaque result (:opaque mr)))})
+        ::under matchers
+        ::suspends? true))
     identity))
 
 ^:rct/test
@@ -663,26 +704,37 @@
   ;=>> [{:reason "unexpected end of sequence"} failure?]
   )
 
+(defn- then
+  "The step that runs `m` on `mr` and goes on with `f` of its result. When `m`
+   may suspend, it does not run yet, so a chain of such matchers nests no
+   calls."
+  [m mr f]
+  (if (::start (meta m)) {::run #(start m mr) ::then f} (f (m mr))))
+
 (defn- remember-failures
   "`nxt`, the matchers after a part of variable length. Where it failed, it
    does not run again for the same values of its variables. Keeps the last
-   failure of each position only, which bounds the memory a match takes."
+   failure of each position only, which bounds the memory a match takes.
+   Always suspends, whatever `nxt` is."
   [nxt]
-  (let [syms (::vars (meta nxt))]
-    (with-meta
-      (fn [{:keys [val vars failures] :as zmr}]
-        (step!)
-        (let [k [nxt (index-of val)]
-              [seen failure] (some-> failures deref (get k))
-              same? #(and (= (contains? seen %) (contains? vars %))
-                          (identical? (get seen %) (get vars %)))]
-          (if (and failure (every? same? syms))
-            failure
-            (let [result (nxt zmr)]
-              (when (and failures (failure? result))
-                (vswap! failures assoc k [vars result]))
-              result))))
-      (meta nxt))))
+  (let [syms (::vars (meta nxt))
+        run (fn [{:keys [val vars failures] :as zmr}]
+              (step!)
+              (let [k [nxt (index-of val)]
+                    [seen failure] (some-> failures
+                                           deref
+                                           (get k))
+                    same? #(and (= (contains? seen %) (contains? vars %))
+                                (identical? (get seen %) (get vars %)))]
+                (if (and failure (every? same? syms))
+                  failure
+                  (then nxt
+                        zmr
+                        (fn [result]
+                          (when (and failures (failure? result))
+                            (vswap! failures assoc k [vars result]))
+                          result)))))]
+    (with-meta (comp finish run) (assoc (meta nxt) ::start run))))
 
 ^:rct/test
 (comment
@@ -776,19 +828,39 @@
   ;=> '[true {a 0} [1]]
   )
 
+(defn- in-order
+  "A sub-matcher that runs `children`, which expand-optionals returned, one
+   after the other. The last one, which holds the rest of the sequence after an
+   optional, may suspend."
+  [children]
+  (let [before (butlast children)
+        end (last children)]
+    (matcher :subseq
+               (fn [zmr]
+                 (let [zmr' (reduce (fn [acc child]
+                                      (let [result (child acc)]
+                                        (if (failure? result)
+                                          (reduced result)
+                                          result)))
+                              zmr
+                              before)]
+                   (if (or (nil? end) (failure? zmr')) zmr' (start end zmr'))))
+             ::under children
+             ::suspends? true)))
+
 (defn mzoption
   "a sub-matcher matches to `child` optionally, and takes the element when it
    can. With no element, `missing`, when there is one, matches nil."
-  ([child]
-   (mzoption child nil))
+  ([child] (mzoption child nil))
   ([child missing]
-   (matcher :subseq
-            child
+   (matcher :subseq child
             ::under [child]
             ::optional (fn [c nxt]
                          (remember-failures
-                          (mor [(mzsubseq (cons (mzone c) nxt) nil)
-                                (mzsubseq (cond->> nxt missing (cons (mzmissing missing))) nil)]))))))
+                           (mor [(in-order (cons (mzone c) nxt))
+                                 (in-order (cond->> nxt
+                                             missing (cons (mzmissing
+                                                             missing))))]))))))
 
 ^:rct/test
 (comment
@@ -935,19 +1007,24 @@
   )
 
 (defn- try-lengths
-  "Try matching at different lengths in order, returns first success or failure.
+  "Try matching at different lengths in order, gives first success or failure:
+   a step, which suspends when `nxt-matcher` may, as remember-failures does.
    `lengths` is a seq of lengths to try (e.g., (range min max) or (range max min -1)).
    `items`, `positions` and `opaques` are what try-match-elements returns."
-  [zmr [items positions opaques] lengths nxt-matcher sym]
-  (loop [[len & more] lengths]
-    (if (nil? len)
-      (fail "no length worked" :subseq items)
-      (let [attempt (nxt-matcher (assoc zmr :val (nth positions len)))]
-        (if (failure? attempt)
-          (recur more)
-          (let [met (apply merge (keep (fn [[i o]] (when (< i len) o)) opaques))]
-            (cond-> (merge-vars zmr (cond-> attempt met (update :opaque merge met)))
-              sym (-bind sym (unknown-or met (take len items))))))))))
+  [zmr [items positions opaques :as found] lengths nxt-matcher sym]
+  (if-let [[len & more] (seq lengths)]
+    (then nxt-matcher
+          (assoc zmr :val (nth positions len))
+          (fn [attempt]
+            (if (failure? attempt)
+              (try-lengths zmr found more nxt-matcher sym)
+              (let [met (apply merge
+                          (keep (fn [[i o]] (when (< i len) o)) opaques))]
+                (cond-> (merge-vars zmr
+                                    (cond-> attempt
+                                      met (update :opaque merge met)))
+                  sym (-bind sym (unknown-or met (take len items))))))))
+    (fail "no length worked" :subseq items)))
 
 ^:rct/test
 (comment
@@ -977,23 +1054,32 @@
    (let [zc (mzone child)]
      (if (contains? opts :max-len)
        ;; Dynamic matching - determine length at runtime based on actual sequence
-       (vary-meta zc assoc
-                  ::optional (fn [_c nxt]
-                               (let [nxt-matcher (remember-failures (mzsubseq nxt nil))]
-                                 (matcher :subseq
-                                          (fn [zmr]
-                                            ;; Collect all matching elements up to max-len (nil = unbounded)
-                                            (let [[items :as found] (try-match-elements child zmr max-len)
-                                                  item-count (count items)]
-                                              (if (< item-count min-len)
-                                                (fail (str "need at least " min-len " elements, got " item-count) :subseq items)
-                                                ;; Generate length sequence based on greedy vs lazy
-                                                (let [lengths (if greedy?
-                                                                (range item-count (dec min-len) -1)
-                                                                (range min-len (inc item-count)))]
-                                                  (try-lengths zmr found lengths nxt-matcher sym)))))
-                                          ::under (cons zc nxt)
-                                          ::binds sym))))
+       (vary-meta
+         zc
+         assoc
+         ::optional
+         (fn [_c nxt]
+           (let [nxt-matcher (remember-failures (in-order nxt))]
+             (matcher
+               :subseq
+                 (fn [zmr]
+                   ;; Collect all matching elements up to max-len (nil = unbounded)
+                   (let [[items :as found]
+                           (try-match-elements child zmr max-len)
+                         item-count (count items)]
+                     (if (< item-count min-len)
+                       (fail (str "need at least " min-len
+                                  " elements, got " item-count)
+                             :subseq
+                             items)
+                       ;; Generate length sequence based on greedy vs lazy
+                       (let [lengths (if greedy?
+                                       (range item-count (dec min-len) -1)
+                                       (range min-len (inc item-count)))]
+                         (try-lengths zmr found lengths nxt-matcher sym)))))
+               ::under (cons zc nxt)
+               ::binds sym
+               ::suspends? true))))
        ;; Fixed length - match exactly min-len elements
        (mzsubseq (repeat min-len zc) sym)))))
 
@@ -2221,10 +2307,45 @@
               (throw e))))))
     (meta m)))
 
+(defn- stack-exhausted?
+  "Whether `e` itself, not a cause of it, is the platform's stack exhaustion."
+  [e]
+  #?(:clj (instance? StackOverflowError e)
+     :cljs (and (instance? js/Error e)
+                ;; the names and texts of the JS engines
+                (contains? #{"RangeError" "InternalError"} (.-name e))
+                (boolean (re-find #"call stack|too much recursion"
+                                  (str (.-message e)))))
+     :default (instance? System.InsufficientExecutionStackException e)))
+
+(defn- within-stack
+  "What `f` returns. Throws an ExceptionInfo when it exhausts the stack: `what`
+   is nested too deep. An evaluator may wrap the exhaustion in an exception of
+   its own, so the causes count too. Anything else `f` throws passes as it is."
+  [what f]
+  (try (f)
+       (catch #?(:clj Throwable
+                 :cljs :default
+                 :default Exception)
+         e
+         (throw (if (some stack-exhausted?
+                          (take-while some? (iterate ex-cause e)))
+                  (ex-info (str what " is nested too deep") {} e)
+                  e)))))
+
 (defn compile-pattern
   "Compile a pattern through two phases:
    1. Rewrite: Transform syntax sugar to core (? :type ...) patterns
    2. Compile: Build matcher functions from core patterns
+
+   A pattern nested too deep for the stack, a fn form in it included, fails to
+   compile as an invalid one does: its matcher always fails, see
+   `compile-failure`. A :schema that is none, or is nested too deep, throws an
+   ExceptionInfo.
+   The length of a pattern does not matter: a flat run of optional or repeated
+   items, however long, does not exhaust the stack when it matches. What a
+   predicate or lazy data throws during a match, an assertion included,
+   reaches the caller unchanged.
 
    Options (optional second argument):
      :rules   - additional rewrite rules run BEFORE defaults (separate pass)
@@ -2254,29 +2375,41 @@
      ;; With custom resolver/evaluator (e.g., SCI for security/CLJS)
      (compile-pattern '(? :pred odd?)
                       {:resolve sci/resolve :eval-fn sci/eval})"
-  ([ptn]
-   (compile-pattern ptn nil))
+  ([ptn] (compile-pattern ptn nil))
   ([ptn {:keys [rules only schema resolve eval-fn opaque max-steps]}]
-   (let [schema (some-> schema schema/get-schema-info)]
+   (let [schema (within-stack "The schema"
+                              #(some-> schema
+                                       schema/get-schema-info))]
      (try
-       (let [rewritten (cond
-                         only (rewrite-pattern ptn only)
+       (within-stack
+         "The pattern"
+         (fn []
+           (let [rewritten
+                   (cond only (rewrite-pattern ptn only)
                          rules (-> ptn
-                                   (rewrite-pattern rules)  ; custom rules first
-                                   (rewrite-pattern default-rewrite-rules))  ; then defaults
+                                   (rewrite-pattern rules) ; custom rules first
+                                   (rewrite-pattern default-rewrite-rules)) ; then defaults
                          :else (rewrite-pattern ptn default-rewrite-rules))
-             checked (schema/check-pattern! rewritten schema core-pattern? (or opaque (constantly false)))]
-         (binding [*resolve-sym* (or resolve *resolve-sym*)
-                   *eval-form* (or eval-fn *eval-form*)
-                   *opaque* (or opaque *opaque*)]
-           (let [m (core->matcher checked)]
-             (when-not (value-matcher? m)
-               (throw (ex-info (str "Not a pattern: " (pr-str ptn)) {:pattern ptn})))
-             (cond-> m
-               schema    (schema/wrap-with-schema-filter schema failure?)
-               max-steps (limit-steps max-steps)))))
-       (catch #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) e
-         (let [f (fail (ex-message e) (if (::schema/undeclared (ex-data e)) :schema :pattern) nil)]
+                 checked (schema/check-pattern! rewritten
+                                                schema
+                                                core-pattern?
+                                                (or opaque (constantly false)))]
+             (binding [*resolve-sym* (or resolve *resolve-sym*)
+                       *eval-form* (or eval-fn *eval-form*)
+                       *opaque* (or opaque *opaque*)]
+               (let [m (core->matcher checked)]
+                 (when-not (value-matcher? m)
+                   (throw (ex-info (str "Not a pattern: " (pr-str ptn))
+                                   {:pattern ptn})))
+                 (cond-> m
+                   schema (schema/wrap-with-schema-filter schema failure?)
+                   max-steps (limit-steps max-steps)))))))
+       (catch #?(:cljs ExceptionInfo
+                 :default clojure.lang.ExceptionInfo)
+         e
+         (let [f (fail (ex-message e)
+                       (if (::schema/undeclared (ex-data e)) :schema :pattern)
+                       nil)]
            (with-meta (constantly f) {::compile-failure f})))))))
 
 ^:rct/test
@@ -2356,6 +2489,31 @@
   (:opaque ((compile-pattern '[?x ?more*] {:schema (schema/info {:type :seq :positional? true :child-schema {0 :number 1 :string}}) :opaque :error}) (vmr [1 {:error 1}])))
   ;=> {[1] {:error 1}}
   )
+
+^:rct/test
+(comment
+  (= (let [m (compile-pattern (vec (repeat 20000 '?_?)))]
+       (try (let [r (m (vmr []))]
+              (if (failure? r) [:failure (:matcher-type r)] [:match (:val r)]))
+            (catch Throwable t [:thrown (.getName (class t))])))
+     [:match []])
+  ;=> true
+  (= (let [m (compile-pattern (vec (repeat 20000 '?_*)))]
+       (try (let [r (m (vmr []))]
+              (if (failure? r) [:failure (:matcher-type r)] [:match (:val r)]))
+            (catch Throwable t [:thrown (.getName (class t))])))
+     [:match []])
+  ;=> true
+  (= (try (let [r ((compile-pattern
+                     {:a (list '?
+                               :pred
+                               (fn [_] (throw (StackOverflowError. "boom"))))})
+                    (vmr {:a 1}))]
+            (if (failure? r) [:failure (:matcher-type r)] [:match (:val r)]))
+          (catch Throwable t [:thrown (.getName (class t)) (ex-message t)]))
+     [:thrown "java.lang.StackOverflowError" "boom"])
+  ;=> true
+)
 
 (defn compile-failure
   "The failure of `m` when compile-pattern could not compile its pattern,
