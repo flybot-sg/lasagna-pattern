@@ -2085,7 +2085,6 @@ It has 427 lines of code, docstrings, comments and :examples aside; more than 30
 It has 306 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
 
   {:ticket/id #uuid "72d8a6be-09ba-4864-a340-fbdeca0efff4"
-   :ticket/about [sg.flybot.lasagna.sync/refresh]
    :ticket/note "deliver-changed! in connection.cljc has the same gap: it compares with the last result and forgets the error in between."
    :ticket/number "1-44"
    :ticket/repro ";; A :view subscription that recovers from an error to its previous result never tells the client

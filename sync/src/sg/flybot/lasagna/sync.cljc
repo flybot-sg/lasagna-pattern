@@ -52,7 +52,8 @@
             [sg.flybot.lasagna.sync.client-view :as client-view]
             sg.flybot.lasagna.sync.delivery
             sg.flybot.lasagna.sync.proposal
-            sg.flybot.lasagna.sync.replication))
+            sg.flybot.lasagna.sync.replication
+            sg.flybot.lasagna.sync.result))
 
 (declare notify*)
 
@@ -628,44 +629,54 @@
   [d old new]
   (when-not (value/same-value? old new) (-diff d old new)))
 
-(defn- refresh
-  "Re-run a subscription. Returns `[sub message-or-nil]`.
+(defn- difference
+  "`diff` with the registry's `ViewDelta`: what `sync.result` is given, once
+   the registry is filled in."
+  {:examples
+     {[{:sg.flybot.lasagna.sync/opts {:delta replace-delta}} {:a 1} {:a 2}]
+        {:replace {:a 2}}
+      [{:sg.flybot.lasagna.sync/opts {:delta replace-delta}} {:a 1} {:a 1}] nil
+      [{:sg.flybot.lasagna.sync/opts {:delta replace-delta}} {:a 1} nil]
+        {:replace nil}}}
+  [reg old new]
+  (diff (:delta (:sg.flybot.lasagna.sync/opts reg)) old new))
 
-   - error, same as last time           -> no message
-   - error                              -> :error, last result kept
-   - no result sent yet, or `snapshot?` -> :snapshot
-   - result unchanged                   -> no message
-   - result changed                     -> :push with a delta from the last
-                                           sent result"
-  [opts sub id {:keys [snapshot? origin]}]
-  (let [{:keys [result error]} (evaluation/evaluate (:matcher sub)
-                                                    (:data sub)
-                                                    (assoc opts
-                                                      ::context {:sub id}))]
-    (cond error (if (= error (:error sub))
-                  [sub nil]
-                  [(assoc sub :error error) (message/error-msg id error)])
-          (or snapshot? (not (contains? sub :result)))
-            (let [sub (-> sub
-                          (dissoc :error)
-                          (assoc :result result)
-                          (update :version inc))]
-              [sub (message/snapshot-msg id sub)])
-          :else (let [sub (dissoc sub :error)
-                      delta (diff (:delta opts) (:result sub) result)]
-                  (if (nil? delta)
-                    [sub nil]
-                    (let [base (:version sub)
-                          sub (assoc sub
-                                :result result
-                                :version (inc base))]
-                      [sub
-                       (cond-> {:type :push
-                                :sub id
-                                :base base
-                                :version (:version sub)
-                                :delta delta}
-                         (some? origin) (assoc :origin origin))]))))))
+(defn- resubscribed
+  "Existing subscription `id` taken up again by a client that `msgs` bring up
+   to date (see `resume`). A `:view` subscription follows its new tree at
+   once."
+  {:examples {[{:sg.flybot.lasagna.sync/subs
+                  {:s {:mode :replica :version 1 :data {:a 1} :detached-at 5}}}
+               :s {:data {:a 2} :retry true}
+               [{:type :resumed :sub :s :version 1 :digest "d"}]]
+                [{:sg.flybot.lasagna.sync/subs
+                    {:s {:mode :replica :version 1 :data {:a 2} :retry? true}}}
+                 [{:type :resumed :sub :s :version 1 :digest "d"}]]
+              [{:sg.flybot.lasagna.sync/subs
+                  {:s {:mode :replica :version 1 :data {:a 1} :retry? true}}} :s
+               {:data {:a 1}} [{:type :resumed :sub :s :version 1 :digest "d"}]]
+                [{:sg.flybot.lasagna.sync/subs
+                    {:s {:mode :replica :version 1 :data {:a 1} :retry? false}}}
+                 [{:type :resumed :sub :s :version 1 :digest "d"}]]}}
+  [reg id {:keys [data retry]} msgs]
+  (let [reg (update-in reg
+                       [:sg.flybot.lasagna.sync/subs id]
+                       #(-> %
+                            (assoc :data data
+                                   :retry? (boolean retry))
+                            (dissoc :detached-at)))]
+    (if (sg.flybot.lasagna.sync.subscription/replica?
+          (get-in reg [:sg.flybot.lasagna.sync/subs id]))
+      [reg msgs]
+      (let [[reg msg] (sg.flybot.lasagna.sync.result/followed
+                        (partial difference reg)
+                        reg
+                        id
+                        {})
+            version (get-in reg [:sg.flybot.lasagna.sync/subs id :version])]
+        ;; only the new push: the missed ones are in the history already
+        [(first (recorded [reg [msg]]))
+         (sg.flybot.lasagna.sync.result/resumed-messages msgs version msg)]))))
 
 (defn subscribe
   "Add subscription `id` and evaluate it once. Returns `[registry messages]`,
@@ -704,109 +715,96 @@
    all of it, as one value when the list has no declared identity.
 
    An existing subscription with the same id is otherwise replaced."
-  [reg id {:keys [pattern data mode retry] :as sub-opts}]
-  (let [opts (::opts reg)
-        resumed (resume reg id sub-opts)
-        {:keys [matcher] :as compiled} (when-not resumed
-                                         (evaluation/compile* pattern opts))
-        ;; a :replica pattern runs on the client; an invalid one fails the
-        ;; same way on any data, so try it once on none
-        checked
-          (when (and matcher (= :replica mode))
-            (evaluation/evaluate matcher {} (assoc opts ::context {:sub id})))
-        reg (if resumed reg (update reg ::subs dissoc id))]
-    (cond resumed (let [reg (update-in reg
-                                       [::subs id]
-                                       #(-> %
-                                            (assoc :data data
-                                                   :retry? (boolean retry))
-                                            (dissoc :detached-at)))
-                        sub (get-in reg [::subs id])]
-                    (if (subscription/replica? sub)
-                      [reg resumed]
-                      ;; a :view subscription follows its new tree at once: a push of
-                      ;; the difference before :resumed, or an error after it
-                      (let [[sub msg] (refresh opts sub id {})
-                            reg (assoc-in reg [::subs id] sub)
-                            done (assoc (peek resumed) :version (:version sub))]
-                        (case (:type msg)
-                          :push (let [[reg _] (recorded [reg [msg]])]
-                                  [reg (conj (pop resumed) msg done)])
-                          :error [reg (conj (pop resumed) done msg)]
-                          [reg resumed]))))
-          (not matcher) [reg [(message/error-msg id (:error compiled))]]
-          (= :invalid-pattern
-             (-> checked
-                 :error
-                 :type))
-            [reg [(message/error-msg id (:error checked))]]
-          (= :replica mode) (recorded (subscribe-replica reg id sub-opts))
-          :else (let [sub (cond-> {:pattern pattern
-                                   :data data
-                                   :matcher matcher
-                                   :version 0
-                                   :reads (path/reads pattern opts)}
-                            (:history opts) (assoc :history (:history opts)))
-                      [sub msg] (refresh opts sub id {})]
-                  (if (= :invalid-pattern (get-in sub [:error :type]))
-                    [reg [msg]]
-                    [(assoc-in reg [::subs id] sub) [msg]])))))
+  [reg id {:keys [pattern mode] :as sub-opts}]
+  (if-let [resumed (resume reg id sub-opts)]
+    (resubscribed reg id sub-opts resumed)
+    (let [opts (:sg.flybot.lasagna.sync/opts reg)
+          {:keys [matcher] :as compiled}
+            (sg.flybot.lasagna.sync.evaluation/compile* pattern opts)
+          ;; a :replica pattern runs on the client; an invalid one fails the
+          ;; same way on any data, so try it once on none
+          checked (when (and matcher (= :replica mode))
+                    (sg.flybot.lasagna.sync.evaluation/evaluate
+                      matcher
+                      {}
+                      (assoc opts :sg.flybot.lasagna.sync/context {:sub id})))
+          reg (update reg :sg.flybot.lasagna.sync/subs dissoc id)]
+      (cond
+        (not matcher)
+          [reg
+           [(sg.flybot.lasagna.sync.message/error-msg id (:error compiled))]]
+        (= :invalid-pattern (:type (:error checked)))
+          [reg [(sg.flybot.lasagna.sync.message/error-msg id (:error checked))]]
+        (= :replica mode) (recorded (subscribe-replica reg id sub-opts))
+        :else (sg.flybot.lasagna.sync.result/subscribed (partial difference reg)
+                                                        reg
+                                                        id
+                                                        sub-opts
+                                                        matcher)))))
 
 (defn- resync*
   [reg id opts]
   (let [reg (if (contains? opts :data)
               (cond-> reg
-                (get-in reg [::subs id]) (assoc-in [::subs id :data]
-                                           (:data opts)))
+                (get-in reg [:sg.flybot.lasagna.sync/subs id])
+                  (assoc-in [:sg.flybot.lasagna.sync/subs id :data]
+                    (:data opts)))
               reg)
-        sub (get-in reg [::subs id])]
+        sub (get-in reg [:sg.flybot.lasagna.sync/subs id])]
     (cond (nil? sub) [reg
-                      [(message/error-msg id
-                                          (:error (evaluation/error
-                                                    :unknown-subscription
-                                                    (str "No subscription "
-                                                         (pr-str id)))))]]
-          (subscription/replica? sub)
-            (let [r (evaluation/attempt
-                      (::opts reg)
+                      [(sg.flybot.lasagna.sync.message/error-msg
+                         id
+                         (:error (sg.flybot.lasagna.sync.evaluation/error
+                                   :unknown-subscription
+                                   (str "No subscription " (pr-str id)))))]]
+          (sg.flybot.lasagna.sync.subscription/replica? sub)
+            (let [r (sg.flybot.lasagna.sync.evaluation/attempt
+                      (:sg.flybot.lasagna.sync/opts reg)
                       {:sub id}
                       #(replica-snapshot
-                         (update-in reg [::subs id :version] inc)
+                         (update-in reg
+                                    [:sg.flybot.lasagna.sync/subs id :version]
+                                    inc)
                          id))]
-              (if (evaluation/unavailable? r)
-                [(assoc-in reg [::subs id :missed?] true)
-                 (message/unavailable-msgs sub id (second r))]
+              (if (sg.flybot.lasagna.sync.evaluation/unavailable? r)
+                [(assoc-in reg [:sg.flybot.lasagna.sync/subs id :missed?] true)
+                 (sg.flybot.lasagna.sync.message/unavailable-msgs sub
+                                                                  id
+                                                                  (second r))]
                 (let [[reg snap] r]
-                  [(update-in reg [::subs id] dissoc :missed?) [snap]])))
-          :else (let [[sub msg] (refresh (::opts reg) sub id {:snapshot? true})]
-                  [(assoc-in reg [::subs id] sub) [msg]]))))
+                  [(update-in reg
+                              [:sg.flybot.lasagna.sync/subs id]
+                              dissoc
+                              :missed?) [snap]])))
+          :else (let [[reg msg] (sg.flybot.lasagna.sync.result/followed
+                                  (partial difference reg)
+                                  reg
+                                  id
+                                  {:snapshot? true})]
+                  [reg [msg]]))))
 
 (defn ^:no-doc notify*
   [reg changes origin]
-  (let [opts (::opts reg)
-        [reg msgs] (reduce-kv
-                     (fn [[reg msgs] id sub]
-                       (if (or (subscription/replica? sub)
-                               (not (path/affected? (:reads sub) changes)))
-                         [reg msgs]
-                         (let [[sub msg] (refresh opts sub id {:origin origin})]
-                           [(assoc-in reg [::subs id] sub)
-                            (cond-> msgs msg (conj msg))])))
-                     [reg []]
-                     (::subs reg))
+  (let [[reg msgs] (sg.flybot.lasagna.sync.result/notified (partial difference
+                                                                    reg)
+                                                           reg
+                                                           changes
+                                                           origin)
         ;; replica subscriptions: re-read the source under their read-sets,
         ;; and look at their trees, which may show more or less than before
         ;; though nothing under their read-sets changed
         due? (fn [sub]
-               (path/affected? (map (partial into (:scope sub)) (:reads sub))
-                               changes))
-        replica-paths (into #{}
-                            (comp (filter subscription/replica?)
-                                  (filter due?)
-                                  (mapcat :reads))
-                            (vals (::subs reg)))]
-    (let [[reg more] (read-source reg replica-paths origin due?)]
-      [reg (into msgs more)])))
+               (sg.flybot.lasagna.sync.path/affected?
+                 (map (partial into (:scope sub)) (:reads sub))
+                 changes))
+        replica-paths
+          (into #{}
+                (comp (filter sg.flybot.lasagna.sync.subscription/replica?)
+                      (filter due?)
+                      (mapcat :reads))
+                (vals (:sg.flybot.lasagna.sync/subs reg)))
+        [reg more] (read-source reg replica-paths origin due?)]
+    [reg (into msgs more)]))
 
 (declare resync*)
 
