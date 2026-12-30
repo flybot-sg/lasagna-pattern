@@ -226,7 +226,7 @@
                                 state
                                 (cond-> (assoc-in state [:subs id] (:sub item))
                                   (:view item) (update :client
-                                                       client-view/restore
+                                                       sync/restore
                                                        id
                                                        (:view item))))))
                           (swap! loaded conj id)))

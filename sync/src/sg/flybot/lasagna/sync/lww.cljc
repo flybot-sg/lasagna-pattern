@@ -1097,6 +1097,107 @@
                    delta)]
     [kept (seen-after collections seen kept)]))
 
+(defn- own-stamps
+  "The timestamps in `cell` that `actor` gave out: the cell's own, and those of
+   the tags in a counter or a set, added or removed. Those of others are not
+   among them, nor is a counter entry under a bare actor, which has no time."
+  {:examples {["c" {:value 1 :hlc [1 0] :actor "c"}] #{[1 0]}
+              ["c" {:deleted true :hlc [1 0] :actor "d"}] #{}
+              ["c"
+               {:counter {[[1 0] "c"] {:p 1 :n 0}
+                          [[2 0] "d"] {:p 1 :n 0}
+                          "c" {:p 1 :n 0}}
+                :hlc [3 0]
+                :actor "d"}]
+                #{[1 0]}
+              ["c"
+               {:set {"z" {:add #{[[1 0] "c"]} :rem #{[[2 0] "c"] [[3 0] "d"]}}}
+                :hlc [4 0]
+                :actor "c"}]
+                #{[1 0] [2 0] [4 0]}}}
+  [actor cell]
+  (into #{}
+        (comp (filter #(and (tag? %) (= actor (second %)))) (map first))
+        (concat [[(:hlc cell) (:actor cell)]]
+                (keys (:counter cell))
+                (mapcat (fn [ops] (mapcat val ops)) (vals (:set cell))))))
+
+(defn- stamp-used
+  "`known` with the own stamp `[t c]` added. Of the stamps used, `known` keeps
+   that every one at `:floor` or later has a counter below `:counter`, and the
+   `:latest` time of any. So the time of a stamp, however far ahead, pushes
+   nothing. Only when `t` has no counter left does the floor move past it; the
+   counter then starts again, unless a stamp later than `t` was used."
+  {:examples {[{:floor 0 :counter 0 :latest 0} [1000 2]]
+                {:floor 0 :counter 3 :latest 1000}
+              [{:floor 0 :counter 3 :latest 1000} [10000000 0]]
+                {:floor 0 :counter 3 :latest 10000000}
+              [{:floor 0 :counter 5 :latest 1000} [1000 hlc/max-counter]]
+                {:floor 1001 :counter 0 :latest 1000}
+              [{:floor 0 :counter 5 :latest 9000} [1000 hlc/max-counter]]
+                {:floor 1001 :counter 5 :latest 9000}
+              [{:floor 1001 :counter 5 :latest 9000} [1000 8]]
+                {:floor 1001 :counter 5 :latest 9000}}}
+  [{:keys [floor counter latest] :as known} [t :as stamp]]
+  (if (< t floor)
+    known
+    (let [[next-t next-c] (hlc/tick stamp 0)
+          used-up? (< t next-t)]
+      {:floor (if used-up? next-t floor)
+       :counter (cond (not used-up?) (max counter next-c)
+                      (< t latest) counter
+                      :else 0)
+       :latest (max latest t)})))
+
+(defn- stamps-used
+  "What is known of the stamps `actor` has used: `known`, nil at first, with
+   its own stamps in `delta` added (see `stamp-used`)."
+  {:examples {["c" nil {}] {:floor 0 :counter 0 :latest 0}
+              ["c" nil
+               {[:a] {:value 1 :hlc [1000 2] :actor "c"}
+                [:b] {:value 1 :hlc [9000 7] :actor "d"}}]
+                {:floor 0 :counter 3 :latest 1000}
+              ["c" {:floor 0 :counter 3 :latest 1000}
+               {[:a] {:value 1 :hlc [1000 3] :actor "c"}}]
+                {:floor 0 :counter 4 :latest 1000}}}
+  [actor known delta]
+  (transduce (mapcat #(own-stamps actor %))
+             (completing stamp-used)
+             (or known {:floor 0 :counter 0 :latest 0})
+             (vals delta)))
+
+(defn- avoiding-stamps
+  "`state` for one local edit that is to carry no stamp that `known` says is
+   used (see `edit-stamp`). Merging into it answers a state without that."
+  {:examples {[{:clock [1000 1] :cells {} :data {}}
+               {:floor 0 :counter 3 :latest 1000}]
+                {:clock [1000 1]
+                 :cells {}
+                 :data {}
+                 ::used {:floor 0 :counter 3 :latest 1000}}}}
+  [state known]
+  (assoc state ::used known))
+
+(defn- edit-stamp
+  "The stamp of a local edit of `state` when the wall clock reads `now-ms`: the
+   next of its clock. Where the state is `avoiding-stamps`, the counter goes
+   past those used; the time stays, unless it has no counter left."
+  {:examples
+     {[{:clock [1000 1]} 1000] [1000 2]
+      [{:clock [1000 1]} 2000] [2000 0]
+      [{:clock [1000 1] ::used {:floor 0 :counter 7 :latest 1000}} 1000] [1000
+                                                                          7]
+      [{:clock [1000 9] ::used {:floor 0 :counter 7 :latest 1000}} 1000] [1000
+                                                                          10]
+      [{:clock [1000 1] ::used {:floor 0 :counter 1 :latest 10000000}} 1000]
+        [1000 2]
+      [{:clock [1000 1] ::used {:floor 1001 :counter 0 :latest 1000}} 1000]
+        [1001 0]}}
+  [state now-ms]
+  (let [{:keys [floor counter] :or {floor 0 counter 0}} (::used state)
+        [t c] (hlc/later (hlc/tick (:clock state) now-ms) [floor 0])]
+    [t (max c counter)]))
+
 (defn replica
   "An LWW `Replica` for one actor.
 
@@ -1116,6 +1217,14 @@
                       `hlc/now-ms`)
    - `:max-drift`   — ms a client's change may be stamped ahead of `:now`
                       (default 60000; nil to allow any)
+
+   Two different edits by one actor never carry the same `[hlc actor]` stamp,
+   also when they are made on several states of this replica, e.g. one for
+   each subscription, and the clock stands still: as long as each edit is
+   made on a state `avoiding` what is `used` (see `sync/Clocked`). Merging
+   then gives the same in whatever order edits arrive. The counter of the
+   stamp tells them apart; the time is not moved ahead for it, so an edit
+   refused for a clock that was ahead does not hold back later ones.
 
    Each change to a `:counter` has an entry of its own under a unique tag,
    `{[ts actor] {:p up :n down}}`, merged by maximum; the number is the sum
@@ -1167,13 +1276,13 @@
       (local-delta [_ state after]
         (cells-for types
                    state
-                   (hlc/tick (:clock state) (now))
+                   (edit-stamp state (now))
                    actor
                    (diff-walk collections [] (:data state) after)))
       (local-delta [_ state after paths]
         (cells-for types
                    state
-                   (hlc/tick (:clock state) (now))
+                   (edit-stamp state (now))
                    actor
                    (diff-at collections (:data state) after paths)))
       (as-data [_ state] (wrap-collections collections sort (:data state)))
@@ -1181,7 +1290,10 @@
       (slice [_ state paths] (sliced (:cells state) paths))
       (restrict [_ delta shown seen] (restricted collections delta shown seen))
       (validate [_ delta]
-        (validate-delta collections types max-drift now delta))))
+        (validate-delta collections types max-drift now delta))
+    sync/Clocked
+      (used [_ known delta] (stamps-used actor known delta))
+      (avoiding [_ state known] (avoiding-stamps state known))))
 
 ^:rct/test
 (comment
@@ -1578,3 +1690,22 @@
   ;; a counter must be a number
   (edit x base #(assoc % :likes "many")) ;throws=>> #:error{:message "A :counter must be a number"}
 )
+
+(defn- heard-clock
+  "`state` having heard of `other`, another state of the same replica: only its
+   clock may change, to the later of the two, so that its next edit is stamped
+   later than all that either has heard of."
+  {:examples {[{:clock [1000 0] :cells {} :data {}}
+               {:clock [1000 2] :cells {:a {::cell {:value 1}}} :data {:a 1}}]
+                {:clock [1000 2] :cells {} :data {}}
+              [{:clock [1000 3] :cells {} :data {:a 1}}
+               {:clock [1000 2] :cells {} :data {}}]
+                {:clock [1000 3] :cells {} :data {:a 1}}
+              [{:clock [1000 1] :cells {} :data {}}
+               {:clock [1000 1] :cells {} :data {}}]
+                {:clock [1000 1] :cells {} :data {}}
+              [{:clock [7 0] :cells {} :data {}}
+               {:clock [0 0] :cells {} :data {}}]
+                {:clock [7 0] :cells {} :data {}}}}
+  [state other]
+  (assoc state :clock (hlc/later (:clock state) (:clock other))))

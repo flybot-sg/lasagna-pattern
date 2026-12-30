@@ -43,6 +43,16 @@
    :choice/ticket "2-74"
    :choice/why "The ruling left the type open. The mend sends every message to a client through one path, which answers any message that fails to encode in the same way, as the documentation says for messages in general."}
 
+  {:choice/id #uuid "7bf78a1c-4180-4b27-bcbe-d07d6ff739f6"
+   :choice/about [sg.flybot.lasagna.sync.lww/avoiding-stamps sg.flybot.lasagna.sync.lww/edit-stamp sg.flybot.lasagna.sync.lww/stamp-used sg.flybot.lasagna.sync/change sg.flybot.lasagna.sync/edited-state]
+   :choice/choice "Not always. If both edits are stamped with the same time, the one made later wins, because it gets a higher counter. But the time in a stamp still comes only from the clock and the subscription the edit is made through. If an earlier edit through another subscription was stamped with a later time, for example while the wall clock was ahead, that earlier edit wins over the newer one. The result is the same in whatever order the edits arrive."
+   :choice/number "choice-11"
+   :choice/others ["Move the time ahead only for edits that were accepted, not for refused ones" "Stamp each edit later than every edit the client has made or heard of on any subscription, so that the last one made always wins, though one stamp far ahead then pushes all later edits ahead and may get them refused" "Tell the subscriptions apart by a fixed order, such as their id, so that this decides between edits of the same moment"]
+   :choice/question "When one client edits the same value through two of its subscriptions, which edit wins: always the one made last?"
+   :choice/state :stands
+   :choice/ticket "2-94"
+   :choice/why "The ruling asked only that both orders of arrival agree, and left open which edit wins. The mend's note says the time is not moved ahead so that a change refused because the clock was far ahead does not hold up those made once it is right."}
+
   {:choice/id #uuid "8b1f67da-d495-48bd-bead-f6a86b86aecd"
    :choice/about [sg.flybot.lasagna.sync.lww/counter-cell sg.flybot.lasagna.sync.lww/merge-counters sg.flybot.lasagna.sync.lww/replica]
    :choice/choice "One entry for every change ever made to it, kept and sent to subscribers until the state is rebuilt from the source. A counter that changes often therefore grows without limit in between."
@@ -73,6 +83,16 @@
    :choice/ticket "1-65"
    :choice/why "Later changes used to contain the earlier increment and so hid the gap. Now that they do not, the accepted increment would vanish from view while the next one waits."}
 
+  {:choice/id #uuid "d9ed4313-509b-434b-a3c4-22d8b9e3f973"
+   :choice/about [sg.flybot.lasagna.sync.connection/restore*! sg.flybot.lasagna.sync/held-deltas sg.flybot.lasagna.sync/remember sg.flybot.lasagna.sync/restore]
+   :choice/choice "No. The record of used stamps is kept in memory only. After a restart it is rebuilt from the saved subscriptions: their data and their pending and accepted changes. An edit that left no trace there, such as one refused before the restart, is forgotten, and a new edit can carry its stamp if the clock has not moved on."
+   :choice/number "choice-12"
+   :choice/others ["Give the client a new actor id at each restart, so that old stamps cannot be repeated" "Save the record of used stamps in the store beside the subscriptions and load it at restart"]
+   :choice/question "After a client restarts, does it still know every stamp it used before, so that no new edit can repeat one?"
+   :choice/state :stands
+   :choice/ticket "2-94"
+   :choice/why "The saved views already hold the stamps that still matter to the client, and the store keeps items by subscription, with no place for something of the whole client. The mend names the rest as a limit, which shows only if the clock has not moved on."}
+
   {:choice/id #uuid "e63f2bfc-7a74-40d0-8e2a-4002788dc034"
    :choice/about [sg.flybot.lasagna.sync.lww/counter-problem sg.flybot.lasagna.sync.lww/entry-order sg.flybot.lasagna.sync.lww/own-entry?]
    :choice/choice "They are still accepted and counted as they are, as a running total for the actor. Such a change can therefore still carry a refused increment, or count stored ones again after a server restart."
@@ -82,6 +102,16 @@
    :choice/state :stands
    :choice/ticket "1-65"
    :choice/why "The mend lets an actor send an entry under its bare id so that changes saved before there were tags are not lost."}
+
+  {:choice/id #uuid "edeca3c3-8431-4f69-a581-7f73001bc016"
+   :choice/about [sg.flybot.lasagna.sync.lww/replica sg.flybot.lasagna.sync/Clocked sg.flybot.lasagna.sync/edited-state sg.flybot.lasagna.sync/remember]
+   :choice/choice "It goes on working as before, without the new guarantee and without any warning. Avoiding used stamps is a separate, optional protocol, Clocked, which the default replica implements. With a replica that lacks it, edits through two subscriptions may still collide."
+   :choice/number "choice-13"
+   :choice/others ["Accept such a replica but warn, or refuse it when a client has more than one replica subscription" "Have the client itself keep edits apart for any replica, for example by giving each subscription its own actor" "Make the new functions a required part of the Replica protocol, so that every implementation must provide them"]
+   :choice/question "What happens with someone's own replica implementation that does not know how to avoid stamps already used on another subscription?"
+   :choice/state :stands
+   :choice/ticket "2-94"
+   :choice/why "The entity model and merge rules belong to the replica implementation, and not every one stamps edits by a clock. Keeping the protocol optional leaves existing implementations unbroken."}
 
   {:choice/id #uuid "ee388365-61b6-4f51-980b-72534b5bdb12"
    :choice/about [sg.flybot.lasagna.sync.server/release-change sg.flybot.lasagna.sync.server/release-on-throw! sg.flybot.lasagna.sync.server/run-change! sg.flybot.lasagna.sync.server/start]

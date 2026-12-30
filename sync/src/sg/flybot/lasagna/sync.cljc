@@ -485,12 +485,69 @@
   [c id]
   (as-data (::replica c) (replica-state c id)))
 
+(defprotocol Clocked
+  "What a `Replica` may also implement, when it stamps local edits by a clock
+   that is part of its state. A client holds one state for each subscription
+   but has one replica, so one actor: without knowing which stamps were used
+   on the others, two edits could carry the same one. A replica without it is
+   used as it is."
+  (used [r known delta]
+    "What is known of the stamps this replica's actor has used, with those in
+     `delta` added to `known`, which is nil at first. Plain data.")
+  (avoiding [r state known]
+    "`state` with the same data, on which the next `local-delta` carries no
+     stamp that `known` (see `used`) says is used. Its time is no later for
+     it, so a stamp made while the wall clock was ahead does not hold up those
+     made once it is right again."))
+
+(defn- with-used
+  "Client `c` knowing also of the stamps used in `deltas`, whichever
+   subscription they are of. `using` is a fn of `[known delta]`, see `used`."
+  {:examples {[conj {:sg.flybot.lasagna.sync/used [:d1]} [:d2 :d3]]
+                {:sg.flybot.lasagna.sync/used [:d1 :d2 :d3]}
+              [conj {} [:d1]] {:sg.flybot.lasagna.sync/used [:d1]}
+              [conj {:sg.flybot.lasagna.sync/views {}} []]
+                {:sg.flybot.lasagna.sync/views {}}}}
+  [using c deltas]
+  (if (empty? deltas)
+    c
+    (assoc c
+      :sg.flybot.lasagna.sync/used
+        (reduce using (:sg.flybot.lasagna.sync/used c) deltas))))
+
+(defn- remember
+  "`with-used` for the client's replica, where that is `Clocked`; else `c` as
+   it is."
+  {:examples {[{:sg.flybot.lasagna.sync/views {}} [{:a 1}]]
+                {:sg.flybot.lasagna.sync/views {}}}}
+  [c deltas]
+  (let [r (:sg.flybot.lasagna.sync/replica c)]
+    (if (satisfies? Clocked r) (with-used (partial used r) c deltas) c)))
+
+(defn- edited-state
+  "The state that a local edit of subscription `id` is made on: what it shows,
+   `avoiding` the stamps the client knows to be used."
+  {:examples {[{:sg.flybot.lasagna.sync/views {:s {:state 1 :pending {}}}} :s] 1
+              [{:sg.flybot.lasagna.sync/views {}} :s] nil}}
+  [c id]
+  (let [state (replica-state c id)
+        known (:sg.flybot.lasagna.sync/used c)]
+    (if (and (some? state) (some? known))
+      (avoiding (:sg.flybot.lasagna.sync/replica c) state known)
+      state)))
+
 (defn change
   "A local edit of `:replica` subscription `id`: the user turned
    `(replica-data c id)` into `after`. Returns `[client message]`; the
    message, `{:type :change :sub :change-id :delta}`, goes to the server,
    and the change stays pending until the server acks or rejects it.
    Message is nil when the edit changes nothing.
+
+   With a `Clocked` replica, such as the default one, no two changes of a
+   client carry the same stamp, whichever subscriptions they are made
+   through, also after one was rejected and even when the clock stands
+   still: each counts, and merging them gives the same result in whatever
+   order they arrive.
 
    `paths`, optional, are where `after` differs, e.g.
    `[[:posts {:post/id 1}]]`: only they are compared, which matters for
@@ -499,11 +556,24 @@
   ([c id change-id after paths]
    (let [r (:sg.flybot.lasagna.sync/replica c)
          d (if paths
-             (local-delta r (replica-state c id) after paths)
-             (local-delta r (replica-state c id) after))]
+             (local-delta r (edited-state c id) after paths)
+             (local-delta r (edited-state c id) after))]
      (if (empty? (delta-paths r d))
        [c nil]
-       (sg.flybot.lasagna.sync.client-view/with-pending c id change-id d)))))
+       (sg.flybot.lasagna.sync.client-view/with-pending (remember c [d])
+                                                        id
+                                                        change-id
+                                                        d)))))
+
+(defn- received-deltas
+  "The replica deltas that server message `msg` brings to view `v`: none for a
+   `:view` one, whose deltas are of its result."
+  {:examples {[{:mode :replica} {:type :push :delta {:a 1}}] [{:a 1}]
+              [{:mode :replica} {:type :ack :change-id 1}] []
+              [{:result 1} {:type :push :delta {:replace 2}}] []
+              [nil {:type :push :delta {:a 1}}] []}}
+  [v msg]
+  (if (and (= :replica (:mode v)) (some? (:delta msg))) [(:delta msg)] []))
 
 (defn receive
   "Apply a server message to the client. Returns the client.
@@ -515,19 +585,23 @@
    still shows under the pending changes made on top of it, until the
    server says what is there now."
   [c msg]
-  (let [r (:sg.flybot.lasagna.sync/replica c)]
-    (sg.flybot.lasagna.sync.client-view/received
-      {:initial (fn [delta] (merge-delta r (empty-state r) delta))
-       :merged (fn [state delta] (merge-delta r state delta))
-       :touched (fn [delta] (delta-paths r delta))
-       :patched (fn [old delta]
-                  (patch (:sg.flybot.lasagna.sync/delta c) old delta))
-       :digested (fn [state]
-                   (sg.flybot.lasagna.sync.value/digest
-                     (as-data r state)
-                     (:sg.flybot.lasagna.sync/handlers c)))}
-      c
-      msg)))
+  (let [r (:sg.flybot.lasagna.sync/replica c)
+        c (sg.flybot.lasagna.sync.client-view/received
+            {:initial (fn [delta] (merge-delta r (empty-state r) delta))
+             :merged (fn [state delta] (merge-delta r state delta))
+             :touched (fn [delta] (delta-paths r delta))
+             :patched (fn [old delta]
+                        (patch (:sg.flybot.lasagna.sync/delta c) old delta))
+             :digested (fn [state]
+                         (sg.flybot.lasagna.sync.value/digest
+                           (as-data r state)
+                           (:sg.flybot.lasagna.sync/handlers c)))}
+            c
+            msg)]
+    (remember c
+              (received-deltas
+                (sg.flybot.lasagna.sync.client-view/view c (:sub msg))
+                msg))))
 
 ^:rct/test
 (comment
@@ -1413,9 +1487,111 @@
   "`sg.flybot.lasagna.sync.client-view/view`, which answers for it; here for those who call it here."
   sg.flybot.lasagna.sync.client-view/view)
 
-(def restore
-  "`sg.flybot.lasagna.sync.client-view/restore`, which answers for it; here for those who call it here."
-  sg.flybot.lasagna.sync.client-view/restore)
+(defn- held-deltas
+  "All that view `v` holds, as replica deltas: its confirmed state, which
+   `whole` turns into one, its acked changes and its pending ones. Lazy:
+   `whole` is only called when they are looked at."
+  {:examples {[inc {:state 1 :acked {:c1 5} :pending {:c2 7}}] [2 5 7]
+              [inc {:state 1 :pending {}}] [2]
+              [inc {:version 1 :result {:a 1}}] []
+              [inc nil] []}}
+  [whole {:keys [state acked pending]}]
+  (lazy-cat (when (some? state) [(whole state)]) (vals acked) (vals pending)))
+
+(defn restore
+  "Put back a view of subscription `id` saved earlier (see `view`), e.g.
+   from a `Store` after a restart. Changes made from then on, through any
+   subscription, carry no stamp that this client used in what the view
+   holds, its pending changes included (see `change`)."
+  [c id v]
+  (remember (sg.flybot.lasagna.sync.client-view/restore c id v)
+            (held-deltas
+              (fn [state]
+                (slice (:sg.flybot.lasagna.sync/replica c) state [[]]))
+              v)))
+
+^:rct/test
+(comment
+  (= (let [title [:posts {:post/id 1} :title]
+           rep (fn [a]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a
+                    :collections {[:posts] :post/id}
+                    :now (constantly 1000)}))
+           data {:posts [{:post/id 1 :title "old"}]}
+           o {:pattern '{:posts ?all} :mode :replica :data data}
+           [reg m0]
+             (subscribe (registry {:replica (rep "server") :source data}) :a o)
+           [_ m1] (subscribe reg :b o)
+           c (reduce receive (client {:replica (rep "me")}) (concat m0 m1))
+           [c x] (change
+                   c
+                   :a
+                   1
+                   (update (replica-data c :a) :posts assoc {:post/id 1} nil))
+           [_ y] (change c :b 2 (assoc-in (replica-data c :b) title "new"))
+           stamps (fn [m] (set (map (juxt :hlc :actor) (vals (:delta m)))))]
+       {:some-each [(boolean (seq (stamps x))) (boolean (seq (stamps y)))]
+        :shared (count (filter (stamps x) (stamps y)))})
+     {:some-each [true true] :shared 0})
+  ;=> true
+  (= (let [likes [:posts {:post/id 1} :likes]
+           rep (fn [a]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a
+                    :collections {[:posts] :post/id}
+                    :types '{[:posts ?_ :likes] :counter}
+                    :now (constantly 1000)}))
+           data {:posts [{:post/id 1 :likes 0}]}
+           [_ m0] (subscribe
+                    (registry {:replica (rep "server") :source data})
+                    :a
+                    {:pattern '{:posts ?all} :mode :replica :data data})
+           c (reduce receive (client {:replica (rep "me")}) m0)
+           [c x] (change c :a 1 (update-in (replica-data c :a) likes + 5))
+           c (receive c
+                      {:type :reject
+                       :sub :a
+                       :change-id 1
+                       :error {:type :refused :message "no"}})
+           [_ y] (change c :a 2 (update-in (replica-data c :a) likes + 3))
+           tags (fn [m] (set (keys (get-in m [:delta likes :counter]))))]
+       {:tags-each [(count (tags x)) (count (tags y))]
+        :shared (count (filter (tags x) (tags y)))})
+     {:tags-each [1 1] :shared 0})
+  ;=> true
+  (= (let [likes [:posts {:post/id 1} :likes]
+           rep (fn [a]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a
+                    :collections {[:posts] :post/id}
+                    :types '{[:posts ?_ :likes] :counter}
+                    :now (constantly 1000)}))
+           db (atom {:posts [{:post/id 1 :likes 0}]})
+           data (fn [] @db)
+           o {:pattern '{:posts ?all} :mode :replica :data data}
+           [reg m0]
+             (subscribe (registry {:replica (rep "server") :source data}) :a o)
+           c (reduce receive (client {:replica (rep "me")}) m0)
+           [c x] (change c :a 1 (update-in (replica-data c :a) likes inc))
+           c (forget c :a)
+           [reg m1] (subscribe reg :a o)
+           c (reduce receive c m1)
+           [c y] (change c :a 2 (update-in (replica-data c :a) likes inc))
+           step (fn [[reg c] m]
+                  (let [{p :proposal} (propose reg (:sub m) m)]
+                    (doseq [q (:paths p)]
+                      (swap! db assoc-in
+                        [:posts 0 :likes]
+                        (get-path (:after p) q nil)))
+                    (let [[reg out] (commit reg p)]
+                      [reg (reduce receive c out)])))
+           [_ c] (reduce step [reg c] [x y])]
+       {:stored (get-in @db [:posts 0 :likes])
+        :shown (get-path (replica-data c :a) likes nil)})
+     {:stored 2 :shown 2})
+  ;=> true
+)
 
 (def forget
   "`sg.flybot.lasagna.sync.client-view/forget`, which answers for it; here for those who call it here."
