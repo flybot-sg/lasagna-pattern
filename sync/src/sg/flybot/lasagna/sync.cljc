@@ -50,9 +50,9 @@
             [sg.flybot.lasagna.sync.message :as message]
             [sg.flybot.lasagna.sync.subscription :as subscription]
             [sg.flybot.lasagna.sync.client-view :as client-view]
-            sg.flybot.lasagna.sync.canonical
             sg.flybot.lasagna.sync.delivery
-            sg.flybot.lasagna.sync.proposal))
+            sg.flybot.lasagna.sync.proposal
+            sg.flybot.lasagna.sync.replication))
 
 (declare notify*)
 
@@ -277,16 +277,6 @@
    :part (fn [state paths] (slice replica state paths))
    :restricted (fn [delta shown seen] (restrict replica delta shown seen))})
 
-(defn- push-replica
-  "`sync.delivery/push` for the registry's replica."
-  [reg deltas origin due?]
-  (sg.flybot.lasagna.sync.delivery/push
-    (replica-fns (:replica (:sg.flybot.lasagna.sync/opts reg)))
-    reg
-    deltas
-    origin
-    due?))
-
 (defn- replica-snapshot
   "`sync.delivery/snapshot` for the registry's replica."
   [reg id]
@@ -299,150 +289,41 @@
   "`sg.flybot.lasagna.sync.path/reads`, which answers for it; here for those who call it here."
   sg.flybot.lasagna.sync.path/reads)
 
-(defn- set-apart
-  "`sync.canonical/set-apart` for the registry's replica."
-  [reg reads held]
-  (sg.flybot.lasagna.sync.canonical/set-apart
-    (replica-fns (:replica (:sg.flybot.lasagna.sync/opts reg)))
-    reg
-    reads
-    held))
-
-(defn- read-at
-  "`sync.canonical/read-at` for the registry's replica."
-  [reg paths]
-  (sg.flybot.lasagna.sync.canonical/read-at
-    (replica-fns (:replica (:sg.flybot.lasagna.sync/opts reg)))
-    reg
-    paths))
-
-(defn- join-deltas
-  "`sync.canonical/join-deltas` for `replica`."
-  [replica a b]
-  (sg.flybot.lasagna.sync.canonical/join-deltas (replica-fns replica) a b))
-
-(defn- read-around
-  "`sync.canonical/read-around` for the registry's replica."
-  [reg deltas done]
-  (sg.flybot.lasagna.sync.canonical/read-around
-    (replica-fns (:replica (:sg.flybot.lasagna.sync/opts reg)))
-    reg
-    deltas
-    done))
-
 (defn- read-paths
-  "Incorporate the source at `paths` (see `read-at`), and around what
-   changed there (see `read-around`), except at the paths `later`, and push
-   what changed, with `origin`, also to the subscriptions that satisfy
-   `due?` (see `push-replica`; default those that read at `paths`). Returns
-   `[registry messages]`."
-  ([reg paths origin]
-   (read-paths reg paths origin #(path/affected? (:reads %) paths) nil))
-  ([reg paths origin due? later]
-   (if (empty? paths)
-     [reg []]
-     (let [[reg d] (read-at reg paths)
-           [reg d] (read-around reg d (into (set paths) later))]
-       (push-replica reg d origin due?)))))
-
-(defn- read-earlier
-  "Read the source where it could not be read before (`::unread`), except at
-   `paths`, and push what changed, without `origin`: the change at hand did
-   not cause it. An unread path no subscription reads any more is dropped.
-   Returns `[registry messages]`."
-  [reg paths]
-  (let [paths (set paths)
-        reads (subscription/replica-reads reg)
-        unread (into #{}
-                     (filter #(or (contains? paths %)
-                                  (path/affected? reads [%])))
-                     (::unread reg))
-        reg (if (seq unread) (assoc reg ::unread unread) (dissoc reg ::unread))
-        earlier (remove paths unread)]
-    (read-paths reg earlier nil #(path/affected? (:reads %) earlier) paths)))
+  "`sync.replication/read-paths` for the registry's replica."
+  [reg paths origin]
+  (sg.flybot.lasagna.sync.replication/read-paths
+    (replica-fns (:replica (:sg.flybot.lasagna.sync/opts reg)))
+    reg
+    paths
+    origin))
 
 (defn- read-source
-  "Bring the canonical state up to date with the source at `paths`, and at
-   those it could not be read at before (see `read-earlier`), and push what
-   changed, also to the subscriptions that satisfy `due?` (see
-   `push-replica`; default none). Returns `[registry messages]`.
-
-   Each path is read on its own. One that cannot be read (see
-   `from-tree`), e.g. its database failed, is left as it is and unread,
-   for the next time; until then a subscription reading there is `behind?`
-   and gets `:unavailable` rather than a snapshot of a stale or partial
-   state."
+  "`sync.replication/read-source` for the registry's replica."
   ([reg paths origin] (read-source reg paths origin (constantly false)))
   ([reg paths origin due?]
-   (let [[reg m0] (read-earlier reg paths)
-         [reg m1] (read-paths reg paths origin due? nil)]
-     [reg (into m0 m1)])))
+   (sg.flybot.lasagna.sync.replication/read-source
+     (replica-fns (:replica (:sg.flybot.lasagna.sync/opts reg)))
+     reg
+     paths
+     origin
+     due?)))
 
 (defn- catch-up
-  "A snapshot for each `:replica` subscription that missed a push or its
-   first snapshot and whose client does not retry (see
-   `unavailable-msgs`), once its tree builds again. A client that retries
-   subscribes again by itself. Takes and returns `[registry messages]`."
+  "`sync.replication/catch-up` for the registry's replica."
   [[reg msgs]]
-  (reduce-kv (fn [[reg msgs] id sub]
-               ;; a detached one is checked by its digest when it resumes
-               (if (or (not (:missed? sub)) (:retry? sub) (:detached-at sub))
-                 [reg msgs]
-                 (let [r (evaluation/attempt
-                           (::opts reg)
-                           {:sub id}
-                           #(replica-snapshot
-                              (update-in reg [::subs id :version] inc)
-                              id))]
-                   (if (evaluation/unavailable? r)
-                     [reg msgs]
-                     (let [[reg snap] r]
-                       [(update-in reg [::subs id] dissoc :missed?)
-                        (conj msgs snap)])))))
-             [reg msgs]
-             (::subs reg)))
+  (sg.flybot.lasagna.sync.replication/catch-up
+    (replica-fns (:replica (:sg.flybot.lasagna.sync/opts reg)))
+    [reg msgs]))
 
 (defn- subscribe-replica
-  [reg id {:keys [pattern data scope retry]}]
-  (let [opts (::opts reg)]
-    (if-not (and (:replica opts) (contains? opts :source))
-      [reg
-       [(message/error-msg
-          id
-          (:error
-            (evaluation/error
-              :no-replica
-              "The registry needs :replica and :source for :replica subscriptions")))]]
-      (let [rs (path/reads pattern opts)
-            [reg m0] (read-source (set-apart reg rs nil) rs nil)
-            ;; what others read may only now be found to be a whole value
-            ;; around these reads
-            parted (set-apart reg rs nil)
-            [reg m1]
-              (if (identical? parted reg) [reg []] (read-source parted rs nil))
-            msgs (into m0 m1)
-            reg (assoc-in reg
-                  [::subs id]
-                  (cond-> {:mode :replica
-                           :pattern pattern
-                           :data data
-                           :scope (vec scope)
-                           :reads rs
-                           :version 1}
-                    retry (assoc :retry? true)
-                    (:history opts) (assoc :history (:history opts))))
-            r (evaluation/attempt (::opts reg)
-                                  {:sub id}
-                                  #(replica-snapshot reg id))]
-        (if (evaluation/unavailable? r)
-          ;; subscribed, with no snapshot sent: as if it missed a push. The
-          ;; changes its client resends are answered :unavailable, not
-          ;; refused as unknown, and its next subscribe gets a snapshot
-          [(assoc-in reg [::subs id :missed?] true)
-           (into
-             msgs
-             (message/unavailable-msgs (get-in reg [::subs id]) id (second r)))]
-          (let [[reg snap] r] [reg (conj msgs snap)]))))))
+  "`sync.replication/subscribed` for the registry's replica."
+  [reg id sub-opts]
+  (sg.flybot.lasagna.sync.replication/subscribed
+    (replica-fns (:replica (:sg.flybot.lasagna.sync/opts reg)))
+    reg
+    id
+    sub-opts))
 
 (defn- snapshot-digest
   "`sync.delivery/snapshot-digest` for the registry's replica."
@@ -498,15 +379,6 @@
                     (cond-> {:type :resumed :sub id :version (:version sub)}
                       (subscription/replica? sub) (assoc :digest d))))))))))
 
-(defn- merge-change
-  "`sync.canonical/merge-change` for the registry's replica."
-  [reg id delta]
-  (sg.flybot.lasagna.sync.canonical/merge-change
-    (replica-fns (:replica (:sg.flybot.lasagna.sync/opts reg)))
-    reg
-    id
-    delta))
-
 (defn commit
   "Apply an accepted proposal, after your accept function persisted it.
    Merges its delta into the current canonical state (merging is
@@ -515,25 +387,11 @@
    anything your storage changed, brings every `:replica` subscriber to what
    its own tree now shows (see `notify`), and acks the change. Returns
    `[registry messages]`."
-  [reg {:keys [sub change-id delta paths]}]
-  (let [{:keys [replica]} (::opts reg)
-        ;; what could not be read before is read last, without the origin
-        earlier (reduce disj (set (::unread reg)) paths)
-        now (reduce disj (into (subscription/replica-reads reg) paths) earlier)
-        [reg deltas] (merge-change reg sub delta)
-        ;; read before anything is pushed: a push shows entities whole, as
-        ;; they are stored
-        [reg stored] (read-at reg now)
-        [reg m1] (push-replica reg
-                               (join-deltas replica deltas stored)
-                               change-id
-                               (constantly true))
-        [reg m2] (read-earlier reg now)]
-    (recorded (catch-up [reg
-                         (-> m1
-                             (into m2)
-                             (conj
-                               {:type :ack :sub sub :change-id change-id}))]))))
+  [reg proposal]
+  (recorded (sg.flybot.lasagna.sync.replication/committed
+              (replica-fns (:replica (:sg.flybot.lasagna.sync/opts reg)))
+              reg
+              proposal)))
 
 (defn reject
   "Refuse a proposal. Returns `[registry messages]` with a `:reject` for the
