@@ -43,103 +43,9 @@
    ```
 
    Messages are data, and sending them is the caller's job."
-  (:require [sg.flybot.lasagna.pattern.impl :as impl]
-            [sg.flybot.lasagna.sync.edn :as sync-edn]
-            [sg.flybot.lasagna.sync.evaluation :as evaluation]))
-
-;;=============================================================================
-;; Read-sets
-;;=============================================================================
-
-(defn- rewrite
-  "Rewrite `pattern` to core `(? :type ...)` forms, as `compile-pattern`
-   does. Purely syntactic: no symbol is resolved."
-  [pattern {:keys [rules only]}]
-  (cond
-    only  (impl/rewrite-pattern pattern only)
-    rules (-> pattern
-              (impl/rewrite-pattern rules)
-              (impl/rewrite-pattern impl/default-rewrite-rules))
-    :else (impl/rewrite-pattern pattern impl/default-rewrite-rules)))
-
-(defn- map-form-entries
-  "Key/matcher pairs of a core `(? :map k m ...)` form, or nil."
-  [form]
-  (when (and (seq? form) (= '? (first form)) (= :map (second form)))
-    (partition 2 (nnext form))))
-
-(defn- form-reads [form path]
-  (let [entries (map-form-entries form)]
-    (if (seq entries)
-      (mapcat (fn [[k m]] (form-reads m (conj path k))) entries)
-      [path])))
-
-(defn reads
-  "The read-set of `pattern`: the set of paths into the data whose subtrees
-   the pattern can depend on. Worked out from the pattern alone, without
-   running it.
-
-   Nested map patterns, including indexed lookups such as `{{:id 1} ?x}`,
-   extend the path. The path stops at the first part that is not a map
-   pattern: a variable, a literal, a predicate or a sequence pattern depends
-   on the whole subtree there, so a pattern over a sequence depends on all
-   of it.
-
-   Takes the `:rules` / `:only` options of `run`. A pattern that does not
-   compile throws, as it does in `run`."
-  ([pattern]
-   (reads pattern {}))
-  ([pattern opts]
-   (set (form-reads (rewrite pattern opts) []))))
-
-(defn- segments-overlap?
-  "Can path segments `a` and `b` address the same data?
-
-   - `?_` (in a change path) matches any segment.
-   - Two map segments are lookup queries. They are disjoint only when they
-     disagree on a shared key, e.g. `{:id 1}` and `{:id 2}`; `{:id 1}` and
-     `{:author \"bob\"}` may select the same entity.
-   - A map against a non-map segment may overlap.
-   - Anything else overlaps only when equal."
-  [a b]
-  (cond
-    (or (= '?_ a) (= '?_ b)) true
-    (= a b)                  true
-    (and (map? a) (map? b))  (not-any? (fn [[k v]] (and (contains? b k) (not= v (get b k)))) a)
-    (or (map? a) (map? b))   true
-    :else                    false))
-
-(defn overlap?
-  "Can paths `p` and `q` address overlapping data? True when one is a prefix
-   of the other, segment by segment, under the rules of `affected?`."
-  [p q]
-  (every? true? (map segments-overlap? p q)))
-
-(defn- query-match [coll q]
-  (some #(when (and (map? %) (every? (fn [[k v]] (= v (get % k))) q)) %) coll))
-
-(defn get-path
-  "The value at `path` in `tree`, through maps and any `ILookup`, or
-   `not-found`. A query segment, e.g. `{:post/id 1}`, also finds the first
-   matching entity of a plain sequential collection, by scanning it. An
-   entity collection of a replica looks it up itself: it knows an entity by
-   its id even when it holds only some of its fields, without the id."
-  [tree path not-found]
-  (loop [node tree
-         [k & ks :as path] (seq path)]
-    (cond (empty? path) node
-          (and (map? k)
-               (sequential? node)
-               (or (vector? node) (not (associative? node))))
-            (if-let [v (query-match node k)]
-              (recur v ks)
-              not-found)
-          (not (or (map? node)
-                   #?(:clj (instance? clojure.lang.ILookup node)
-                      :cljs (satisfies? ILookup node))))
-            not-found
-          :else (let [v (get node k ::absent)]
-                  (if (= ::absent v) not-found (recur v ks))))))
+  (:require [sg.flybot.lasagna.sync.edn :as sync-edn]
+            [sg.flybot.lasagna.sync.evaluation :as evaluation]
+            [sg.flybot.lasagna.sync.path :as path]))
 
 (defn- byte-array?
   "A `byte[]` on the JVM; an `Int8Array`, `Uint8Array` or
@@ -168,117 +74,13 @@
   ([tree] (shown-by tree identity))
   ([tree realize]
    (fn [path not-found]
-     (let [v (get-path tree path ::absent)]
+     (let [v (path/get-path tree path ::absent)]
        (if (= ::absent v) not-found (evaluation/plain realize v))))))
-
-(defn- var-symbol? [x]
-  (and (symbol? x) (= \? (first (name x)))))
-
-(defn- covers?
-  "Does read path `read` cover change path `path`: is `path` at or below it,
-   segment by segment? A query segment of the read covers an entity that
-   matches it before the change, or, for an entity the change creates,
-   after it; so a change cannot move an entity into the read-set. For query
-   reads the subscriber's tree, checked by `write-allowed?`, is the real
-   boundary."
-  [read path before after]
-  (and (<= (count read) (count path))
-       (every? true?
-               (map-indexed
-                (fn [i r]
-                  (let [s (nth path i)]
-                    (cond
-                      (var-symbol? r) true
-                      (= r s)         true
-                      (and (map? r) (map? s))
-                      (let [prefix (subvec (vec path) 0 (inc i))
-                            match? (fn [data]
-                                     (let [e (get-path data prefix nil)]
-                                       (and (map? e)
-                                            (every? (fn [[k v]] (or (var-symbol? v) (= v (get e k)))) r))))]
-                        (if (= ::absent (get-path before prefix ::absent))
-                          (match? after)
-                          (match? before)))
-                      :else false)))
-                read))))
 
 (def ^:private write-checks
   "How many times `write-allowed?` checks a path whose source keeps moving
    under it."
   5)
-
-(defn- with-query-fields
-  "The read path `path`, and the fields that its queries look at where it goes
-   on below them: `[:posts {:slug \"x\"} :title]` also depends on
-   `[:posts {:slug \"x\"} :slug]`."
-  [path]
-  (let [path (vec path)]
-    (into [path]
-          (mapcat (fn [i]
-                    (let [q (nth path i)]
-                      (when (map? q)
-                        (map #(conj (subvec path 0 (inc i)) %) (keys q))))))
-          (range (dec (count path))))))
-
-(defn affected?
-  "Can a change at any of `changes` affect a pattern with read-set `rs`?
-
-   `changes` is a collection of paths into the data, written like the
-   pattern's keys, e.g. `[[:posts {:post/id 1}]]`. A change at a path
-   covers everything under it, and `?_` matches any one segment, e.g.
-   `[?_ :posts {:post/id 1}]` for a collection that appears under every role.
-   A change of a field that a query of the pattern looks at affects it too:
-   the query may then find another entity, or none.
-
-   nil `changes` means unknown, so every pattern is affected."
-  [rs changes]
-  (if (nil? changes)
-    true
-    (boolean (some (fn [r] (some #(overlap? r %) changes))
-                   (mapcat with-query-fields rs)))))
-
-^:rct/test
-(comment
-  (reads '{:posts ?all}) ;=> #{[:posts]}
-  (reads '{:member {:posts {{:post/id 1} ?post}} :me {:name ?n}})
-  ;=> #{[:member :posts {:post/id 1}] [:me :name]}
-
-  ;; sequence patterns depend on the whole sequence
-  (reads '{:posts [{:title ?t} ?_*]}) ;=> #{[:posts]}
-
-  ;; literals, predicates and wildcards are reads too
-  (reads '{:a 1 :b (?b :when even?) :c ?_}) ;=> #{[:a] [:b] [:c]}
-
-  ;; a pattern that is not a map reads everything
-  (reads '[?x ?y]) ;=> #{[]}
-
-  (def rs (reads '{:posts {{:post/id 1} ?post}}))
-  (affected? rs [[:posts {:post/id 1}]]) ;=> true
-  (affected? rs [[:posts {:post/id 1} :title]]) ;=> true
-  (affected? rs [[:posts {:post/id 2}]]) ;=> false
-  (affected? rs [[:users {:user/id 1}]]) ;=> false
-
-  ;; a change above the read covers it: the collection as a whole changed
-  (affected? rs [[:posts]]) ;=> true
-
-  ;; queries on different keys may select the same entity
-  (affected? rs [[:posts {:post/author "bob"}]]) ;=> true
-
-  ;; reading a whole collection is affected by any entity in it
-  (affected? (reads '{:posts ?all}) [[:posts {:post/id 9}]]) ;=> true
-
-  ;; ?_ matches any segment, e.g. any role
-  (affected? (reads '{:member {:posts ?all}}) [['?_ :posts {:post/id 1}]]) ;=> true
-  (affected? (reads '{:member {:users ?all}}) [['?_ :posts {:post/id 1}]]) ;=> false
-
-  (affected? rs nil) ;=> true
-  (affected? rs []) ;=> false
-
-  (get-path {:a {:b 1}} [:a :b] :none) ;=> 1
-  (get-path {:a {:b 1}} [:a :c] :none) ;=> :none
-  (get-path {:a nil} [:a] :none) ;=> nil
-  (get-path {:a 1} [:a :b] :none) ;=> :none
-  )
 
 ;;=============================================================================
 ;; View deltas
@@ -519,40 +321,7 @@
 (defn- scoped
   "A subscriber's tree under its scope."
   [{:keys [data scope]}]
-  (evaluation/from-tree #(get-path (evaluation/data-of data) scope nil)))
-
-(defn- assoc-path
-  "Put `v` at `path`, through maps and other associative non-vectors (e.g.
-   a replica's entity collections); anything else on the way becomes a map."
-  [m [k & ks :as path] v]
-  (if (empty? path)
-    v
-    (let [m (if (or (map? m) (and (associative? m) (not (vector? m)))) m {})]
-      (assoc m k (assoc-path (get m k) ks v)))))
-
-(defn- remove-path
-  "Remove what is at `path`: `dissoc` from a map, `(assoc coll k nil)` from
-   another associative (an entity collection's removal)."
-  [m path]
-  (if (empty? path)
-    {}
-    (let [parent-path (pop (vec path))
-          k           (peek (vec path))
-          parent      (get-path m parent-path ::absent)]
-      (cond
-        (map? parent)
-        (assoc-path m parent-path (dissoc parent k))
-
-        (and (associative? parent) (not (vector? parent)))
-        (assoc-path m parent-path (assoc parent k nil))
-
-        :else m))))
-
-(defn- below?
-  "Is `path` below one of the set `paths`, other than itself?"
-  [paths path]
-  (boolean (some #(contains? paths (subvec (vec path) 0 %))
-                 (range (count path)))))
+  (evaluation/from-tree #(path/get-path (evaluation/data-of data) scope nil)))
 
 (defn- entity-key
   "The path segment `replica` stores `entity` under, when it is put at query
@@ -563,9 +332,10 @@
     (try (some-> (delta-paths replica
                               (local-delta replica
                                            none
-                                           (assoc-path (as-data replica none)
-                                                       (conj prefix q)
-                                                       entity)))
+                                           (path/assoc-path (as-data replica
+                                                                     none)
+                                                            (conj prefix q)
+                                                            entity)))
                  first
                  (nth (count prefix)))
          ;; the replica refuses an entity without an id
@@ -594,7 +364,7 @@
    the entity stored under `k`: also the fields the query looks at, without
    which it could not be found again."
   [path i k]
-  (mapv #(assoc % i k) (with-query-fields path)))
+  (mapv #(assoc % i k) (path/with-query-fields path)))
 
 (defn- stored-keys
   "What the entities at `prefix` that match query `q` in `state` are stored
@@ -606,20 +376,10 @@
           (comp (filter #(< n (count %)))
                 (map #(nth % n))
                 (distinct)
-                (filter #(query-match [(get-path data (conj prefix %) nil)] q)))
+                (filter #(path/query-match
+                           [(path/get-path data (conj prefix %) nil)]
+                           q)))
           (delta-paths replica (slice replica state [(conj prefix q)])))))
-
-(defn- query-matches
-  "The entities at `prefix` in `tree` that match query `q`: all of them in a
-   plain sequential collection, as a subscriber's tree may hide the first;
-   otherwise the one a lookup gives."
-  [tree prefix q]
-  (let [node (get-path tree prefix nil)]
-    (if (and (sequential? node) (or (vector? node) (not (associative? node))))
-      (filterv #(query-match [%] q) node)
-      (if-some [entity (get-path tree (conj prefix q) nil)]
-        [entity]
-        []))))
 
 (defn- source-reads
   "What source tree `src` has for read path `path`, as `[stored-path value]`
@@ -629,7 +389,7 @@
    source."
   [replica realize state src path]
   (let [value (fn [tree p]
-                (let [v (get-path tree p ::absent)]
+                (let [v (path/get-path tree p ::absent)]
                   (if (= ::absent v) v (evaluation/plain realize v))))]
     (if-let [i (entity-query replica path)]
       (let [prefix (subvec (vec path) 0 i)
@@ -641,7 +401,7 @@
                                                       (evaluation/plain realize
                                                                         e))
                                           q) e]))
-                        (query-matches src prefix q))]
+                        (path/query-matches src prefix q))]
         {:found (vec (for [[k e] found
                            p (entity-paths path i k)]
                        [p (value e (subvec p (inc i)))]))
@@ -650,20 +410,6 @@
                           p (entity-paths path i k)]
                       [p (value src p)]))})
       {:found [[path (value src path)]]})))
-
-(defn- whole-around
-  "The path of the value that `data` holds whole around `path`, e.g. a list
-   with no declared identity around one of its items; `path` itself when there
-   is none."
-  [data path]
-  (let [path (vec path)]
-    (or (first (filter (fn [p]
-                         (let [v (get-path data p ::absent)]
-                           (not (or (= ::absent v)
-                                    (map? v)
-                                    (and (associative? v) (not (vector? v)))))))
-                 (map #(subvec path 0 %) (range 1 (count path)))))
-        path)))
 
 (defn- incorporate
   "Bring the canonical state up to date with the source at `paths`, each
@@ -695,18 +441,19 @@
                                   [[] [] #{}]
                                   paths)
             outer (into #{} (map first) found)
-            entries (into left (remove #(below? outer (first %))) found)
+            entries (into left (remove #(path/below? outer (first %))) found)
             before (as-data replica state)
             after (reduce (fn [data [p v]]
                             (if (= ::absent v)
-                              (remove-path data (whole-around data p))
-                              (assoc-path data p v)))
+                              (path/remove-path data (path/whole-around data p))
+                              (path/assoc-path data p v)))
                     before
                     entries)
             delta (local-delta replica
                                state
                                after
-                               (map #(whole-around before (first %)) entries))]
+                               (map #(path/whole-around before (first %))
+                                 entries))]
         (if (empty? (delta-paths replica delta))
           [state nil failed]
           [(merge-delta replica state delta) delta failed])))))
@@ -850,19 +597,19 @@
                                                             source))))
         held-data (as-data replica held)
         own? (fn [path]
-               (some #(and (overlap? % path)
+               (some #(and (path/overlap? % path)
                            (or (<= (count %) (count path))
-                               (map? (get-path held-data path nil))))
+                               (map? (path/get-path held-data path nil))))
                      own))
         untold? (fn [path]
                   (let [v (shown path ::absent)]
                     (and (own? path)
-                         (= ::absent (get-path target path ::absent))
+                         (= ::absent (path/get-path target path ::absent))
                          (not= ::absent v)
                          (same-value? v (@current path ::absent))
                          (not (same-value? v (canonical path ::absent))))))]
     (reduce (fn [data path]
-              (assoc-path data path (get-path held-data path nil)))
+              (path/assoc-path data path (path/get-path held-data path nil)))
       target
       (filter untold?
         (delta-paths replica (local-delta replica held target))))))
@@ -872,7 +619,7 @@
    failure above `path` does not count: `path` is then read on its own (see
    `read-at`)."
   [reg path]
-  (boolean (some #(and (<= (count path) (count %)) (overlap? path %))
+  (boolean (some #(and (<= (count path) (count %)) (path/overlap? path %))
                  (::unread reg))))
 
 (defn- update-for
@@ -916,7 +663,7 @@
         full-state (state-of full)
         target (as-data replica full-state)
         held-data (as-data replica (:held sub))
-        has? (fn [data path] (not= ::absent (get-path data path ::absent)))
+        has? (fn [data path] (not= ::absent (path/get-path data path ::absent)))
         paths (delta-paths replica cut)
         told (filterv #(or (has? held-data %) (has? target %)) paths)
         cut (if (= (count told) (count paths))
@@ -965,7 +712,7 @@
     (reduce-kv
       (fn [[reg msgs] id sub]
         (let [at (state-path reg sub)
-              hit? (affected? (:reads sub) (get paths at []))]
+              hit? (path/affected? (:reads sub) (get paths at []))]
           (if-not (and (replica? sub) (not (:missed? sub)) (or hit? (due? sub)))
             [reg msgs]
             (let [r (evaluation/attempt
@@ -1015,7 +762,7 @@
    `sub` reads? The canonical state is behind there."
   [reg sub]
   (let [unread (::unread reg)]
-    (boolean (and (seq unread) (affected? (:reads sub) unread)))))
+    (boolean (and (seq unread) (path/affected? (:reads sub) unread)))))
 
 (def ^:private behind-message "Data unavailable: the source could not be read")
 
@@ -1057,21 +804,22 @@
   (let [path (vec path)
         data (as-data replica state)
         whole? (fn [p]
-                 (let [v (get-path data p ::absent)]
+                 (let [v (path/get-path data p ::absent)]
                    (not (or (= ::absent v) (map? v)))))
         stored #(delta-paths replica (slice replica state [path]))]
     (if (entity-query replica path)
       ;; entities are stored under their id, not under the query
       (boolean (some (fn [p]
                        (and (< (count p) (count path))
-                            (every? true?
-                                    (map (fn [a b]
-                                           (or (= a b)
-                                               (and (map? a)
-                                                    (map? b)
-                                                    (segments-overlap? a b))))
-                                      p
-                                      path))
+                            (every?
+                              true?
+                              (map (fn [a b]
+                                     (or (= a b)
+                                         (and (map? a)
+                                              (map? b)
+                                              (path/segments-overlap? a b))))
+                                p
+                                path))
                             (whole? p)))
                      (stored)))
       (let [outer (into #{}
@@ -1108,12 +856,12 @@
            paths (set paths)]
       (if (empty? paths)
         [(assoc-in reg at state) delta unread]
-        (let [outer (into #{} (remove #(below? paths %)) paths)
+        (let [outer (into #{} (remove #(path/below? paths %)) paths)
               [state d failed] (incorporate opts state outer)]
           (recur state
                  (if (and delta d) (joined replica [delta d]) (or d delta))
                  (into unread failed)
-                 (into #{} (filter #(below? failed %)) paths)))))))
+                 (into #{} (filter #(path/below? failed %)) paths)))))))
 
 (defn- read-at
   "Incorporate the source at `paths` into the shared canonical state, except
@@ -1167,7 +915,7 @@
       (let [changed (into [] (mapcat #(delta-paths replica %)) (vals deltas))
             more (into #{}
                        (comp (filter replica?)
-                             (filter #(affected? (:reads %) changed))
+                             (filter #(path/affected? (:reads %) changed))
                              (mapcat :reads)
                              (remove done))
                        (vals (::subs reg)))]
@@ -1183,7 +931,7 @@
    `due?` (see `push-replica`; default those that read at `paths`). Returns
    `[registry messages]`."
   ([reg paths origin]
-   (read-paths reg paths origin #(affected? (:reads %) paths) nil))
+   (read-paths reg paths origin #(path/affected? (:reads %) paths) nil))
   ([reg paths origin due? later]
    (if (empty? paths)
      [reg []]
@@ -1205,11 +953,12 @@
   (let [paths (set paths)
         reads (replica-reads reg)
         unread (into #{}
-                     (filter #(or (contains? paths %) (affected? reads [%])))
+                     (filter #(or (contains? paths %)
+                                  (path/affected? reads [%])))
                      (::unread reg))
         reg (if (seq unread) (assoc reg ::unread unread) (dissoc reg ::unread))
         earlier (remove paths unread)]
-    (read-paths reg earlier nil #(affected? (:reads %) earlier) paths)))
+    (read-paths reg earlier nil #(path/affected? (:reads %) earlier) paths)))
 
 (defn- read-source
   "Bring the canonical state up to date with the source at `paths`, and at
@@ -1272,7 +1021,7 @@
             (evaluation/error
               :no-replica
               "The registry needs :replica and :source for :replica subscriptions")))]]
-      (let [rs (reads pattern opts)
+      (let [rs (path/reads pattern opts)
             [reg m0] (read-source (set-apart reg rs nil) rs nil)
             ;; what others read may only now be found to be a whole value
             ;; around these reads
@@ -1491,7 +1240,7 @@
               fits? (fn [path]
                       (and (or (= ::canonical k)
                                (contains? reads path)
-                               (below? reads path))
+                               (path/below? reads path))
                            (not (inside-value? replica state path))))
               all? (or (= own at) (every? fits? paths))
               part (if all? delta (slice replica whole (filterv fits? paths)))
@@ -1849,8 +1598,9 @@
           ;; a tombstone that removes nothing (stamped in the past, in an
           ;; undeclared collection, or followed by a re-create) leaves
           ;; it there, and the strict rule above applies
-          (and (map? (peek path)) (map? s)
-               (= ::absent (get-path after path ::absent)))))
+          (and (map? (peek path))
+               (map? s)
+               (= ::absent (path/get-path after path ::absent)))))
     (let [deepest (loop [p (pop (vec path))]
                     (if (or (empty? p) (not= ::absent (source p ::absent)))
                       p
@@ -2009,7 +1759,7 @@
                                    :data data
                                    :matcher matcher
                                    :version 0
-                                   :reads (reads pattern opts)}
+                                   :reads (path/reads pattern opts)}
                             (:history opts) (assoc :history (:history opts)))
                       [sub msg] (refresh opts sub id {})]
                   (if (= :invalid-pattern (get-in sub [:error :type]))
@@ -2051,7 +1801,7 @@
         [reg msgs] (reduce-kv
                      (fn [[reg msgs] id sub]
                        (if (or (replica? sub)
-                               (not (affected? (:reads sub) changes)))
+                               (not (path/affected? (:reads sub) changes)))
                          [reg msgs]
                          (let [[sub msg] (refresh opts sub id {:origin origin})]
                            [(assoc-in reg [::subs id] sub)
@@ -2062,8 +1812,8 @@
         ;; and look at their trees, which may show more or less than before
         ;; though nothing under their read-sets changed
         due? (fn [sub]
-               (affected? (map (partial into (:scope sub)) (:reads sub))
-                          changes))
+               (path/affected? (map (partial into (:scope sub)) (:reads sub))
+                               changes))
         replica-paths (into
                         #{}
                         (comp (filter replica?) (filter due?) (mapcat :reads))
@@ -2238,11 +1988,11 @@
    With `id`, only where subscription `id` reads, e.g. before a change of
    its: a path that always fails is then not read again for everyone
    else's changes."
-  ([reg]
-   (notify reg {:changes []}))
+  ([reg] (notify reg {:changes []}))
   ([reg id]
-   (let [sub   (get-in reg [::subs id])
-         paths (when sub (filterv #(affected? (:reads sub) [%]) (::unread reg)))]
+   (let [sub (get-in reg [::subs id])
+         paths (when sub
+                 (filterv #(path/affected? (:reads sub) [%]) (::unread reg)))]
      (recorded (catch-up (read-paths reg paths nil))))))
 
 (defn resync
@@ -2352,9 +2102,9 @@
                                                      after)
                                             paths)))]
               (cond
-                (not-every? (fn [p]
-                              (some #(covers? % p before after) (:reads sub)))
-                            paths)
+                (not-every?
+                  (fn [p] (some #(path/covers? % p before after) (:reads sub)))
+                  paths)
                   (evaluation/error
                     :forbidden
                     "Change outside the subscription's read-set")
@@ -2369,22 +2119,23 @@
                   (evaluation/error
                     :forbidden
                     "Change to what the subscriber's tree does not show as it is")
-                :else (let [paths (filterv #(not= (get-path before % ::absent)
-                                                  (get-path after % ::absent))
-                                    paths)]
-                        {:proposal {:sub id
-                                    :scope (:scope sub)
-                                    :change-id change-id
-                                    :delta delta
-                                    :actor actor
-                                    :tree @tree
-                                    :paths paths
-                                    :removed
-                                      (filterv #(= ::absent
-                                                   (get-path after % ::absent))
-                                        paths)
-                                    :before before
-                                    :after after}}))))))))
+                :else
+                  (let [paths (filterv #(not= (path/get-path before % ::absent)
+                                              (path/get-path after % ::absent))
+                                paths)]
+                    {:proposal {:sub id
+                                :scope (:scope sub)
+                                :change-id change-id
+                                :delta delta
+                                :actor actor
+                                :tree @tree
+                                :paths paths
+                                :removed
+                                  (filterv #(= ::absent
+                                               (path/get-path after % ::absent))
+                                    paths)
+                                :before before
+                                :after after}}))))))))
 
 ^:rct/test
 (comment
@@ -2519,3 +2270,19 @@
   (= (message-problem (range 101)) "a message is a map")
   ;=> true
 )
+
+(def reads
+  "`sg.flybot.lasagna.sync.path/reads`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.path/reads)
+
+(def overlap?
+  "`sg.flybot.lasagna.sync.path/overlap?`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.path/overlap?)
+
+(def get-path
+  "`sg.flybot.lasagna.sync.path/get-path`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.path/get-path)
+
+(def affected?
+  "`sg.flybot.lasagna.sync.path/affected?`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.path/affected?)

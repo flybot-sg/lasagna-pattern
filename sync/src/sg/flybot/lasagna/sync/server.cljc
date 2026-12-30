@@ -24,7 +24,8 @@
    subscription ids must be unique across connections."
   (:require [sg.flybot.lasagna.sync :as sync]
             [sg.flybot.lasagna.sync.hlc :as hlc]
-            [sg.flybot.lasagna.sync.evaluation :as evaluation]))
+            [sg.flybot.lasagna.sync.evaluation :as evaluation]
+            [sg.flybot.lasagna.sync.path :as path]))
 
 (defprotocol Server
   "A running server, made by `start`. It holds the registry; nothing else
@@ -166,12 +167,12 @@
   (defn accept
     [{:keys [paths after] :as p} cb]
     (swap! accepted conj (:change-id p))
-    (if (some #(and (= :title (peek %)) (= "" (sync/get-path after % nil)))
+    (if (some #(and (= :title (peek %)) (= "" (path/get-path after % nil)))
               paths)
       (cb {:error {:type :invalid :message "empty title"}})
       (do (doseq [path paths]
             (let [[_ q attr] path
-                  v (sync/get-path after path ::gone)]
+                  v (path/get-path after path ::gone)]
               (if (= ::gone v)
                 (swap! db update q dissoc attr)
                 (swap! db assoc-in [q attr] v))))
@@ -349,8 +350,8 @@
                         (swap! likes update-in
                           [q attr]
                           +
-                          (- (sync/get-path after p 0)
-                             (sync/get-path before p 0))))
+                          (- (path/get-path after p 0)
+                             (path/get-path before p 0))))
                       (cb {:result :ok}))}))
   (defn take!
     [c sub]

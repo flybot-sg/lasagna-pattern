@@ -43,7 +43,8 @@
                     (when online? (resubscribe! conn (fn [_])))))
    ```"
   (:require [sg.flybot.lasagna.sync :as sync]
-            [sg.flybot.lasagna.sync.evaluation :as evaluation]))
+            [sg.flybot.lasagna.sync.evaluation :as evaluation]
+            [sg.flybot.lasagna.sync.path :as path]))
 
 (defprotocol Connection
   "A connection, made by `connect`. It holds the client state; nothing
@@ -452,151 +453,187 @@
 ^:rct/test
 (comment
   (require '[sg.flybot.lasagna.sync :as sync])
-
   ;; an in-memory "transport": the server registry in an atom
   (def db (atom {:posts [{:id 1}]}))
   (def reg (atom (sync/registry)))
-  (def outbox (atom []))   ; server -> client, delivered by `flush!`
-  (def sent (atom []))     ; every client message
-  (defn to-server [msg]
+  (def outbox (atom [])) ; server -> client, delivered by `flush!`
+  (def sent (atom [])) ; every client message
+  (defn to-server
+    [msg]
     (swap! sent conj msg)
     (let [[r msgs] (sync/handle @reg msg {:data #(deref db)})]
       (reset! reg r)
       (swap! outbox into msgs)))
   (def conn (connect {:send to-server}))
-  (defn flush! []
+  (defn flush!
+    []
     (let [msgs @outbox]
       (reset! outbox [])
       (doseq [m msgs] (receive! conn m))))
-
   (def first-result (atom nil))
   (def changes (atom []))
-  (subscribe! conn :posts '{:posts ?posts} #(swap! changes conj %) #(reset! first-result %))
+  (subscribe! conn
+              :posts
+              '{:posts ?posts}
+              #(swap! changes conj %)
+              #(reset! first-result %))
   (flush!)
   @first-result ;=> {:result '{posts [{:id 1}]}}
-
   ;; the user changes data and notifies; the listener sees the change
   (swap! db update :posts conj {:id 2})
-  (defn notify! []
+  (defn notify!
+    []
     (let [[r msgs] (sync/notify @reg)]
       (reset! reg r)
       (swap! outbox into msgs)))
   (notify!)
   (flush!)
   (last @changes) ;=> {:result '{posts [{:id 1} {:id 2}]}}
-
   ;; a push for a version the client does not hold triggers a resync
-  (receive! conn {:type :push :sub :posts :base 99 :version 100 :delta {:replace {}}})
+  (receive!
+    conn
+    {:type :push :sub :posts :base 99 :version 100 :delta {:replace {}}})
   (last @sent) ;=> {:type :resync :sub :posts}
   (flush!)
   (:result (view conn :posts)) ;=> '{posts [{:id 1} {:id 2}]}
   (:stale? (view conn :posts)) ;=> nil
-
   ;; an invalid pattern fails the subscribe callback and is forgotten
   (def bad (atom nil))
   (subscribe! conn :bad '{:a (? :nope)} (fn [_]) #(reset! bad %))
   (flush!)
-  (-> @bad :error :type) ;=> :invalid-pattern
+  (-> @bad
+      :error
+      :type) ;=> :invalid-pattern
   (view conn :bad) ;=> nil
-
   ;; resubscribe! after a reconnect
   (def again (atom nil))
   (resubscribe! conn #(reset! again %))
   @again ;=> {:result #{:posts}}
-
   (def done (atom nil))
   (unsubscribe! conn :posts #(reset! done %))
   @done ;=> {:result :posts}
   (view conn :posts) ;=> nil
-
   ;;---------------------------------------------------------------------------
   ;; :replica mode through sync.server
   ;;---------------------------------------------------------------------------
   (require '[sg.flybot.lasagna.sync.lww :as lww]
            '[sg.flybot.lasagna.sync.server :as server])
   (def store (atom {:todos {{:id 1} {:id 1 :text "milk" :done false}}}))
-  (def todos-tree (reify
-                    clojure.lang.ILookup
-                    (valAt [this q] (.valAt this q nil))
-                    (valAt [_ q nf] (get-in @store [:todos q] nf))
-                    clojure.lang.Seqable
-                    (seq [_] (seq (vals (:todos @store))))))
+  (def todos-tree
+    (reify
+      clojure.lang.ILookup
+        (valAt [this q] (.valAt this q nil))
+        (valAt [_ q nf] (get-in @store [:todos q] nf))
+      clojure.lang.Seqable
+        (seq [_] (seq (vals (:todos @store))))))
   (def layout {:collections {[:todos] :id}})
   (def to-client (atom []))
-  (def srv (server/start
-            {:registry (sync/registry {:replica (lww/replica (assoc layout :actor "server"))
-                                       :source  {:todos todos-tree}})
-             :send     #(swap! to-client conj %)
-             :accept   (fn [{:keys [paths after]} cb]
-                         (if (some #(= :text (peek %)) paths)
-                           (cb {:error {:type :forbidden :message "text is read-only"}})
-                           (do (doseq [p paths]
-                                 (swap! store assoc-in (into [:todos] (rest p)) (sync/get-path after p nil)))
-                               (cb {:result :ok}))))}))
-  (def rconn (connect {:send    #(server/receive! srv % {:data {:me {:todos todos-tree}}})
-                       :replica (lww/replica (assoc layout :actor "me"))}))
-  (defn pump! []
+  (def srv
+    (server/start
+      {:registry (sync/registry {:replica (lww/replica (assoc layout
+                                                         :actor "server"))
+                                 :source {:todos todos-tree}})
+       :send #(swap! to-client conj %)
+       :accept (fn [{:keys [paths after]} cb]
+                 (if (some #(= :text (peek %)) paths)
+                   (cb {:error {:type :forbidden :message "text is read-only"}})
+                   (do (doseq [p paths]
+                         (swap! store assoc-in
+                           (into [:todos] (rest p))
+                           (path/get-path after p nil)))
+                       (cb {:result :ok}))))}))
+  (def rconn
+    (connect {:send #(server/receive! srv % {:data {:me {:todos todos-tree}}})
+              :replica (lww/replica (assoc layout :actor "me"))}))
+  (defn pump!
+    []
     (let [msgs @to-client]
       (reset! to-client [])
       (doseq [m msgs] (receive! rconn m))))
-
   (def seen (atom []))
   (def first-todo (atom nil))
-  (subscribe! rconn :todos '{:todos ?all} {:mode :replica :scope [:me]}
-              #(swap! seen conj %) #(reset! first-todo %))
+  (subscribe! rconn
+              :todos
+              '{:todos ?all}
+              {:mode :replica :scope [:me]}
+              #(swap! seen conj %)
+              #(reset! first-todo %))
   (pump!)
   @first-todo ;=> {:result '{all [{:id 1 :text "milk" :done false}]}}
-
   ;; an accepted change: shown at once, then acked
   (def ok (atom nil))
-  (change! rconn :todos #(assoc-in % [:todos {:id 1} :done] true) #(reset! ok %))
+  (change! rconn
+           :todos
+           #(assoc-in % [:todos {:id 1} :done] true)
+           #(reset! ok %))
   (last @seen) ;=> {:result '{all [{:id 1 :text "milk" :done true}]}}
   @ok ;=> nil
   (pump!)
   (uuid? (:result @ok)) ;=> true
   (get-in @store [:todos {:id 1} :done]) ;=> true
-
   ;; a rejected change: shown at once, rolled back on reject
   (def no (atom nil))
-  (change! rconn :todos #(assoc-in % [:todos {:id 1} :text] "eggs") #(reset! no %))
-  (-> (last @seen) :result (get 'all) first :text) ;=> "eggs"
+  (change! rconn
+           :todos
+           #(assoc-in % [:todos {:id 1} :text] "eggs")
+           #(reset! no %))
+  (-> (last @seen)
+      :result
+      (get 'all)
+      first
+      :text) ;=> "eggs"
   (pump!)
-  (-> @no :error :type) ;=> :forbidden
-  (-> (last @seen) :result (get 'all) first :text) ;=> "milk"
-
+  (-> @no
+      :error
+      :type) ;=> :forbidden
+  (-> (last @seen)
+      :result
+      (get 'all)
+      first
+      :text) ;=> "milk"
   ;; a paths hint compares only where the edit is
   (def hinted (atom nil))
-  (change! rconn :todos #(assoc-in % [:todos {:id 1} :done] false) {:paths [[:todos {:id 1}]]} #(reset! hinted %))
+  (change! rconn
+           :todos
+           #(assoc-in % [:todos {:id 1} :done] false)
+           {:paths [[:todos {:id 1}]]}
+           #(reset! hinted %))
   (pump!)
   (uuid? (:result @hinted)) ;=> true
   (get-in @store [:todos {:id 1} :done]) ;=> false
-
   ;; an edit that changes nothing
   (def same (atom nil))
   (change! rconn :todos identity #(reset! same %))
   @same ;=> {:result nil}
-
   ;;---------------------------------------------------------------------------
   ;; Offline: a store keeps subscriptions and pending changes across restarts
   ;;---------------------------------------------------------------------------
   (require '[sg.flybot.lasagna.sync.store :as store])
   (def disk (store/memory-store))
   (def online? (atom true))
-  (defn conn-with-store []
-    (connect {:send    #(when @online? (server/receive! srv % {:data {:me {:todos todos-tree}}}))
+  (defn conn-with-store
+    []
+    (connect {:send
+                #(when @online?
+                   (server/receive! srv % {:data {:me {:todos todos-tree}}}))
               :replica (lww/replica (assoc layout :actor "me"))
-              :store   disk}))
+              :store disk}))
   (def c1 (conn-with-store))
-  (subscribe! c1 :t '{:todos ?all} {:mode :replica :scope [:me]} (fn [_]) (fn [_]))
+  (subscribe! c1
+              :t
+              '{:todos ?all}
+              {:mode :replica :scope [:me]}
+              (fn [_])
+              (fn [_]))
   (doseq [m @to-client] (receive! c1 m))
   (reset! to-client [])
-
   ;; offline: an edit stays pending and is saved
   (reset! online? false)
   (change! c1 :t #(assoc-in % [:todos {:id 1} :done] true) (fn [_]))
-  (count (:pending (:view (:result (let [r (atom nil)] (sync/load-item disk :t #(reset! r %)) @r)))))
+  (count (:pending (:view (:result (let [r (atom nil)]
+                                     (sync/load-item disk :t #(reset! r %))
+                                     @r)))))
   ;=> 1
-
   ;; restart: a new connection restores the view and the pending edit
   (def c2 (conn-with-store))
   (def restored (atom nil))
@@ -604,9 +641,12 @@
   @restored ;=> {:result #{:t}}
   (def heard (atom nil))
   (listen! c2 :t #(reset! heard %))
-  (-> @heard :result (get 'all) first :done) ;=> true
+  (-> @heard
+      :result
+      (get 'all)
+      first
+      :done) ;=> true
   (get-in @store [:todos {:id 1} :done]) ;=> false
-
   ;; back online: resubscribe! resumes and sends the pending edit
   (reset! online? true)
   (resubscribe! c2 (fn [_]))
@@ -614,16 +654,18 @@
   (reset! to-client [])
   (get-in @store [:todos {:id 1} :done]) ;=> true
   (:pending (view c2 :t)) ;=> {}
-
   ;; unsubscribing removes it from the store
   (unsubscribe! c2 :t (fn [_]))
-  (let [r (atom nil)] (sync/item-keys disk #(reset! r %)) @r) ;=> {:result #{}}
-
+  (let [r (atom nil)]
+    (sync/item-keys disk #(reset! r %))
+    @r) ;=> {:result #{}}
   ;; change! needs a :replica subscription
   (def nope (atom nil))
   (change! conn :posts identity #(reset! nope %))
-  (-> @nope :error :type) ;=> :not-replica
-  )
+  (-> @nope
+      :error
+      :type) ;=> :not-replica
+)
 
 ^:rct/test
 (comment

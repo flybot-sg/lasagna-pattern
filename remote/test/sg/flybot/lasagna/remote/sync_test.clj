@@ -2,18 +2,18 @@
   "sync over real connections: Jetty and the JVM client, every test once per
    transport (WebSocket, SSE) and wire format. See `sync-transport-test`
    for what is about the transports themselves."
-  (:require
-   [clojure.test :refer [deftest is testing use-fixtures]]
-   [ring.adapter.jetty :as jetty]
-   [sg.flybot.lasagna.remote.format :as format]
-   [sg.flybot.lasagna.remote.format.cbor :as cbor]
-   [sg.flybot.lasagna.remote.sync :as remote-sync]
-   [sg.flybot.lasagna.remote.sync.sse :as sse]
-   [sg.flybot.lasagna.remote.sync.ws :as ws]
-   [sg.flybot.lasagna.sync :as sync]
-   [sg.flybot.lasagna.sync.connection :as conn]
-   [sg.flybot.lasagna.sync.lww :as lww]
-   [sg.flybot.lasagna.sync.server :as server]))
+  (:require [clojure.test :refer [deftest is testing use-fixtures]]
+            [ring.adapter.jetty :as jetty]
+            [sg.flybot.lasagna.remote.format :as format]
+            [sg.flybot.lasagna.remote.format.cbor :as cbor]
+            [sg.flybot.lasagna.remote.sync :as remote-sync]
+            [sg.flybot.lasagna.remote.sync.sse :as sse]
+            [sg.flybot.lasagna.remote.sync.ws :as ws]
+            [sg.flybot.lasagna.sync :as sync]
+            [sg.flybot.lasagna.sync.connection :as conn]
+            [sg.flybot.lasagna.sync.lww :as lww]
+            [sg.flybot.lasagna.sync.server :as server]
+            [sg.flybot.lasagna.sync.path :as path]))
 
 ;;=============================================================================
 ;; Fixture: data, a sync server, Jetty
@@ -62,40 +62,46 @@
 
 (def ^:private ^:dynamic *run* nil)
 
-(defn- run-once [t]
+(defn- run-once
+  [t]
   (reset! hidden #{})
   (reset! db {1 {:post/id 1 :title "one" :likes 0 :secret "s" :at epoch}
               2 {:post/id 2 :title "two" :likes 0 :secret "s"}})
   (reset! srv (remote-sync/start
-               {:registry (sync/registry {:replica  (lww/replica (assoc layout :actor "server"))
-                                          :source   {:posts (posts false)}
-                                          :history  (sync/memory-history)
-                                          :handlers handlers})
-                :handlers handlers
-                ;; a member's tree, whatever the request
-                :data     (fn [_request] {:member {:posts (posts true)}})
-                :accept   (fn [{:keys [paths before after]} cb]
-                            (doseq [[_ q attr :as p] paths
-                                    :let [v (sync/get-path after p nil)]]
-                              (cond
-                                ;; the entity was deleted
-                                (nil? attr)
-                                (swap! db dissoc (:post/id q))
-                                ;; a counter: store this change's difference,
-                                ;; since other changes may be stored meanwhile
-                                (= :likes attr)
-                                (swap! db update-in [(:post/id q) attr] + (- v (sync/get-path before p 0)))
-                                :else
-                                (swap! db assoc-in [(:post/id q) attr] v)))
-                            (cb {:result :ok}))
-                :formats  (conj (format/formats {:handlers handlers}) (cbor/cbor {:handlers handlers}))}))
-  (let [jetty (jetty/run-jetty (-> (fn [_] {:status 404})
-                                   (ws/wrap-sync @srv {:path "/ws"})
-                                   ;; heartbeats often: a client gone is noticed at once
-                                   (sse/wrap-sync @srv {:path "/sse" :heartbeat-ms 100}))
-                               {:port 0 :join? false})
-        port  (.getPort (.getURI jetty))]
-    (reset! urls {:ws  (str "ws://localhost:" port "/ws")
+                {:registry (sync/registry {:replica (lww/replica (assoc layout
+                                                                   :actor
+                                                                     "server"))
+                                           :source {:posts (posts false)}
+                                           :history (sync/memory-history)
+                                           :handlers handlers})
+                 :handlers handlers
+                 ;; a member's tree, whatever the request
+                 :data (fn [_request] {:member {:posts (posts true)}})
+                 :accept (fn [{:keys [paths before after]} cb]
+                           (doseq [[_ q attr :as p] paths
+                                   :let [v (path/get-path after p nil)]]
+                             (cond
+                               ;; the entity was deleted
+                               (nil? attr) (swap! db dissoc (:post/id q))
+                               ;; a counter: store this change's difference,
+                               ;; since other changes may be stored meanwhile
+                               (= :likes attr) (swap! db update-in
+                                                 [(:post/id q) attr]
+                                                 +
+                                                 (- v
+                                                    (path/get-path before p 0)))
+                               :else (swap! db assoc-in [(:post/id q) attr] v)))
+                           (cb {:result :ok}))
+                 :formats (conj (format/formats {:handlers handlers})
+                                (cbor/cbor {:handlers handlers}))}))
+  (let [jetty (jetty/run-jetty
+                (-> (fn [_] {:status 404})
+                    (ws/wrap-sync @srv {:path "/ws"})
+                    ;; heartbeats often: a client gone is noticed at once
+                    (sse/wrap-sync @srv {:path "/sse" :heartbeat-ms 100}))
+                {:port 0 :join? false})
+        port (.getPort (.getURI jetty))]
+    (reset! urls {:ws (str "ws://localhost:" port "/ws")
                   :sse (str "http://localhost:" port "/sse")})
     (try (t) (finally (.stop jetty)))))
 

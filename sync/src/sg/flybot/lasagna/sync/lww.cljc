@@ -62,7 +62,8 @@
    - A collection's order is its sort key, not the source's order."
   (:require [sg.flybot.lasagna.sync :as sync]
             [sg.flybot.lasagna.sync.hlc :as hlc]
-            [sg.flybot.lasagna.sync.evaluation :as evaluation]))
+            [sg.flybot.lasagna.sync.evaluation :as evaluation]
+            [sg.flybot.lasagna.sync.path :as path]))
 
 ;;=============================================================================
 ;; Entity collections
@@ -284,13 +285,17 @@
             (let [start (loop [i 0]
                           (let [p (subvec path 0 i)]
                             (if (or (= i (count path))
-                                    (not (container? collections p (sync/get-path before p ::absent))))
+                                    (not (container?
+                                           collections
+                                           p
+                                           (path/get-path before p ::absent))))
                               p
                               (recur (inc i)))))]
-              (diff-walk collections start
-                         (sync/get-path before start ::absent)
-                         (sync/get-path after start ::absent))))
-          (distinct (map vec paths))))
+              (diff-walk collections
+                         start
+                         (path/get-path before start ::absent)
+                         (path/get-path after start ::absent))))
+    (distinct (map vec paths))))
 
 (defn- wrap-collections
   "Present the declared collections as `EntityColl`s, innermost first. A
@@ -465,12 +470,15 @@
   (if (empty? rest-path)
     (trie-cells node path)
     (let [[seg & more] rest-path
-          own      (when (contains? node ::cell) [[path (::cell node)]])
-          children (cond
-                     (contains? node seg) [seg]
-                     (map? seg)           (filter #(and (map? %) (sync/overlap? [seg] [%])) (keys node))
-                     :else                [])]
-      (concat own (mapcat #(slice-path (get node %) (conj path %) more) children)))))
+          own (when (contains? node ::cell) [[path (::cell node)]])
+          children (cond (contains? node seg) [seg]
+                         (map? seg) (filter #(and (map? %)
+                                                  (path/overlap? [seg] [%]))
+                                      (keys node))
+                         :else [])]
+      (concat own
+              (mapcat #(slice-path (get node %) (conj path %) more)
+                children)))))
 
 ;;=============================================================================
 ;; Replica

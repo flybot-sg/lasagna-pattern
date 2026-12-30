@@ -10,17 +10,17 @@
      own: it writes through the tree, as a pull mutation does.
    - `accept`: one Datahike transaction per proposal, of the changed
      attributes only."
-  (:require
-   [clojure.string :as str]
-   [datahike.api :as d]
-   [flybot.oie.core :as oie]
-   [sg.flybot.kanban.board :as board]
-   [sg.flybot.kanban.server.system.db :as db]
-   [sg.flybot.lasagna.remote.sync :as remote-sync]
-   [sg.flybot.lasagna.sync :as sync]
-   [sg.flybot.lasagna.sync.lww :as lww]
-   [sg.flybot.lasagna.sync.server :as server]
-   [com.brunobonacci.mulog :as mu]))
+  (:require [clojure.string :as str]
+            [datahike.api :as d]
+            [flybot.oie.core :as oie]
+            [sg.flybot.kanban.board :as board]
+            [sg.flybot.kanban.server.system.db :as db]
+            [sg.flybot.lasagna.remote.sync :as remote-sync]
+            [sg.flybot.lasagna.sync :as sync]
+            [sg.flybot.lasagna.sync.lww :as lww]
+            [sg.flybot.lasagna.sync.server :as server]
+            [com.brunobonacci.mulog :as mu]
+            [sg.flybot.lasagna.sync.path :as path]))
 
 ;;=============================================================================
 ;; Trees
@@ -76,34 +76,43 @@
   [db user-id roles {:keys [before after] :as proposal}]
   (let [can-write? #(contains? writers (get roles %))]
     (vec
-     (mapcat
-      (fn [[id attrs]]
-        (let [q        {:card/id id}
-              existing (db/card db id)
-              before-c (sync/get-path before [:cards q] nil)
-              after-c  (sync/get-path after [:cards q] nil)
-              card     (if existing
-                         (reduce (fn [c k]
-                                   (if-some [v (get after-c k)] (assoc c k v) (dissoc c k)))
-                                 existing attrs)
-                         (select-keys after-c board/card-keys))
-              project  (db/project db (:card/project card))]
-          (cond
-            (and existing (not (can-write? (:card/project existing))))
-            (refuse :forbidden "You cannot edit this project's cards" {:card id})
-
-            (not (can-write? (:card/project card)))
-            (refuse :forbidden "You cannot add cards to this project" {:card id})
-
-            (and existing (contains? attrs :card/id))
-            (refuse :forbidden "A card's id cannot change" {:card id}))
-          (when-let [problem (board/card-problem project card (or (nil? existing) (contains? attrs :card/lane)))]
-            (refuse :invalid problem {:card id}))
-          (db/card-tx user-id
-                      (when existing (assoc existing :card/tags (:card/tags before-c)))
-                      card
-                      attrs)))
-      (card-changes proposal)))))
+      (mapcat
+        (fn [[id attrs]]
+          (let [q {:card/id id}
+                existing (db/card db id)
+                before-c (path/get-path before [:cards q] nil)
+                after-c (path/get-path after [:cards q] nil)
+                card (if existing
+                       (reduce (fn [c k]
+                                 (if-some [v (get after-c k)]
+                                   (assoc c k v)
+                                   (dissoc c k)))
+                         existing
+                         attrs)
+                       (select-keys after-c board/card-keys))
+                project (db/project db (:card/project card))]
+            (cond (and existing (not (can-write? (:card/project existing))))
+                    (refuse :forbidden
+                            "You cannot edit this project's cards"
+                            {:card id})
+                  (not (can-write? (:card/project card)))
+                    (refuse :forbidden
+                            "You cannot add cards to this project"
+                            {:card id})
+                  (and existing (contains? attrs :card/id))
+                    (refuse :forbidden "A card's id cannot change" {:card id}))
+            (when-let [problem (board/card-problem project
+                                                   card
+                                                   (or (nil? existing)
+                                                       (contains? attrs
+                                                                  :card/lane)))]
+              (refuse :invalid problem {:card id}))
+            (db/card-tx user-id
+                        (when existing
+                          (assoc existing :card/tags (:card/tags before-c)))
+                        card
+                        attrs)))
+        (card-changes proposal)))))
 
 (defn- tree
   "A tree of the projects in `roles` (`{project-id role}`) and their cards,

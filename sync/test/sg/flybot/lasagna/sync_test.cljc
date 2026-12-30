@@ -11,7 +11,8 @@
             [sg.flybot.lasagna.sync.lww :as lww]
             [sg.flybot.lasagna.sync.server :as server]
             [sg.flybot.lasagna.sync.store :as store]
-            [sg.flybot.lasagna.sync.evaluation :as evaluation]))
+            [sg.flybot.lasagna.sync.evaluation :as evaluation]
+            [sg.flybot.lasagna.sync.path :as path]))
 
 ;;=============================================================================
 ;; Helpers
@@ -67,11 +68,11 @@
                :type)))))
 
 (deftest reads-test
-  (let [rs (sync/reads '{:member {:posts {{:post/id 1} ?p}}})]
+  (let [rs (path/reads '{:member {:posts {{:post/id 1} ?p}}})]
     (is (= #{[:member :posts {:post/id 1}]} rs))
-    (is (sync/affected? rs [['?_ :posts {:post/id 1} :title]]))
-    (is (not (sync/affected? rs [['?_ :posts {:post/id 2}]])))
-    (is (sync/affected? rs nil))))
+    (is (path/affected? rs [['?_ :posts {:post/id 1} :title]]))
+    (is (not (path/affected? rs [['?_ :posts {:post/id 2}]])))
+    (is (path/affected? rs nil))))
 
 ;;=============================================================================
 ;; :view mode
@@ -212,52 +213,77 @@
     (is (= 0 @calls) "a snapshot of the same bytes, read again into new arrays, calls no listener")))
 
 (deftest replica-end-to-end-test
-  (let [db       (atom {1 {:post/id 1 :title "one" :secret "s"}
-                        2 {:post/id 2 :title "two" :secret "s"}})
-        posts    (fn [redact?] (lookup-coll #(map (fn [p] (cond-> p redact? (dissoc :secret)))
-                                                  (sort-by :post/id (vals @db)))))
-        tree     {:admin {:posts (posts false)} :member {:posts (posts true)}}
-        to-conn  (atom [])
-        srv      (server/start
-                  {:registry (sync/registry {:replica (replica "server") :source {:posts (posts false)}})
-                   :send     #(swap! to-conn conj %)
-                   :accept   (fn [{:keys [paths after]} cb]
-                               (if (some #(= "" (sync/get-path after % nil)) paths)
-                                 (cb {:error {:type :invalid :message "empty"}})
-                                 (do (doseq [[_ q attr :as p] paths]
-                                       (swap! db assoc-in [(:post/id q) attr] (sync/get-path after p nil)))
-                                     (cb {:result :ok}))))})
-        online?  (atom true)
-        disk     (store/memory-store)
-        connect  #(conn/connect {:send    (fn [m] (when @online? (server/receive! srv m {:data tree})))
-                                 :replica (replica "member")
-                                 :store   disk})
-        pump!    (fn [c] (let [ms @to-conn] (reset! to-conn []) (doseq [m ms] (conn/receive! c m))))
-        titles   (fn [r] (map :title (get-in r [:result 'all])))
-        c1       (connect)
-        seen     (atom nil)]
-    (conn/subscribe! c1 :mine '{:posts ?all} {:mode :replica :scope [:member]}
-                     #(reset! seen %) #(reset! seen %))
+  (let [db (atom {1 {:post/id 1 :title "one" :secret "s"}
+                  2 {:post/id 2 :title "two" :secret "s"}})
+        posts (fn [redact?]
+                (lookup-coll #(map (fn [p] (cond-> p redact? (dissoc :secret)))
+                                (sort-by :post/id (vals @db)))))
+        tree {:admin {:posts (posts false)} :member {:posts (posts true)}}
+        to-conn (atom [])
+        srv (server/start
+              {:registry (sync/registry {:replica (replica "server")
+                                         :source {:posts (posts false)}})
+               :send #(swap! to-conn conj %)
+               :accept (fn [{:keys [paths after]} cb]
+                         (if (some #(= "" (path/get-path after % nil)) paths)
+                           (cb {:error {:type :invalid :message "empty"}})
+                           (do (doseq [[_ q attr :as p] paths]
+                                 (swap! db assoc-in
+                                   [(:post/id q) attr]
+                                   (path/get-path after p nil)))
+                               (cb {:result :ok}))))})
+        online? (atom true)
+        disk (store/memory-store)
+        connect #(conn/connect {:send (fn [m]
+                                        (when @online?
+                                          (server/receive! srv m {:data tree})))
+                                :replica (replica "member")
+                                :store disk})
+        pump! (fn [c]
+                (let [ms @to-conn]
+                  (reset! to-conn [])
+                  (doseq [m ms] (conn/receive! c m))))
+        titles (fn [r] (map :title (get-in r [:result 'all])))
+        c1 (connect)
+        seen (atom nil)]
+    (conn/subscribe! c1
+                     :mine
+                     '{:posts ?all}
+                     {:mode :replica :scope [:member]}
+                     #(reset! seen %)
+                     #(reset! seen %))
     (pump! c1)
     (testing "the member never receives :secret"
       (is (= ["one" "two"] (titles @seen)))
       (is (not-any? :secret (get-in @seen [:result 'all]))))
     (testing "an accepted change reaches storage"
       (let [r (atom nil)]
-        (conn/change! c1 :mine #(assoc-in % [:posts {:post/id 1} :title] "ONE") #(reset! r %))
+        (conn/change! c1
+                      :mine
+                      #(assoc-in % [:posts {:post/id 1} :title] "ONE")
+                      #(reset! r %))
         (is (= ["ONE" "two"] (titles @seen)) "shown at once")
         (pump! c1)
         (is (uuid? (:result @r)))
         (is (= "ONE" (get-in @db [1 :title])))))
     (testing "a rejected change rolls back"
       (let [r (atom nil)]
-        (conn/change! c1 :mine #(assoc-in % [:posts {:post/id 2} :title] "") #(reset! r %))
+        (conn/change! c1
+                      :mine
+                      #(assoc-in % [:posts {:post/id 2} :title] "")
+                      #(reset! r %))
         (pump! c1)
-        (is (= :invalid (-> @r :error :type)))
+        (is (= :invalid
+               (-> @r
+                   :error
+                   :type)))
         (is (= ["ONE" "two"] (titles @seen)))))
     (testing "offline edits survive a restart and reach storage on reconnect"
       (reset! online? false)
-      (conn/change! c1 :mine #(assoc-in % [:posts {:post/id 2} :title] "TWO") (fn [_]))
+      (conn/change! c1
+                    :mine
+                    #(assoc-in % [:posts {:post/id 2} :title] "TWO")
+                    (fn [_]))
       (let [c2 (connect)]
         (is (= {:result #{:mine}} (callback-result conn/restore! c2)))
         (conn/listen! c2 :mine #(reset! seen %))
@@ -294,7 +320,7 @@
                               (doseq [[_ q attr :as p] paths]
                                 (swap! db assoc-in
                                   [(:post/id q) attr]
-                                  (sync/get-path after p nil)))
+                                  (path/get-path after p nil)))
                               (cb {:result :ok}))})
              online? (atom true)
              c (conn/connect {:send (fn [m]
@@ -990,14 +1016,19 @@
       (is (= (str u) (get-in (sync/replica-data c :s) [:posts {:post/id 1} :at]))))))
 
 (deftest vector-trees-test
-  (let [posts  [{:post/id 1 :title "one"} {:post/id 2 :title "two"}]
-        [_ ms] (sync/subscribe (sync/registry {:replica (replica "server") :source {:posts posts}})
-                               :s {:pattern '{:posts ?all} :mode :replica :scope [:member]
-                                   :data {:member {:posts posts}}})
-        c      (reduce sync/receive (sync/client {:replica (replica "c")}) ms)]
+  (let [posts [{:post/id 1 :title "one"} {:post/id 2 :title "two"}]
+        [_ ms] (sync/subscribe (sync/registry {:replica (replica "server")
+                                               :source {:posts posts}})
+                               :s
+                               {:pattern '{:posts ?all}
+                                :mode :replica
+                                :scope [:member]
+                                :data {:member {:posts posts}}})
+        c (reduce sync/receive (sync/client {:replica (replica "c")}) ms)]
     (testing "plain vectors as source and tree"
       (is (= ["one" "two"] (map :title (:posts (sync/replica-data c :s))))))
-    (is (= "two" (sync/get-path {:posts posts} [:posts {:post/id 2} :title] nil)))))
+    (is (= "two"
+           (path/get-path {:posts posts} [:posts {:post/id 2} :title] nil)))))
 
 (deftest tombstone-test
   (let [{:keys [db reg]} (secured)]
