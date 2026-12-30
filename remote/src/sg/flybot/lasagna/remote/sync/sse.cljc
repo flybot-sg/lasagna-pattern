@@ -105,6 +105,56 @@
    them all, and one that does not read does not hold its request forever."
        30000))
 
+#?(:clj
+     (def ^:private max-owed-messages
+       "How many events a stream may owe its client, sent and not written yet:
+   with one more, the client is cut off."
+       1024))
+
+#?(:clj
+     (def ^:private max-owed-size
+       "The size, in characters, of what a stream owes its client from which it
+   is sent no more: with one more event, the client is cut off. An event
+   larger than this still goes to a client that is not that far behind."
+       chunk/default-max-size))
+
+#?(:clj
+     (defn- owe
+       "What a stream owes its client, `{:messages count :size characters}`,
+      once an event of `n` characters is sent too. When it owes
+      `max-owed-messages` or `max-owed-size` already, the event is not added
+      and the client is `:too-far?` behind, for good."
+       {:examples {[{:messages 0 :size 0} 10] {:messages 1 :size 10}
+                   [{:messages 1023 :size 5000} 10] {:messages 1024 :size 5010}
+                   [{:messages 1024 :size 5010} 10]
+                     {:messages 1024 :size 5010 :too-far? true}
+                   [{:messages 1 :size 30} 20000000] {:messages 2
+                                                      :size 20000030}
+                   [{:messages 2 :size 16777215} 1] {:messages 3 :size 16777216}
+                   [{:messages 3 :size 16777216} 1]
+                     {:messages 3 :size 16777216 :too-far? true}
+                   [{:messages 0 :size 0 :too-far? true} 10]
+                     {:messages 0 :size 0 :too-far? true}}}
+       [{:keys [messages size too-far?] :as owed} n]
+       (if (or too-far? (<= max-owed-messages messages) (<= max-owed-size size))
+         (assoc owed :too-far? true)
+         (assoc owed
+           :messages (inc messages)
+           :size (+ size n)))))
+
+#?(:clj
+     (defn- pay
+       "What a stream owes its client (see `owe`) once an event of `n`
+      characters is written. One that is too far behind stays so."
+       {:examples {[{:messages 2 :size 30} 10] {:messages 1 :size 20}
+                   [{:messages 1 :size 10} 10] {:messages 0 :size 0}
+                   [{:messages 1024 :size 5010 :too-far? true} 10]
+                     {:messages 1023 :size 5000 :too-far? true}}}
+       [owed n]
+       (-> owed
+           (update :messages dec)
+           (update :size - n))))
+
 (defn- text-formats [fs] (remove format/binary? fs))
 
 ^:rct/test
@@ -183,8 +233,14 @@
       Sending never waits for the client to read: events are queued, and
       written in the order they were sent by one thread of `writers`, which
       the stream holds only while it has some to write. A client that does
-      not read delays no other, and gets all of them once it reads again. A
-      heartbeat is left out while events are waiting or being written.
+      not read delays no other, and gets all of them once it reads again,
+      unless it falls too far behind. What it is owed, pushes and replies
+      alike, is bounded: when it is sent one more event while it is owed
+      `max-owed-messages` or `max-owed-size` already, it is cut off. The hub
+      is told at once, what was owed is dropped and the stream is closed; the
+      client's POSTs are answered 409 until it connects again, and it
+      subscribes again for a fresh snapshot. A heartbeat is left out while
+      events are waiting or being written.
       Closing the channel does not wait either: the stream ends at once when
       all that was sent is written, and otherwise after writing it, however
       long that takes in all, unless nothing of it gets written for
@@ -207,7 +263,8 @@
                       ;; fns to run in order, and how many are not done yet
                       queue (java.util.concurrent.ConcurrentLinkedQueue.)
                       pending (atom 0)
-                      owed (atom 0) ; events not written yet, but for heartbeats
+                      ;; events not written yet, but for heartbeats: see `owe`
+                      owed (atom {:messages 0 :size 0})
                       progress (atom 0) ; grows as parts of events are written
                       leave! (fn []
                                (when (compare-and-set! left false true)
@@ -223,7 +280,10 @@
                       drain! (fn []
                                ;; recovered here: a client gone as we write
                                ;; ends its stream, and nothing else
-                               (try ((.poll queue)) (catch Throwable _ (end!)))
+                               (try
+                                 ;; none when what was owed is dropped
+                                 (when-let [f (.poll queue)] (f))
+                                 (catch Throwable _ (end!)))
                                (when (pos? (swap! pending dec)) (recur)))
                       start! (fn [] (.execute ^ExecutorService @writers drain!))
                       ;; true when nothing is draining the queue: the caller
@@ -231,7 +291,7 @@
                       enqueue! (fn [f] (.add queue f) (= 1 (swap! pending inc)))
                       ;; in parts, so that a long event shows its progress
                       put! (fn [^String s]
-                             (when-not @ended
+                             (when-not (or @ended (:too-far? @owed))
                                (let [^bytes bs (format/utf8-bytes s)
                                      n (alength bs)]
                                  (loop [i 0]
@@ -241,10 +301,19 @@
                                        (swap! progress inc)
                                        (recur (+ i k)))))
                                  (.flush out))))
-                      enqueue-event! (fn [s]
-                                       (swap! owed inc)
-                                       (enqueue!
-                                         (fn [] (put! s) (swap! owed dec))))
+                      ;; the client is too far behind. Not queued: a write may
+                      ;; be stuck, and closing may wait for it
+                      drop! (fn []
+                              (leave!)
+                              (.clear queue)
+                              (.execute ^ExecutorService @writers end!))
+                      ;; as `enqueue!`; false when it cuts the client off
+                      enqueue-event!
+                        (fn [s]
+                          (let [n (count s)]
+                            (if (:too-far? (swap! owed owe n))
+                              (do (drop!) false)
+                              (enqueue! (fn [] (put! s) (swap! owed pay n))))))
                       ;; ends the stream once a whole `close-grace-ms` goes by
                       ;; with no progress since `seen`
                       cut-off! (fn cut-off! [seen]
@@ -270,7 +339,7 @@
                                (close! [_ _]
                                  (when-not @left
                                    (leave!)
-                                   (if (zero? @owed)
+                                   (if (zero? (:messages @owed))
                                      ;; not queued: a heartbeat may be stuck
                                      (.execute ^ExecutorService @writers end!)
                                      (do (when (enqueue! end!) (start!))
@@ -519,6 +588,79 @@
            (remote-sync/disconnect! hub "a")
            {:more-than-5-threads-added-by-one-stuck-stream (> k 5)})))
      {:more-than-5-threads-added-by-one-stuck-stream false})
+  ;=> true
+)
+
+^:rct/test
+(comment
+  (= (let [n 100000
+           tj (format/transit-json)
+           ch (promise)
+           told (atom 0)
+           ended (promise)
+           gate (CountDownLatch. 1)
+           out (proxy [OutputStream] []
+                 (write ([b] nil) ([b o l] (.await gate)))
+                 (close [] (deliver ended true)))]
+       (with-redefs [transport/opened! (fn [_ _ _ c]
+                                         (dotimes [i n]
+                                           (transport/send! c {:n i}))
+                                         (deliver ch c))
+                     transport/closed! (fn [_ _ _] (swap! told inc))]
+         (let [res (stream {} "a" {} tj 60000 true)]
+           (ring-protocols/write-body-to-stream (:body res) res out)
+           (let [closed (deref ended 2000 false)
+                 k @told]
+             (.countDown gate)
+             (transport/close! @ch nil)
+             (deref ended 20000 nil)
+             {:told k :closed closed}))))
+     {:told 1 :closed true})
+  ;=> true
+  (= (let [n 100000
+           tj (format/transit-json)
+           ch (promise)
+           gone (promise)
+           gate (CountDownLatch. 1)
+           out (proxy [OutputStream] []
+                 (write ([b] nil) ([b o l] (.await gate)))
+                 (close [] nil))]
+       (with-redefs [transport/opened! (fn [_ _ _ c] (deliver ch c))
+                     transport/closed! (fn [_ _ _] (deliver gone true))]
+         (let [res (stream {} "a" {} tj 60000 false)
+               request (future (ring-protocols/write-body-to-stream (:body res)
+                                                                    res
+                                                                    out)
+                               :returned)]
+           (dotimes [i n] (transport/send! @ch {:n i}))
+           (let [told (deref gone 2000 false)
+                 r (deref request 2000 :held)]
+             (.countDown gate)
+             (transport/close! @ch nil)
+             (deref request 20000 nil)
+             {:told told :request r}))))
+     {:told true :request :returned})
+  ;=> true
+  (= (let [n (+ 1000 chunk/default-max-size)
+           tj (format/transit-json)
+           ch (promise)
+           gone (promise)
+           ended (promise)
+           written (java.util.concurrent.atomic.AtomicLong.)
+           out (proxy [OutputStream] []
+                 (write ([b] nil) ([b o l] (.addAndGet written (long l))))
+                 (close [] (deliver ended true)))]
+       (with-redefs [transport/opened! (fn [_ _ _ c] (deliver ch c))
+                     transport/closed! (fn [_ _ _] (deliver gone true))]
+         (let [res (stream {} "a" {} tj 60000 true)]
+           (ring-protocols/write-body-to-stream (:body res) res out)
+           (transport/send! @ch
+                            {:type :snapshot :text (apply str (repeat n "x"))})
+           (let [cut (realized? gone)]
+             (transport/close! @ch nil)
+             (deref ended 20000 nil)
+             {:cut-off cut :all-written (< n (.get written))}))))
+     {:cut-off false :all-written true})
   ;=> true
 )
 

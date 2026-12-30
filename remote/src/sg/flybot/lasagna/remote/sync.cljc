@@ -59,8 +59,7 @@
             [sg.flybot.lasagna.remote.format :as format]
             [sg.flybot.lasagna.remote.sync.transport :as transport]
             #?@(:clj [[sg.flybot.lasagna.sync.server :as server]
-                      [ring.util.codec :as ring-codec]])
-            [sg.flybot.lasagna.sync.server :as server])
+                      [ring.util.codec :as ring-codec]]))
   #?(:clj (:import [java.util.concurrent CompletableFuture TimeUnit])))
 
 ;;=============================================================================
