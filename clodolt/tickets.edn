@@ -4105,6 +4105,7 @@ In examples/kanban, connector and system are within sg.flybot.kanban.server by t
 
   {:ticket/id #uuid "f9f4b25a-dc8f-4cce-a1d9-dbf9dc198b8f"
    :ticket/about [sg.flybot.lasagna.sync/replica-snapshot]
+   :ticket/note "The contract of `registry` settles it: \"A `:schema` trims what a `:view` subscription is sent. A `:replica` one is sent what its own tree shows, so leave hidden fields out of that tree.\" This specific sentence qualifies the general heading \"Options (apply to every subscription)\". `subscribe` and `notify` agree: replica deltas are \"each cut down to what its own scoped tree shows\", and the client is \"brought to exactly what its own scoped tree now shows under its read-set\". `propose` forbids only paths outside the read-set or values the subscriber's tree does not show exactly, and says nothing of the schema. An invalid pattern is answered with an `:error` and not added, in either mode."
    :ticket/number "1-50"
    :ticket/repro ";; The registry's :schema never trims what a :replica subscription is sent
 ;; findings 109 — sync/src/sg/flybot/lasagna/sync.cljc:949
@@ -4132,7 +4133,7 @@ In examples/kanban, connector and system are within sg.flybot.kanban.server by t
 "
    :ticket/severity :high
    :ticket/shown? true
-   :ticket/state :open
+   :ticket/state :rejected
    :ticket/title "The registry's :schema never trims what a :replica subscription is sent"
    :ticket/why "The registry says its options, :schema among them, apply to every subscription; for :replica the pattern is only compiled with it and the cells are cut by the subscriber's tree alone."}
 
