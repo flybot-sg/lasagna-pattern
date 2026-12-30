@@ -36,9 +36,7 @@
             [sg.flybot.lasagna.remote.sync.transport :as transport]
             #?@(:clj [[sg.flybot.lasagna.remote.sync :as remote-sync]
                       [ring.core.protocols :as ring-protocols]
-                      [ring.util.codec :as ring-codec]])
-            [sg.flybot.lasagna.remote.sync :as remote-sync]
-            [ring.core.protocols :as ring-protocols])
+                      [ring.util.codec :as ring-codec]]))
   #?(:clj (:import
             [java.io ByteArrayOutputStream IOException InputStream OutputStream]
             [java.nio ByteBuffer]
