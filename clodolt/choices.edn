@@ -23,6 +23,26 @@
    :choice/ticket "1-65"
    :choice/why "The counter is rebuilt from a plain number in the source, which does not say which changes are in it, and sync leaves storage to the application."}
 
+  {:choice/id #uuid "07b10ad0-28bf-42f5-bbad-769d205bc4e5"
+   :choice/about [sg.flybot.lasagna.remote.sync/encode-errors sg.flybot.lasagna.remote.sync/start]
+   :choice/choice "The error's subscription field holds a small marked map with the id as printed text, {:sg.flybot.lasagna.remote.sync/unencodable \"<the printed id>\"}, in place of the id. An id the format can carry is still sent as it is. The error therefore does not match the client's own subscription id: a client must know this form and compare the printed text to tie the error to its subscription. The form is now documented, so clients may come to rely on it."
+   :choice/number "choice-9"
+   :choice/others ["Put the printed id in the error's details or message and leave the subscription field out" "Refuse a subscription whose id the format cannot carry when the client subscribes" "Send the error with no subscription id, or nil, so that it concerns the connection as a whole" "Send the printed id as a plain string"]
+   :choice/question "When a subscription's id is itself what the message format cannot carry, how does the error sent to the client say which subscription it is about?"
+   :choice/state :stands
+   :choice/ticket "2-74"
+   :choice/why "The ruling left the form open. The mend's note says that nil or a plain string could be the id of another subscription of the same client, which would then take the error for its own, while the printed text still lets the client see which id was meant."}
+
+  {:choice/id #uuid "4684c5ab-523b-41f5-89ca-b9bf16a7bbd2"
+   :choice/about [sg.flybot.lasagna.remote.sync/encode-errors sg.flybot.lasagna.remote.sync/start]
+   :choice/choice "It gets the general :encode error with the message \"Internal server error\", in place of the original one. The client is not told that its own message was malformed. The server's error handler is told only of the encoding failure, not of the original reason."
+   :choice/number "choice-10"
+   :choice/others ["Keep the original error type and message, and replace only the subscription id with a form that can be carried" "Send an :encode error that also names the original error type"]
+   :choice/question "If the server is already answering a client with an error, such as 'not a sync message', and that answer cannot be encoded, which error does the client get?"
+   :choice/state :stands
+   :choice/ticket "2-74"
+   :choice/why "The ruling left the type open. The mend sends every message to a client through one path, which answers any message that fails to encode in the same way, as the documentation says for messages in general."}
+
   {:choice/id #uuid "8b1f67da-d495-48bd-bead-f6a86b86aecd"
    :choice/about [sg.flybot.lasagna.sync.lww/counter-cell sg.flybot.lasagna.sync.lww/merge-counters sg.flybot.lasagna.sync.lww/replica]
    :choice/choice "One entry for every change ever made to it, kept and sent to subscribers until the state is rebuilt from the source. A counter that changes often therefore grows without limit in between."

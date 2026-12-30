@@ -135,6 +135,46 @@
             (catch clojure.lang.ExceptionInfo e
               (throw (if (::refuse! (ex-data e)) (ex-cause e) e))))))
 
+#?(:clj
+     (defn- encode-errors
+       "The `:encode` errors for a client whose message for its subscription
+      `sub` could not be encoded, in the order to try them: one with `sub`
+      as it is and, as `sub` itself may be what the format cannot carry, one
+      whose `:sub` is `{::unencodable text}`, `text` being `sub` as printed.
+      That is no subscription's id, so no other one takes the error for its
+      own."
+       {:examples
+          {[:mine] [{:type :error
+                     :sub :mine
+                     :error {:type :encode :message "Internal server error"}}
+                    {:type :error
+                     :sub {::unencodable ":mine"}
+                     :error {:type :encode :message "Internal server error"}}]
+           [nil] [{:type :error
+                   :sub nil
+                   :error {:type :encode :message "Internal server error"}}
+                  {:type :error
+                   :sub {::unencodable "nil"}
+                   :error {:type :encode :message "Internal server error"}}]
+           [(keyword "a\rb")]
+             [{:type :error
+               :sub (keyword "a\rb")
+               :error {:type :encode :message "Internal server error"}}
+              {:type :error
+               :sub {::unencodable ":a\rb"}
+               :error {:type :encode :message "Internal server error"}}]}}
+       [sub]
+       (mapv (fn [s]
+               {:type :error
+                :sub s
+                :error {:type :encode :message "Internal server error"}})
+         [sub {::unencodable (pr-str sub)}])))
+
+#?(:clj (defn- send-failure
+          "Send `msg` on channel `ch`. Nil, or the exception it threw."
+          [ch msg]
+          (try (transport/send! ch msg) nil (catch Exception e e))))
+
 (defprotocol Clients
   "The connected clients of a server made by `start`."
   (clients [srv]
@@ -190,6 +230,14 @@
                       `remote.format`); the same as the clients' and the
                       registry's
 
+      A message to a client that cannot be encoded in its format goes to
+      `:on-error`, and the client gets an `:error` of `:type` `:encode` in
+      its place. Its `:sub` is the subscription's id or, where the format
+      cannot carry the id itself, `{::unencodable text}` with the id as
+      printed. Nothing is thrown to the caller of `server/notify!`,
+      `resync!` or `transport/received!`, and every other subscription and
+      client still gets its messages.
+
       Subscription ids in the registry are `[client-id sub]`."
        [{:keys [registry data accept formats handlers on-error]}]
        (assert (fn? data) "start needs a :data function of the request")
@@ -212,22 +260,18 @@
              ;; whose subscription `id` is; nil when it is no client's
              client-of (fn [id]
                          (when (and (vector? id) (= 2 (count id))) (first id)))
+             ;; send `msg`, with the client's own id, to a connected client.
+             ;; One that cannot be encoded, e.g. for a value with no handler,
+             ;; is reported and the client hears of it: nothing else fails
+             tell! (fn [{ch :channel request :request} msg]
+                     (when-let [e (send-failure ch msg)]
+                       (report e request "a message cannot be encoded")
+                       ;; the first that goes
+                       (some #(nil? (send-failure ch %))
+                             (encode-errors (:sub msg)))))
              send (fn [{id :sub :as msg}]
-                    (when-let [{ch :channel request :request} (open (client-of
-                                                                      id))]
-                      (let [msg (assoc msg :sub (second id))]
-                        (try (transport/send! ch msg)
-                             ;; e.g. a value with no handler: the client
-                             ;; hears of it, nothing else fails
-                             (catch Exception e
-                               (report e request "a message cannot be encoded")
-                               (transport/send!
-                                 ch
-                                 {:type :error
-                                  :sub (:sub msg)
-                                  :error {:type :encode
-                                          :message
-                                            "Internal server error"}}))))))
+                    (when-let [conn (open (client-of id))]
+                      (tell! conn (assoc msg :sub (second id)))))
              inner (server/start (cond-> {:registry registry :send send}
                                    accept (assoc :accept (answerable accept))))
              ;; the subscriber's data: rebuilt from the request on every run.
@@ -318,31 +362,31 @@
                    (when (not= prev ch)
                      (transport/close! prev "Replaced by a new connection")))))
              (received! [_ cid msg]
-               (if-let [{ch :channel request :request :as conn} (open cid)]
+               (if-let [{request :request :as conn} (open cid)]
                  ;; untrusted: what did not decode, or is not a message, is refused
-                 (do
-                   (if-not (and (map? msg) (keyword? (:type msg)))
-                     (transport/send! ch
-                                      {:type :error
-                                       :sub (when (map? msg) (:sub msg))
-                                       :error {:type :bad-message
-                                               :message "Not a sync message"}})
-                     ;; malformed fields are refused by sync's own message check
-                     (try (server/receive!
-                            inner
-                            (assoc msg :sub [cid (:sub msg)])
-                            (cond-> {}
-                              (= :subscribe (:type msg))
-                                (assoc :data
-                                  (while-on conn cid #(build request)))))
-                          (catch clojure.lang.ExceptionInfo e
-                            (let [refuse! (::refuse! (ex-data e))]
-                              (when-not refuse! (throw e))
-                              ;; the client is answered whatever :on-error does
-                              (try (report (ex-cause e) request ":accept threw")
-                                   (catch Throwable _ nil))
-                              (refuse!)))))
-                   true)
+                 (do (if-not (and (map? msg) (keyword? (:type msg)))
+                       (tell! conn
+                              {:type :error
+                               :sub (when (map? msg) (:sub msg))
+                               :error {:type :bad-message
+                                       :message "Not a sync message"}})
+                       ;; malformed fields are refused by sync's own message check
+                       (try (server/receive!
+                              inner
+                              (assoc msg :sub [cid (:sub msg)])
+                              (cond-> {}
+                                (= :subscribe (:type msg))
+                                  (assoc :data
+                                    (while-on conn cid #(build request)))))
+                            (catch clojure.lang.ExceptionInfo e
+                              (let [refuse! (::refuse! (ex-data e))]
+                                (when-not refuse! (throw e))
+                                ;; the client is answered whatever :on-error does
+                                (try
+                                  (report (ex-cause e) request ":accept threw")
+                                  (catch Throwable _ nil))
+                                (refuse!)))))
+                     true)
                  false))
              (closed! [_ cid ch]
                (let [[old _] (swap-vals! conns
@@ -735,6 +779,140 @@
                  (:result (peek @s))))
          [:member :guest :admin]))
      '[{r :member} {r :guest} {r :admin}])
+  ;=> true
+)
+
+^:rct/test
+(comment
+  (= (let [v (let [cr (str (char 13))
+                   bad (keyword (str "a" cr "b"))
+                   errs (atom [])
+                   sent (atom [])
+                   f (format/edn)
+                   srv (start {:registry (sync/registry)
+                               :data (fn [_] {:n 1})
+                               :on-error (fn [e _]
+                                           (swap! errs conj (ex-message e)))})]
+               (transport/opened! srv
+                                  "a"
+                                  {}
+                                  (reify
+                                    transport/Channel
+                                      (send! [_ m]
+                                        (if (.contains (str (format/encode f m))
+                                                       cr)
+                                          (throw (ex-info "carriage return" {}))
+                                          (swap! sent conj m)))
+                                      (close! [_ _] nil)
+                                      (wire-format [_] f)))
+               (let [r (try (transport/received!
+                              srv
+                              "a"
+                              {:type :subscribe :sub bad :pattern '{:n ?n}})
+                            (catch Exception e [:threw (ex-message e)]))]
+                 {:subscribe r
+                  :sent (count @sent)
+                  :reported @errs
+                  :subscription-kept (contains? (subscription/subscriptions
+                                                  (server/registry srv))
+                                                ["a" bad])}))]
+       (boolean (and ((fn [v]
+                        (and (true? (:subscribe v))
+                             (pos? (:sent v))
+                             (boolean (seq (:reported v)))))
+                       v))))
+     true)
+  ;=> true
+  (= (let [cr (str (char 13))
+           bad (keyword (str "a" cr "b"))
+           db (atom {:n 1})
+           srv (start {:registry (sync/registry)
+                       :data (fn [_] @db)
+                       :on-error (fn [_ _] nil)})
+           attempt
+             (fn [f]
+               (try (f) :returned (catch Exception e [:threw (ex-message e)])))
+           open (fn [cid]
+                  (let [a (atom [])
+                        f (format/edn)]
+                    (transport/opened!
+                      srv
+                      cid
+                      {}
+                      (reify
+                        transport/Channel
+                          (send! [_ m]
+                            (if (.contains (str (format/encode f m)) cr)
+                              (throw (ex-info "carriage return" {}))
+                              (swap! a conj (:type m))))
+                          (close! [_ _] nil)
+                          (wire-format [_] f)))
+                    a))
+           boxes (mapv (fn [i] (open (str "c" i))) (range 20))]
+       (dotimes [i 20]
+         (attempt (fn []
+                    (transport/received! srv
+                                         (str "c" i)
+                                         {:type :subscribe
+                                          :sub (if (= i 7) bad :x)
+                                          :pattern '{:n ?n}}))))
+       (swap! db update :n inc)
+       (let [n (attempt (fn [] (server/notify! srv)))]
+         {:notify n
+          :clients 20
+          :with-a-good-id 19
+          :got-the-push (count (filter (fn [b] (some #{:push} @b)) boxes))}))
+     {:notify :returned :clients 20 :with-a-good-id 19 :got-the-push 19})
+  ;=> true
+  (= (let [id [:x (java.util.BitSet.)]
+           db (atom {:n 1})
+           errs (atom [])
+           f (format/edn)
+           srv (start {:registry (sync/registry)
+                       :data (fn [_] @db)
+                       :on-error (fn [e _] (swap! errs conj (ex-message e)))})
+           attempt
+             (fn [g]
+               (try (g) :returned (catch Exception e [:threw (ex-message e)])))
+           open (fn [cid]
+                  (let [a (atom [])]
+                    (transport/opened! srv
+                                       cid
+                                       {}
+                                       (reify
+                                         transport/Channel
+                                           (send! [_ m]
+                                             (format/encode f m)
+                                             (swap! a conj
+                                               [(:type m) (:type (:error m))]))
+                                           (close! [_ _] nil)
+                                           (wire-format [_] f)))
+                    a))
+           say (fn [cid i]
+                 (attempt (fn []
+                            (transport/received!
+                              srv
+                              cid
+                              {:type :subscribe :sub i :pattern '{:n ?n}}))))
+           a (open "a")
+           b (open "b")
+           sa (say "a" id)
+           sb (say "b" :x)]
+       (swap! db update :n inc)
+       (let [n (attempt (fn [] (server/notify! srv)))]
+         {:subscribe-a sa
+          :subscribe-b sb
+          :notify n
+          :a-only-encode-errors (and (boolean (seq @a))
+                                     (every? #{[:error :encode]} @a))
+          :b (mapv first @b)
+          :reported (boolean (seq @errs))}))
+     {:subscribe-a :returned
+      :subscribe-b :returned
+      :notify :returned
+      :a-only-encode-errors true
+      :b [:snapshot :push]
+      :reported true})
   ;=> true
 )
 
