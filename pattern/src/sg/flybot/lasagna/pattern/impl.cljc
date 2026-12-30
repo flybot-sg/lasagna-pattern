@@ -844,9 +844,10 @@
                    (fail (str "expected seqable, got " (pr-str (type original))) :seq original)
                    ;; Use zip/down to enter sequence. For empty seqs, down returns nil,
                    ;; so we use end-marker with original preserved in metadata.
-                   (let [z (zip/seq-zip (seq original))
+                   (let [items (seq original)
+                         z (zip/seq-zip items)
                          initial-z (or (zip/down z)
-                                       (with-meta [nil :end] {::zip-root (seq original)}))
+                                       (with-meta [nil :end] {::zip-root items}))
                          result (reduce
                                  (fn [zmr child]
                                    (let [child-result (child zmr)]
@@ -859,9 +860,11 @@
                        (vapply (assoc result :failures nil)
                                (fn [z]
                                  (let [matched (zip-root* z)]
-                                   (if (and (coll? original) (seqable? matched) (not (string? matched)))
-                                     (like original matched)
-                                     matched)))))))))
+                                   (cond
+                                     (or (not (coll? original)) (not (seqable? matched)) (string? matched)) matched
+                                     ;; no element replaced: a copy would realize a lazy one
+                                     (and (seq? original) (identical? items matched)) original
+                                     :else (like original matched))))))))))
              ::under children)))
 
 ^:rct/test
@@ -967,6 +970,18 @@
   ;=> [true {[1] :e}]
   )
 
+(defn- rest-of
+  "A sub-matcher of whatever is left, with `nxt`, the end, that does not visit
+   it: nothing is bound, and a lazy sequence stays as it is."
+  [zc nxt]
+  (matcher :subseq
+           (fn [zmr]
+             (let [z (:val zmr)]
+               (cond-> zmr
+                 (not (zip/end? z))
+                 (assoc :val (with-meta [nil :end] {::zip-root (zip/root z) ::index (index-of z)})))))
+           ::under (cons zc nxt)))
+
 (defn mzrepeat
   "a sub-matcher repeats the `child` matcher with minimum length of `min-len`,
   Options:
@@ -979,21 +994,24 @@
        ;; Dynamic matching - determine length at runtime based on actual sequence
        (vary-meta zc assoc
                   ::optional (fn [_c nxt]
-                               (let [nxt-matcher (remember-failures (mzsubseq nxt nil))]
-                                 (matcher :subseq
-                                          (fn [zmr]
-                                            ;; Collect all matching elements up to max-len (nil = unbounded)
-                                            (let [[items :as found] (try-match-elements child zmr max-len)
-                                                  item-count (count items)]
-                                              (if (< item-count min-len)
-                                                (fail (str "need at least " min-len " elements, got " item-count) :subseq items)
-                                                ;; Generate length sequence based on greedy vs lazy
-                                                (let [lengths (if greedy?
-                                                                (range item-count (dec min-len) -1)
-                                                                (range min-len (inc item-count)))]
-                                                  (try-lengths zmr found lengths nxt-matcher sym)))))
-                                          ::under (cons zc nxt)
-                                          ::binds sym))))
+                               (if (and (= :wildcard (::matcher-type (meta child))) (nil? sym) (nil? max-len)
+                                        (zero? min-len) (= [mterm] nxt))
+                                 (rest-of zc nxt)
+                                 (let [nxt-matcher (remember-failures (mzsubseq nxt nil))]
+                                   (matcher :subseq
+                                            (fn [zmr]
+                                              ;; Collect all matching elements up to max-len (nil = unbounded)
+                                              (let [[items :as found] (try-match-elements child zmr max-len)
+                                                    item-count (count items)]
+                                                (if (< item-count min-len)
+                                                  (fail (str "need at least " min-len " elements, got " item-count) :subseq items)
+                                                  ;; Generate length sequence based on greedy vs lazy
+                                                  (let [lengths (if greedy?
+                                                                  (range item-count (dec min-len) -1)
+                                                                  (range min-len (inc item-count)))]
+                                                    (try-lengths zmr found lengths nxt-matcher sym)))))
+                                            ::under (cons zc nxt)
+                                            ::binds sym)))))
        ;; Fixed length - match exactly min-len elements
        (mzsubseq (repeat min-len zc) sym)))))
 
@@ -1004,6 +1022,18 @@
 
   ;; with :max-len, fewer than min-len elements fail
   ((mseq [(mzrepeat (mpred even?) 2 {:max-len nil}) mterm]) (vmr [2 3])) ;=>> failure?
+
+  ;; ?_* at the end does not visit what is left, so a lazy sequence stays lazy
+  (let [made (atom 0)
+        lazy (fn from [n] (lazy-seq (swap! made inc) (when (< n 100) (cons n (from (inc n))))))
+        r ((core->matcher '(? :seq (? :repeat (? :any) :min 0 :max 3 :as x :greedy) (? :repeat (? :any) :min 0 :max nil) (? :term)))
+           (vmr (lazy 0)))]
+    [(:vars r) (< @made 10)])
+  ;=> '[{x [0 1 2]} true]
+
+  ;; nor meets an opaque value there
+  (:opaque ((binding [*opaque* #{:e}] (core->matcher '(? :seq (? :any) (? :repeat (? :any) :min 0 :max nil) (? :term)))) (vmr [1 :e])))
+  ;=> nil
 
   ;; lazy takes as few elements as it can, greedy as many
   (map #(:vars ((mseq [(mzrepeat wildcard 0 {:max-len nil :sym 'a :greedy? %})
