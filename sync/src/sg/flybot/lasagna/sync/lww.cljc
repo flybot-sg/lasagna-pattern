@@ -340,18 +340,44 @@
             t))
         types))
 
-(defn- cell-value [cell]
-  (cond
-    (contains? cell :counter)
-    (reduce + 0 (map (fn [{:keys [p n]}] (- (or p 0) (or n 0))) (vals (:counter cell))))
+(defn- entry-order
+  "Where the `:counter` entry under key `k` comes in the sum: by the time of
+   its change, then actor; a bare actor, which has no time, comes first."
+  {:examples {[[[1000 1] "c"]] [[1000 1] "c"]
+              [[[1000 0] :server]] [[1000 0] ":server"]
+              ["c"] [[0 0] "c"]
+              [7] [[0 0] "7"]}}
+  [k]
+  (if (and (vector? k) (hlc/timestamp? (first k)))
+    [(first k) (str (second k))]
+    [hlc/zero (str k)]))
 
-    (contains? cell :set)
-    (set (for [[e {:keys [add rem]}] (:set cell)
-               :when (seq (remove (or rem #{}) add))]
-           e))
+(defn- counter-total
+  "The number that the `entries` of a `:counter` make. They are summed in the
+   order of their changes, not of the map: floating point then rounds the
+   same in every replica, and a new change is added last, so that the total
+   settles on the value it was made for."
+  {:examples {[{}] 0
+              [nil] 0
+              [{[[1000 0] "c"] {:p 5 :n 0} [[1000 1] "c"] {:p 0 :n 2}}] 3
+              [{"c" {:p 3 :n 1} [[1000 0] "c"] {:p 2 :n 0}}] 4
+              [{[[3 0] "c"] {:p 0.3 :n 0}
+                [[1 0] "c"] {:p 0.1 :n 0}
+                [[2 0] "c"] {:p 0.2 :n 0}}]
+                (+ 0.1 0.2 0.3)}}
+  [entries]
+  (reduce +
+    0
+    (map (fn [[_ {:keys [p n]}]] (- (or p 0) (or n 0)))
+      (sort-by (comp entry-order key) entries))))
 
-    :else
-    (:value cell)))
+(defn- cell-value
+  [cell]
+  (cond (contains? cell :counter) (counter-total (:counter cell))
+        (contains? cell :set) (set (for [[e {:keys [add rem]}] (:set cell)
+                                         :when (seq (remove (or rem #{}) add))]
+                                     e))
+        :else (:value cell)))
 
 (defn- cell-order
   "Total order of cells: by hlc, then actor, then shorter path first."
@@ -373,28 +399,71 @@
                      node)
       (contains? node ::cell) (cons [path (::cell node)]))))
 
+(defn- latest
+  "The latest of `times`, timestamps or nil, or nil when there is none."
+  {:examples {[[[1 0] nil [2 1] [2 0]]] [2 1] [[nil]] nil [[]] nil}}
+  [times]
+  (last (sort (remove nil? times))))
+
+(defn- entries-after
+  "Those of a counter's `entries` made after time `t`; all when it is nil. An
+   entry under a bare actor has no time, so it counts as older than any."
+  {:examples
+     {[nil {"c" {:p 1 :n 0}}] {"c" {:p 1 :n 0}}
+      [[5 0] {"c" {:p 1 :n 0} [[5 0] "c"] {:p 2 :n 0} [[5 1] "c"] {:p 3 :n 0}}]
+        {[[5 1] "c"] {:p 3 :n 0}}}}
+  [t entries]
+  (if (nil? t)
+    entries
+    (into {}
+          (filter (fn [[k _]] (pos? (compare (first (entry-order k)) t))))
+          entries)))
+
+(defn- merge-entry
+  "One `:counter` entry from two under the same key: the larger ups and
+   downs, and every time either was made `:after`."
+  {:examples {[{:p 3 :n 1} {:p 2 :n 4}] {:p 3 :n 4}
+              [{:p 1 :n 0 :after #{[4 0]}} {:p 1 :n 0}]
+                {:p 1 :n 0 :after #{[4 0]}}
+              [{:p 1} nil] {:p 1 :n 0}}}
+  [a b]
+  (let [after (into (or (:after a) #{}) (:after b))]
+    (cond-> {:p (max (:p a 0) (:p b 0)) :n (max (:n a 0) (:n b 0))}
+      (seq after) (assoc :after after))))
+
+(defn- merge-counters
+  "The `:counter` of cells `a` and `b` merged, with the later `:since`, up to
+   which no entry of either counts any more."
+  {:examples {[{:counter {[[1 0] "s"] {:p 5 :n 0}}}
+               {:counter {[[2 0] "c"] {:p 1 :n 0}}}]
+                {:counter {[[1 0] "s"] {:p 5 :n 0} [[2 0] "c"] {:p 1 :n 0}}}
+              [{:counter {[[1 0] "s"] {:p 5 :n 0}}}
+               {:counter {[[5 0] "c"] {:p 1 :n 0}} :since [4 0]}]
+                {:counter {[[5 0] "c"] {:p 1 :n 0}} :since [4 0]}}}
+  [a b]
+  (let [since (latest [(:since a) (:since b)])]
+    (cond-> {:counter (entries-after
+                        since
+                        (merge-with merge-entry (:counter a) (:counter b)))}
+      since (assoc :since since))))
+
 (defn- merge-cell
   "Merge two cells for the same path. Two counters or two sets merge their
    contents, stamped with the later of the two; anything else is
    last-writer-wins."
   [current cell]
   (let [later (if (or (nil? current) (wins? cell current)) cell current)]
-    (cond
-      (nil? current)
-      cell
-
-      (and (contains? current :counter) (contains? cell :counter))
-      (assoc later :counter (merge-with (fn [a b] {:p (max (:p a 0) (:p b 0))
-                                                   :n (max (:n a 0) (:n b 0))})
-                                        (:counter current) (:counter cell)))
-
-      (and (contains? current :set) (contains? cell :set))
-      (assoc later :set (merge-with (fn [a b] {:add (into (or (:add a) #{}) (:add b))
-                                               :rem (into (or (:rem a) #{}) (:rem b))})
-                                    (:set current) (:set cell)))
-
-      :else
-      later)))
+    (cond (nil? current) cell
+          (and (contains? current :counter) (contains? cell :counter))
+            (merge (dissoc later :since) (merge-counters current cell))
+          (and (contains? current :set) (contains? cell :set))
+            (assoc later
+              :set (merge-with (fn [a b]
+                                 {:add (into (or (:add a) #{}) (:add b))
+                                  :rem (into (or (:rem a) #{}) (:rem b))})
+                               (:set current)
+                               (:set cell)))
+          :else later)))
 
 (defn- merge-cells
   "Merge `delta` into `trie`. Returns `[trie changed-paths]`."
@@ -437,19 +506,90 @@
           v          (if (= ::none child) (dissoc v k) (assoc v k child))]
       (if (empty? v) ::none v))))
 
+(defn- removed-at
+  "When something above `path` was last removed: the time of the latest
+   tombstone there in `trie`, or nil. One at `path` itself does not count."
+  {:examples {[{:a {::cell {:deleted true :hlc [3 0]}}} [:a :b]] [3 0]
+              [{:a {::cell {:deleted true :hlc [3 0]}}} [:a]] nil
+              [{::cell {:deleted true :hlc [4 0]}
+                :a {::cell {:deleted true :hlc [3 0]}}} [:a :b]]
+                [4 0]
+              [{:a {::cell {:value 1 :hlc [3 0]}}} [:a :b]] nil
+              [{} []] nil}}
+  [trie path]
+  (latest (for [i (range (count path))
+                :let [cell (get-in trie (conj (subvec path 0 i) ::cell))]
+                :when (:deleted cell)]
+            (:hlc cell))))
+
+(defn- ends-known
+  "The times up to which the entries of counter `cell` have ended: its
+   `:since`, and those its entries were made `:after`, as far as something
+   above it was `removed` that late. A removal that was refused is not in the
+   state, so it ends nothing; nor does one that no entry was made after,
+   since the edits after it had not seen it."
+  {:examples {[[4 0] {:counter {[[5 0] "c"] {:p 1 :n 0 :after #{[4 0]}}}}]
+                #{[4 0]}
+              [nil {:counter {[[5 0] "c"] {:p 1 :n 0 :after #{[4 0]}}}}] #{}
+              [[2 0] {:counter {[[5 0] "c"] {:p 1 :n 0 :after #{[2 0] [4 0]}}}}]
+                #{[2 0]}
+              [[4 0] {:counter {[[5 0] "c"] {:p 1 :n 0}}}] #{}
+              [nil {:counter {[[5 0] "c"] {:p 1 :n 0}} :since [4 0]}] #{[4 0]}
+              [[4 0] nil] #{}}}
+  [removed {:keys [counter since]}]
+  (cond-> (if removed
+            (into #{}
+                  (comp (mapcat :after)
+                        (filter #(not (pos? (compare % removed)))))
+                  (vals counter))
+            #{})
+    since (conj since)))
+
+(defn- resolved
+  "`cell` as it counts where something above it was last `removed` (see
+   `removed-at`): of a counter, only the entries that have not ended, and
+   `:since`, the time up to which they have. It says so without the
+   tombstone, which not everyone is sent. Other cells are as they are."
+  {:examples {[[4 0]
+               {:counter {[[1 0] "s"] {:p 10 :n 0}
+                          [[5 0] "c"] {:p 1 :n 0 :after #{[4 0]}}}}]
+                {:counter {[[5 0] "c"] {:p 1 :n 0}} :since [4 0]}
+              [nil
+               {:counter {[[1 0] "s"] {:p 10 :n 0}
+                          [[5 0] "c"] {:p 1 :n 0 :after #{[4 0]}}}}]
+                {:counter {[[1 0] "s"] {:p 10 :n 0} [[5 0] "c"] {:p 1 :n 0}}}
+              [[4 0]
+               {:counter {[[1 0] "s"] {:p 5 :n 0} [[5 0] "c"] {:p 1 :n 0}}}]
+                {:counter {[[1 0] "s"] {:p 5 :n 0} [[5 0] "c"] {:p 1 :n 0}}}
+              [[4 0] {:value 1}] {:value 1}}}
+  [removed cell]
+  (if-not (contains? cell :counter)
+    cell
+    (let [ended (latest (ends-known removed cell))]
+      (cond-> (assoc cell
+                :counter (into {}
+                               (map (fn [[k entry]] [k (dissoc entry :after)]))
+                               (entries-after ended (:counter cell))))
+        ended (assoc :since ended)))))
+
 (defn- rebuild
   "The data of the subtree at `path`, from its cells applied in order: a
    value writes, a tombstone removes what is at and below its path. Returns
-   `::none` when nothing is left."
+   `::none` when nothing is left. No tombstone may be above `path`, see
+   `top-with-cell`: a counter below one may have entries that it ended."
   [trie path]
-  (->> (trie-cells (get-in trie path) [])
-       (sort-by cell-order)
-       (reduce (fn [v [rel cell]]
-                 (cond
-                   (:deleted cell) (dissoc-in* v rel)
-                   (empty? rel)    (cell-value cell)
-                   :else           (assoc-in* (if (= ::none v) {} v) rel (cell-value cell))))
-               ::none)))
+  (let [node (get-in trie path)]
+    (->> (trie-cells node [])
+         (sort-by cell-order)
+         (reduce (fn [v [rel cell]]
+                   (if (:deleted cell)
+                     (dissoc-in* v rel)
+                     (let [shown (cell-value (resolved (removed-at node rel)
+                                                       cell))]
+                       (if (empty? rel)
+                         shown
+                         (assoc-in* (if (= ::none v) {} v) rel shown)))))
+           ::none))))
 
 (defn- remove-at
   "Remove `path` from `data`, then any ancestors left empty, except the
@@ -506,17 +646,34 @@
     (when-not (:deleted cell) cell)))
 
 (defn- counter-cell
-  "This actor's new totals after the counter at `cur` became `v`."
-  [cur actor ts v]
+  "The cell for the change that made a counter `v`, by someone who saw what
+   `counter-seen` answers: its own increment or decrement alone, in an entry
+   under its own tag, or nil when nothing changed. What was seen may count
+   changes that are still pending and may be refused, so nothing of them is
+   in it."
+  {:examples {[{:total nil :after #{}} "c" [1000 0] 5]
+                {:counter {[[1000 0] "c"] {:p 5 :n 0}} :hlc [1000 0] :actor "c"}
+              [{:total nil :after #{}} "c" [1000 0] 0]
+                {:counter {[[1000 0] "c"] {:p 0 :n 0}} :hlc [1000 0] :actor "c"}
+              [{:total 5 :after #{}} "c" [1000 1] 6]
+                {:counter {[[1000 1] "c"] {:p 1 :n 0}} :hlc [1000 1] :actor "c"}
+              [{:total 3 :after #{}} "c" [1000 1] -2]
+                {:counter {[[1000 1] "c"] {:p 0 :n 5}} :hlc [1000 1] :actor "c"}
+              [{:total nil :after #{[1000 1]}} "c" [1000 2] 1]
+                {:counter {[[1000 2] "c"] {:p 1 :n 0 :after #{[1000 1]}}}
+                 :hlc [1000 2]
+                 :actor "c"}
+              [{:total 5 :after #{}} "c" [1000 1] 5] nil}}
+  [{:keys [total after]} actor ts v]
   (when-not (number? v)
     (throw (ex-info "A :counter must be a number" {:value v})))
-  (let [before (if (contains? cur :counter) (cell-value cur) 0)
-        own    (get-in cur [:counter actor] {:p 0 :n 0})
-        d      (- v before)]
+  (let [d (- v (or total 0))]
     ;; a new counter needs a cell even at zero
-    (when (or (not (zero? d)) (not (contains? cur :counter)))
-      {:counter {actor (if (pos? d) (update own :p + d) (update own :n + (- d)))}
-       :hlc ts :actor actor})))
+    (when (or (nil? total) (not (zero? d)))
+      {:counter {[ts actor] (cond-> (if (pos? d) {:p d :n 0} {:p 0 :n (- d)})
+                              (seq after) (assoc :after after))}
+       :hlc ts
+       :actor actor})))
 
 (defn- set-cell
   "Tags for the elements added to, and removed from, the set at `cur` when
@@ -532,16 +689,56 @@
     (when (seq ops)
       {:set ops :hlc ts :actor actor})))
 
-(defn- cells-for [types trie ts actor changes]
+(defn- counter-seen
+  "What an edit of the counter at `path` is made on: the `:total` that the
+   state's data shows there, nil when it shows none, and the times `:after`
+   which it is made, up to which entries are not in that total. When none is
+   shown, the last removal above it is one of them."
+  {:examples {[{:cells {:a {:n {::cell {:counter {[[1 0] "s"] {:p 5 :n 0}}}}}}
+                :data {:a {:n 5}}} [:a :n]]
+                {:total 5 :after #{}}
+              [{:cells {:a {::cell {:deleted true :hlc [4 0]}
+                            :n {::cell {:counter {[[1 0] "s"] {:p 5 :n 0}}}}}}
+                :data {}} [:a :n]]
+                {:total nil :after #{[4 0]}}
+              [{:cells {:a {::cell {:deleted true :hlc [4 0]}
+                            :n {::cell {:counter
+                                          {[[5 0] "c"]
+                                             {:p 1 :n 0 :after #{[4 0]}}}}}}}
+                :data {:a {:n 1}}} [:a :n]]
+                {:total 1 :after #{[4 0]}}
+              [{:cells {} :data {}} [:a :n]] {:total nil :after #{}}}}
+  [{:keys [cells data]} path]
+  (let [cell (live-cell cells path)
+        shown (get-in data path)
+        removed (removed-at cells path)
+        known (ends-known removed cell)]
+    (if (and (contains? cell :counter) (number? shown))
+      {:total shown :after known}
+      {:total nil :after (cond-> known removed (conj removed))})))
+
+(defn- cells-for
+  "The delta of `changes`, `[[path value-or-::gone] ...]`, made by `actor` at
+   `ts` on `state`."
+  [types state ts actor changes]
   (into {}
-        (keep (fn [[path v]]
-                (when-let [cell (cond
-                                  (= ::gone v) {:deleted true :hlc ts :actor actor}
+        (keep
+          (fn [[path v]]
+            (when-let [cell (cond (= ::gone v)
+                                    {:deleted true :hlc ts :actor actor}
                                   :else (case (type-at types path)
-                                          :counter (counter-cell (live-cell trie path) actor ts v)
-                                          :set     (set-cell (live-cell trie path) actor ts v)
+                                          :counter (counter-cell
+                                                     (counter-seen state path)
+                                                     actor
+                                                     ts
+                                                     v)
+                                          :set (set-cell
+                                                 (live-cell (:cells state) path)
+                                                 actor
+                                                 ts
+                                                 v)
                                           {:value v :hlc ts :actor actor}))]
-                  [path cell])))
+              [path cell])))
         changes))
 
 ;;=============================================================================
@@ -653,41 +850,110 @@
   ;=> true
 )
 
+(defn- own-entry?
+  "May `actor` send a `:counter` entry under key `k`: a tag of its own, or its
+   bare id, as in changes saved before there were tags?"
+  {:examples {["c" [[1000 0] "c"]] true
+              ["c" "c"] true
+              ["c" [[1000 0] "d"]] false
+              ["c" "d"] false
+              ["c" [[1000] "c"]] false
+              ["c" nil] false}}
+  [actor k]
+  (or (= actor k) (and (tag? k) (= actor (second k)))))
+
+(defn- after-valid?
+  "May an entry under key `k` be made `after` these times: a set of
+   timestamps, all earlier than its own tag?"
+  {:examples {[[[1000 5] "c"] #{[1000 4] [900 0]}] true
+              [[[1000 5] "c"] #{[1000 5]}] false
+              [[[1000 5] "c"] #{3}] false
+              [[[1000 5] "c"] [1000 4]] false
+              ["c" #{[1000 4]}] false}}
+  [k after]
+  (and (tag? k)
+       (set? after)
+       (every? #(and (hlc? %) (neg? (compare % (first k)))) after)))
+
+(defn- counter-problem
+  "Why `actor` may not send counter `cell`, or nil: a change has one entry,
+   its own, of ups and downs that are not negative, and `:after` only what is
+   earlier. `:since` is the server's to say: it ends the entries of others."
+  {:examples
+     {["c" {:counter {[[1000 0] "c"] {:p 5 :n 0}}}] nil
+      ["c" {:counter {"c" {:p 5 :n 2}}}] nil
+      ["c" {:counter {[[1000 5] "c"] {:p 1 :n 0 :after #{[1000 4]}}}}] nil
+      ["c" {:counter {[[1000 5] "c"] {:p 1 :n 0 :after #{[1000 6]}}}}]
+        "a :counter cell holds one entry, of this actor, {[hlc actor] {:p n :n n}}"
+      ["c" {:counter {[[1000 0] "d"] {:p 5 :n 0}}}]
+        "a :counter cell holds one entry, of this actor, {[hlc actor] {:p n :n n}}"
+      ["c" {:counter {[[1000 0] "c"] {:p -5 :n 0}}}]
+        "a :counter cell holds one entry, of this actor, {[hlc actor] {:p n :n n}}"
+      ["c" {:counter {[[1000 0] "c"] {:p 5 :n 0} [[1000 1] "c"] {:p 1 :n 0}}}]
+        "a :counter cell holds one entry, of this actor, {[hlc actor] {:p n :n n}}"
+      ["c" {:counter {}}]
+        "a :counter cell holds one entry, of this actor, {[hlc actor] {:p n :n n}}"
+      ["c" {:counter {[[1000 0] "c"] {:p 5 :n 0}} :since [900 0]}]
+        "a client's :counter cell has no :since"}}
+  [actor {entries :counter :as cell}]
+  (cond
+    (contains? cell :since) "a client's :counter cell has no :since"
+    (not (and (map? entries)
+              (= 1 (count entries))
+              (let [[k entry] (first entries)]
+                (and (own-entry? actor k)
+                     (every? #(and (number? %) (not (neg? %)))
+                             (vals (select-keys entry [:p :n])))
+                     (every? #{:p :n :after} (keys entry))
+                     (or (not (contains? entry :after))
+                         (after-valid? k (:after entry)))))))
+      "a :counter cell holds one entry, of this actor, {[hlc actor] {:p n :n n}}"
+    :else nil))
+
 (defn- cell-problem
   "Why `cell` is not one a client may send at `path` (`entity?` when it is
    an entity's own path), or nil."
   [types path entity? cell]
   (let [kinds (filter #(contains? cell %) [:value :deleted :counter :set])
         actor (:actor cell)
-        t     (type-at types path)]
-    (cond
-      (not (map? cell))                       "a cell is a map"
-      (not= 1 (count kinds))                  "a cell has one of :value, :deleted, :counter, :set"
-      (not (hlc? (:hlc cell)))                ":hlc is [wall-ms counter]"
-      (not (or (string? actor) (keyword? actor) (uuid? actor) (int? actor))) ":actor is a string, keyword, uuid or int"
-      (and (contains? cell :deleted) (not= true (:deleted cell))) ":deleted is true"
-      ;; local edits split maps into leaves; a map value would replace
-      ;; every attribute under it at once, seen or not
-      (and (map? (:value cell)) (seq (:value cell))) "a :value is a leaf, not a map of attributes"
-      (and entity? (not (:deleted cell)))     "an entity takes attribute cells, or a tombstone to delete it"
-      (and t (not (contains? cell t)) (not (:deleted cell)))  (str "a " t " path takes a " t " cell")
-      (and (not t) (or (contains? cell :counter) (contains? cell :set))) "only declared paths take :counter or :set cells"
-      (contains? cell :counter)
-      (let [c (:counter cell)]
-        (when-not (and (map? c) (= [actor] (keys c))
-                       (every? #(and (number? %) (not (neg? %))) (vals (select-keys (get c actor) [:p :n])))
-                       (every? #{:p :n} (keys (get c actor))))
-          "a :counter cell holds this actor's totals only, {actor {:p n :n n}}"))
-      (contains? cell :set)
-      (let [s (:set cell)]
-        (when-not (and (map? s)
-                       (every? (fn [{:keys [add rem] :as ops}]
-                                 (and (map? ops) (every? #{:add :rem} (keys ops))
-                                      (or (nil? add) (and (set? add) (every? #(and (tag? %) (= actor (second %))) add)))
-                                      (or (nil? rem) (and (set? rem) (every? tag? rem)))))
+        t (type-at types path)]
+    (cond (not (map? cell)) "a cell is a map"
+          (not= 1 (count kinds))
+            "a cell has one of :value, :deleted, :counter, :set"
+          (not (hlc? (:hlc cell))) ":hlc is [wall-ms counter]"
+          (not (or (string? actor) (keyword? actor) (uuid? actor) (int? actor)))
+            ":actor is a string, keyword, uuid or int"
+          (and (contains? cell :deleted) (not= true (:deleted cell)))
+            ":deleted is true"
+          ;; local edits split maps into leaves; a map value would replace
+          ;; every attribute under it at once, seen or not
+          (and (map? (:value cell)) (seq (:value cell)))
+            "a :value is a leaf, not a map of attributes"
+          (and entity? (not (:deleted cell)))
+            "an entity takes attribute cells, or a tombstone to delete it"
+          (and t (not (contains? cell t)) (not (:deleted cell)))
+            (str "a " t " path takes a " t " cell")
+          (and (not t) (or (contains? cell :counter) (contains? cell :set)))
+            "only declared paths take :counter or :set cells"
+          (contains? cell :counter) (counter-problem actor cell)
+          (contains? cell :set)
+            (let [s (:set cell)]
+              (when-not (and (map? s)
+                             (every?
+                               (fn [{:keys [add rem] :as ops}]
+                                 (and (map? ops)
+                                      (every? #{:add :rem} (keys ops))
+                                      (or (nil? add)
+                                          (and (set? add)
+                                               (every? #(and (tag? %)
+                                                             (= actor
+                                                                (second %)))
+                                                       add)))
+                                      (or (nil? rem)
+                                          (and (set? rem) (every? tag? rem)))))
                                (vals s)))
-          "a :set cell adds only this actor's tags"))
-      :else nil)))
+                "a :set cell adds only this actor's tags"))
+          :else nil)))
 
 (defn- validate-delta [collections types max-drift now delta]
   (let [bad (fn [msg] {:error {:type :invalid-delta :message msg}})]
@@ -711,10 +977,13 @@
    cell's value: a counter's total, a set's elements? `v` is read as a local
    edit reads it: for a set, any collection, or nil, is the set of its
    elements. A total is made of ups and downs, so with floating point it may
-   differ from the number the source has by rounding."
+   differ from the number the source has by rounding. A counter with an entry
+   made `:after` a removal says too little by itself, whatever its total:
+   who was not sent the removal would add it to what that ended."
   [cell v]
   (let [real (cell-value cell)]
-    (cond (and (contains? cell :counter) (number? v))
+    (cond (some :after (vals (:counter cell))) false
+          (and (contains? cell :counter) (number? v))
             (let [totals (mapcat vals (vals (:counter cell)))]
               (or (== real v)
                   (and (boolean (some float? (cons v totals)))
@@ -723,6 +992,110 @@
           (and (contains? cell :set) (or (nil? v) (seqable? v)))
             (value/same-value? real (set v))
           :else (value/same-value? real v))))
+
+(defn- merged-state
+  "`state` after merging `delta` when the wall clock reads `now-ms`: its
+   cells, the data they make, and a clock past every timestamp seen."
+  {:examples {[{} 5 {:clock [0 0] :cells {} :data {}}
+               {[:a] {:value 1 :hlc [3 0] :actor "x"}}]
+                {:clock [5 0]
+                 :cells {:a {::cell {:value 1 :hlc [3 0] :actor "x"}}}
+                 :data {:a 1}}
+              [{} 5 {:clock [7 0] :cells {} :data {}} {}]
+                {:clock [7 1] :cells {} :data {}}}}
+  [collections now-ms state delta]
+  (let [newest (reduce hlc/later (:clock state) (map :hlc (vals delta)))
+        [cells changed] (merge-cells (:cells state) delta)]
+    {:clock (hlc/observe (:clock state) newest now-ms)
+     :cells cells
+     :data (materialize collections cells (:data state) changed)}))
+
+(defn- sliced
+  "The delta of those of `cells`, a trie, that overlap `paths`, each as it
+   counts there (see `resolved`)."
+  {:examples {[{:a {::cell {:deleted true :hlc [4 0]}
+                    :n {::cell {:counter {[[1 0] "s"] {:p 9 :n 0}
+                                          [[5 0] "c"]
+                                            {:p 1 :n 0 :after #{[4 0]}}}}}}}
+               [[:a :n]]]
+                {[:a] {:deleted true :hlc [4 0]}
+                 [:a :n] {:counter {[[5 0] "c"] {:p 1 :n 0}} :since [4 0]}}
+              [{:a {::cell {:value 1}} :b {::cell {:value 2}}} [[:b]]]
+                {[:b] {:value 2}}}}
+  [cells paths]
+  (into {}
+        (comp (mapcat #(slice-path cells [] (vec %)))
+              (map (fn [[path cell]] [path
+                                      (resolved (removed-at cells path)
+                                                cell)])))
+        paths))
+
+(defn- may-receive?
+  "May a subscriber receive `cell` at `path`? A value, when its tree shows an
+   equal one; `shown` is a fn of `[path not-found]` answering what it shows.
+   A removal, when the tree shows nothing there and, in a declared
+   collection, the entity is one of `seen`, those the subscriber was sent."
+  {:examples
+     {[{[:posts] :id} (constantly 1) #{} [:posts {:id 1} :n] {:value 1}] true
+      [{[:posts] :id} (constantly 2) #{} [:posts {:id 1} :n] {:value 1}] false
+      [{[:posts] :id} (fn [_ none] none) #{[:posts {:id 1}]} [:posts {:id 1} :n]
+       {:deleted true}]
+        true
+      [{[:posts] :id} (fn [_ none] none) #{} [:posts {:id 1} :n]
+       {:deleted true}]
+        false
+      [{} (fn [_ none] none) #{} [:a] {:deleted true}] true
+      [{} (constantly 1) #{} [:a] {:deleted true}] false}}
+  [collections shown seen path cell]
+  (let [v (shown path ::absent)]
+    (if (:deleted cell)
+      ;; a removal: of something the tree no longer shows, in an entity the
+      ;; subscriber was sent
+      (and (= ::absent v)
+           (if-let [e (entity-of collections path)]
+             (contains? seen e)
+             true))
+      (shows-value? cell v))))
+
+(defn- seen-after
+  "The paths of the entities a subscriber holds after it is sent `delta`,
+   when it held `seen` before: one it is sent something of is added, one
+   that is removed itself is forgotten."
+  {:examples
+     {[{[:posts] :id} #{} {[:posts {:id 1} :n] {:value 1} [:a] {:value 2}}]
+        #{[:posts {:id 1}]}
+      [{[:posts] :id} #{[:posts {:id 1}]} {[:posts {:id 1}] {:deleted true}}]
+        #{}
+      [{[:posts] :id} #{[:posts {:id 1}]} {[:posts {:id 1} :n] {:deleted true}}]
+        #{[:posts {:id 1}]}}}
+  [collections seen delta]
+  (reduce-kv (fn [seen path cell]
+               (if-let [e (entity-of collections path)]
+                 (cond (and (:deleted cell) (= e (vec path))) (disj seen e)
+                       (:deleted cell) seen
+                       :else (conj seen e))
+                 seen))
+             seen
+             delta))
+
+(defn- restricted
+  "What of `delta` a subscriber may receive (see `may-receive?`), and the
+   entities it holds after that: `[delta seen]`. `seen` is nil at first."
+  {:examples {[{[:posts] :id}
+               {[:posts {:id 1} :n] {:value 1} [:posts {:id 2} :n] {:value 2}}
+               (constantly 1) nil]
+                [{[:posts {:id 1} :n] {:value 1}} #{[:posts {:id 1}]}]
+              [{[:posts] :id} {[:posts {:id 1}] {:deleted true}}
+               (fn [_ none] none) nil]
+                [{} #{}]
+              [{} {} (constantly 1) #{}] [{} #{}]}}
+  [collections delta shown seen]
+  (let [seen (or seen #{})
+        kept (into {}
+                   (filter (fn [[path cell]]
+                             (may-receive? collections shown seen path cell)))
+                   delta)]
+    [kept (seen-after collections seen kept)]))
 
 (defn replica
   "An LWW `Replica` for one actor.
@@ -744,18 +1117,40 @@
    - `:max-drift`   — ms a client's change may be stamped ahead of `:now`
                       (default 60000; nil to allow any)
 
+   Each change to a `:counter` has an entry of its own under a unique tag,
+   `{[ts actor] {:p up :n down}}`, merged by maximum; the number is the sum
+   of all entries. A change counts only its own increment or decrement: a
+   refused one leaves nothing in later ones, also when those are sent again
+   to a server that rebuilt the counter from its source. A counter keeps one
+   entry per change, as a `:set` keeps its tags, until the state is rebuilt
+   from the source.
+
+   A counter written again, after its entity was deleted, by someone who saw
+   the delete starts anew; one brought back by a concurrent edit that had
+   not seen it keeps its count. An entry says which removals its author saw,
+   `:after #{ts}`: entries up to the latest of them that is in the state no
+   longer count, and a removal that was refused ends nothing. `slice` gives
+   a counter without the entries that have ended, and `:since`, the time up
+   to which they have, for those who are not sent the removal.
+
+   Entries under a bare actor, `{actor {:p ups :n downs}}`, from before there
+   were tags, still merge and count. They have no time, so they are older
+   than any removal that ends entries.
+
    `validate` refuses client deltas that are malformed, use variable
    segments, have cells at or above a collection, address an entity other
    than by `{id-key v}`, mix actors, put another actor's entries in a
-   `:counter` or `:set`, or are stamped too far ahead.
+   `:counter` or `:set`, give a `:counter` a `:since`, or are stamped too far
+   ahead.
 
    `restrict` keeps a cell only where the subscriber's tree shows an equal
    value: for a `:counter` its total, for a `:set` its elements. Elsewhere
    the cell is held back whole. It judges a cell by what the cell itself
    holds, so a fragment of a counter or set, as `local-delta` gives it, may
-   be held back though the tree shows the full value: sync then finds that
-   the client lacks it, and sends the attribute's whole cell. Who calls
-   `restrict` directly hands it whole cells, as `slice` gives them.
+   be held back though the tree shows the full value, and one of a counter
+   made `:after` a removal always is: sync then finds that the client lacks
+   it, and sends the attribute's whole cell. Who calls `restrict` directly
+   hands it whole cells, as `slice` gives them.
 
    `restrict` holds back a removal inside a declared collection unless the
    subscriber was sent that entity, so it never learns the ids of entities
@@ -768,53 +1163,23 @@
   (reify
     sync/Replica
       (empty-state [_] {:clock hlc/zero :cells {} :data {}})
-      (merge-delta [_ state delta]
-        (let [latest (reduce hlc/later (:clock state) (map :hlc (vals delta)))
-              [cells changed] (merge-cells (:cells state) delta)]
-          {:clock (hlc/observe (:clock state) latest (now))
-           :cells cells
-           :data (materialize collections cells (:data state) changed)}))
+      (merge-delta [_ state delta] (merged-state collections (now) state delta))
       (local-delta [_ state after]
         (cells-for types
-                   (:cells state)
+                   state
                    (hlc/tick (:clock state) (now))
                    actor
                    (diff-walk collections [] (:data state) after)))
       (local-delta [_ state after paths]
         (cells-for types
-                   (:cells state)
+                   state
                    (hlc/tick (:clock state) (now))
                    actor
                    (diff-at collections (:data state) after paths)))
       (as-data [_ state] (wrap-collections collections sort (:data state)))
       (delta-paths [_ delta] (set (keys delta)))
-      (slice [_ state paths]
-        (into {} (mapcat #(slice-path (:cells state) [] (vec %))) paths))
-      (restrict [_ delta shown seen]
-        (let [seen (or seen #{})
-              kept (into {}
-                         (filter (fn [[path cell]]
-                                   (let [v (shown path ::absent)]
-                                     (if (:deleted cell)
-                                       ;; a removal: of something the tree no longer
-                                       ;; shows, in an entity the subscriber was sent
-                                       (and (= ::absent v)
-                                            (if-let [e (entity-of collections
-                                                                  path)]
-                                              (contains? seen e)
-                                              true))
-                                       (shows-value? cell v)))))
-                         delta)]
-          [kept
-           (reduce-kv (fn [seen path cell]
-                        (if-let [e (entity-of collections path)]
-                          (cond (and (:deleted cell) (= e (vec path)))
-                                  (disj seen e)
-                                (:deleted cell) seen
-                                :else (conj seen e))
-                          seen))
-                      seen
-                      kept)]))
+      (slice [_ state paths] (sliced (:cells state) paths))
+      (restrict [_ delta shown seen] (restricted collections delta shown seen))
       (validate [_ delta]
         (validate-delta collections types max-drift now delta))))
 

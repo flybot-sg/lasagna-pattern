@@ -109,7 +109,6 @@
 ;;=============================================================================
 ;; Replicas
 ;;=============================================================================
-
 (defprotocol Replica
   "Entity state that merges. The entity model, the merge rules and the
    shape of state and deltas belong to the implementation; sync only moves
@@ -120,11 +119,17 @@
   (merge-delta [r state delta]
     "State after merging `delta`. Must be idempotent, commutative and
      associative, so duplicates and reordering are harmless.")
-  (local-delta [r state after] [r state after paths]
+  (local-delta [r state after]
+               [r state after paths]
     "Delta for a local edit: the user turned `(as-data r state)` into
      `after`, however they liked. With `paths`, `after` is known to differ
      only at those paths, so only they need comparing; an implementation
-     may ignore the hint and compare everything.")
+     may ignore the hint and compare everything.
+
+     `state` may hold earlier changes that are still pending. The delta
+     must hold this edit alone and nothing of theirs: one of them may be
+     refused, and this one may be merged into a state rebuilt from the
+     source.")
   (as-data [r state]
     "Data that patterns run against. Plain data, or a map whose parts are
      computed when read.")
@@ -433,12 +438,15 @@
    A push applies only to the exact version it was computed from; otherwise
    the view is marked stale and keeps its last result. An `:ack` or
    `:reject` ends a pending change; a rejected change is dropped, which
-   rolls it back."
+   rolls it back, and no later pending change carries it. An acked one
+   still shows under the pending changes made on top of it, until the
+   server says what is there now."
   [c msg]
   (let [r (:sg.flybot.lasagna.sync/replica c)]
     (sg.flybot.lasagna.sync.client-view/received
       {:initial (fn [delta] (merge-delta r (empty-state r) delta))
        :merged (fn [state delta] (merge-delta r state delta))
+       :touched (fn [delta] (delta-paths r delta))
        :patched (fn [old delta]
                   (patch (:sg.flybot.lasagna.sync/delta c) old delta))
        :digested (fn [state]
@@ -586,6 +594,117 @@
         (subscribe d0 :f {:pattern '{:n ?n} :data #(deref feed) :version 4}))
       [::subs :f]))
   ;=> nil
+)
+
+^:rct/test
+(comment
+  (= (let [rep (fn [a]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a
+                    :collections {[:posts] :post/id}
+                    :types '{[:posts ?_ :likes] :counter}
+                    :now (constantly 1000)}))
+           path [:posts {:post/id 1} :likes]
+           start (fn [n]
+                   (let [t {:posts [{:post/id 1 :likes n}]}]
+                     (subscribe
+                       (registry {:replica (rep "server") :source t})
+                       :s
+                       {:pattern '{:posts ?all} :mode :replica :data t})))
+           [_ ms] (start 0)
+           c (reduce receive (client {:replica (rep "c")}) ms)
+           [c _] (change c :s 1 (update-in (replica-data c :s) path + 5))
+           [c m2] (change c :s 2 (update-in (replica-data c :s) path + 1))
+           c (receive c {:type :ack :sub :s :change-id 1})
+           [reg2 ms2] (start 5)
+           c2 (reduce receive c ms2)
+           {p :proposal e :error} (propose reg2 :s m2)]
+       {:client-before-restart (get-path (replica-data c :s) path nil)
+        :server-before-change (get-path (:before p) path nil)
+        :shown-to-accept (get-path (:after p) path nil)
+        :error (:type e)
+        :client-after-snapshot (get-path (replica-data c2 :s) path nil)})
+     {:client-before-restart 6
+      :server-before-change 5
+      :shown-to-accept 6
+      :error nil
+      :client-after-snapshot 6})
+  ;=> true
+  (= (let [likes [:posts {:post/id 1} :likes]
+           rep (fn [a]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a
+                    :collections {[:posts] :post/id}
+                    :types '{[:posts ?_ :likes] :counter}
+                    :now (constantly 1000)}))
+           at (fn [t] (get-path t likes nil))
+           db (atom {:posts [{:post/id 1 :likes 10}]})
+           data (fn [] @db)
+           [reg ms] (subscribe
+                      (registry {:replica (rep "server") :source data})
+                      :s
+                      {:pattern '{:posts ?all} :mode :replica :data data})
+           c (reduce receive (client {:replica (rep "c")}) ms)
+           ed (fn [c id n]
+                (change c :s id (update-in (replica-data c :s) likes + n)))
+           [c m1] (ed c 1 5)
+           [c m2] (ed c 2 -5)
+           step (fn [[reg c shown] m ok]
+                  (let [p (:proposal (propose reg :s m))
+                        v (at (:after p))
+                        _ (when ok (swap! db assoc-in [:posts 0 :likes] v))
+                        [reg out]
+                          (if ok
+                            (commit reg p)
+                            (reject reg p {:type :refused :message "no"}))]
+                    [reg (reduce receive c out) (conj shown v)]))
+           [_ c shown] (-> [reg c []]
+                           (step m1 false)
+                           (step m2 true))]
+       {:shown-to-accept shown
+        :stored (at @db)
+        :client-holds (at (replica-data c :s))})
+     {:shown-to-accept [15 5] :stored 5 :client-holds 5})
+  ;=> true
+  (= (let [likes [:posts {:post/id 1} :likes]
+           rep (fn [a]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a
+                    :collections {[:posts] :post/id}
+                    :types '{[:posts ?_ :likes] :counter}
+                    :now (constantly 1000)}))
+           at (fn [t] (get-path t likes nil))
+           db (atom {:posts [{:post/id 1 :title "T"}]})
+           data (fn [] @db)
+           [reg ms] (subscribe
+                      (registry {:replica (rep "server") :source data})
+                      :s
+                      {:pattern '{:posts ?all} :mode :replica :data data})
+           c (reduce receive (client {:replica (rep "c")}) ms)
+           ed (fn [c id n]
+                (change c
+                        :s
+                        id
+                        (update-in (replica-data c :s) likes (fnil + 0) n)))
+           [c m1] (ed c 1 5)
+           [c m2] (ed c 2 1)
+           step (fn [[reg c shown] m ok]
+                  (let [p (:proposal (propose reg :s m))
+                        v (at (:after p))
+                        _ (when ok (swap! db assoc-in [:posts 0 :likes] v))
+                        [reg out]
+                          (if ok
+                            (commit reg p)
+                            (reject reg p {:type :refused :message "no"}))]
+                    [reg (reduce receive c out) (conj shown v)]))
+           [_ c shown] (-> [reg c []]
+                           (step m1 false)
+                           (step m2 true))]
+       {:shown-to-accept shown
+        :stored (at @db)
+        :client-holds (at (replica-data c :s))})
+     {:shown-to-accept [5 1] :stored 1 :client-holds 1})
+  ;=> true
 )
 
 (def run

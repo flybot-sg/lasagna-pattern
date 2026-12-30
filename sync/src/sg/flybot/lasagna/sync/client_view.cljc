@@ -5,9 +5,12 @@
   "The client's view of subscription `id`.
 
    - `:view` mode: `{:version :result}`
-   - `:replica` mode: `{:mode :replica :version :state :pending}`, where
-     `:state` is the confirmed replica state and `:pending` the local
-     changes not yet acked, `{change-id delta}`
+   - `:replica` mode: `{:mode :replica :version :state :pending :acked}`,
+     where `:state` is the confirmed replica state and `:pending` the local
+     changes not yet acked, `{change-id delta}`. `:acked`, absent when empty,
+     holds in the same form the changes that were acked before the server
+     sent what they made, while a pending change that touches one of the
+     same paths may be built on them. They are shown, but never sent again
 
    Plus `:error` when the last message was an error and `:stale? true` when
    a push did not match the version held and a `resync` is needed."
@@ -31,14 +34,16 @@
   (set (for [[id v] (:sg.flybot.lasagna.sync/views c) :when (:stale? v)] id)))
 
 (defn merged-state
-  "The confirmed state of `:replica` view `v` with its pending changes merged
-   on top. `merged` is a fn of `[state delta]` answering the state after
-   merging `delta`."
+  "The confirmed state of `:replica` view `v` with its acked changes that are
+   still kept, then its pending ones, merged on top. `merged` is a fn of
+   `[state delta]` answering the state after merging `delta`."
   {:examples {[+ {:state 1 :pending {:c1 2 :c2 3}}] 6
               [+ {:state 1 :pending {}}] 1
+              [+ {:state 1 :acked {:c1 5} :pending {:c2 1}}] 7
+              [conj {:state [] :acked {:c1 :a} :pending {:c2 :b}}] [:a :b]
               [+ nil] nil}}
-  [merged {:keys [state pending]}]
-  (reduce merged state (vals pending)))
+  [merged {:keys [state pending acked]}]
+  (reduce merged (reduce merged state (vals acked)) (vals pending)))
 
 (defn with-pending
   "Client `c` with local change `delta` of subscription `id` pending under
@@ -67,7 +72,16 @@
                                                    :stale? true}}}
                {:type :snapshot :sub :s :mode :replica :version 2 :delta 7}]
                 {:sg.flybot.lasagna.sync/views
-                   {:s {:mode :replica :version 2 :state 7 :pending {:c1 5}}}}}}
+                   {:s {:mode :replica :version 2 :state 7 :pending {:c1 5}}}}
+              [identity
+               {:sg.flybot.lasagna.sync/views {:s {:mode :replica
+                                                   :version 1
+                                                   :state 0
+                                                   :acked {:c1 5}
+                                                   :pending {:c2 1}}}}
+               {:type :snapshot :sub :s :mode :replica :version 2 :delta 5}]
+                {:sg.flybot.lasagna.sync/views
+                   {:s {:mode :replica :version 2 :state 5 :pending {:c2 1}}}}}}
   [initial c {:keys [sub] :as msg}]
   (assoc-in c
     [:sg.flybot.lasagna.sync/views sub]
@@ -81,6 +95,7 @@
 (defn push-received
   "Client `c` after a `:push`. It applies only to the exact version it was
    computed from; otherwise the view is marked stale and keeps what it has.
+   One that applies says what is there, so acked changes are kept no longer.
    `merged` is a fn of `[state delta]` for a `:replica` view, `patched` one of
    `[result delta]` for a `:view` one."
   {:examples
@@ -96,32 +111,56 @@
        {:type :push :sub :s :base 1 :version 2 :delta 2}]
         {:sg.flybot.lasagna.sync/views
            {:s {:mode :replica :version 2 :state 3 :pending {}}}}
+      [{:merged +}
+       {:sg.flybot.lasagna.sync/views {:s {:mode :replica
+                                           :version 1
+                                           :state 1
+                                           :acked {:c1 5}
+                                           :pending {:c2 1}}}}
+       {:type :push :sub :s :base 1 :version 2 :delta 5}]
+        {:sg.flybot.lasagna.sync/views
+           {:s {:mode :replica :version 2 :state 6 :pending {:c2 1}}}}
+      [{:merged +}
+       {:sg.flybot.lasagna.sync/views {:s {:mode :replica
+                                           :version 1
+                                           :state 1
+                                           :acked {:c1 5}
+                                           :pending {:c2 1}}}}
+       {:type :push :sub :s :base 3 :version 4 :delta 5}]
+        {:sg.flybot.lasagna.sync/views {:s {:mode :replica
+                                            :version 1
+                                            :state 1
+                                            :acked {:c1 5}
+                                            :pending {:c2 1}
+                                            :stale? true}}}
       [{:patched +} {:sg.flybot.lasagna.sync/views {:s {:version 1 :result 1}}}
        {:type :push :sub :s :base 5 :version 6 :delta 2}]
         {:sg.flybot.lasagna.sync/views
            {:s {:version 1 :result 1 :stale? true}}}}}
   [{:keys [merged patched]} c {:keys [sub] :as msg}]
   (let [{:keys [version stale?] :as v} (view c sub)]
-    (cond (not (and (some? version) (not stale?) (= version (:base msg))))
-            (assoc-in c [:sg.flybot.lasagna.sync/views sub :stale?] true)
-          (= :replica (:mode v))
-            (-> c
-                (update-in [:sg.flybot.lasagna.sync/views sub] dissoc :error)
-                (assoc-in [:sg.flybot.lasagna.sync/views sub :version]
-                          (:version msg))
-                (update-in [:sg.flybot.lasagna.sync/views sub :state]
-                           merged
-                           (:delta msg)))
-          :else (assoc-in c
-                  [:sg.flybot.lasagna.sync/views sub]
-                  {:version (:version msg)
-                   :result (patched (:result v) (:delta msg))}))))
+    (cond
+      (not (and (some? version) (not stale?) (= version (:base msg))))
+        (assoc-in c [:sg.flybot.lasagna.sync/views sub :stale?] true)
+      (= :replica (:mode v))
+        (-> c
+            (update-in [:sg.flybot.lasagna.sync/views sub] dissoc :error :acked)
+            (assoc-in [:sg.flybot.lasagna.sync/views sub :version]
+                      (:version msg))
+            (update-in [:sg.flybot.lasagna.sync/views sub :state]
+                       merged
+                       (:delta msg)))
+      :else (assoc-in c
+              [:sg.flybot.lasagna.sync/views sub]
+              {:version (:version msg)
+               :result (patched (:result v) (:delta msg))}))))
 
 (defn resumed-received
-  "Client `c` after `:resumed`: the view is up to date, unless it is a replica
-   that differs from what a snapshot would give now, e.g. holding what its
-   tree no longer shows, which needs a resync. `digested` is a fn of a replica
-   state answering the digest of its data."
+  "Client `c` after `:resumed`: the view is up to date, and acked changes are
+   kept no longer, unless it is a replica that differs from what a snapshot
+   would give now, e.g. holding what its tree no longer shows, which needs a
+   resync. `digested` is a fn of a replica state answering the digest of its
+   data."
   {:examples
      {[count
        {:sg.flybot.lasagna.sync/views
@@ -132,6 +171,21 @@
        {:type :resumed :sub :s :digest 3}]
         {:sg.flybot.lasagna.sync/views
            {:s {:mode :replica :state [1 2] :stale? true}}}
+      [count
+       {:sg.flybot.lasagna.sync/views
+          {:s {:mode :replica :state [1 2] :acked {:c1 5} :pending {:c2 1}}}}
+       {:type :resumed :sub :s :digest 2}]
+        {:sg.flybot.lasagna.sync/views
+           {:s {:mode :replica :state [1 2] :pending {:c2 1}}}}
+      [count
+       {:sg.flybot.lasagna.sync/views
+          {:s {:mode :replica :state [1 2] :acked {:c1 5} :pending {:c2 1}}}}
+       {:type :resumed :sub :s :digest 3}]
+        {:sg.flybot.lasagna.sync/views {:s {:mode :replica
+                                            :state [1 2]
+                                            :acked {:c1 5}
+                                            :pending {:c2 1}
+                                            :stale? true}}}
       [count {:sg.flybot.lasagna.sync/views {}} {:type :resumed :sub :s}]
         {:sg.flybot.lasagna.sync/views {}}}}
   [digested c {:keys [sub] :as msg}]
@@ -141,8 +195,11 @@
                (contains? msg :digest)
                (not= (:digest msg) (digested (:state v))))
             (assoc-in c [:sg.flybot.lasagna.sync/views sub :stale?] true)
-          :else
-            (update-in c [:sg.flybot.lasagna.sync/views sub] dissoc :stale?))))
+          :else (update-in c
+                           [:sg.flybot.lasagna.sync/views sub]
+                           dissoc
+                           :stale?
+                           :acked))))
 
 (defn settled
   "Client `c` after an `:ack` or `:reject`: the change it names is no longer
@@ -158,22 +215,80 @@
     (update-in c [:sg.flybot.lasagna.sync/views sub :pending] dissoc change-id)
     c))
 
+(defn- built-on
+  "View `v` keeping of its `:acked` changes only those that a pending change
+   may be built on: that share a path with one. `touched` is a fn of a delta
+   answering the set of paths it touches."
+  {:examples {[identity {:pending {:c2 #{:a}} :acked {:c1 #{:a} :c0 #{:b}}}]
+                {:pending {:c2 #{:a}} :acked {:c1 #{:a}}}
+              [identity {:pending {} :acked {:c1 #{:a}}}] {:pending {}}
+              [identity {:pending {:c2 #{:a}}}] {:pending {:c2 #{:a}}}}}
+  [touched {:keys [pending acked] :as v}]
+  (let [live (into #{} (mapcat touched) (vals pending))
+        kept
+          (into {} (filter (fn [[_ delta]] (some live (touched delta)))) acked)]
+    (if (seq kept) (assoc v :acked kept) (dissoc v :acked))))
+
+(defn- answered
+  "Client `c` after an `:ack` or `:reject`: the change it names is no longer
+   pending (see `settled`). A rejected one is dropped. An acked one is still
+   shown while a pending change may be built on it (see `built-on`): the
+   answer may come before what the change made. For a change that is not
+   pending, nothing else changes."
+  {:examples
+     {[identity
+       {:sg.flybot.lasagna.sync/views {:s {:pending {:c1 #{:a} :c2 #{:a :b}}}}}
+       {:type :ack :sub :s :change-id :c1}]
+        {:sg.flybot.lasagna.sync/views {:s {:pending {:c2 #{:a :b}}
+                                            :acked {:c1 #{:a}}}}}
+      [identity
+       {:sg.flybot.lasagna.sync/views {:s {:pending {:c1 #{:a} :c2 #{:a :b}}}}}
+       {:type :reject :sub :s :change-id :c1}]
+        {:sg.flybot.lasagna.sync/views {:s {:pending {:c2 #{:a :b}}}}}
+      [identity
+       {:sg.flybot.lasagna.sync/views {:s {:pending {:c2 #{:a}}
+                                           :acked {:c1 #{:a}}}}}
+       {:type :reject :sub :s :change-id :c2}]
+        {:sg.flybot.lasagna.sync/views {:s {:pending {}}}}
+      [identity {:sg.flybot.lasagna.sync/views {}}
+       {:type :ack :sub :s :change-id :c1}]
+        {:sg.flybot.lasagna.sync/views {}}}}
+  [touched c {:keys [type sub change-id] :as msg}]
+  (let [delta (get-in (view c sub) [:pending change-id])
+        c (settled c msg)]
+    (if (nil? delta)
+      c
+      (update-in c
+                 [:sg.flybot.lasagna.sync/views sub]
+                 (fn [v]
+                   (built-on touched
+                             (cond-> v
+                               (= :ack type) (assoc-in [:acked change-id]
+                                               delta))))))))
+
 (defn received
   "Client `c` after server message `msg`; one of an unknown type changes
    nothing. What depends on the kind of delta is given as functions:
    `:initial` (see `snapshot-received`), `:merged` and `:patched` (see
-   `push-received`) and `:digested` (see `resumed-received`)."
+   `push-received`), `:digested` (see `resumed-received`) and `:touched`, of
+   a replica delta, answering the set of paths it touches (see `answered`)."
   {:examples {[{} {:sg.flybot.lasagna.sync/views {:s {:version 1 :result 1}}}
                {:type :error :sub :s :error {:type :match-failure}}]
                 {:sg.flybot.lasagna.sync/views
                    {:s {:version 1 :result 1 :error {:type :match-failure}}}}
+              [{:touched identity}
+               {:sg.flybot.lasagna.sync/views {:s {:pending {:c1 #{:a}
+                                                             :c2 #{:a}}}}}
+               {:type :ack :sub :s :change-id :c1}]
+                {:sg.flybot.lasagna.sync/views {:s {:pending {:c2 #{:a}}
+                                                    :acked {:c1 #{:a}}}}}
               [{} {:sg.flybot.lasagna.sync/views {}} {:type :bogus :sub :s}]
                 {:sg.flybot.lasagna.sync/views {}}}}
-  [{:keys [initial digested] :as fns} c {:keys [type sub] :as msg}]
+  [{:keys [initial digested touched] :as fns} c {:keys [type sub] :as msg}]
   (case type
     :snapshot (snapshot-received initial c msg)
     :push (push-received fns c msg)
     :resumed (resumed-received digested c msg)
-    (:ack :reject) (settled c msg)
+    (:ack :reject) (answered touched c msg)
     :error (assoc-in c [:sg.flybot.lasagna.sync/views sub :error] (:error msg))
     c))

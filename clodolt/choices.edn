@@ -1,0 +1,64 @@
+;; The choices of this project, and what they are: kept by CloDolt with its code
+;; (docs/data-model.md, Kinds).
+{:kind/name :choices
+ :kind/attributes
+ {:choice/about {:type [:ref :var/id :ns/id] :many? true}
+  :choice/choice {:type :string :required? true}
+  :choice/contested-by {:type :string}
+  :choice/number {:type :string :required? true}
+  :choice/on {:type [:ref :choice/id] :many? true}
+  :choice/others {:type :string :many? true}
+  :choice/question {:type :string :required? true}
+  :choice/state {:type [:enum :stands :overruled] :required? true :merge [:furthest :stands :overruled]}
+  :choice/ticket {:type :string}
+  :choice/why {:type :string}}
+ :entities
+ [{:choice/id #uuid "03796574-0587-4ebc-a67a-03215fd72313"
+   :choice/about [sg.flybot.lasagna.sync.lww/counter-cell sg.flybot.lasagna.sync.lww/replica]
+   :choice/choice "Yes, it is counted a second time. Sync does not detect it; the application's accept function has to recognise the change by its id."
+   :choice/number "choice-5"
+   :choice/others ["Have the counter's entries stored with the source, so that a repeat merges into its own entry" "Have the server remember the ids of stored changes across restarts and only acknowledge a repeat"]
+   :choice/question "If a counter change was stored but the client never heard so, and the server restarts, is the change counted again when the client resends it?"
+   :choice/state :stands
+   :choice/ticket "1-65"
+   :choice/why "The counter is rebuilt from a plain number in the source, which does not say which changes are in it, and sync leaves storage to the application."}
+
+  {:choice/id #uuid "8b1f67da-d495-48bd-bead-f6a86b86aecd"
+   :choice/about [sg.flybot.lasagna.sync.lww/counter-cell sg.flybot.lasagna.sync.lww/merge-counters sg.flybot.lasagna.sync.lww/replica]
+   :choice/choice "One entry for every change ever made to it, kept and sent to subscribers until the state is rebuilt from the source. A counter that changes often therefore grows without limit in between."
+   :choice/number "choice-2"
+   :choice/others ["Fold accepted entries into a total after some time or number of changes" "Keep one running total per actor, and keep only the changes not yet answered apart"]
+   :choice/question "How much history does a counter keep in order to tell one change from another?"
+   :choice/state :stands
+   :choice/ticket "1-65"
+   :choice/why "With its own tag, a refused change can be dropped whole and a resent one adds only itself. Sets already keep a tag for each add in the same way."}
+
+  {:choice/id #uuid "c11c560b-f3ec-4819-b0f5-70a892fbec84"
+   :choice/about [sg.flybot.lasagna.sync.client-view/answered sg.flybot.lasagna.sync.client-view/built-on sg.flybot.lasagna.sync.client-view/merged-state sg.flybot.lasagna.sync.client-view/push-received]
+   :choice/choice "The accepted change stays visible as long as another unanswered change touches one of the same paths, until a push, snapshot or resume arrives. With no such change waiting, it is no longer shown from the acceptance until the data comes. This holds for every kind of value, not only counters."
+   :choice/number "choice-3"
+   :choice/others ["Keep showing every accepted change until the server's data arrives, whether or not another change waits" "Stop showing it at the acceptance in every case, so that the number may drop for a moment"]
+   :choice/question "What does a client show of a change the server has accepted, before the server has sent the resulting data?"
+   :choice/state :stands
+   :choice/ticket "1-65"
+   :choice/why "Later changes used to contain the earlier increment and so hid the gap. Now that they do not, the accepted increment would vanish from view while the next one waits."}
+
+  {:choice/id #uuid "e63f2bfc-7a74-40d0-8e2a-4002788dc034"
+   :choice/about [sg.flybot.lasagna.sync.lww/counter-problem sg.flybot.lasagna.sync.lww/entry-order sg.flybot.lasagna.sync.lww/own-entry?]
+   :choice/choice "They are still accepted and counted as they are, as a running total for the actor. Such a change can therefore still carry a refused increment, or count stored ones again after a server restart."
+   :choice/number "choice-4"
+   :choice/others ["Convert saved changes to the new form when a client loads them" "Refuse changes in the old form, so that they are rolled back"]
+   :choice/question "What happens to counter changes in the old form, from clients not yet updated or saved offline before the update?"
+   :choice/state :stands
+   :choice/ticket "1-65"
+   :choice/why "The mend lets an actor send an entry under its bare id so that changes saved before there were tags are not lost."}
+
+  {:choice/id #uuid "fc12ad09-6605-45d5-816a-f5fa89375090"
+   :choice/about [sg.flybot.lasagna.sync.lww/counter-cell sg.flybot.lasagna.sync.lww/counter-seen sg.flybot.lasagna.sync.lww/ends-known sg.flybot.lasagna.sync.lww/resolved]
+   :choice/choice "If whoever adds it again had seen the delete, the counter starts anew from the number given. This holds only if the delete is really in the state. If the delete was refused, the number is added to the count that is still there (10 and a re-add with 1 gives 11). An edit by someone who had not seen the delete brings the old count back."
+   :choice/number "choice-1"
+   :choice/others ["Always go on from the old count when an entity is added again" "Always start anew after a delete, also for edits that had not seen it" "Refuse a re-add whose delete was refused" "Treat the number given in a re-add as the value to set, so that it is 1 even if the delete was refused"]
+   :choice/question "When a counter's entity is deleted and then added again with a number, does the counter start from that number or go on from the old count, and what if the delete is refused?"
+   :choice/state :stands
+   :choice/ticket "1-65"
+   :choice/why "The ruling wants each change to count only for itself and a refused one to leave nothing. The documentation already said that a concurrent edit keeps the count from before the delete."}]}
