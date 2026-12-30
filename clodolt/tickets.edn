@@ -2719,6 +2719,14 @@ It has 609 lines of code, docstrings, comments and :examples aside; more than 30
    :ticket/title "The resume digest of a character differs between a JVM server and a JS client"
    :ticket/why "canon has no case for characters, so the JVM writes ?java.lang.Character:a while a JS client, which reads a character as a string, writes s1:a; each resume becomes a full resync though the digest is documented to be the same."}
 
+  {:ticket/id #uuid "a8bd4917-31e7-436f-bec7-d7b75d235f5d"
+   :ticket/about [sg.flybot.lasagna.sync.proposal/permitted sg.flybot.lasagna.sync.visibility/write-allowed? sg.flybot.lasagna.sync/propose]
+   :ticket/number "shape-26"
+   :ticket/state :found
+   :ticket/title "What a change removes is known to the replica, and visibility still works it out from `after`"
+   :ticket/type :shape
+   :ticket/why "The declared collections now come from the replica as data. The exception for a deleted entity still takes a path ending in a query to be an entity, and looks into `after` to see that it is gone. If the paths came with what the change does to each, e.g. that it removes a declared entity, write-allowed? would not need `after` at all, and the rule would rest on the source, the tree and what the replica says of the change."}
+
   {:ticket/id #uuid "a9113988-5393-48b9-86f2-711a71b2727f"
    :ticket/about [sg.flybot.lasagna.sync.server/start]
    :ticket/number "1-70"
