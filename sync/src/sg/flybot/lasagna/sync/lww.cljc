@@ -10,9 +10,10 @@
    the higher `[hlc actor]` wins. A tombstone also removes the cells below
    its path that are older than it, so removing a map removes all of it.
 
-   State is `{:clock ts :cells {path cell}}`, and a delta is a map
-   `{path cell}`: a fragment of state, so merging is idempotent, commutative
-   and associative. Both are plain data.
+   State is `{:clock ts :cells trie :data plain-data}`: the cells as a trie
+   keyed by path segment, and the data they make. A delta is a map
+   `{path cell}`: a fragment of the state's cells, so merging is idempotent,
+   commutative and associative. Both are plain data.
 
    ## Collections
 
@@ -317,9 +318,6 @@
                      (every? true? (map #(or (= '?_ %1) (= %1 %2)) pattern path)))
             t))
         types))
-
-(defn- typed? [cell]
-  (or (contains? cell :counter) (contains? cell :set)))
 
 (defn- cell-value [cell]
   (cond
@@ -683,6 +681,24 @@
           {:error {:type :clock-drift :message "Change stamped too far in the future"}}
           :else {:actor (first actors)})))))
 
+(defn- shows-value?
+  "Is `v`, what a subscriber's tree shows at the path of `cell`, equal to the
+   cell's value: a counter's total, a set's elements? `v` is read as a local
+   edit reads it: for a set, any collection, or nil, is the set of its
+   elements. A total is made of ups and downs, so with floating point it may
+   differ from the number the source has by rounding."
+  [cell v]
+  (let [real (cell-value cell)]
+    (cond (and (contains? cell :counter) (number? v))
+            (let [totals (mapcat vals (vals (:counter cell)))]
+              (or (== real v)
+                  (and (boolean (some float? (cons v totals)))
+                       (let [d (- real v)]
+                         (<= (max d (- d)) (* 1e-14 (reduce + totals)))))))
+          (and (contains? cell :set) (or (nil? v) (seqable? v)))
+            (sync/same-value? real (set v))
+          :else (sync/same-value? real v))))
+
 (defn replica
   "An LWW `Replica` for one actor.
 
@@ -708,71 +724,108 @@
    than by `{id-key v}`, mix actors, put another actor's entries in a
    `:counter` or `:set`, or are stamped too far ahead.
 
+   `restrict` keeps a cell only where the subscriber's tree shows an equal
+   value: for a `:counter` its total, for a `:set` its elements. Elsewhere
+   the cell is held back whole. It judges a cell by what the cell itself
+   holds, so a fragment of a counter or set, as `local-delta` gives it, may
+   be held back though the tree shows the full value: sync then finds that
+   the client lacks it, and sends the attribute's whole cell. Who calls
+   `restrict` directly hands it whole cells, as `slice` gives them.
+
    `restrict` holds back a removal inside a declared collection unless the
    subscriber was sent that entity, so it never learns the ids of entities
    it cannot see; it keeps the set of entity paths sent as its `seen`.
    Declare `:collections` wherever entities may be hidden: outside them,
    removals are sent wherever the subscriber's tree shows nothing."
   [{:keys [actor collections sort types now max-drift]
-    :or   {now hlc/now-ms max-drift 60000}}]
+    :or {now hlc/now-ms max-drift 60000}}]
   (assert (some? actor) "lww/replica needs an :actor")
-  (reify sync/Replica
-    (empty-state [_]
-      {:clock hlc/zero :cells {} :data {}})
+  (reify
+    sync/Replica
+      (empty-state [_] {:clock hlc/zero :cells {} :data {}})
+      (merge-delta [_ state delta]
+        (let [latest (reduce hlc/later (:clock state) (map :hlc (vals delta)))
+              [cells changed] (merge-cells (:cells state) delta)]
+          {:clock (hlc/observe (:clock state) latest (now))
+           :cells cells
+           :data (materialize collections cells (:data state) changed)}))
+      (local-delta [_ state after]
+        (cells-for types
+                   (:cells state)
+                   (hlc/tick (:clock state) (now))
+                   actor
+                   (diff-walk collections [] (:data state) after)))
+      (local-delta [_ state after paths]
+        (cells-for types
+                   (:cells state)
+                   (hlc/tick (:clock state) (now))
+                   actor
+                   (diff-at collections (:data state) after paths)))
+      (as-data [_ state] (wrap-collections collections sort (:data state)))
+      (delta-paths [_ delta] (set (keys delta)))
+      (slice [_ state paths]
+        (into {} (mapcat #(slice-path (:cells state) [] (vec %))) paths))
+      (restrict [_ delta shown seen]
+        (let [seen (or seen #{})
+              kept (into {}
+                         (filter (fn [[path cell]]
+                                   (let [v (shown path ::absent)]
+                                     (if (:deleted cell)
+                                       ;; a removal: of something the tree no longer
+                                       ;; shows, in an entity the subscriber was sent
+                                       (and (= ::absent v)
+                                            (if-let [e (entity-of collections
+                                                                  path)]
+                                              (contains? seen e)
+                                              true))
+                                       (shows-value? cell v)))))
+                         delta)]
+          [kept
+           (reduce-kv (fn [seen path cell]
+                        (if-let [e (entity-of collections path)]
+                          (cond (and (:deleted cell) (= e (vec path)))
+                                  (disj seen e)
+                                (:deleted cell) seen
+                                :else (conj seen e))
+                          seen))
+                      seen
+                      kept)]))
+      (validate [_ delta]
+        (validate-delta collections types max-drift now delta))))
 
-    (merge-delta [_ state delta]
-      (let [latest          (reduce hlc/later (:clock state) (map :hlc (vals delta)))
-            [cells changed] (merge-cells (:cells state) delta)]
-        {:clock (hlc/observe (:clock state) latest (now))
-         :cells cells
-         :data  (materialize collections cells (:data state) changed)}))
-
-    (local-delta [_ state after]
-      (cells-for types (:cells state) (hlc/tick (:clock state) (now)) actor
-                 (diff-walk collections [] (:data state) after)))
-
-    (local-delta [_ state after paths]
-      (cells-for types (:cells state) (hlc/tick (:clock state) (now)) actor
-                 (diff-at collections (:data state) after paths)))
-
-    (as-data [_ state]
-      (wrap-collections collections sort (:data state)))
-
-    (delta-paths [_ delta]
-      (set (keys delta)))
-
-    (slice [_ state paths]
-      (into {} (mapcat #(slice-path (:cells state) [] (vec %))) paths))
-
-    (restrict [_ delta shown seen]
-      (let [seen (or seen #{})
-            kept (into {}
-                       (filter (fn [[path cell]]
-                                 (let [v (shown path ::absent)]
-                                   (cond
-                                     ;; a removal: of something the tree no longer
-                                     ;; shows, in an entity the subscriber was sent
-                                     (:deleted cell) (and (= ::absent v)
-                                                          (if-let [e (entity-of collections path)]
-                                                            (contains? seen e)
-                                                            true))
-                                     ;; a counter or set delta is not the whole value
-                                     (typed? cell)   (not= ::absent v)
-                                     :else           (sync/same-value? (:value cell) v)))))
-                       delta)]
-        [kept
-         (reduce-kv (fn [seen path cell]
-                      (if-let [e (entity-of collections path)]
-                        (cond
-                          (and (:deleted cell) (= e (vec path))) (disj seen e)
-                          (:deleted cell)                        seen
-                          :else                                  (conj seen e))
-                        seen))
-                    seen
-                    kept)]))
-
-    (validate [_ delta]
-      (validate-delta collections types max-drift now delta))))
+^:rct/test
+(comment
+  (= (first (sync/restrict
+              (replica {:actor :server
+                        :collections {[:posts] :post/id}
+                        :types '{[:posts ?_ :likes] :counter}})
+              {[:posts {:post/id 1} :likes]
+                 {:counter {:server {:p 5 :n 5}} :hlc [2 0] :actor :server}}
+              (sync/shown-by {:posts {{:post/id 1} {:likes 5}}})
+              nil))
+     {})
+  ;=> true
+  (= (first (sync/restrict
+              (replica {:actor :server
+                        :collections {[:posts] :post/id}
+                        :types '{[:posts ?_ :likes] :counter}})
+              {[:posts {:post/id 1} :likes]
+                 {:counter {:server {:p 42 :n 0}} :hlc [1 0] :actor :server}}
+              (sync/shown-by {:posts {{:post/id 1} {:likes 0}}})
+              nil))
+     {})
+  ;=> true
+  (= (first (sync/restrict
+              (replica {:actor :server
+                        :collections {[:posts] :post/id}
+                        :types '{[:posts ?_ :tags] :set}})
+              {[:posts {:post/id 1} :tags]
+                 {:set {:secret {:add #{[[2 0] :x]}}} :hlc [2 0] :actor :x}}
+              (sync/shown-by {:posts {{:post/id 1} {:tags #{:public}}}})
+              nil))
+     {})
+  ;=> true
+)
 
 (defn drift-check
   "A registry `:check` refusing deltas stamped more than `max-drift` ms
@@ -1105,12 +1158,12 @@
     x
     base
     (assoc-in (sync/as-data x base) [:posts {:post/id 1} :tags] [:a])) ;=> {}
-  ;; restrict keeps a counter or set delta wherever the subscriber sees the attribute
+  ;; restrict holds back a counter or set delta where the subscriber is shown another value, or none
   (count (first (sync/restrict x
                                lx
                                (sync/shown-by {:posts {{:post/id 1} {:likes
                                                                        99}}})
-                               nil))) ;=> 1
+                               nil))) ;=> 0
   (count (first
            (sync/restrict x lx (sync/shown-by {:posts {{:post/id 1} {}}}) nil))) ;=> 0
   ;; a :counter path takes counter cells, with this actor's totals only
