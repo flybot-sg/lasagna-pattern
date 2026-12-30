@@ -64,7 +64,8 @@
             [sg.flybot.lasagna.sync.hlc :as hlc]
             [sg.flybot.lasagna.sync.evaluation :as evaluation]
             [sg.flybot.lasagna.sync.path :as path]
-            [sg.flybot.lasagna.sync.value :as value]))
+            [sg.flybot.lasagna.sync.value :as value]
+            [sg.flybot.lasagna.sync.visibility :as visibility]))
 
 ;;=============================================================================
 ;; Entity collections
@@ -825,7 +826,7 @@
                         :types '{[:posts ?_ :likes] :counter}})
               {[:posts {:post/id 1} :likes]
                  {:counter {:server {:p 5 :n 5}} :hlc [2 0] :actor :server}}
-              (sync/shown-by {:posts {{:post/id 1} {:likes 5}}})
+              (visibility/shown-by {:posts {{:post/id 1} {:likes 5}}})
               nil))
      {})
   ;=> true
@@ -835,7 +836,7 @@
                         :types '{[:posts ?_ :likes] :counter}})
               {[:posts {:post/id 1} :likes]
                  {:counter {:server {:p 42 :n 0}} :hlc [1 0] :actor :server}}
-              (sync/shown-by {:posts {{:post/id 1} {:likes 0}}})
+              (visibility/shown-by {:posts {{:post/id 1} {:likes 0}}})
               nil))
      {})
   ;=> true
@@ -845,7 +846,7 @@
                         :types '{[:posts ?_ :tags] :set}})
               {[:posts {:post/id 1} :tags]
                  {:set {:secret {:add #{[[2 0] :x]}}} :hlc [2 0] :actor :x}}
-              (sync/shown-by {:posts {{:post/id 1} {:tags #{:public}}}})
+              (visibility/shown-by {:posts {{:post/id 1} {:tags #{:public}}}})
               nil))
      {})
   ;=> true
@@ -1023,7 +1024,8 @@
   ;; restrict keeps a cell only where the subscriber's tree shows the same value
   (defn rt
     ([r d tree] (rt r d tree nil))
-    ([r d tree seen] (first (sync/restrict r d (sync/shown-by tree) seen))))
+    ([r d tree seen]
+     (first (sync/restrict r d (visibility/shown-by tree) seen))))
   (rt a da {:posts {{:id 1} {:title "A"}}}) ;=> da
   (rt a da {:posts {{:id 1} {:title "redacted"}}}) ;=> {}
   (rt a da {:posts {{:id 1} {:tags [:y]}}}) ;=> {}
@@ -1035,15 +1037,17 @@
   ;; through, and passes a removal inside an entity only when it was sent
   (def ac
     (replica {:actor "a" :collections {[:posts] :id} :now #(deref clock)}))
-  (second
-    (sync/restrict ac da (sync/shown-by {:posts {{:id 1} {:title "A"}}}) nil)) ;=> #{[:posts {:id 1}]}
+  (second (sync/restrict ac
+                         da
+                         (visibility/shown-by {:posts {{:id 1} {:title "A"}}})
+                         nil)) ;=> #{[:posts {:id 1}]}
   (rt ac tomb {:posts {{:id 1} {}}} #{[:posts {:id 1}]}) ;=> tomb
   (rt ac tomb {:posts {}} #{}) ;=> {}
   ;; removing the entity itself forgets it
   (second (sync/restrict ac
                          {[:posts {:id 1}]
                             {:deleted true :hlc [1 0] :actor "a"}}
-                         (sync/shown-by {:posts {}})
+                         (visibility/shown-by {:posts {}})
                          #{[:posts {:id 1}]}))
   ;=> #{}
   ;; validate: what a client may send
@@ -1185,11 +1189,13 @@
   ;; restrict holds back a counter or set delta where the subscriber is shown another value, or none
   (count (first (sync/restrict x
                                lx
-                               (sync/shown-by {:posts {{:post/id 1} {:likes
-                                                                       99}}})
+                               (visibility/shown-by {:posts {{:post/id 1}
+                                                               {:likes 99}}})
                                nil))) ;=> 0
-  (count (first
-           (sync/restrict x lx (sync/shown-by {:posts {{:post/id 1} {}}}) nil))) ;=> 0
+  (count (first (sync/restrict x
+                               lx
+                               (visibility/shown-by {:posts {{:post/id 1} {}}})
+                               nil))) ;=> 0
   ;; a :counter path takes counter cells, with this actor's totals only
   (-> (sync/validate x
                      {[:posts {:post/id 1} :likes]

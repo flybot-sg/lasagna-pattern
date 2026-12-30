@@ -45,21 +45,8 @@
    Messages are data, and sending them is the caller's job."
   (:require [sg.flybot.lasagna.sync.evaluation :as evaluation]
             [sg.flybot.lasagna.sync.path :as path]
-            [sg.flybot.lasagna.sync.value :as value]))
-
-(defn shown-by
-  "A `shown` fn for `restrict`: the value `tree` shows at a path, as plain
-   data, with `realize` applied (default `identity`)."
-  ([tree] (shown-by tree identity))
-  ([tree realize]
-   (fn [path not-found]
-     (let [v (path/get-path tree path ::absent)]
-       (if (= ::absent v) not-found (evaluation/plain realize v))))))
-
-(def ^:private write-checks
-  "How many times `write-allowed?` checks a path whose source keeps moving
-   under it."
-  5)
+            [sg.flybot.lasagna.sync.value :as value]
+            [sg.flybot.lasagna.sync.visibility :as visibility]))
 
 ;;=============================================================================
 ;; View deltas
@@ -297,11 +284,6 @@
 (defn- replica? [sub]
   (= :replica (:mode sub)))
 
-(defn- scoped
-  "A subscriber's tree under its scope."
-  [{:keys [data scope]}]
-  (evaluation/from-tree #(path/get-path (evaluation/data-of data) scope nil)))
-
 (defn- entity-key
   "The path segment `replica` stores `entity` under, when it is put at query
    `q` of what is at `prefix`: its id, e.g. `{:post/id 1}`, in a declared
@@ -437,19 +419,6 @@
           [state nil failed]
           [(merge-delta replica state delta) delta failed])))))
 
-(defn- tree-shown
-  "The `shown` fn of `tree`, a subscriber's scoped tree or the source. Its
-   reads are the tree's: a failure in them is the tree's (see
-   `from-tree`)."
-  [opts tree]
-  (let [shown (shown-by tree (or (:realize opts) identity))]
-    (fn [path not-found] (evaluation/from-tree #(shown path not-found)))))
-
-(defn- shown-for
-  "The `shown` fn of a subscription's scoped tree."
-  [opts sub]
-  (tree-shown opts (scoped sub)))
-
 (defn- joined
   "One delta holding what `deltas`, merged in order, come to."
   [replica deltas]
@@ -511,10 +480,11 @@
    part."
   [reg sub own held shown target]
   (let [{:keys [replica source] :as opts} (::opts reg)
-        canonical (shown-by (as-data replica (get-in reg (state-path reg sub))))
-        current (delay (tree-shown opts
-                                   (evaluation/from-tree #(evaluation/data-of
-                                                            source))))
+        canonical (visibility/shown-by
+                    (as-data replica (get-in reg (state-path reg sub))))
+        current (delay (visibility/tree-shown opts
+                                              (evaluation/from-tree
+                                                #(evaluation/data-of source))))
         held-data (as-data replica held)
         own? (fn [path]
                (some #(and (path/overlap? % path)
@@ -564,7 +534,7 @@
   [reg sub delta]
   (let [replica (:replica (::opts reg))
         state-of (partial merge-delta replica (empty-state replica))
-        shown (shown-for (::opts reg) sub)
+        shown (visibility/shown-for (::opts reg) sub)
         own (shown-paths replica shown (:reads sub))
         [cut sent] (restrict replica
                              (if (= own (set (:reads sub)))
@@ -702,7 +672,8 @@
   (source-read! reg (get-in reg [::subs id]))
   (let [replica (:replica (::opts reg))
         sub (get-in reg [::subs id])
-        [delta seen] (visible-now reg sub (shown-for (::opts reg) sub) nil)]
+        [delta seen]
+          (visible-now reg sub (visibility/shown-for (::opts reg) sub) nil)]
     [(update-in reg
                 [::subs id]
                 assoc
@@ -977,7 +948,8 @@
   [reg sub]
   (source-read! reg sub)
   (let [r (:replica (::opts reg))
-        [shown _] (visible-now reg sub (shown-for (::opts reg) sub) nil)]
+        [shown _]
+          (visible-now reg sub (visibility/shown-for (::opts reg) sub) nil)]
     (value/digest (as-data r (merge-delta r (empty-state r) shown))
                   (:handlers (::opts reg)))))
 
@@ -1408,56 +1380,6 @@
       (if (and (map? msg) (= :change (:type msg)) (= :reject change-answer))
         {:type :reject :sub sub :change-id (:change-id msg) :error err}
         (error-msg sub err)))))
-
-(defn- allowed-at?
-  "`write-allowed?`'s rule, for `v`, the source's value at `path`."
-  [shown source after path v]
-  (if (not= ::absent v)
-    (let [s (shown path ::absent)]
-      (or (value/same-value? v s)
-          ;; the delete exception. A path ending in a query is taken to
-          ;; be an entity; sync does not know the replica's collections.
-          ;; That is safe because the entity must be gone from `after`:
-          ;; a tombstone that removes nothing (stamped in the past, in an
-          ;; undeclared collection, or followed by a re-create) leaves
-          ;; it there, and the strict rule above applies
-          (and (map? (peek path))
-               (map? s)
-               (= ::absent (path/get-path after path ::absent)))))
-    (let [deepest (loop [p (pop (vec path))]
-                    (if (or (empty? p) (not= ::absent (source p ::absent)))
-                      p
-                      (recur (pop p))))]
-      (or (empty? deepest) (not= ::absent (shown deepest ::absent))))))
-
-(defn- write-allowed?
-  "May a subscriber change `path`? The rule for reads, applied to writes:
-   where the unrestricted source has a value at `path`, the subscriber's
-   tree must show exactly that value, so a write never replaces anything
-   the tree hides or shows differently. Both are read now (`shown` and
-   `source`, see `shown-by`), so they differ only where the role does,
-   not because a concurrent change is not committed yet. They are read
-   one after the other, though, and a change stored in between, e.g. by
-   another subscriber's accept, would make them differ: so a refusal
-   reads the source again, and when it is not what the check started
-   from, checks again, up to `write-checks` times. One exception:
-   an entity (a path ending in a query, e.g. `[:posts {:post/id 1}]`) the
-   tree shows may be removed (`after` has nothing there) even if the tree
-   hides some of its fields, since a delete reveals and writes nothing
-   hidden; whether this subscriber may delete it is for the accept
-   function. Where the source has nothing at `path` (a new entity or
-   attribute), the deepest part of `path` it has, the entity or
-   collection it goes in, must be shown; what may be created is then for
-   the accept function, e.g. through `wrap-mutable` collections in the
-   subscriber's tree."
-  [shown source after path]
-  (loop [n 1]
-    (let [v (source path ::absent)]
-      (or (allowed-at? shown source after path v)
-          (if (and (< n write-checks)
-                   (not (value/same-value? v (source path ::absent))))
-            (recur (inc n))
-            false)))))
 
 (defn diff
   "Delta turning `old` into `new` with `ViewDelta` `d`, or nil when they are
@@ -1907,7 +1829,9 @@
                   after (as-data replica (merge-delta replica state delta))
                   paths (delta-paths replica delta)
                   opts (::opts reg)
-                  tree (delay (evaluation/attempt opts {:sub id} #(scoped sub)))
+                  tree (delay (evaluation/attempt opts
+                                                  {:sub id}
+                                                  #(visibility/scoped sub)))
                   source (delay (evaluation/attempt opts
                                                     {:sub id}
                                                     #(evaluation/from-tree
@@ -1919,10 +1843,12 @@
                   allowed (delay (evaluation/attempt
                                    opts
                                    {:sub id}
-                                   #(every? (partial write-allowed?
-                                                     (tree-shown opts @tree)
-                                                     (tree-shown opts @source)
-                                                     after)
+                                   #(every? (partial
+                                              visibility/write-allowed?
+                                              (visibility/tree-shown opts @tree)
+                                              (visibility/tree-shown opts
+                                                                     @source)
+                                              after)
                                             paths)))]
               (cond
                 (not-every?
@@ -2117,3 +2043,7 @@
 (def digest
   "`sg.flybot.lasagna.sync.value/digest`, which answers for it; here for those who call it here."
   sg.flybot.lasagna.sync.value/digest)
+
+(def shown-by
+  "`sg.flybot.lasagna.sync.visibility/shown-by`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.visibility/shown-by)

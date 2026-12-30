@@ -13,7 +13,8 @@
             [sg.flybot.lasagna.sync.store :as store]
             [sg.flybot.lasagna.sync.evaluation :as evaluation]
             [sg.flybot.lasagna.sync.path :as path]
-            [sg.flybot.lasagna.sync.value :as value]))
+            [sg.flybot.lasagna.sync.value :as value]
+            [sg.flybot.lasagna.sync.visibility :as visibility]))
 
 ;;=============================================================================
 ;; Helpers
@@ -200,7 +201,7 @@
       (is (= (count d)
              (count (first (sync/restrict r
                                           d
-                                          (sync/shown-by
+                                          (visibility/shown-by
                                             {:files {{:path "a"}
                                                        {:path "a"
                                                         :content (utf8 "hi")
