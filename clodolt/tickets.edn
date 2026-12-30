@@ -1117,7 +1117,7 @@ Found while another was mended."}
 It has 440 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
 
   {:ticket/id #uuid "3c1a6c88-685b-48f1-b3b0-93fc3f0d8077"
-   :ticket/about [sg.flybot.lasagna.sync.server/start sg.flybot.lasagna.sync/handle sg.flybot.lasagna.sync/message-problem]
+   :ticket/about [sg.flybot.lasagna.sync.message/message-problem sg.flybot.lasagna.sync.server/start sg.flybot.lasagna.sync/handle]
    :ticket/fixed-by "pwtrloqnnynmvoqtpwrnmxsrstsmvsup"
    :ticket/number "shape-1"
    :ticket/state :fixed
@@ -3436,7 +3436,7 @@ It has 313 lines of code, docstrings, comments and :examples aside; more than 30
    :ticket/why "The server accepts the pattern with its rules, but the client runs it, and conn/connect takes only :resolve; the callback gets an error and no option repairs it."}
 
   {:ticket/id #uuid "c94da0cb-4141-46ad-8ce6-68237fb86f8c"
-   :ticket/about [sg.flybot.lasagna.sync/message-problem]
+   :ticket/about [sg.flybot.lasagna.sync.message/message-problem]
    :ticket/fixed-by "tryupwpzzrozwzrwrtplxvokrqwvtpnw"
    :ticket/note "remote checks map? first, so only other transports are affected"
    :ticket/number "2-87"

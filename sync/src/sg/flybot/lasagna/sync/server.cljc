@@ -25,7 +25,8 @@
   (:require [sg.flybot.lasagna.sync :as sync]
             [sg.flybot.lasagna.sync.hlc :as hlc]
             [sg.flybot.lasagna.sync.evaluation :as evaluation]
-            [sg.flybot.lasagna.sync.path :as path]))
+            [sg.flybot.lasagna.sync.path :as path]
+            sg.flybot.lasagna.sync.message))
 
 (defprotocol Server
   "A running server, made by `start`. It holds the registry; nothing else
@@ -83,7 +84,7 @@
         (registry [_] @reg)
         (receive! [this msg] (receive! this msg {}))
         (receive! [_ msg opts]
-          (let [refusal (sg.flybot.lasagna.sync/refusal msg :reject)]
+          (let [refusal (sg.flybot.lasagna.sync.message/refusal msg :reject)]
             (cond refusal (do (when (= :reject (:type refusal))
                                 (read-first! (:sub refusal)))
                               (send refusal))

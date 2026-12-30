@@ -46,7 +46,8 @@
   (:require [sg.flybot.lasagna.sync.evaluation :as evaluation]
             [sg.flybot.lasagna.sync.path :as path]
             [sg.flybot.lasagna.sync.value :as value]
-            [sg.flybot.lasagna.sync.visibility :as visibility]))
+            [sg.flybot.lasagna.sync.visibility :as visibility]
+            [sg.flybot.lasagna.sync.message :as message]))
 
 ;;=============================================================================
 ;; View deltas
@@ -259,27 +260,6 @@
   "Ids of the registry's subscriptions."
   [reg]
   (set (keys (::subs reg))))
-
-(defn- snapshot-msg [id {:keys [version result]}]
-  {:type :snapshot :sub id :version version :result result})
-
-(defn- error-msg [id err]
-  {:type :error :sub id :error err})
-
-(defn- unavailable-msgs
-  "What subscription `id` is told when its tree cannot be read: an
-   `:unavailable` error, if its client said it sends again what is
-   answered so (`:retry true` on subscribe). A client that did not, e.g.
-   one built before #51, is told nothing: it would take the error for a
-   refusal and drop what it holds. It keeps that, pending changes
-   included, and is sent a snapshot at the first `notify` or `commit`
-   after the tree builds again (see `catch-up`).
-
-   `:view` subscriptions are sent `:unavailable` either way: an older
-   client takes it as the `:exception` it was sent before, and a view
-   holds no changes to lose."
-  [sub id err]
-  (if (:retry? sub) [(error-msg id err)] []))
 
 (defn- replica? [sub]
   (= :replica (:mode sub)))
@@ -618,7 +598,7 @@
                 ;; push, so it gets a snapshot once the tree is back
                 (evaluation/unavailable? r)
                   [(assoc-in reg [::subs id :missed?] true)
-                   (into msgs (unavailable-msgs sub id (second r)))]
+                   (into msgs (message/unavailable-msgs sub id (second r)))]
                 :else (let [{:keys [held seen snapshot?] d :delta} r
                             base (:version sub)
                             v (inc base)
@@ -907,7 +887,7 @@
   (let [opts (::opts reg)]
     (if-not (and (:replica opts) (contains? opts :source))
       [reg
-       [(error-msg
+       [(message/error-msg
           id
           (:error
             (evaluation/error
@@ -939,8 +919,9 @@
           ;; changes its client resends are answered :unavailable, not
           ;; refused as unknown, and its next subscribe gets a snapshot
           [(assoc-in reg [::subs id :missed?] true)
-           (into msgs
-                 (unavailable-msgs (get-in reg [::subs id]) id (second r)))]
+           (into
+             msgs
+             (message/unavailable-msgs (get-in reg [::subs id]) id (second r)))]
           (let [[reg snap] r] [reg (conj msgs snap)]))))))
 
 (defn- snapshot-digest
@@ -1094,29 +1075,6 @@
     ;; see `unavailable-msgs`: such a client keeps the change pending
     [reg []]
     [reg [{:type :reject :sub sub :change-id change-id :error err}]]))
-
-(defn message-problem
-  "Why client message `msg` is malformed, or nil. A message is a map:
-   anything else, including a list or other sequence of any length or
-   content, is malformed, and is never read as a map. `handle` refuses a
-   malformed message with a `:bad-message` error instead of failing on it;
-   use it for messages handled elsewhere, e.g. `:change`."
-  [msg]
-  (if-not (map? msg)
-    "a message is a map"
-    ;; only now: destructuring reads a sequence as key/value pairs, and
-    ;; throws on an odd number of them
-    (let [{:keys [type mode scope version retry]} msg]
-      (cond (not (keyword? type)) ":type is a keyword"
-            (and (= :subscribe type) (not (contains? msg :pattern)))
-              "a :subscribe has a :pattern"
-            (not (contains? #{nil :view :replica} mode))
-              ":mode is :view or :replica"
-            (not (or (nil? scope) (sequential? scope)))
-              ":scope is a vector of keys"
-            (not (or (nil? version) (int? version))) ":version is an integer"
-            (not (contains? #{nil true false} retry)) ":retry is a boolean"
-            :else nil))))
 
 ;;=============================================================================
 ;; Client
@@ -1363,24 +1321,6 @@
   "`sg.flybot.lasagna.sync.evaluation/run`, which answers for it; here for those who call it here."
   sg.flybot.lasagna.sync.evaluation/run)
 
-(defn refusal
-  "The answer to client message `msg`, judged as it came, when it is
-   malformed (see `message-problem`); nil when it is well formed. `msg` may
-   be anything, also what is no map.
-
-   The answer is a server message with a `:bad-message` error: an `:error`,
-   whose `:sub` is nil when `msg` is not a map. For a malformed `:change`,
-   `change-answer` says which: `:reject`, with the `:change-id`, so that the
-   client ends its pending change, where the caller has an accept step; or
-   `:error`, as for any other message, where it has none."
-  [msg change-answer]
-  (when-let [problem (message-problem msg)]
-    (let [err {:type :bad-message :message problem}
-          sub (when (map? msg) (:sub msg))]
-      (if (and (map? msg) (= :change (:type msg)) (= :reject change-answer))
-        {:type :reject :sub sub :change-id (:change-id msg) :error err}
-        (error-msg sub err)))))
-
 (defn diff
   "Delta turning `old` into `new` with `ViewDelta` `d`, or nil when they are
    equal."
@@ -1403,13 +1343,13 @@
                                                       ::context {:sub id}))]
     (cond error (if (= error (:error sub))
                   [sub nil]
-                  [(assoc sub :error error) (error-msg id error)])
+                  [(assoc sub :error error) (message/error-msg id error)])
           (or snapshot? (not (contains? sub :result)))
             (let [sub (-> sub
                           (dissoc :error)
                           (assoc :result result)
                           (update :version inc))]
-              [sub (snapshot-msg id sub)])
+              [sub (message/snapshot-msg id sub)])
           :else (let [sub (dissoc sub :error)
                       delta (diff (:delta opts) (:result sub) result)]
                   (if (nil? delta)
@@ -1493,12 +1433,12 @@
                                   [reg (conj (pop resumed) msg done)])
                           :error [reg (conj (pop resumed) done msg)]
                           [reg resumed]))))
-          (not matcher) [reg [(error-msg id (:error compiled))]]
+          (not matcher) [reg [(message/error-msg id (:error compiled))]]
           (= :invalid-pattern
              (-> checked
                  :error
                  :type))
-            [reg [(error-msg id (:error checked))]]
+            [reg [(message/error-msg id (:error checked))]]
           (= :replica mode) (recorded (subscribe-replica reg id sub-opts))
           :else (let [sub (cond-> {:pattern pattern
                                    :data data
@@ -1520,11 +1460,11 @@
               reg)
         sub (get-in reg [::subs id])]
     (cond (nil? sub) [reg
-                      [(error-msg id
-                                  (:error (evaluation/error
-                                            :unknown-subscription
-                                            (str "No subscription "
-                                                 (pr-str id)))))]]
+                      [(message/error-msg id
+                                          (:error (evaluation/error
+                                                    :unknown-subscription
+                                                    (str "No subscription "
+                                                         (pr-str id)))))]]
           (replica? sub) (let [r (evaluation/attempt
                                    (::opts reg)
                                    {:sub id}
@@ -1533,7 +1473,7 @@
                                       id))]
                            (if (evaluation/unavailable? r)
                              [(assoc-in reg [::subs id :missed?] true)
-                              (unavailable-msgs sub id (second r))]
+                              (message/unavailable-msgs sub id (second r))]
                              (let [[reg snap] r]
                                [(update-in reg [::subs id] dissoc :missed?)
                                 [snap]])))
@@ -1989,7 +1929,7 @@
    `sg.flybot.lasagna.sync.server`, which does that for you."
   ([reg msg] (handle reg msg {}))
   ([reg msg {:keys [data]}]
-   (if-let [answer (refusal msg :error)]
+   (if-let [answer (message/refusal msg :error)]
      [reg [answer]]
      (let [{:keys [type sub pattern mode scope version retry]} msg]
        (case type
@@ -2004,19 +1944,19 @@
          :unsubscribe [(unsubscribe reg sub) []]
          :resync (resync reg sub)
          [reg
-          [(error-msg sub
-                      (:error (sg.flybot.lasagna.sync.evaluation/error
-                                :unknown-message
-                                (str "Unknown message type "
-                                     (pr-str type)))))]])))))
+          [(message/error-msg sub
+                              (:error (sg.flybot.lasagna.sync.evaluation/error
+                                        :unknown-message
+                                        (str "Unknown message type "
+                                             (pr-str type)))))]])))))
 
 ^:rct/test
 (comment
-  (= (message-problem '()) "a message is a map")
+  (= (message/message-problem '()) "a message is a map")
   ;=> true
-  (= (message-problem '(1 2 3)) "a message is a map")
+  (= (message/message-problem '(1 2 3)) "a message is a map")
   ;=> true
-  (= (message-problem (range 101)) "a message is a map")
+  (= (message/message-problem (range 101)) "a message is a map")
   ;=> true
 )
 
@@ -2047,3 +1987,11 @@
 (def shown-by
   "`sg.flybot.lasagna.sync.visibility/shown-by`, which answers for it; here for those who call it here."
   sg.flybot.lasagna.sync.visibility/shown-by)
+
+(def message-problem
+  "`sg.flybot.lasagna.sync.message/message-problem`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.message/message-problem)
+
+(def refusal
+  "`sg.flybot.lasagna.sync.message/refusal`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.message/refusal)
