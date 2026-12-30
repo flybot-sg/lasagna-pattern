@@ -167,25 +167,37 @@
     "The pushes after `version`, oldest first, forming an unbroken chain;
      nil when the history does not reach back that far."))
 
+(defn- kept-pushes
+  "The last `limit` of `pushes` (a vector) followed by `push`. Once it trims,
+   the answer is a vector of its own: a `subvec`, or `vec` of one, would keep
+   every trimmed push reachable."
+  {:examples {[[] 1 2] [1]
+              [[1] 2 2] [1 2]
+              [[1 2] 3 2] [2 3]
+              [[1 2 3 4] 5 2] [4 5]
+              [[] 1 0] []}}
+  [pushes push limit]
+  (let [pushes (conj pushes push)
+        excess (- (count pushes) limit)]
+    (if (pos? excess) (into [] (subvec pushes excess)) pushes)))
+
 (defrecord MemoryHistory [limit pushes]
   History
-  (record [h push]
-    (let [pushes (conj pushes push)]
-      (assoc h :pushes (if (> (count pushes) limit)
-                         (subvec pushes (- (count pushes) limit))
-                         pushes))))
-  (since [_ version]
-    (let [tail (vec (drop-while #(not= version (:base %)) pushes))]
-      (when (and (seq tail)
-                 (every? true? (map #(= (:version %1) (:base %2)) tail (rest tail))))
-        tail))))
+    (record [h push] (assoc h :pushes (kept-pushes pushes push limit)))
+    (since [_ version]
+      (let [tail (vec (drop-while #(not= version (:base %)) pushes))]
+        (when (and (seq tail)
+                   (every?
+                     true?
+                     (map #(= (:version %1) (:base %2)) tail (rest tail))))
+          tail))))
 
 (defn memory-history
-  "An in-memory `History` keeping the last `:limit` pushes (default 100)."
-  ([]
-   (memory-history {}))
-  ([{:keys [limit] :or {limit 100}}]
-   (->MemoryHistory limit [])))
+  "An in-memory `History` keeping the last `:limit` pushes (default 100) and
+   nothing else: a push that `record` trims is no longer held, so memory is
+   bounded by the limit however many pushes are recorded."
+  ([] (memory-history {}))
+  ([{:keys [limit] :or {limit 100}}] (->MemoryHistory limit [])))
 
 ^:rct/test
 (comment
@@ -198,6 +210,67 @@
   ;; a gap (a snapshot in between) breaks the chain
   (since (record h {:type :push :base 9 :version 10}) 4) ;=> nil
   )
+
+^:rct/test
+(comment
+  (= (let [held (fn [h]
+                  (let [o (java.io.ByteArrayOutputStream.)]
+                    (with-open [s (java.io.ObjectOutputStream. o)]
+                      (.writeObject s h))
+                    (vec (sort (distinct
+                                 (map (fn [m] (Long/parseLong (second m)))
+                                   (re-seq #"mark-([0-9]+);"
+                                           (.toString o "ISO-8859-1"))))))))
+           h (reduce (fn [h v]
+                       (record h
+                               {:type :push
+                                :base v
+                                :version (inc v)
+                                :delta (str "mark-" v ";")}))
+               (memory-history)
+               (range 350))]
+       {:listed (count (:pushes h)) :still-held-in-memory (count (held h))})
+     {:listed 100 :still-held-in-memory 100})
+  ;=> true
+  (= (let [held (fn [h]
+                  (let [o (java.io.ByteArrayOutputStream.)]
+                    (with-open [s (java.io.ObjectOutputStream. o)]
+                      (.writeObject s h))
+                    (vec (sort (distinct
+                                 (map (fn [m] (Long/parseLong (second m)))
+                                   (re-seq #"mark-([0-9]+);"
+                                           (.toString o "ISO-8859-1"))))))))
+           h (reduce (fn [h v]
+                       (record h
+                               {:type :push
+                                :base v
+                                :version (inc v)
+                                :delta (str "mark-" v ";")}))
+               (memory-history {:limit 1})
+               (range 1 7))]
+       {:listed (mapv :base (:pushes h)) :still-held-in-memory (held h)})
+     {:listed [6] :still-held-in-memory [6]})
+  ;=> true
+  (= (let [held (fn [h]
+                  (let [o (java.io.ByteArrayOutputStream.)]
+                    (with-open [s (java.io.ObjectOutputStream. o)]
+                      (.writeObject s h))
+                    (vec (sort (distinct
+                                 (map (fn [m] (Long/parseLong (second m)))
+                                   (re-seq #"mark-([0-9]+);"
+                                           (.toString o "ISO-8859-1"))))))))
+           h (reduce (fn [h v]
+                       (record h
+                               {:type :push
+                                :base v
+                                :version (inc v)
+                                :delta (str "mark-" v ";")}))
+               (memory-history {:limit 3})
+               (range 1 7))]
+       {:listed (mapv :base (:pushes h)) :still-held-in-memory (held h)})
+     {:listed [4 5 6] :still-held-in-memory [4 5 6]})
+  ;=> true
+)
 
 (defprotocol Store
   "Async key-value storage for a client's subscriptions, so they survive a
