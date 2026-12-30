@@ -27,7 +27,8 @@
             [sg.flybot.lasagna.sync.evaluation :as evaluation]
             [sg.flybot.lasagna.sync.path :as path]
             sg.flybot.lasagna.sync.message
-            [sg.flybot.lasagna.sync.subscription :as subscription]))
+            [sg.flybot.lasagna.sync.subscription :as subscription]
+            [sg.flybot.lasagna.sync.client-view :as client-view]))
 
 (defprotocol Server
   "A running server, made by `start`. It holds the registry; nothing else
@@ -229,13 +230,13 @@
                    "ONE")))
   (def bob (first bob-edit))
   (get-in (sync/replica-data bob :bob) [:posts {:post/id 1} :title]) ;=> "ONE"
-  (keys (:pending (sync/view bob :bob))) ;=> [:c1]
+  (keys (:pending (client-view/view bob :bob))) ;=> [:c1]
   (receive! srv (second bob-edit))
   @accepted ;=> [:c1]
   (get-in @db [{:post/id 1} :title]) ;=> "ONE"
   (map :type (get @inbox :bob)) ;=> [:push :ack]
   (def bob (deliver! bob :bob))
-  (:pending (sync/view bob :bob)) ;=> {}
+  (:pending (client-view/view bob :bob)) ;=> {}
   (get-in (sync/replica-data bob :bob) [:posts {:post/id 1} :title]) ;=> "ONE"
   (def ann (deliver! ann :ann))
   (get-in (sync/replica-data ann :ann) [:posts {:post/id 1} :title]) ;=> "ONE"
@@ -270,7 +271,8 @@
   (def bob (deliver! (first bob-edit2) :bob))
   (get-in (sync/replica-data ann :ann) [:posts {:post/id 2} :title]) ;=> "from bob"
   (get-in (sync/replica-data bob :bob) [:posts {:post/id 2} :title]) ;=> "from bob"
-  [(:pending (sync/view ann :ann)) (:pending (sync/view bob :bob))] ;=> [{} {}]
+  [(:pending (client-view/view ann :ann))
+   (:pending (client-view/view bob :bob))] ;=> [{} {}]
   ;;---------------------------------------------------------------------------
   ;; Changes made outside sync reach subscribers through notify!
   ;;---------------------------------------------------------------------------

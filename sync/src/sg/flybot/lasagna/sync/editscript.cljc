@@ -10,9 +10,9 @@
    (sync/registry {:delta (delta {:algo :quick})})
    (sync/client   {:delta (delta)})
    ```"
-  (:require
-   [editscript.core :as e]
-   [sg.flybot.lasagna.sync :as sync]))
+  (:require [editscript.core :as e]
+            [sg.flybot.lasagna.sync :as sync]
+            [sg.flybot.lasagna.sync.client-view :as client-view]))
 
 (defn delta
   "An editscript `ViewDelta`. `opts` go to `editscript.core/diff`:
@@ -39,36 +39,39 @@
 ^:rct/test
 (comment
   (def d (delta))
-
   ;; scripts are minimal by editscript's size measure: inserting an element
   ;; is one :+ ...
-  (sync/diff d '{posts [{:id 1 :t "a"} {:id 3 :t "c"}]}
+  (sync/diff d
+             '{posts [{:id 1 :t "a"} {:id 3 :t "c"}]}
              '{posts [{:id 1 :t "a"} {:id 2 :t "b"} {:id 3 :t "c"}]})
   ;=> [[['posts 1] :+ {:id 2 :t "b"}]]
-
   ;; ... unless editing in place is smaller, as with tiny elements
   (sync/diff d [{:id 1} {:id 3}] [{:id 1} {:id 2} {:id 3}])
   ;=> [[[1 :id] :r 2] [[2] :+ {:id 3}]]
-
   ;; removal is explicit, so it is never confused with a nil value
   (sync/diff d {:a 1 :b nil} {:a 1}) ;=> [[[:b] :-]]
-
   (let [old '{posts [{:id 1 :title "a"}]}
         new '{posts [{:id 1 :title "b"} {:id 2}]}]
     (= new (sync/patch d old (sync/diff d old new))))
   ;=> true
-
   ;; combined deltas apply as one
-  (let [a {:x 1} b {:x 2 :y 1} c {:y 2}]
+  (let [a {:x 1}
+        b {:x 2 :y 1}
+        c {:y 2}]
     (= c (sync/patch d a (sync/combine d (sync/diff d a b) (sync/diff d b c)))))
   ;=> true
-
   ;; end to end through the registry and client
   (def db (atom {:posts [{:id 1}]}))
-  (def s1 (sync/subscribe (sync/registry {:delta d}) :s {:pattern '{:posts ?posts} :data #(deref db)}))
+  (def s1
+    (sync/subscribe (sync/registry {:delta d})
+                    :s
+                    {:pattern '{:posts ?posts} :data #(deref db)}))
   (swap! db update :posts conj {:id 2})
   (def s2 (sync/notify (first s1)))
   (:delta (first (second s2))) ;=> [[['posts 1] :+ {:id 2}]]
-  (:result (sync/view (reduce sync/receive (sync/client {:delta d}) (concat (second s1) (second s2))) :s))
+  (:result (client-view/view (reduce sync/receive
+                               (sync/client {:delta d})
+                               (concat (second s1) (second s2)))
+                             :s))
   ;=> '{posts [{:id 1} {:id 2}]}
-  )
+)

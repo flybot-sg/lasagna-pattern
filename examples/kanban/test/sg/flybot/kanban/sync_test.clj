@@ -1,18 +1,18 @@
 (ns sg.flybot.kanban.sync-test
   "The board's sync server with several users, over in-memory channels:
    what each user sees, what they may write, and what reaches Datahike."
-  (:require
-   [clojure.test :refer [deftest is testing use-fixtures]]
-   [datahike.api :as d]
-   [flybot.oie.core :as oie]
-   [sg.flybot.kanban.board :as board]
-   [sg.flybot.kanban.server.system.db :as db]
-   [sg.flybot.kanban.server.system.sync :as ksync]
-   [sg.flybot.lasagna.remote.format :as format]
-   [sg.flybot.lasagna.remote.sync.transport :as transport]
-   [sg.flybot.lasagna.sync :as sync]
-   [sg.flybot.lasagna.sync.lww :as lww]
-   [sg.flybot.lasagna.sync.server :as server]))
+  (:require [clojure.test :refer [deftest is testing use-fixtures]]
+            [datahike.api :as d]
+            [flybot.oie.core :as oie]
+            [sg.flybot.kanban.board :as board]
+            [sg.flybot.kanban.server.system.db :as db]
+            [sg.flybot.kanban.server.system.sync :as ksync]
+            [sg.flybot.lasagna.remote.format :as format]
+            [sg.flybot.lasagna.remote.sync.transport :as transport]
+            [sg.flybot.lasagna.sync :as sync]
+            [sg.flybot.lasagna.sync.lww :as lww]
+            [sg.flybot.lasagna.sync.server :as server]
+            [sg.flybot.lasagna.sync.client-view :as client-view]))
 
 (def ^:private db-cfg {:store {:backend :mem :id "sync-test"} :schema-flexibility :write :keep-history? true})
 
@@ -62,8 +62,11 @@
   (transport/closed! *srv* (:cid c) (:ch c))
   (f)
   (let [c (assoc c :ch (chan))]
-    (transport/opened! *srv* (:cid c) {::oie/identity {:user-id (:user c)}} (:ch c))
-    (subscribe! c (:version (sync/view @(:client c) :board)))
+    (transport/opened! *srv*
+                       (:cid c)
+                       {::oie/identity {:user-id (:user c)}}
+                       (:ch c))
+    (subscribe! c (:version (client-view/view @(:client c) :board)))
     c))
 
 (defn- deliver!
@@ -139,11 +142,12 @@
     (deliver! bob)
     (is (= ["c1"] (mapv :card/id (cards bob))))
     (testing "removed while not connected: resyncing skips the client"
-      (let [bob (reconnect! bob #(do (db/remove-member! *conn* pid "bob")
-                                     (ksync/access-changed! *srv* "bob")))]
+      (let [bob (reconnect! bob
+                            #(do (db/remove-member! *conn* pid "bob")
+                                 (ksync/access-changed! *srv* "bob")))]
         (testing "but its resume says what it holds is stale"
           (is (= [:resumed] (mapv :type (deliver! bob))))
-          (is (:stale? (sync/view @(:client bob) :board))))
+          (is (:stale? (client-view/view @(:client bob) :board))))
         (testing "and the resync it asks for drops it"
           (transport/received! *srv* (:cid bob) {:type :resync :sub :board})
           (deliver! bob)

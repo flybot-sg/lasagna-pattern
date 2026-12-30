@@ -15,7 +15,8 @@
             [sg.flybot.lasagna.sync.path :as path]
             [sg.flybot.lasagna.sync.value :as value]
             [sg.flybot.lasagna.sync.visibility :as visibility]
-            [sg.flybot.lasagna.sync.subscription :as subscription]))
+            [sg.flybot.lasagna.sync.subscription :as subscription]
+            [sg.flybot.lasagna.sync.client-view :as client-view]))
 
 ;;=============================================================================
 ;; Helpers
@@ -83,25 +84,38 @@
 
 (deftest view-mode-test
   (doseq [delta [sync/replace-delta (es/delta)]]
-    (testing (str "with " (if (= delta sync/replace-delta) "replace" "editscript") " deltas")
-      (let [db         (atom {:posts [{:id 1}]})
-            data       #(deref db)
-            [reg msgs] (sync/subscribe (sync/registry {:delta delta :history (sync/memory-history)})
-                                       :s {:pattern '{:posts ?p} :data data})
-            c          (reduce sync/receive (sync/client {:delta delta}) msgs)
-            _          (swap! db update :posts conj {:id 2})
+    (testing (str "with "
+                  (if (= delta sync/replace-delta) "replace" "editscript")
+                  " deltas")
+      (let [db (atom {:posts [{:id 1}]})
+            data #(deref db)
+            [reg msgs] (sync/subscribe (sync/registry {:delta delta
+                                                       :history
+                                                         (sync/memory-history)})
+                                       :s
+                                       {:pattern '{:posts ?p} :data data})
+            c (reduce sync/receive (sync/client {:delta delta}) msgs)
+            _ (swap! db update :posts conj {:id 2})
             [reg msgs] (sync/notify reg {:changes [[:posts]]})
-            c          (reduce sync/receive c msgs)]
-        (is (= '{p [{:id 1} {:id 2}]} (:result (sync/view c :s))))
+            c (reduce sync/receive c msgs)]
+        (is (= '{p [{:id 1} {:id 2}]} (:result (client-view/view c :s))))
         (testing "a gap is detected"
-          (is (= #{:s} (sync/stale (sync/receive c {:type :push :sub :s :base 99 :version 100 :delta nil})))))
+          (is (= #{:s}
+                 (client-view/stale
+                   (sync/receive
+                     c
+                     {:type :push :sub :s :base 99 :version 100 :delta nil})))))
         (testing "reconnecting with a version resumes from history"
           (swap! db update :posts conj {:id 3})
-          (let [[reg _]    (sync/notify reg)
-                [_ msgs]   (sync/subscribe reg :s {:pattern '{:posts ?p} :data data :version 2})
-                c          (reduce sync/receive c msgs)]
+          (let [[reg _] (sync/notify reg)
+                [_ msgs] (sync/subscribe
+                           reg
+                           :s
+                           {:pattern '{:posts ?p} :data data :version 2})
+                c (reduce sync/receive c msgs)]
             (is (= [:push :resumed] (map :type msgs)))
-            (is (= '{p [{:id 1} {:id 2} {:id 3}]} (:result (sync/view c :s))))))))))
+            (is (= '{p [{:id 1} {:id 2} {:id 3}]}
+                   (:result (client-view/view c :s))))))))))
 
 ;;=============================================================================
 ;; Replicas
@@ -496,7 +510,7 @@
       (let [[_ ms] (sync/subscribe reg :s (assoc sub :version 1))
             c (reduce sync/receive c ms)]
         (is (= [:push :resumed] (map :type ms)))
-        (is (= #{} (sync/stale c)))
+        (is (= #{} (client-view/stale c)))
         (is (= ["ONE" "two"] (titles c)))))
     (testing
       "the tree no longer shows post 2: resuming leaves the client stale,
@@ -504,10 +518,10 @@
       (reset! hidden #{2})
       (let [[reg ms] (sync/subscribe reg :s (assoc sub :version 1))
             c (reduce sync/receive c ms)
-            _ (is (= #{:s} (sync/stale c)))
+            _ (is (= #{:s} (client-view/stale c)))
             [_ ms] (sync/resync reg :s)
             c (reduce sync/receive c ms)]
-        (is (= #{} (sync/stale c)))
+        (is (= #{} (client-view/stale c)))
         (is (= ["ONE"] (titles c)))))))
 
 (deftest view-resume-test
@@ -526,7 +540,7 @@
       (let [[_ ms] (sync/subscribe reg :s (assoc sub :version 1))
             c (reduce sync/receive c ms)]
         (is (= [:push :resumed] (map :type ms)))
-        (is (= {:version 2 :result '{p [{:id 1}]}} (sync/view c :s)))))))
+        (is (= {:version 2 :result '{p [{:id 1}]}} (client-view/view c :s)))))))
 
 (deftest named-predicate-test
   ;; the server names a predicate, with a regex it controls; patterns from
@@ -684,7 +698,7 @@
                 (sync/subscribe reg
                                 :s
                                 (assoc sub
-                                  :version (:version (sync/view c :s)))))
+                                  :version (:version (client-view/view c :s)))))
         edit {[:posts {:post/id 2} :title] (cell "TWO")}]
     (testing
       "subscribing while it is down: :unavailable, but subscribed, so a
@@ -1129,7 +1143,7 @@
                 (sync/receive {:type :error :sub :s :error {:type :x}})
                 (sync/receive
                   {:type :push :sub :s :base 1 :version 2 :delta {}}))]
-      (is (nil? (:error (sync/view c :s)))))))
+      (is (nil? (:error (client-view/view c :s)))))))
 
 (deftest bad-message-test
   ;; malformed fields are refused as data, not thrown on

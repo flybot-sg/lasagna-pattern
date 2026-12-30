@@ -45,7 +45,8 @@
   (:require [sg.flybot.lasagna.sync :as sync]
             [sg.flybot.lasagna.sync.evaluation :as evaluation]
             [sg.flybot.lasagna.sync.path :as path]
-            [sg.flybot.lasagna.sync.value :as value]))
+            [sg.flybot.lasagna.sync.value :as value]
+            [sg.flybot.lasagna.sync.client-view :as client-view]))
 
 (defprotocol Connection
   "A connection, made by `connect`. It holds the client state; nothing
@@ -97,9 +98,7 @@
      callback or the listener, and sends a `:resync` when a push did not
      apply."))
 
-(defn- view*
-  [conn id]
-  (sync/view (:client @(::state conn)) id))
+(defn- view* [conn id] (client-view/view (:client @(::state conn)) id))
 
 (defn- data*
   [conn id]
@@ -118,7 +117,7 @@
 (defn- held-version
   "The version the client holds for `id`, unless it is stale."
   [state id]
-  (let [v (sync/view (:client state) id)]
+  (let [v (client-view/view (:client state) id)]
     (when-not (:stale? v) (:version v))))
 
 (defn- persist!
@@ -126,11 +125,14 @@
   [conn id]
   (when-let [store (::store conn)]
     (let [state @(::state conn)
-          sub   (get-in state [:subs id])
-          done  (fn [{:keys [error]}] (when error ((::on-store-error conn) error)))]
+          sub (get-in state [:subs id])
+          done (fn [{:keys [error]}]
+                 (when error ((::on-store-error conn) error)))]
       (if sub
-        (sync/save-item store id {:sub  (select-keys sub [:pattern :mode :scope])
-                                  :view (sync/view (:client state) id)}
+        (sync/save-item store
+                        id
+                        {:sub (select-keys sub [:pattern :mode :scope])
+                         :view (client-view/view (:client state) id)}
                         done)
         (sync/remove-item store id done)))))
 
@@ -158,7 +160,7 @@
    running its pattern on the replica in `:replica` mode."
   [state id]
   (let [c (:client state)
-        v (sync/view c id)
+        v (client-view/view c id)
         {:keys [pattern mode]} (get-in state [:subs id])]
     (cond (nil? v) nil
           (= :replica mode)
@@ -201,37 +203,43 @@
   [conn cb]
   (if-let [store (::store conn)]
     (sync/item-keys
-     store
-     (fn [{ids :result err :error}]
-       (if err
-         (cb {:error err})
-         (let [loaded    (atom #{})
-               remaining (atom (count ids))
-               finish    #(when (zero? (swap! remaining dec)) (cb {:result @loaded}))]
-           (if (empty? ids)
-             (cb {:result #{}})
-             (doseq [id ids]
-               (sync/load-item
-                store id
-                (fn [{item :result err :error}]
-                  (if (or err (nil? item))
-                    (when err ((::on-store-error conn) err))
-                    (do (swap! (::state conn)
-                               (fn [state]
-                                 (if (contains? (:subs state) id)
-                                   state
-                                   (cond-> (assoc-in state [:subs id] (:sub item))
-                                     (:view item) (update :client sync/restore id (:view item))))))
-                        (swap! loaded conj id)))
-                  (finish)))))))))
+      store
+      (fn [{ids :result err :error}]
+        (if err
+          (cb {:error err})
+          (let [loaded (atom #{})
+                remaining (atom (count ids))
+                finish #(when (zero? (swap! remaining dec))
+                          (cb {:result @loaded}))]
+            (if (empty? ids)
+              (cb {:result #{}})
+              (doseq [id ids]
+                (sync/load-item
+                  store
+                  id
+                  (fn [{item :result err :error}]
+                    (if (or err (nil? item))
+                      (when err ((::on-store-error conn) err))
+                      (do (swap! (::state conn)
+                            (fn [state]
+                              (if (contains? (:subs state) id)
+                                state
+                                (cond-> (assoc-in state [:subs id] (:sub item))
+                                  (:view item) (update :client
+                                                       client-view/restore
+                                                       id
+                                                       (:view item))))))
+                          (swap! loaded conj id)))
+                    (finish)))))))))
     (cb {:result #{}})))
 
-(defn- forget [state id]
+(defn- forget
+  [state id]
   (-> state
       (update :subs dissoc id)
       (update :waiting dissoc id)
       (update :delivered dissoc id)
-      (update :client sync/forget id)))
+      (update :client client-view/forget id)))
 
 (defn- unsubscribe*!
   [conn id cb]
@@ -311,9 +319,12 @@
     (when-let [sub (get-in state [:subs id])]
       (send-quietly! conn (subscribe-msg id sub (held-version state id))))))
 
-(defn- resend-change! [conn id change-id]
-  (when-let [delta (get-in (sync/view (:client @(::state conn)) id) [:pending change-id])]
-    (send-quietly! conn {:type :change :sub id :change-id change-id :delta delta})))
+(defn- resend-change!
+  [conn id change-id]
+  (when-let [delta (get-in (client-view/view (:client @(::state conn)) id)
+                           [:pending change-id])]
+    (send-quietly! conn
+                   {:type :change :sub id :change-id change-id :delta delta})))
 
 (defn- resubscribe*!
   [conn cb]
@@ -323,7 +334,8 @@
   (let [state @(::state conn)]
     (doseq [[id sub] (:subs state)]
       (send! conn (subscribe-msg id sub (held-version state id)))
-      (doseq [[change-id delta] (:pending (sync/view (:client state) id))]
+      (doseq [[change-id delta] (:pending (client-view/view (:client state)
+                                                            id))]
         (send! conn {:type :change :sub id :change-id change-id :delta delta})))
     (cb {:result (set (keys (:subs state)))})))
 
@@ -347,55 +359,46 @@
   [conn {:keys [type sub change-id] :as msg}]
   (case type
     (:snapshot :resumed) (retried! conn [:sub sub])
-    (:ack :reject)       (retried! conn [:change change-id])
+    (:ack :reject) (retried! conn [:change change-id])
     nil)
   (let [[old new] (swap-vals! (::state conn)
                               (fn [state]
                                 (if (contains? (:subs state) sub)
                                   (update state :client sync/receive msg)
                                   state)))
-        waiting   (get-in old [:waiting sub])
-        before    (sync/view (:client old) sub)
-        after     (sync/view (:client new) sub)]
+        waiting (get-in old [:waiting sub])
+        before (client-view/view (:client old) sub)
+        after (client-view/view (:client new) sub)]
     ;; the end of a change
-    (when-let [cb (and (#{:ack :reject} type) (get-in old [:changes change-id]))]
+    (when-let [cb (and (#{:ack :reject} type)
+                       (get-in old [:changes change-id]))]
       (swap! (::state conn) update :changes dissoc change-id)
       (cb (if (= :reject type) {:error (:error msg)} {:result change-id})))
     (when (contains? (:subs new) sub)
       ;; a push changes only the confirmed state: save it soon, not now
-      (if (#{:push :resumed} type)
-        (persist-soon! conn sub)
-        (persist! conn sub))
+      (if (#{:push :resumed} type) (persist-soon! conn sub) (persist! conn sub))
       (cond
         ;; resumed, but not to what a snapshot would give: get one, and
         ;; answer subscribe! with it
-        (and (= :resumed type) (:stale? after))
-        (send! conn {:type :resync :sub sub})
-
+        (and (= :resumed type) (:stale? after)) (send! conn
+                                                       {:type :resync :sub sub})
         ;; first answer to subscribe!: a snapshot, :resumed, or an error;
         ;; catch-up pushes before :resumed are applied quietly
         (and waiting (#{:snapshot :resumed :error} type))
-        (do (swap! (::state conn) update :waiting dissoc sub)
-            (if (= :error type)
-              (do (swap! (::state conn) forget sub)
-                  (persist! conn sub)
-                  (waiting {:error (:error msg)}))
-              (let [result (current @(::state conn) sub)]
-                (swap! (::state conn) assoc-in [:delivered sub] result)
-                (waiting result))))
-
-        waiting
-        nil
-
+          (do (swap! (::state conn) update :waiting dissoc sub)
+              (if (= :error type)
+                (do (swap! (::state conn) forget sub)
+                    (persist! conn sub)
+                    (waiting {:error (:error msg)}))
+                (let [result (current @(::state conn) sub)]
+                  (swap! (::state conn) assoc-in [:delivered sub] result)
+                  (waiting result))))
+        waiting nil
         (and (= :push type) (:stale? after) (not (:stale? before)))
-        (send! conn {:type :resync :sub sub})
-
-        (= :error type)
-        (when-let [listener (get-in new [:subs sub :listener])]
-          (listener {:error (:error msg)}))
-
-        :else
-        (deliver-changed! conn sub)))))
+          (send! conn {:type :resync :sub sub})
+        (= :error type) (when-let [listener (get-in new [:subs sub :listener])]
+                          (listener {:error (:error msg)}))
+        :else (deliver-changed! conn sub)))))
 
 (defn connect
   "A `Connection`. Its state is held inside it, so the functions here are

@@ -49,7 +49,8 @@
             [sg.flybot.lasagna.sync.visibility :as visibility]
             [sg.flybot.lasagna.sync.message :as message]
             [sg.flybot.lasagna.sync.subscription :as subscription]
-            [sg.flybot.lasagna.sync.entity :as entity]))
+            [sg.flybot.lasagna.sync.entity :as entity]
+            [sg.flybot.lasagna.sync.client-view :as client-view]))
 
 (declare notify*)
 
@@ -939,25 +940,12 @@
     ::replica  replica
     ::views   {}}))
 
-(defn view
-  "The client's view of subscription `id`.
-
-   - `:view` mode: `{:version :result}`
-   - `:replica` mode: `{:mode :replica :version :state :pending}`, where
-     `:state` is the confirmed replica state and `:pending` the local
-     changes not yet acked, `{change-id delta}`
-
-   Plus `:error` when the last message was an error and `:stale? true` when
-   a push did not match the version held and a `resync` is needed."
-  [c id]
-  (get-in c [::views id]))
-
 (defn- replica-state
   "Confirmed state with the pending changes merged on top."
   [c id]
-  (let [r (::replica c)
-        {:keys [state pending]} (view c id)]
-    (reduce #(merge-delta r %1 %2) state (vals pending))))
+  (sg.flybot.lasagna.sync.client-view/merged-state
+    (partial merge-delta (:sg.flybot.lasagna.sync/replica c))
+    (sg.flybot.lasagna.sync.client-view/view c id)))
 
 (defn replica-data
   "Data of `:replica` subscription `id`, pending local changes included:
@@ -975,33 +963,15 @@
    `paths`, optional, are where `after` differs, e.g.
    `[[:posts {:post/id 1}]]`: only they are compared, which matters for
    large replicas."
-  ([c id change-id after]
-   (change c id change-id after nil))
+  ([c id change-id after] (change c id change-id after nil))
   ([c id change-id after paths]
-   (let [r (::replica c)
+   (let [r (:sg.flybot.lasagna.sync/replica c)
          d (if paths
              (local-delta r (replica-state c id) after paths)
              (local-delta r (replica-state c id) after))]
      (if (empty? (delta-paths r d))
        [c nil]
-       [(assoc-in c [::views id :pending change-id] d)
-        {:type :change :sub id :change-id change-id :delta d}]))))
-
-(defn restore
-  "Put back a view of subscription `id` saved earlier (see `view`), e.g.
-   from a `Store` after a restart."
-  [c id v]
-  (assoc-in c [::views id] v))
-
-(defn forget
-  "Drop the client's view of subscription `id`."
-  [c id]
-  (update c ::views dissoc id))
-
-(defn stale
-  "Ids of the subscriptions that need a `resync`."
-  [c]
-  (set (for [[id v] (::views c) :when (:stale? v)] id)))
+       (sg.flybot.lasagna.sync.client-view/with-pending c id change-id d)))))
 
 (defn receive
   "Apply a server message to the client. Returns the client.
@@ -1010,48 +980,19 @@
    the view is marked stale and keeps its last result. An `:ack` or
    `:reject` ends a pending change; a rejected change is dropped, which
    rolls it back."
-  [c {:keys [type sub] :as msg}]
-  (case type
-    :snapshot (if (= :replica (:mode msg))
-                (let [r (::replica c)]
-                  (assoc-in c
-                    [::views sub]
-                    {:mode :replica
-                     :version (:version msg)
-                     :state (merge-delta r (empty-state r) (:delta msg))
-                     :pending (or (:pending (view c sub)) {})}))
-                (assoc-in c [::views sub] (select-keys msg [:version :result])))
-    :push
-      (let [{:keys [version stale?] :as v} (view c sub)]
-        (cond (not (and (some? version) (not stale?) (= version (:base msg))))
-                (assoc-in c [::views sub :stale?] true)
-              (= :replica (:mode v))
-                (-> c
-                    (update-in [::views sub] dissoc :error)
-                    (assoc-in [::views sub :version] (:version msg))
-                    (update-in [::views sub :state]
-                               #(merge-delta (::replica c) % (:delta msg))))
-              :else (assoc-in c
-                      [::views sub]
-                      {:version (:version msg)
-                       :result (patch (::delta c) (:result v) (:delta msg))})))
-    :resumed (let [v (view c sub)]
-               (cond (nil? v) c
-                     ;; a replica that differs from what a snapshot would give now, e.g.
-                     ;; holding what its tree no longer shows: needs a resync
-                     (and (= :replica (:mode v))
-                          (contains? msg :digest)
-                          (not= (:digest msg)
-                                (value/digest (as-data (::replica c) (:state v))
-                                              (::handlers c))))
-                       (assoc-in c [::views sub :stale?] true)
-                     :else (update-in c [::views sub] dissoc :stale?)))
-    (:ack :reject)
-      (if (view c sub)
-        (update-in c [::views sub :pending] dissoc (:change-id msg))
-        c)
-    :error (assoc-in c [::views sub :error] (:error msg))
-    c))
+  [c msg]
+  (let [r (:sg.flybot.lasagna.sync/replica c)]
+    (sg.flybot.lasagna.sync.client-view/received
+      {:initial (fn [delta] (merge-delta r (empty-state r) delta))
+       :merged (fn [state delta] (merge-delta r state delta))
+       :patched (fn [old delta]
+                  (patch (:sg.flybot.lasagna.sync/delta c) old delta))
+       :digested (fn [state]
+                   (sg.flybot.lasagna.sync.value/digest
+                     (as-data r state)
+                     (:sg.flybot.lasagna.sync/handlers c)))}
+      c
+      msg)))
 
 ^:rct/test
 (comment
@@ -1073,20 +1014,20 @@
   ;=> {:type :push :base 1 :version 2 :origin :c1}
   ;; client applies snapshot then push
   (def c (reduce receive (client) (concat (second step1) (second step2))))
-  (view c :s1)
+  (client-view/view c :s1)
   ;=> {:version 2 :result '{posts [{:id 1 :title "Hello"} {:id 2 :title "World"}]}}
   ;; a push for the wrong base marks the view stale, keeping its result
   (def c2
     (receive c {:type :push :sub :s1 :base 5 :version 6 :delta {:replace {}}}))
-  (stale c2) ;=> #{:s1}
-  (:result (view c2 :s1)) ;=> (:result (view c :s1))
+  (client-view/stale c2) ;=> #{:s1}
+  (:result (client-view/view c2 :s1)) ;=> (:result (view c :s1))
   ;; resync sends a fresh snapshot that clears it
   (def step3 (resync (first step2) :s1))
   (-> step3
       second
       first
       (select-keys [:type :version])) ;=> {:type :snapshot :version 3}
-  (stale (reduce receive c2 (second step3))) ;=> #{}
+  (client-view/stale (reduce receive c2 (second step3))) ;=> #{}
   ;; invalid pattern -> error, not registered
   (let [[reg msgs]
           (subscribe (registry) :bad {:pattern '{:a (? :nope)} :data {}})]
@@ -1893,3 +1834,19 @@
 (def expire
   "`sg.flybot.lasagna.sync.subscription/expire`, which answers for it; here for those who call it here."
   sg.flybot.lasagna.sync.subscription/expire)
+
+(def view
+  "`sg.flybot.lasagna.sync.client-view/view`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.client-view/view)
+
+(def restore
+  "`sg.flybot.lasagna.sync.client-view/restore`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.client-view/restore)
+
+(def forget
+  "`sg.flybot.lasagna.sync.client-view/forget`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.client-view/forget)
+
+(def stale
+  "`sg.flybot.lasagna.sync.client-view/stale`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.client-view/stale)
