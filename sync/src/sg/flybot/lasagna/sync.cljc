@@ -207,6 +207,19 @@
    under it."
   5)
 
+(defn- with-query-fields
+  "The read path `path`, and the fields that its queries look at where it goes
+   on below them: `[:posts {:slug \"x\"} :title]` also depends on
+   `[:posts {:slug \"x\"} :slug]`."
+  [path]
+  (let [path (vec path)]
+    (into [path]
+          (mapcat (fn [i]
+                    (let [q (nth path i)]
+                      (when (map? q)
+                        (map #(conj (subvec path 0 (inc i)) %) (keys q))))))
+          (range (dec (count path))))))
+
 (defn affected?
   "Can a change at any of `changes` affect a pattern with read-set `rs`?
 
@@ -214,12 +227,15 @@
    pattern's keys, e.g. `[[:posts {:post/id 1}]]`. A change at a path
    covers everything under it, and `?_` matches any one segment, e.g.
    `[?_ :posts {:post/id 1}]` for a collection that appears under every role.
+   A change of a field that a query of the pattern looks at affects it too:
+   the query may then find another entity, or none.
 
    nil `changes` means unknown, so every pattern is affected."
   [rs changes]
   (if (nil? changes)
     true
-    (boolean (some (fn [r] (some #(overlap? r %) changes)) rs))))
+    (boolean (some (fn [r] (some #(overlap? r %) changes))
+                   (mapcat with-query-fields rs)))))
 
 ^:rct/test
 (comment
@@ -532,9 +548,129 @@
 
         :else m))))
 
+(defn- below?
+  "Is `path` below one of the set `paths`, other than itself?"
+  [paths path]
+  (boolean (some #(contains? paths (subvec (vec path) 0 %))
+                 (range (count path)))))
+
+(defn- entity-key
+  "The path segment `replica` stores `entity` under, when it is put at query
+   `q` of what is at `prefix`: its id, e.g. `{:post/id 1}`, in a declared
+   collection, else `q` itself. Nil when the entity does not say its id."
+  [replica prefix q entity]
+  (let [none (empty-state replica)]
+    (try (some-> (delta-paths replica
+                              (local-delta replica
+                                           none
+                                           (assoc-path (as-data replica none)
+                                                       (conj prefix q)
+                                                       entity)))
+                 first
+                 (nth (count prefix)))
+         ;; the replica refuses an entity without an id
+         (catch #?(:clj Exception
+                   :cljs :default)
+           _
+           nil))))
+
+(defn- entity-query
+  "Where in read path `path` an entity is looked up by something else than what
+   `replica` stores it under, e.g. 1 for `[:posts {:slug \"x\"}]` where posts
+   are stored by id. Nil when nowhere: the path is then the stored one."
+  [replica path]
+  (let [path (vec path)]
+    (first
+      (filter
+        (fn [i]
+          (let [q (nth path i)]
+            (and (map? q)
+                 (not= q
+                       (entity-key replica (subvec path 0 i) q {::any true})))))
+        (range (count path))))))
+
+(defn- entity-paths
+  "The stored paths that read path `path` comes to when its query at `i` finds
+   the entity stored under `k`: also the fields the query looks at, without
+   which it could not be found again."
+  [path i k]
+  (mapv #(assoc % i k) (with-query-fields path)))
+
+(defn- stored-keys
+  "What the entities at `prefix` that match query `q` in `state` are stored
+   under."
+  [replica state prefix q]
+  (let [data (as-data replica state)
+        n (count prefix)]
+    (into #{}
+          (comp (filter #(< n (count %)))
+                (map #(nth % n))
+                (distinct)
+                (filter #(query-match [(get-path data (conj prefix %) nil)] q)))
+          (delta-paths replica (slice replica state [(conj prefix q)])))))
+
+(defn- query-matches
+  "The entities at `prefix` in `tree` that match query `q`: all of them in a
+   plain sequential collection, as a subscriber's tree may hide the first;
+   otherwise the one a lookup gives."
+  [tree prefix q]
+  (let [node (get-path tree prefix nil)]
+    (if (and (sequential? node) (or (vector? node) (not (associative? node))))
+      (filterv #(query-match [%] q) node)
+      (if-some [entity (get-path tree (conj prefix q) nil)]
+        [entity]
+        []))))
+
+(defn- source-reads
+  "What source tree `src` has for read path `path`, as `[stored-path value]`
+   pairs, the value `::absent` where it has nothing. `:found` is what the path
+   finds there, an entity found by a query under its id. `:left` is what
+   became of the entities that the query finds in `state` but no longer in the
+   source."
+  [replica realize state src path]
+  (let [value (fn [tree p]
+                (let [v (get-path tree p ::absent)]
+                  (if (= ::absent v) v (evaluation/plain realize v))))]
+    (if-let [i (entity-query replica path)]
+      (let [prefix (subvec (vec path) 0 i)
+            q (nth path i)
+            found (into {}
+                        (map (fn [e] [(or (entity-key replica
+                                                      prefix
+                                                      q
+                                                      (evaluation/plain realize
+                                                                        e))
+                                          q) e]))
+                        (query-matches src prefix q))]
+        {:found (vec (for [[k e] found
+                           p (entity-paths path i k)]
+                       [p (value e (subvec p (inc i)))]))
+         :left (vec (for [k (stored-keys replica state prefix q)
+                          :when (not (contains? found k))
+                          p (entity-paths path i k)]
+                      [p (value src p)]))})
+      {:found [[path (value src path)]]})))
+
+(defn- whole-around
+  "The path of the value that `data` holds whole around `path`, e.g. a list
+   with no declared identity around one of its items; `path` itself when there
+   is none."
+  [data path]
+  (let [path (vec path)]
+    (or (first (filter (fn [p]
+                         (let [v (get-path data p ::absent)]
+                           (not (or (= ::absent v)
+                                    (map? v)
+                                    (and (associative? v) (not (vector? v)))))))
+                 (map #(subvec path 0 %) (range 1 (count path)))))
+        path)))
+
 (defn- incorporate
   "Bring the canonical state up to date with the source at `paths`, each
-   read on its own. Returns `[state delta failed]`: delta nil when nothing
+   read on its own, entities under their id whatever query finds them (see
+   `source-reads`). Where one path finds a value whole and another a part of
+   it, it is stored whole; a part found alone takes the place of a whole value
+   stored before. Returns `[state delta failed]`: delta nil when nothing
    changed, `failed` the paths the source could not be read at (see
    `from-tree`), left as they are."
   [{:keys [replica source realize] :or {realize identity} :as opts} state paths]
@@ -544,22 +680,33 @@
                                    (fn [] (evaluation/data-of source))))]
     (if (evaluation/unavailable? src)
       [state nil (set paths)]
-      (let [read-at (fn [path]
-                      (evaluation/from-tree
-                        #(let [v (get-path src path ::absent)]
-                           (if (= ::absent v) v (evaluation/plain realize v)))))
-            [after failed]
-              (reduce (fn [[data failed] path]
-                        (let [v (evaluation/attempt opts
+      (let [found-at (fn [path]
+                       (evaluation/from-tree
+                         #(source-reads replica realize state src path)))
+            [found left failed] (reduce (fn [[found left failed] path]
+                                          (let [r (evaluation/attempt
+                                                    opts
                                                     {:source #{path}}
-                                                    #(read-at path))]
-                          (cond (evaluation/unavailable? v) [data
-                                                             (conj failed path)]
-                                (= ::absent v) [(remove-path data path) failed]
-                                :else [(assoc-path data path v) failed])))
-                [(as-data replica state) #{}]
-                paths)
-            delta (local-delta replica state after (remove failed paths))]
+                                                    #(found-at path))]
+                                            (if (evaluation/unavailable? r)
+                                              [found left (conj failed path)]
+                                              [(into found (:found r))
+                                               (into left (:left r)) failed])))
+                                  [[] [] #{}]
+                                  paths)
+            outer (into #{} (map first) found)
+            entries (into left (remove #(below? outer (first %))) found)
+            before (as-data replica state)
+            after (reduce (fn [data [p v]]
+                            (if (= ::absent v)
+                              (remove-path data (whole-around data p))
+                              (assoc-path data p v)))
+                    before
+                    entries)
+            delta (local-delta replica
+                               state
+                               after
+                               (map #(whole-around before (first %)) entries))]
         (if (empty? (delta-paths replica delta))
           [state nil failed]
           [(merge-delta replica state delta) delta failed])))))
@@ -652,17 +799,36 @@
     [::apart (:reads sub)]
     [::canonical]))
 
+(defn- shown-paths
+  "The stored paths that read paths `paths` come to in a subscriber's own tree
+   (`shown`, see `shown-for`): a query is the entity it finds there, under its
+   id, and nothing when it finds none."
+  [replica shown paths]
+  (into #{}
+        (mapcat (fn [path]
+                  (if-let [i (entity-query replica path)]
+                    (let [prefix (subvec (vec path) 0 i)
+                          q (nth path i)
+                          entity (shown (conj prefix q) nil)
+                          k (when (some? entity)
+                              (entity-key replica prefix q entity))]
+                      (when k (entity-paths path i k)))
+                    [path])))
+        paths))
+
 (defn- visible-now
   "What `:replica` subscription `sub` may see now: its canonical state (see
    `state-path`) under its read-set, or under `paths` of it, cut down to what
-   its own tree shows (`shown`, see `shown-for`). `seen` is as for
-   `restrict`, nil to start afresh. Returns `[delta seen]`, as `restrict`
-   does."
+   its own tree shows (`shown`, see `shown-for`), of a query just the entity
+   it finds there (see `shown-paths`). `seen` is as for `restrict`, nil to
+   start afresh. Returns `[delta seen]`, as `restrict` does."
   ([reg sub shown seen] (visible-now reg sub (:reads sub) shown seen))
   ([reg sub paths shown seen]
    (let [replica (:replica (::opts reg))]
      (restrict replica
-               (slice replica (get-in reg (state-path reg sub)) paths)
+               (slice replica
+                      (get-in reg (state-path reg sub))
+                      (shown-paths replica shown paths))
                shown
                seen))))
 
@@ -672,17 +838,26 @@
    behind: the tree shows what the source has there, and sync has not read it
    yet. The old value is not hidden, so it is not removed; the new one is
    pushed once sync reads it. A value the tree shows otherwise than the
-   source, e.g. redacted, is hidden."
-  [reg sub held shown target]
+   source, e.g. redacted, is hidden. So is what is outside `own`, what the
+   subscription reads in its tree now (see `shown-paths`): an entity its query
+   no longer finds is not kept, nor a whole value of which it now reads a
+   part."
+  [reg sub own held shown target]
   (let [{:keys [replica source] :as opts} (::opts reg)
         canonical (shown-by (as-data replica (get-in reg (state-path reg sub))))
         current (delay (tree-shown opts
                                    (evaluation/from-tree #(evaluation/data-of
                                                             source))))
         held-data (as-data replica held)
+        own? (fn [path]
+               (some #(and (overlap? % path)
+                           (or (<= (count %) (count path))
+                               (map? (get-path held-data path nil))))
+                     own))
         untold? (fn [path]
                   (let [v (shown path ::absent)]
-                    (and (= ::absent (get-path target path ::absent))
+                    (and (own? path)
+                         (= ::absent (get-path target path ::absent))
                          (not= ::absent v)
                          (same-value? v (@current path ::absent))
                          (not (same-value? v (canonical path ::absent))))))]
@@ -706,13 +881,15 @@
    `{:delta :held :seen}`, `:held` being the replica state the client then
    has, and `:snapshot? true` when `:delta` is to replace what it holds.
 
-   `delta` is cut down to what the tree shows and the read-set covers,
-   without removals of what the client does not hold. When that leaves the
+   `delta` is cut down to what the tree shows and the read-set covers, of a
+   query just the entity it finds in the tree (see `shown-paths`), without
+   removals of what the client does not hold. When that leaves the
    client apart from its tree, because something became visible or hidden,
-   the canonical cells it lacks are added, and removals of what it may no
-   longer hold. A cell that would lose to an earlier removal is stamped
-   anew. Where the replica cannot bring a value back over a removal (a
-   counter or set of an entity that was hidden), it is a snapshot.
+   or a query finds another entity or none, the canonical cells it lacks are
+   added, and removals of what it may no longer hold. A cell that would lose
+   to an earlier removal is stamped anew. Where the replica cannot bring a
+   value back over a removal (a counter or set of an entity that was hidden),
+   it is a snapshot.
 
    Where the source could not be read (see `unread-at?`), the client keeps
    what it holds until it is."
@@ -720,7 +897,13 @@
   (let [replica (:replica (::opts reg))
         state-of (partial merge-delta replica (empty-state replica))
         shown (shown-for (::opts reg) sub)
-        [cut sent] (restrict replica delta shown (:seen sub))
+        own (shown-paths replica shown (:reads sub))
+        [cut sent] (restrict replica
+                             (if (= own (set (:reads sub)))
+                               delta
+                               (slice replica (state-of delta) own))
+                             shown
+                             (:seen sub))
         unread (filterv #(unread-at? reg %) (:reads sub))
         kept (slice replica (merge-delta replica (:held sub) cut) unread)
         [visible seen] (visible-now
@@ -740,7 +923,7 @@
               cut
               (slice replica (state-of cut) told))
         held (merge-delta replica (:held sub) cut)
-        after (keep-untold reg sub held shown target)
+        after (keep-untold reg sub own held shown target)
         plain-after (evaluation/plain identity after)
         ;; both: plain data does not say which entity it is when the id is
         ;; not read, and `local-delta` may not see that a counter is gone
@@ -863,28 +1046,39 @@
       :version (:version sub)
       :delta delta}]))
 
-(defn- below?
-  "Is `path` below one of the set `paths`, other than itself?"
-  [paths path]
-  (boolean (some #(contains? paths (subvec (vec path) 0 %))
-                 (range (count path)))))
-
 (defn- inside-value?
   "Is `path` inside a value that `state` stores whole, e.g. `[:posts 1]` where
    `[:posts]` is a list with no declared identity? Replica state holds either
-   the whole value or what is below it, not both."
+   the whole value or what is below it, not both.
+
+   Below an entity that is found by a query, it is when any entity the query
+   could find has such a value there: which one it finds can change."
   [replica state path]
   (let [path (vec path)
         data (as-data replica state)
-        outer (into #{}
-                    (comp (map #(subvec path 0 %))
-                          (remove #(let [v (get-path data % ::absent)]
-                                     (or (= ::absent v) (map? v)))))
-                    (range (count path)))]
-    ;; a declared collection is no map either, but has no cell of its own
-    (boolean (and (seq outer)
-                  (some outer
-                        (delta-paths replica (slice replica state [path])))))))
+        whole? (fn [p]
+                 (let [v (get-path data p ::absent)]
+                   (not (or (= ::absent v) (map? v)))))
+        stored #(delta-paths replica (slice replica state [path]))]
+    (if (entity-query replica path)
+      ;; entities are stored under their id, not under the query
+      (boolean (some (fn [p]
+                       (and (< (count p) (count path))
+                            (every? true?
+                                    (map (fn [a b]
+                                           (or (= a b)
+                                               (and (map? a)
+                                                    (map? b)
+                                                    (segments-overlap? a b))))
+                                      p
+                                      path))
+                            (whole? p)))
+                     (stored)))
+      (let [outer (into #{}
+                        (comp (map #(subvec path 0 %)) (filter whole?))
+                        (range (count path)))]
+        ;; a declared collection is no map either, but has no cell of its own
+        (boolean (and (seq outer) (some outer (stored))))))))
 
 (defn- set-apart
   "Give read-set `reads` a canonical state of its own (`::apart`) when one of
@@ -1892,6 +2086,11 @@
    decides which cards the tree shows. Only where the source cannot be read
    does the client keep what it holds, until it can.
 
+   So too for a query, e.g. `{{:slug \"x\"} ?p}`: when it no longer finds the
+   entity the client was sent, that entity is removed, and if it now finds
+   another, that one is sent whole. The client never keeps, or is sent, data
+   of an entity its queries do not find, whatever others subscribe to.
+
    Options:
    - `:changes` — paths that changed, as for `affected?`, in the
                   subscribers' trees (with `?_` for a role, say). Only
@@ -1970,6 +2169,66 @@
            c (reduce receive (client {:replica (rep "c")}) (concat m0 m1))]
        (mapv :title (:posts (evaluation/plain identity (replica-data c :s)))))
      ["T2"])
+  ;=> true
+)
+
+^:rct/test
+(comment
+  (= (let [rep (fn [a]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a
+                    :collections {[:posts] :post/id}
+                    :now (constantly 1000)}))
+           broken (reify
+                    clojure.lang.ILookup
+                      (valAt [_ _] (throw (ex-info "database down" {})))
+                      (valAt [_ _ _] (throw (ex-info "database down" {}))))
+           [_ m] (subscribe (registry {:replica (rep "server")
+                                       :source (fn [] broken)
+                                       :on-unavailable (fn [_ _] nil)})
+                            :s
+                            {:pattern '{:posts {{:slug "x"} ?p}}
+                             :data (fn [] {:posts [{:post/id 1 :slug "x"}]})
+                             :mode :replica
+                             :retry true})]
+       (mapv :type m))
+     [:error])
+  ;=> true
+  (= (let [rep (fn [a]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a
+                    :collections {[:posts] :post/id}
+                    :now (constantly 1000)}))
+           pat '{:posts {{:slug "x"} ?p {:slug "z"} ?q}}
+           db (atom {:posts [{:post/id 1 :slug "x" :title "A"}]})
+           [reg m0] (subscribe (registry {:replica (rep "server")
+                                          :source (fn [] @db)})
+                               :s
+                               {:pattern pat :data (fn [] @db) :mode :replica})
+           _ (reset! db {:posts [{:post/id 1 :slug "z" :title "A"}]})
+           [_ m1] (notify reg)
+           c (reduce receive (client {:replica (rep "me")}) (concat m0 m1))]
+       (evaluation/plain identity (:result (run pat (replica-data c :s)))))
+     '{p nil q {:post/id 1 :slug "z" :title "A"}})
+  ;=> true
+  (= (let [rep (fn [a]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a
+                    :collections {[:posts] :post/id}
+                    :now (constantly 1000)}))
+           db (atom {:posts [{:post/id 1 :slug "x" :title "A"}]})
+           [reg m0] (subscribe (registry {:replica (rep "server")
+                                          :source (fn [] @db)})
+                               :s
+                               {:pattern '{:posts {{:slug "x"} ?p}}
+                                :data (fn [] {:member @db})
+                                :scope [:member]
+                                :mode :replica})
+           _ (reset! db {:posts [{:post/id 1 :title "A"}]})
+           [_ m1] (notify reg {:changes [[:member :posts {:post/id 1}]]})
+           c (reduce receive (client {:replica (rep "me")}) (concat m0 m1))]
+       (vec (:posts (evaluation/plain identity (replica-data c :s)))))
+     [])
   ;=> true
 )
 
