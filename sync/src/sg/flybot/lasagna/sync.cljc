@@ -121,20 +121,25 @@
 (defn get-path
   "The value at `path` in `tree`, through maps and any `ILookup`, or
    `not-found`. A query segment, e.g. `{:post/id 1}`, also finds the first
-   matching entity of a plain sequential collection, by scanning it."
+   matching entity of a plain sequential collection, by scanning it. An
+   entity collection of a replica looks it up itself: it knows an entity by
+   its id even when it holds only some of its fields, without the id."
   [tree path not-found]
-  (loop [node tree [k & ks :as path] (seq path)]
-    (cond
-      (empty? path) node
-      (and (map? k) (sequential? node))
-      (if-let [v (query-match node k)] (recur v ks) not-found)
-      (not (or (map? node)
-               #?(:clj (instance? clojure.lang.ILookup node)
-                  :cljs (satisfies? ILookup node)))) not-found
-      :else (let [v (get node k ::absent)]
-              (if (= ::absent v)
-                not-found
-                (recur v ks))))))
+  (loop [node tree
+         [k & ks :as path] (seq path)]
+    (cond (empty? path) node
+          (and (map? k)
+               (sequential? node)
+               (or (vector? node) (not (associative? node))))
+            (if-let [v (query-match node k)]
+              (recur v ks)
+              not-found)
+          (not (or (map? node)
+                   #?(:clj (instance? clojure.lang.ILookup node)
+                      :cljs (satisfies? ILookup node))))
+            not-found
+          :else (let [v (get node k ::absent)]
+                  (if (= ::absent v) not-found (recur v ks))))))
 
 (defn- byte-array?
   "A `byte[]` on the JVM; an `Int8Array`, `Uint8Array` or
@@ -572,42 +577,237 @@
   [opts sub]
   (tree-shown opts (scoped sub)))
 
-(defn- push-replica
-  "Push `delta` to every `:replica` subscription it can affect, cut down to
-   what each subscriber's own tree shows. Returns `[registry messages]`."
-  [reg delta origin]
+(defn- joined
+  "One delta holding what `deltas`, merged in order, come to."
+  [replica deltas]
+  (slice replica
+         (reduce (partial merge-delta replica) (empty-state replica) deltas)
+         [[]]))
+
+(defn- same-elements?
+  "Sets `a` and `b`, of the same size: is each element of `a` the same
+   value as its own element of `b`? Elements one holds as the other does
+   (`contains?`) pair off at once; the rest, usually just byte arrays,
+   are matched one by one, greedily, which is enough since sameness is an
+   equivalence."
+  [a b]
+  (let [xs (remove #(contains? b %) a)
+        ys (filterv #(not (contains? a %)) b)]
+    (and (= (count xs) (count ys))
+         (loop [xs (seq xs) ys (transient ys)]
+           (if (nil? xs)
+             true
+             (let [x (first xs)
+                   n (count ys)
+                   i (loop [i 0]
+                       (cond (= i n)                    nil
+                             (same-walk? x (nth ys i))  i
+                             :else                      (recur (inc i))))]
+               ;; a match leaves by the last element taking its place
+               (and (some? i)
+                    (recur (next xs) (pop! (assoc! ys i (nth ys (dec n))))))))))))
+
+(defn- same-walk?
+  "`same-value?` in one walk: `=` only on what holds no collection."
+  [a b]
+  (cond
+    (identical? a b) true
+    (byte-array? a)  (and (byte-array? b) (same-bytes? a b))
+    (map? a)         (and (map? b) (= (count a) (count b))
+                          (or (not (or (record? a) (record? b))) (= (type a) (type b)))
+                          (reduce-kv (fn [_ k v]
+                                       (let [w (get b k ::absent)]
+                                         (if (and (not= ::absent w) (same-walk? v w)) true (reduced false))))
+                                     true a))
+    (set? a)         (and (set? b) (= (count a) (count b)) (same-elements? a b))
+    (sequential? a)  (and (sequential? b) (= (count a) (count b))
+                          (if (and (vector? a) (vector? b))
+                            (let [n (count a)]
+                              (loop [i 0]
+                                (or (= i n) (and (same-walk? (nth a i) (nth b i)) (recur (inc i))))))
+                            (loop [xs (seq a) ys (seq b)]
+                              (or (nil? xs) (and (same-walk? (first xs) (first ys)) (recur (next xs) (next ys)))))))
+    :else            (= a b)))
+
+(defn same-value?
+  "Are `a` and `b` the same value? `=`, except that byte arrays (`byte[]`
+   on the JVM; `Int8Array`, `Uint8Array` and `Uint8ClampedArray` in
+   JavaScript), anywhere in a map, set or sequential, compare by their
+   bytes: reading the same bytes again gives the same value.
+
+   Only values compare so: a byte array in a query segment or a key, e.g.
+   `{:file/hash <bytes>}`, still matches by identity. Use a string (hex,
+   base64) for an id or a lookup value."
+  [a b]
+  ;; `=` first: as fast as it is where the values are equal (the usual
+  ;; case), then one walk where it fails, never one per level
+  (or (= a b) (same-walk? a b)))
+
+(defn- visible-now
+  "What `:replica` subscription `sub` may see now: the canonical state under
+   its read-set, cut down to what its own tree shows (`shown`, see
+   `shown-for`). `seen` is as for `restrict`, nil to start afresh. Returns
+   `[delta seen]`, as `restrict` does."
+  [reg sub shown seen]
+  (let [replica (:replica (::opts reg))]
+    (restrict replica
+              (slice replica (::canonical reg) (:reads sub))
+              shown
+              seen)))
+
+(defn- keep-untold
+  "`target`, the data a subscriber is to hold, with what `held`, the replica
+   state it holds, has at the paths where the canonical state is behind: the
+   tree shows what the source has there, and sync has not read it yet. The
+   old value is not hidden, so it is not removed; the new one is pushed once
+   sync reads it. A value the tree shows otherwise than the source, e.g.
+   redacted, is hidden."
+  [reg held shown target]
+  (let [{:keys [replica source] :as opts} (::opts reg)
+        canonical (shown-by (as-data replica (::canonical reg)))
+        current (delay (tree-shown opts
+                                   (evaluation/from-tree #(evaluation/data-of
+                                                            source))))
+        held-data (as-data replica held)
+        untold? (fn [path]
+                  (let [v (shown path ::absent)]
+                    (and (= ::absent (get-path target path ::absent))
+                         (not= ::absent v)
+                         (same-value? v (@current path ::absent))
+                         (not (same-value? v (canonical path ::absent))))))]
+    (reduce (fn [data path]
+              (assoc-path data path (get-path held-data path nil)))
+      target
+      (filter untold?
+        (delta-paths replica (local-delta replica held target))))))
+
+(defn- unread-at?
+  "Could the source not be read at read path `path`, or at a part of it? A
+   failure above `path` does not count: `path` is then read on its own (see
+   `read-at`)."
+  [reg path]
+  (boolean (some #(and (<= (count path) (count %)) (overlap? path %))
+                 (::unread reg))))
+
+(defn- update-for
+  "What brings the client of `:replica` subscription `sub` to what its tree
+   shows now, after `delta` was merged into the canonical state. Returns
+   `{:delta :held :seen}`, `:held` being the replica state the client then
+   has, and `:snapshot? true` when `:delta` is to replace what it holds.
+
+   `delta` is cut down to what the tree shows and the read-set covers,
+   without removals of what the client does not hold. When that leaves the
+   client apart from its tree, because something became visible or hidden,
+   the canonical cells it lacks are added, and removals of what it may no
+   longer hold. A cell that would lose to an earlier removal is stamped
+   anew. Where the replica cannot bring a value back over a removal (a
+   counter or set of an entity that was hidden), it is a snapshot.
+
+   Where the source could not be read (see `unread-at?`), the client keeps
+   what it holds until it is."
+  [reg sub delta]
   (let [replica (:replica (::opts reg))
-        paths (delta-paths replica delta)]
+        state-of (partial merge-delta replica (empty-state replica))
+        shown (shown-for (::opts reg) sub)
+        [cut sent] (restrict replica delta shown (:seen sub))
+        unread (filterv #(unread-at? reg %) (:reads sub))
+        kept (slice replica (merge-delta replica (:held sub) cut) unread)
+        [visible seen] (visible-now
+                         reg
+                         (update sub :reads #(into #{} (remove (set unread)) %))
+                         shown
+                         (when (seq unread) sent))
+        full (if (seq unread) (joined replica [visible kept]) visible)
+        full-state (state-of full)
+        target (as-data replica full-state)
+        held-data (as-data replica (:held sub))
+        has? (fn [data path] (not= ::absent (get-path data path ::absent)))
+        paths (delta-paths replica cut)
+        told (filterv #(or (has? held-data %) (has? target %)) paths)
+        cut (if (= (count told) (count paths))
+              cut
+              (slice replica (state-of cut) told))
+        held (merge-delta replica (:held sub) cut)
+        after (keep-untold reg held shown target)
+        plain-after (evaluation/plain identity after)
+        ;; both: plain data does not say which entity it is when the id is
+        ;; not read, and `local-delta` may not see that a counter is gone
+        there? (fn [state]
+                 (and (empty? (delta-paths replica
+                                           (local-delta replica state after)))
+                      (same-value? (evaluation/plain identity
+                                                     (as-data replica state))
+                                   plain-after)))]
+    (if (there? held)
+      {:delta cut :held held :seen seen}
+      (let [gap (delta-paths replica (local-delta replica held after))
+            more (slice replica full-state gap)
+            fix (local-delta replica (merge-delta replica held more) after)
+            d (joined replica [cut more fix])
+            held (merge-delta replica (:held sub) d)]
+        (if (there? held)
+          {:delta d :held held :seen seen}
+          {:delta full :held full-state :seen seen :snapshot? true})))))
+
+(defn- push-replica
+  "Push `delta` (nil for none), already merged into the canonical state, to
+   every `:replica` subscription it can affect. Those that satisfy `due?`
+   are brought up to date even if it does not: what a tree shows can depend
+   on data outside the subscription's read-set.
+
+   Each push brings the client to exactly what its own scoped tree now shows
+   under its read-set: what the change makes visible is sent whole, with the
+   cells withheld earlier, what it hides is removed if it had been sent, and
+   nothing is said of what the subscriber never received (see
+   `update-for`). Returns `[registry messages]`."
+  [reg delta origin due?]
+  (let [replica (:replica (::opts reg))
+        nothing (joined replica [])
+        paths (delta-paths replica (or delta nothing))]
     (reduce-kv
       (fn [[reg msgs] id sub]
-        (if-not (and (replica? sub)
-                     (affected? (:reads sub) paths)
-                     (not (:missed? sub)))
-          [reg msgs]
-          (let [r (evaluation/attempt (::opts reg)
-                                      {:sub id}
-                                      #(restrict replica
-                                                 delta
-                                                 (shown-for (::opts reg) sub)
-                                                 (:seen sub)))]
-            (if (evaluation/unavailable? r)
-              ;; nothing pushed; the client is told, and subscribes
-              ;; again: `resume` refuses a subscription that missed a
-              ;; push, so it gets a snapshot once the tree is back
-              [(assoc-in reg [::subs id :missed?] true)
-               (into msgs (unavailable-msgs sub id (second r)))]
-              (let [[d seen] r
-                    reg (assoc-in reg [::subs id :seen] seen)]
-                (if (empty? (delta-paths replica d))
-                  [reg msgs]
-                  (let [base (:version sub)
-                        v (inc base)]
-                    [(assoc-in reg [::subs id :version] v)
-                     (conj
-                       msgs
-                       (cond->
-                         {:type :push :sub id :base base :version v :delta d}
-                         (some? origin) (assoc :origin origin)))])))))))
+        (let [hit? (affected? (:reads sub) paths)]
+          (if-not (and (replica? sub) (not (:missed? sub)) (or hit? (due? sub)))
+            [reg msgs]
+            (let [r (evaluation/attempt
+                      (::opts reg)
+                      {:sub id}
+                      #(update-for reg sub (if hit? delta nothing)))]
+              (cond
+                ;; no change to miss: looked at again after the next one
+                (and (evaluation/unavailable? r) (not hit?)) [reg msgs]
+                ;; nothing pushed; the client is told, and subscribes
+                ;; again: `resume` refuses a subscription that missed a
+                ;; push, so it gets a snapshot once the tree is back
+                (evaluation/unavailable? r)
+                  [(assoc-in reg [::subs id :missed?] true)
+                   (into msgs (unavailable-msgs sub id (second r)))]
+                :else (let [{:keys [held seen snapshot?] d :delta} r
+                            base (:version sub)
+                            v (inc base)
+                            reg (update-in reg
+                                           [::subs id]
+                                           assoc
+                                           :held held
+                                           :seen seen)]
+                        (if (and (not snapshot?)
+                                 (empty? (delta-paths replica d)))
+                          [reg msgs]
+                          [(assoc-in reg [::subs id :version] v)
+                           (conj msgs
+                                 (if snapshot?
+                                   {:type :snapshot
+                                    :sub id
+                                    :mode :replica
+                                    :version v
+                                    :delta d}
+                                   (cond-> {:type :push
+                                            :sub id
+                                            :base base
+                                            :version v
+                                            :delta d}
+                                     (some? origin) (assoc :origin
+                                                      origin))))])))))))
       [reg []]
       (::subs reg))))
 
@@ -629,48 +829,129 @@
 
 (defn- replica-snapshot
   "A snapshot of subscription `id`, which starts what it has been sent
-   afresh. Returns `[registry message]`."
+   afresh: `:held` is the replica state its client then has, `:seen` what
+   `restrict` returned with it. Returns `[registry message]`."
   [reg id]
   (source-read! reg (get-in reg [::subs id]))
-  (let [replica      (:replica (::opts reg))
-        sub          (get-in reg [::subs id])
-        [delta seen] (restrict replica (slice replica (::canonical reg) (:reads sub))
-                               (shown-for (::opts reg) sub) nil)]
-    [(assoc-in reg [::subs id :seen] seen)
-     {:type :snapshot :sub id :mode :replica :version (:version sub) :delta delta}]))
+  (let [replica (:replica (::opts reg))
+        sub (get-in reg [::subs id])
+        [delta seen] (visible-now reg sub (shown-for (::opts reg) sub) nil)]
+    [(update-in reg
+                [::subs id]
+                assoc
+                :seen seen
+                :held (merge-delta replica (empty-state replica) delta))
+     {:type :snapshot
+      :sub id
+      :mode :replica
+      :version (:version sub)
+      :delta delta}]))
+
+(defn- below?
+  "Is `path` below one of the set `paths`, other than itself?"
+  [paths path]
+  (boolean (some #(contains? paths (subvec (vec path) 0 %))
+                 (range (count path)))))
+
+(defn- read-at
+  "Incorporate the source at `paths`. A path below another of them is
+   covered by it, and read on its own only when that one cannot be read. The
+   paths the source cannot be read at stay unread (`::unread`), the others
+   are read. Returns `[registry delta]`, delta nil when nothing changed."
+  [reg paths]
+  (let [replica (:replica (::opts reg))]
+    (loop [reg reg
+           delta nil
+           paths (set paths)]
+      (if (empty? paths)
+        [reg delta]
+        (let [outer (into #{} (remove #(below? paths %)) paths)
+              [state d failed]
+                (incorporate (::opts reg) (::canonical reg) outer)
+              unread (into (reduce disj (set (::unread reg)) paths) failed)]
+          (recur (cond-> (assoc reg
+                           ::canonical state
+                           ::unread unread)
+                   (empty? unread) (dissoc ::unread))
+                 (if (and delta d) (joined replica [delta d]) (or d delta))
+                 (into #{} (filter #(below? failed %)) paths)))))))
+
+(defn- read-around
+  "Incorporate the source wherever the `:replica` subscriptions that `delta`
+   can affect read, except at the paths `done` and those that are unread. A
+   push shows entities whole, as they are stored, so the canonical state may
+   not be behind there. Returns `[registry delta]`, with what changed there
+   in the delta."
+  [reg delta done]
+  (let [replica (:replica (::opts reg))]
+    (loop [reg reg
+           delta delta
+           done (into (set done) (::unread reg))]
+      (let [changed (if delta (delta-paths replica delta) [])
+            more (into #{}
+                       (comp (filter replica?)
+                             (filter #(affected? (:reads %) changed))
+                             (mapcat :reads)
+                             (remove done))
+                       (vals (::subs reg)))]
+        (if (empty? more)
+          [reg delta]
+          (let [[reg d] (read-at reg more)]
+            (recur reg
+                   (if d (joined replica [delta d]) delta)
+                   (into done more))))))))
 
 (defn- read-paths
-  "Incorporate the source at `paths` and push what changed, with `origin`.
-   The paths it cannot be read at stay unread (`::unread`), the others are
-   read. Returns `[registry messages]`."
-  [reg paths origin]
-  (if (empty? paths)
-    [reg []]
-    (let [[state d failed] (incorporate (::opts reg) (::canonical reg) paths)
-          unread           (into (reduce disj (set (::unread reg)) paths) failed)
-          reg              (cond-> (assoc reg ::canonical state ::unread unread)
-                             (empty? unread) (dissoc ::unread))]
-      (if d (push-replica reg d origin) [reg []]))))
+  "Incorporate the source at `paths` (see `read-at`), and around what
+   changed there (see `read-around`), except at the paths `later`, and push
+   what changed, with `origin`, also to the subscriptions that satisfy
+   `due?` (see `push-replica`; default those that read at `paths`). Returns
+   `[registry messages]`."
+  ([reg paths origin]
+   (read-paths reg paths origin #(affected? (:reads %) paths) nil))
+  ([reg paths origin due? later]
+   (if (empty? paths)
+     [reg []]
+     (let [[reg d] (read-at reg paths)
+           [reg d] (read-around reg d (into (set paths) later))]
+       (push-replica reg d origin due?)))))
+
+(defn- replica-reads
+  "The paths the registry's `:replica` subscriptions read."
+  [reg]
+  (into #{} (comp (filter replica?) (mapcat :reads)) (vals (::subs reg))))
+
+(defn- read-earlier
+  "Read the source where it could not be read before (`::unread`), except at
+   `paths`, and push what changed, without `origin`: the change at hand did
+   not cause it. An unread path no subscription reads any more is dropped.
+   Returns `[registry messages]`."
+  [reg paths]
+  (let [paths (set paths)
+        reads (replica-reads reg)
+        unread (into #{}
+                     (filter #(or (contains? paths %) (affected? reads [%])))
+                     (::unread reg))
+        reg (if (seq unread) (assoc reg ::unread unread) (dissoc reg ::unread))
+        earlier (remove paths unread)]
+    (read-paths reg earlier nil #(affected? (:reads %) earlier) paths)))
 
 (defn- read-source
   "Bring the canonical state up to date with the source at `paths`, and at
-   those it could not be read at before (`::unread`), and push what
-   changed. Returns `[registry messages]`.
+   those it could not be read at before (see `read-earlier`), and push what
+   changed, also to the subscriptions that satisfy `due?` (see
+   `push-replica`; default none). Returns `[registry messages]`.
 
    Each path is read on its own. One that cannot be read (see
    `from-tree`), e.g. its database failed, is left as it is and unread,
    for the next time; until then a subscription reading there is `behind?`
    and gets `:unavailable` rather than a snapshot of a stale or partial
-   state. An unread path no subscription reads any more is dropped. What
-   is read from before is pushed without `origin`: this change did not
-   cause it."
-  [reg paths origin]
-  (let [reads    (into #{} (comp (filter replica?) (mapcat :reads)) (vals (::subs reg)))
-        unread   (into #{} (filter #(or (contains? (set paths) %) (affected? reads [%]))) (::unread reg))
-        reg      (if (seq unread) (assoc reg ::unread unread) (dissoc reg ::unread))
-        [reg m0] (read-paths reg (remove (set paths) unread) nil)
-        [reg m1] (read-paths reg paths origin)]
-    [reg (into m0 m1)]))
+   state."
+  ([reg paths origin] (read-source reg paths origin (constantly false)))
+  ([reg paths origin due?]
+   (let [[reg m0] (read-earlier reg paths)
+         [reg m1] (read-paths reg paths origin due? nil)]
+     [reg (into m0 m1)])))
 
 (defn unread?
   "Is part of the registry's `:source` unread, because it could not be
@@ -832,9 +1113,10 @@
   "Digest of the data a `:replica` subscription would get in a snapshot now."
   [reg sub]
   (source-read! reg sub)
-  (let [r     (:replica (::opts reg))
-        [shown _] (restrict r (slice r (::canonical reg) (:reads sub)) (shown-for (::opts reg) sub) nil)]
-    (digest (as-data r (merge-delta r (empty-state r) shown)) (:handlers (::opts reg)))))
+  (let [r (:replica (::opts reg))
+        [shown _] (visible-now reg sub (shown-for (::opts reg) sub) nil)]
+    (digest (as-data r (merge-delta r (empty-state r) shown))
+            (:handlers (::opts reg)))))
 
 (defn- recorded
   "Record every `:push` in `msgs` in its subscription's history."
@@ -914,15 +1196,27 @@
   "Apply an accepted proposal, after your accept function persisted it.
    Merges its delta into the current canonical state (merging is
    commutative, so changes committed in between are kept), re-reads the
-   source at its paths to pick up anything your storage changed, pushes the
-   result to affected `:replica` subscribers, and acks the change. Returns
+   source at its paths and where `:replica` subscriptions read, to pick up
+   anything your storage changed, brings every `:replica` subscriber to what
+   its own tree now shows (see `notify`), and acks the change. Returns
    `[registry messages]`."
   [reg {:keys [sub change-id delta paths]}]
   (let [{:keys [replica]} (::opts reg)
-        reg      (update reg ::canonical #(merge-delta replica % delta))
-        [reg m1] (push-replica reg delta change-id)
-        [reg m2] (read-source reg paths change-id)]
-    (recorded (catch-up [reg (-> m1 (into m2) (conj {:type :ack :sub sub :change-id change-id}))]))))
+        ;; what could not be read before is read last, without the origin
+        earlier (reduce disj (set (::unread reg)) paths)
+        now (reduce disj (into (replica-reads reg) paths) earlier)
+        reg (update reg ::canonical #(merge-delta replica % delta))
+        ;; read before anything is pushed: a push shows entities whole, as
+        ;; they are stored
+        [reg stored] (read-at reg now)
+        delta (if stored (joined replica [delta stored]) delta)
+        [reg m1] (push-replica reg delta change-id (constantly true))
+        [reg m2] (read-earlier reg now)]
+    (recorded (catch-up [reg
+                         (-> m1
+                             (into m2)
+                             (conj
+                               {:type :ack :sub sub :change-id change-id}))]))))
 
 (defn reject
   "Refuse a proposal. Returns `[registry messages]` with a `:reject` for the
@@ -1229,65 +1523,6 @@
         {:type :reject :sub sub :change-id (:change-id msg) :error err}
         (error-msg sub err)))))
 
-(defn- same-elements?
-  "Sets `a` and `b`, of the same size: is each element of `a` the same
-   value as its own element of `b`? Elements one holds as the other does
-   (`contains?`) pair off at once; the rest, usually just byte arrays,
-   are matched one by one, greedily, which is enough since sameness is an
-   equivalence."
-  [a b]
-  (let [xs (remove #(contains? b %) a)
-        ys (filterv #(not (contains? a %)) b)]
-    (and (= (count xs) (count ys))
-         (loop [xs (seq xs) ys (transient ys)]
-           (if (nil? xs)
-             true
-             (let [x (first xs)
-                   n (count ys)
-                   i (loop [i 0]
-                       (cond (= i n)                    nil
-                             (same-walk? x (nth ys i))  i
-                             :else                      (recur (inc i))))]
-               ;; a match leaves by the last element taking its place
-               (and (some? i)
-                    (recur (next xs) (pop! (assoc! ys i (nth ys (dec n))))))))))))
-
-(defn- same-walk?
-  "`same-value?` in one walk: `=` only on what holds no collection."
-  [a b]
-  (cond
-    (identical? a b) true
-    (byte-array? a)  (and (byte-array? b) (same-bytes? a b))
-    (map? a)         (and (map? b) (= (count a) (count b))
-                          (or (not (or (record? a) (record? b))) (= (type a) (type b)))
-                          (reduce-kv (fn [_ k v]
-                                       (let [w (get b k ::absent)]
-                                         (if (and (not= ::absent w) (same-walk? v w)) true (reduced false))))
-                                     true a))
-    (set? a)         (and (set? b) (= (count a) (count b)) (same-elements? a b))
-    (sequential? a)  (and (sequential? b) (= (count a) (count b))
-                          (if (and (vector? a) (vector? b))
-                            (let [n (count a)]
-                              (loop [i 0]
-                                (or (= i n) (and (same-walk? (nth a i) (nth b i)) (recur (inc i))))))
-                            (loop [xs (seq a) ys (seq b)]
-                              (or (nil? xs) (and (same-walk? (first xs) (first ys)) (recur (next xs) (next ys)))))))
-    :else            (= a b)))
-
-(defn same-value?
-  "Are `a` and `b` the same value? `=`, except that byte arrays (`byte[]`
-   on the JVM; `Int8Array`, `Uint8Array` and `Uint8ClampedArray` in
-   JavaScript), anywhere in a map, set or sequential, compare by their
-   bytes: reading the same bytes again gives the same value.
-
-   Only values compare so: a byte array in a query segment or a key, e.g.
-   `{:file/hash <bytes>}`, still matches by identity. Use a string (hex,
-   base64) for an id or a lookup value."
-  [a b]
-  ;; `=` first: as fast as it is where the values are equal (the usual
-  ;; case), then one walk where it fails, never one per level
-  (or (= a b) (same-walk? a b)))
-
 (defn- allowed-at?
   "`write-allowed?`'s rule, for `v`, the source's value at `path`."
   [shown source after path v]
@@ -1463,60 +1698,6 @@
                     [reg [msg]]
                     [(assoc-in reg [::subs id] sub) [msg]])))))
 
-(defn- notify* [reg changes origin]
-  (let [opts           (::opts reg)
-        [reg msgs]     (reduce-kv (fn [[reg msgs] id sub]
-                                    (if (or (replica? sub) (not (affected? (:reads sub) changes)))
-                                      [reg msgs]
-                                      (let [[sub msg] (refresh opts sub id {:origin origin})]
-                                        [(assoc-in reg [::subs id] sub) (cond-> msgs msg (conj msg))])))
-                                  [reg []]
-                                  (::subs reg))
-        ;; replica subscriptions: re-read the source under their read-sets
-        replica-paths  (into #{}
-                             (comp (filter replica?)
-                                   (filter #(affected? (map (partial into (:scope %)) (:reads %)) changes))
-                                   (mapcat :reads))
-                             (vals (::subs reg)))]
-    (let [[reg more] (read-source reg replica-paths origin)]
-      [reg (into msgs more)])))
-
-(declare resync*)
-
-(defn notify
-  "Tell sync that data may have changed. Re-runs the subscriptions and returns
-   `[registry messages]`: a `:push` for each changed result, plus `:snapshot`
-   or `:error` messages where those apply.
-
-   Options:
-   - `:changes` — paths that changed, as for `affected?`, in the
-                  subscribers' trees (with `?_` for a role, say). Only
-                  subscriptions whose read-set they can affect are re-run;
-                  for `:replica` subscriptions, the source is re-read under
-                  their read-sets. Omitted or nil means unknown: everything
-                  is re-run. `[]` re-runs nothing, but reads the source
-                  again where it could not be read before (see
-                  `registry`'s `:source`), e.g. from a periodic task.
-   - `:origin`  — id of the change that caused this, copied into every push
-                  so the client that made it can recognise its own change."
-  ([reg]
-   (notify reg {}))
-  ([reg {:keys [changes origin]}]
-   (recorded (catch-up (notify* reg changes origin)))))
-
-(defn read-unread
-  "Read the registry's `:source` again where it could not be read before
-   (see `unread?`), and push what changed. Returns `[registry messages]`.
-   With `id`, only where subscription `id` reads, e.g. before a change of
-   its: a path that always fails is then not read again for everyone
-   else's changes."
-  ([reg]
-   (notify reg {:changes []}))
-  ([reg id]
-   (let [sub   (get-in reg [::subs id])
-         paths (when sub (filterv #(affected? (:reads sub) [%]) (::unread reg)))]
-     (recorded (catch-up (read-paths reg paths nil))))))
-
 (defn- resync*
   [reg id opts]
   (let [reg (if (contains? opts :data)
@@ -1545,6 +1726,141 @@
                                 [snap]])))
           :else (let [[sub msg] (refresh (::opts reg) sub id {:snapshot? true})]
                   [(assoc-in reg [::subs id] sub) [msg]]))))
+
+(defn- notify*
+  [reg changes origin]
+  (let [opts (::opts reg)
+        [reg msgs] (reduce-kv
+                     (fn [[reg msgs] id sub]
+                       (if (or (replica? sub)
+                               (not (affected? (:reads sub) changes)))
+                         [reg msgs]
+                         (let [[sub msg] (refresh opts sub id {:origin origin})]
+                           [(assoc-in reg [::subs id] sub)
+                            (cond-> msgs msg (conj msg))])))
+                     [reg []]
+                     (::subs reg))
+        ;; replica subscriptions: re-read the source under their read-sets,
+        ;; and look at their trees, which may show more or less than before
+        ;; though nothing under their read-sets changed
+        due? (fn [sub]
+               (affected? (map (partial into (:scope sub)) (:reads sub))
+                          changes))
+        replica-paths (into
+                        #{}
+                        (comp (filter replica?) (filter due?) (mapcat :reads))
+                        (vals (::subs reg)))]
+    (let [[reg more] (read-source reg replica-paths origin due?)]
+      [reg (into msgs more)])))
+
+(declare resync*)
+
+(defn notify
+  "Tell sync that data may have changed. Re-runs the subscriptions and returns
+   `[registry messages]`: a `:push` for each changed result, plus `:snapshot`
+   or `:error` messages where those apply.
+
+   A `:replica` subscription's client is brought to exactly what its own
+   scoped tree now shows under its read-set: an entity or field the change
+   makes visible is sent whole, one it hides is removed if it had been sent,
+   and nothing is said of what the subscriber never received. That holds too
+   when the change itself is outside the read-set, e.g. a membership that
+   decides which cards the tree shows. Only where the source cannot be read
+   does the client keep what it holds, until it can.
+
+   Options:
+   - `:changes` — paths that changed, as for `affected?`, in the
+                  subscribers' trees (with `?_` for a role, say). Only
+                  subscriptions whose read-set they can affect are re-run;
+                  for `:replica` subscriptions, the source is re-read under
+                  their read-sets. Name what became visible or hidden too.
+                  Omitted or nil means unknown: everything
+                  is re-run. `[]` re-runs nothing, but reads the source
+                  again where it could not be read before (see
+                  `registry`'s `:source`), e.g. from a periodic task.
+   - `:origin`  — id of the change that caused this, copied into every push
+                  so the client that made it can recognise its own change."
+  ([reg] (notify reg {}))
+  ([reg {:keys [changes origin]}]
+   (recorded (catch-up (notify* reg changes origin)))))
+
+^:rct/test
+(comment
+  (= (let [rep (fn [a]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a
+                    :collections {[:posts] :post/id}
+                    :now (constantly 1000)}))
+           db (atom
+                [{:post/id 1 :title "T" :meta {:lang "en"} :published false}])
+           [reg _] (subscribe (registry {:replica (rep "server")
+                                         :source (fn [] {:posts @db})})
+                              :s
+                              {:pattern '{:posts ?all}
+                               :mode :replica
+                               :data (fn [] {:posts (filterv :published @db)})})
+           _ (swap! db assoc-in [0 :published] true)
+           [_ m1] (notify reg)]
+       (mapv (fn [m] [(:type m)
+                      (vec (sort-by pr-str
+                                    (delta-paths (rep "x") (:delta m))))])
+         m1))
+     [[:push
+       [[:posts {:post/id 1} :meta :lang] [:posts {:post/id 1} :post/id]
+        [:posts {:post/id 1} :published] [:posts {:post/id 1} :title]]]])
+  ;=> true
+  (= (let [rep (fn [a]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a
+                    :collections {[:posts] :post/id}
+                    :now (constantly 1000)}))
+           db (atom [{:post/id 1 :title "T" :open false}])
+           tree (fn []
+                  {:posts (mapv #(if (:open %) % (assoc % :title "***")) @db)})
+           [reg m0] (subscribe
+                      (registry {:replica (rep "server")
+                                 :source (fn [] {:posts @db})})
+                      :s
+                      {:pattern '{:posts ?all} :mode :replica :data tree})
+           _ (swap! db assoc-in [0 :open] true)
+           [_ m1] (notify reg)
+           c (reduce receive (client {:replica (rep "c")}) (concat m0 m1))]
+       (vec (:posts (evaluation/plain identity (replica-data c :s)))))
+     [{:post/id 1 :title "T" :open true}])
+  ;=> true
+  (= (let [rep (fn [a]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a
+                    :collections {[:posts] :post/id}
+                    :now (constantly 1000)}))
+           db (atom [{:post/id 1 :title "T"}])
+           [reg m0] (subscribe (registry {:replica (rep "server")
+                                          :source (fn [] {:posts @db})})
+                               :s
+                               {:pattern '{:posts ?all}
+                                :mode :replica
+                                :scope [:member]
+                                :data (fn [] {:member {:posts @db}})})
+           _ (swap! db assoc-in [0 :title] "T2")
+           [_ m1] (notify reg {:changes [[:member :posts {:post/id 1}]]})
+           c (reduce receive (client {:replica (rep "c")}) (concat m0 m1))]
+       (mapv :title (:posts (evaluation/plain identity (replica-data c :s)))))
+     ["T2"])
+  ;=> true
+)
+
+(defn read-unread
+  "Read the registry's `:source` again where it could not be read before
+   (see `unread?`), and push what changed. Returns `[registry messages]`.
+   With `id`, only where subscription `id` reads, e.g. before a change of
+   its: a path that always fails is then not read again for everyone
+   else's changes."
+  ([reg]
+   (notify reg {:changes []}))
+  ([reg id]
+   (let [sub   (get-in reg [::subs id])
+         paths (when sub (filterv #(affected? (:reads sub) [%]) (::unread reg)))]
+     (recorded (catch-up (read-paths reg paths nil))))))
 
 (defn resync
   "Send subscription `id` a fresh snapshot, e.g. after the client reports a
