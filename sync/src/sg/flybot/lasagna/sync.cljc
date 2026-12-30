@@ -48,7 +48,8 @@
             [sg.flybot.lasagna.sync.value :as value]
             [sg.flybot.lasagna.sync.visibility :as visibility]
             [sg.flybot.lasagna.sync.message :as message]
-            [sg.flybot.lasagna.sync.subscription :as subscription]))
+            [sg.flybot.lasagna.sync.subscription :as subscription]
+            [sg.flybot.lasagna.sync.entity :as entity]))
 
 (declare notify*)
 
@@ -280,72 +281,22 @@
            _
            nil))))
 
-(defn- entity-query
-  "Where in read path `path` an entity is looked up by something else than what
-   `replica` stores it under, e.g. 1 for `[:posts {:slug \"x\"}]` where posts
-   are stored by id. Nil when nowhere: the path is then the stored one."
-  [replica path]
-  (let [path (vec path)]
-    (first
-      (filter
-        (fn [i]
-          (let [q (nth path i)]
-            (and (map? q)
-                 (not= q
-                       (entity-key replica (subvec path 0 i) q {::any true})))))
-        (range (count path))))))
-
-(defn- entity-paths
-  "The stored paths that read path `path` comes to when its query at `i` finds
-   the entity stored under `k`: also the fields the query looks at, without
-   which it could not be found again."
-  [path i k]
-  (mapv #(assoc % i k) (path/with-query-fields path)))
-
-(defn- stored-keys
-  "What the entities at `prefix` that match query `q` in `state` are stored
-   under."
-  [replica state prefix q]
-  (let [data (as-data replica state)
-        n (count prefix)]
-    (into #{}
-          (comp (filter #(< n (count %)))
-                (map #(nth % n))
-                (distinct)
-                (filter #(path/query-match
-                           [(path/get-path data (conj prefix %) nil)]
-                           q)))
-          (delta-paths replica (slice replica state [(conj prefix q)])))))
-
 (defn- source-reads
-  "What source tree `src` has for read path `path`, as `[stored-path value]`
-   pairs, the value `::absent` where it has nothing. `:found` is what the path
-   finds there, an entity found by a query under its id. `:left` is what
-   became of the entities that the query finds in `state` but no longer in the
-   source."
+  "What source tree `src` has for read path `path`, and what became there of
+   the entities it finds in `state`: `sync.entity/source-reads` for
+   `replica`."
   [replica realize state src path]
-  (let [value (fn [tree p]
-                (let [v (path/get-path tree p ::absent)]
-                  (if (= ::absent v) v (evaluation/plain realize v))))]
-    (if-let [i (entity-query replica path)]
-      (let [prefix (subvec (vec path) 0 i)
-            q (nth path i)
-            found (into {}
-                        (map (fn [e] [(or (entity-key replica
-                                                      prefix
-                                                      q
-                                                      (evaluation/plain realize
-                                                                        e))
-                                          q) e]))
-                        (path/query-matches src prefix q))]
-        {:found (vec (for [[k e] found
-                           p (entity-paths path i k)]
-                       [p (value e (subvec p (inc i)))]))
-         :left (vec (for [k (stored-keys replica state prefix q)
-                          :when (not (contains? found k))
-                          p (entity-paths path i k)]
-                      [p (value src p)]))})
-      {:found [[path (value src path)]]})))
+  (sg.flybot.lasagna.sync.entity/source-reads
+    (partial entity-key replica)
+    (fn [prefix q]
+      (sg.flybot.lasagna.sync.entity/stored-keys
+        (as-data replica state)
+        (delta-paths replica (slice replica state [(conj prefix q)]))
+        prefix
+        q))
+    realize
+    src
+    path))
 
 (defn- incorporate
   "Bring the canonical state up to date with the source at `paths`, each
@@ -403,20 +354,11 @@
 
 (defn- shown-paths
   "The stored paths that read paths `paths` come to in a subscriber's own tree
-   (`shown`, see `shown-for`): a query is the entity it finds there, under its
-   id, and nothing when it finds none."
+   (`shown`, see `shown-for`): `sync.entity/shown-paths` for `replica`."
   [replica shown paths]
-  (into #{}
-        (mapcat (fn [path]
-                  (if-let [i (entity-query replica path)]
-                    (let [prefix (subvec (vec path) 0 i)
-                          q (nth path i)
-                          entity (shown (conj prefix q) nil)
-                          k (when (some? entity)
-                              (entity-key replica prefix q entity))]
-                      (when k (entity-paths path i k)))
-                    [path])))
-        paths))
+  (sg.flybot.lasagna.sync.entity/shown-paths (partial entity-key replica)
+                                             shown
+                                             paths))
 
 (defn- visible-now
   "What `:replica` subscription `sub` may see now: its canonical state (see
@@ -631,39 +573,15 @@
       :delta delta}]))
 
 (defn- inside-value?
-  "Is `path` inside a value that `state` stores whole, e.g. `[:posts 1]` where
-   `[:posts]` is a list with no declared identity? Replica state holds either
-   the whole value or what is below it, not both.
-
-   Below an entity that is found by a query, it is when any entity the query
-   could find has such a value there: which one it finds can change."
+  "Is `path` inside a value that `state` stores whole? Replica state holds
+   either the whole value or what is below it, not both.
+   `sync.entity/inside-value?` for `replica`."
   [replica state path]
-  (let [path (vec path)
-        data (as-data replica state)
-        whole? (fn [p]
-                 (let [v (path/get-path data p ::absent)]
-                   (not (or (= ::absent v) (map? v)))))
-        stored #(delta-paths replica (slice replica state [path]))]
-    (if (entity-query replica path)
-      ;; entities are stored under their id, not under the query
-      (boolean (some (fn [p]
-                       (and (< (count p) (count path))
-                            (every?
-                              true?
-                              (map (fn [a b]
-                                     (or (= a b)
-                                         (and (map? a)
-                                              (map? b)
-                                              (path/segments-overlap? a b))))
-                                p
-                                path))
-                            (whole? p)))
-                     (stored)))
-      (let [outer (into #{}
-                        (comp (map #(subvec path 0 %)) (filter whole?))
-                        (range (count path)))]
-        ;; a declared collection is no map either, but has no cell of its own
-        (boolean (and (seq outer) (some outer (stored))))))))
+  (sg.flybot.lasagna.sync.entity/inside-value?
+    (partial entity-key replica)
+    (as-data replica state)
+    (fn [] (delta-paths replica (slice replica state [(vec path)])))
+    path))
 
 (defn- set-apart
   "Give read-set `reads` a canonical state of its own (`::apart`) when one of
