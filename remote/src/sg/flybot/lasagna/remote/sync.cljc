@@ -157,7 +157,12 @@
       - `:registry` — a `sync/registry` (required)
       - `:data`     — fn of the client's request returning its data tree,
                       e.g. its role tree (required). Called on every run of
-                      the client's subscriptions. Nil shows nothing. If it
+                      the client's subscriptions, with the request of its
+                      newest connection: from the moment that opens, it
+                      serves those detached from an earlier one too, also
+                      before the client subscribes again, and in place of
+                      a tree given to them earlier with `resync!`. Nil
+                      shows nothing. If it
                       throws, the tree is unavailable: the client is sent
                       none of its data and keeps what it holds, and its
                       subscription and changes are answered `:unavailable`
@@ -189,8 +194,11 @@
        [{:keys [registry data accept formats handlers on-error]}]
        (assert (fn? data) "start needs a :data function of the request")
        (let [formats (formats-of "start" formats handlers)
-             clients (atom {}) ; client-id -> {:channel :request}, held here only
-             channel #(get-in @clients [% :channel])
+             ;; client-id -> {:channel :request}, held here only: `:open`, the
+             ;; connected clients; `:lost`, the last connection of those that
+             ;; are not, while they have subscriptions
+             conns (atom {:open {} :lost {}})
+             open #(get-in @conns [:open %])
              ;; without :on-error, a warning saying `what` happened; nil when
              ;; another reports it
              report (fn [e request what]
@@ -201,65 +209,116 @@
                                                  what
                                                  ", give :on-error to log it -")
                                             (ex-message e)))))
+             ;; whose subscription `id` is; nil when it is no client's
+             client-of (fn [id]
+                         (when (and (vector? id) (= 2 (count id))) (first id)))
              send (fn [{id :sub :as msg}]
-                    (when (and (vector? id) (= 2 (count id)))
-                      (when-let [{ch :channel request :request}
-                                   (get @clients (first id))]
-                        (let [msg (assoc msg :sub (second id))]
-                          (try
-                            (transport/send! ch msg)
-                            ;; e.g. a value with no handler: the client
-                            ;; hears of it, nothing else fails
-                            (catch Exception e
-                              (report e request "a message cannot be encoded")
-                              (transport/send!
-                                ch
-                                {:type :error
-                                 :sub (:sub msg)
-                                 :error {:type :encode
-                                         :message
-                                           "Internal server error"}})))))))
+                    (when-let [{ch :channel request :request} (open (client-of
+                                                                      id))]
+                      (let [msg (assoc msg :sub (second id))]
+                        (try (transport/send! ch msg)
+                             ;; e.g. a value with no handler: the client
+                             ;; hears of it, nothing else fails
+                             (catch Exception e
+                               (report e request "a message cannot be encoded")
+                               (transport/send!
+                                 ch
+                                 {:type :error
+                                  :sub (:sub msg)
+                                  :error {:type :encode
+                                          :message
+                                            "Internal server error"}}))))))
              inner (server/start (cond-> {:registry registry :send send}
                                    accept (assoc :accept (answerable accept))))
              ;; the subscriber's data: rebuilt from the request on every run.
              ;; A tree that fails to build is reported, then left to sync,
              ;; which takes it as unavailable: never as one showing nothing,
              ;; which would wipe the client and refuse its changes (#51)
-             data-thunk
-               (fn [request]
-                 (fn []
-                   (try (data request)
-                        (catch Exception e (report e request nil) (throw e)))))]
+             build (fn [request]
+                     (try (data request)
+                          (catch Exception e (report e request nil) (throw e))))
+             latest (fn [cid]
+                      (let [{:keys [open lost]} @conns]
+                        (or (get open cid) (get lost cid))))
+             ;; a subscription's `:data`: `tree`, or what it returns when a
+             ;; fn, while `conn` is its client's latest connection; from then
+             ;; on, the tree of the latest one's request
+             while-on (fn [conn cid tree]
+                        (fn []
+                          (let [now (or (latest cid) conn)]
+                            (cond (not (identical? conn now)) (build (:request
+                                                                       now))
+                                  (fn? tree) (tree)
+                                  :else tree))))
+             ;; `(tree-of id)`, given in process to subscription `id`
+             given (fn [id tree-of]
+                     (if-let [cid (client-of id)]
+                       (let [conn (latest cid)]
+                         (while-on conn cid (tree-of id)))
+                       (tree-of id)))
+             ;; drop the lost connections that no subscription needs
+             forget! (fn []
+                       (swap! conns (fn [m]
+                                      (update m
+                                              :lost
+                                              select-keys
+                                              (map client-of
+                                                (sync/subscriptions
+                                                  (server/registry inner)))))))]
          (reify
            server/Server
              (registry [_] (server/registry inner))
              (receive! [_ msg] (as-thrown #(server/receive! inner msg)))
              (receive! [_ msg opts]
-               (as-thrown #(server/receive! inner msg opts)))
+               (as-thrown #(server/receive! inner
+                                            msg
+                                            (cond-> opts
+                                              (contains? opts :data)
+                                                (update :data
+                                                        (fn [tree]
+                                                          (given (:sub msg)
+                                                                 (constantly
+                                                                   tree))))))))
              (resync! [_ pred] (server/resync! inner pred))
-             (resync! [_ pred opts] (server/resync! inner pred opts))
+             (resync! [_ pred opts]
+               (server/resync! inner
+                               pred
+                               (cond-> opts
+                                 (contains? opts :data)
+                                   (update :data
+                                           (fn [tree]
+                                             (let [tree-of (if (fn? tree)
+                                                             tree
+                                                             (constantly tree))]
+                                               #(given % tree-of)))))))
              (detach! [_ ids] (server/detach! inner ids))
-             (expire! [_ ttl] (server/expire! inner ttl))
+             (expire! [_ ttl]
+               (let [r (server/expire! inner ttl)]
+                 (forget!)
+                 r))
              (notify! [_] (server/notify! inner))
              (notify! [_ opts] (server/notify! inner opts))
            Clients
-             (clients [_] (update-vals @clients :request))
+             (clients [_] (update-vals (:open @conns) :request))
              (disconnect! [_ cid]
-               (some-> (channel cid)
+               (some-> (:channel (open cid))
                        (transport/close! "Disconnected by the server")))
            transport/Hub
              (formats [_] formats)
              (opened! [_ cid request ch]
-               (let [[old _] (swap-vals! clients
-                                         assoc
-                                         cid
-                                         {:channel ch :request request})]
+               (let [[old _] (swap-vals! conns
+                                         (fn [m]
+                                           (-> m
+                                               (assoc-in [:open cid]
+                                                         {:channel ch
+                                                          :request request})
+                                               (update :lost dissoc cid))))]
                  ;; the same client on a new channel: the old one is done
-                 (when-let [prev (get-in old [cid :channel])]
+                 (when-let [prev (get-in old [:open cid :channel])]
                    (when (not= prev ch)
                      (transport/close! prev "Replaced by a new connection")))))
              (received! [_ cid msg]
-               (if-let [{ch :channel request :request} (get @clients cid)]
+               (if-let [{ch :channel request :request :as conn} (open cid)]
                  ;; untrusted: what did not decode, or is not a message, is refused
                  (do
                    (if-not (and (map? msg) (keyword? (:type msg)))
@@ -269,12 +328,13 @@
                                        :error {:type :bad-message
                                                :message "Not a sync message"}})
                      ;; malformed fields are refused by sync's own message check
-                     (try (server/receive! inner
-                                           (assoc msg :sub [cid (:sub msg)])
-                                           (cond-> {}
-                                             (= :subscribe (:type msg))
-                                               (assoc :data
-                                                 (data-thunk request))))
+                     (try (server/receive!
+                            inner
+                            (assoc msg :sub [cid (:sub msg)])
+                            (cond-> {}
+                              (= :subscribe (:type msg))
+                                (assoc :data
+                                  (while-on conn cid #(build request)))))
                           (catch clojure.lang.ExceptionInfo e
                             (let [refuse! (::refuse! (ex-data e))]
                               (when-not refuse! (throw e))
@@ -285,39 +345,43 @@
                    true)
                  false))
              (closed! [_ cid ch]
-               (let [[old _] (swap-vals! clients
+               (let [[old _] (swap-vals! conns
                                          (fn [m]
-                                           (if (= ch (get-in m [cid :channel]))
-                                             (dissoc m cid)
-                                             m)))]
-                 (when (= ch (get-in old [cid :channel]))
+                                           (let [conn (get-in m [:open cid])]
+                                             (if (and conn
+                                                      (= ch (:channel conn)))
+                                               (-> m
+                                                   (update :open dissoc cid)
+                                                   (assoc-in [:lost cid] conn))
+                                               m))))]
+                 (when (= ch (get-in old [:open cid :channel]))
                    (server/detach! inner
                                    (filter #(own? cid %)
                                      (sync/subscriptions (server/registry
-                                                           inner)))))))))))
+                                                           inner))))
+                   (forget!))))))))
 
 #?(:clj
-   (defn resync!
-     "Send fresh snapshots to every subscription of the connected clients
+     (defn resync!
+       "Send fresh snapshots to every subscription of the connected clients
       for which `(pred client-id request)` is true, e.g. those of a session
       whose role changed; see `sync/resync-where`. With `:data`, a fn of
-      `[client-id request]`, each one's data becomes its result; otherwise
-      the server's `:data` fn keeps rebuilding it.
+      `[client-id request]`, each one's data becomes its result, until the
+      client opens a new connection; otherwise the server's `:data` fn keeps
+      rebuilding it.
 
-      A client that is not connected is not resynced: resubscribing gives
-      it its new data tree but, if it resumes, keeps what it holds. Close
+      A client that is not connected is not resynced: connecting again gives
+      it its new data tree but, if it resumes, it keeps what it holds. Close
       the channels of sessions whose access shrinks (`disconnect!`), or
       resync on reconnect."
-     ([srv pred]
-      (resync! srv pred {}))
-     ([srv pred {:keys [data]}]
-      (let [cs  (clients srv)
-            hit (set (for [[cid request] cs :when (pred cid request)] cid))]
-        (server/resync! srv
-                        (fn [id] (and (vector? id) (contains? hit (first id))))
-                        (if data
-                          {:data (fn [[cid _]] (data cid (get cs cid)))}
-                          {}))))))
+       ([srv pred] (resync! srv pred {}))
+       ([srv pred {:keys [data]}]
+        (let [cs (clients srv)
+              hit (set (for [[cid request] cs :when (pred cid request)] cid))]
+          (server/resync!
+            srv
+            (fn [id] (and (vector? id) (contains? hit (first id))))
+            (if data {:data (fn [[cid _]] (data cid (get cs cid)))} {}))))))
 
 ^:rct/test
 (comment
@@ -579,6 +643,78 @@
        (drain)
        {:thrown @thrown :sent-to-client @got :answers @answers})
      {:thrown [] :sent-to-client [:snapshot :reject] :answers [true]})
+  ;=> true
+)
+
+^:rct/test
+(comment
+  (= (let [chan (fn [a]
+                  (reify
+                    transport/Channel
+                      (send! [_ m] (swap! a conj m))
+                      (close! [_ _] nil)
+                      (wire-format [_] (format/edn))))
+           srv (start {:registry (sync/registry)
+                       :data (fn [req] {:role (:role req)})})
+           s1 (atom [])
+           s2 (atom [])
+           a (chan s1)
+           b (chan s2)]
+       (transport/opened! srv "u" {:role :admin} a)
+       (transport/received! srv
+                            "u"
+                            {:type :subscribe :sub :s :pattern '{:role ?r}})
+       (transport/closed! srv "u" a)
+       (transport/opened! srv "u" {:role :member} b)
+       (resync! srv (constantly true))
+       (select-keys (peek @s2) [:type :sub :result]))
+     '{:type :snapshot :sub :s :result {r :member}})
+  ;=> true
+  (= (let [chan (fn [a]
+                  (reify
+                    transport/Channel
+                      (send! [_ m] (swap! a conj m))
+                      (close! [_ _] nil)
+                      (wire-format [_] (format/edn))))
+           srv (start {:registry (sync/registry)
+                       :data (fn [req] {:role (:role req)})})
+           s1 (atom [])
+           s2 (atom [])
+           a (chan s1)
+           b (chan s2)]
+       (transport/opened! srv "u" {:role :admin} a)
+       (transport/received! srv
+                            "u"
+                            {:type :subscribe :sub :s :pattern '{:role ?r}})
+       (transport/opened! srv "u" {:role :member} b)
+       (transport/closed! srv "u" a)
+       (transport/received! srv "u" {:type :resync :sub :s})
+       (select-keys (peek @s2) [:type :sub :result]))
+     '{:type :snapshot :sub :s :result {r :member}})
+  ;=> true
+  (= (let [chan (fn [a]
+                  (reify
+                    transport/Channel
+                      (send! [_ m] (swap! a conj m))
+                      (close! [_ _] nil)
+                      (wire-format [_] (format/edn))))
+           srv (start {:registry (sync/registry)
+                       :data (fn [req] {:role (:role req)})})
+           a (chan (atom []))]
+       (transport/opened! srv "u" {:role :admin} a)
+       (transport/received! srv
+                            "u"
+                            {:type :subscribe :sub :s :pattern '{:role ?r}})
+       (transport/closed! srv "u" a)
+       (mapv (fn [role]
+               (let [s (atom [])
+                     ch (chan s)]
+                 (transport/opened! srv "u" {:role role} ch)
+                 (transport/received! srv "u" {:type :resync :sub :s})
+                 (transport/closed! srv "u" ch)
+                 (:result (peek @s))))
+         [:member :guest :admin]))
+     '[{r :member} {r :guest} {r :admin}])
   ;=> true
 )
 
