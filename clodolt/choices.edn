@@ -33,6 +33,16 @@
    :choice/ticket "1-65"
    :choice/why "With its own tag, a refused change can be dropped whole and a resent one adds only itself. Sets already keep a tag for each add in the same way."}
 
+  {:choice/id #uuid "b85f0445-565a-4c78-88ce-9224f9888e9f"
+   :choice/about [sg.flybot.lasagna.sync.server/claim-change sg.flybot.lasagna.sync.server/receive-change! sg.flybot.lasagna.sync.server/release-change sg.flybot.lasagna.sync.server/start]
+   :choice/choice "It stays in progress for as long as the server runs. Every resend of it is silently dropped, also after the client reconnects, subscribes again or its subscription has expired. There is no time limit and no way to clear it, so the client's change stays pending until the server restarts."
+   :choice/number "choice-7"
+   :choice/others ["Forget the changes in progress when their subscription is detached, expires or is made anew" "Give up after a time limit, so that a resend is handed over again or the change is rejected" "Offer a call or a listing by which an operator can see and release stuck changes"]
+   :choice/question "What happens to a change if the application's accept function never answers it and never fails, for example because a callback was lost?"
+   :choice/state :stands
+   :choice/ticket "1-70"
+   :choice/why "The contract says the accept function must call its callback, and the mend relies on that. It keeps the record apart from the subscription's life on purpose, so that a reconnect during a slow accept does not lead to a second count."}
+
   {:choice/id #uuid "c11c560b-f3ec-4819-b0f5-70a892fbec84"
    :choice/about [sg.flybot.lasagna.sync.client-view/answered sg.flybot.lasagna.sync.client-view/built-on sg.flybot.lasagna.sync.client-view/merged-state sg.flybot.lasagna.sync.client-view/push-received]
    :choice/choice "The accepted change stays visible as long as another unanswered change touches one of the same paths, until a push, snapshot or resume arrives. With no such change waiting, it is no longer shown from the acceptance until the data comes. This holds for every kind of value, not only counters."
@@ -52,6 +62,26 @@
    :choice/state :stands
    :choice/ticket "1-65"
    :choice/why "The mend lets an actor send an entry under its bare id so that changes saved before there were tags are not lost."}
+
+  {:choice/id #uuid "ee388365-61b6-4f51-980b-72534b5bdb12"
+   :choice/about [sg.flybot.lasagna.sync.server/release-change sg.flybot.lasagna.sync.server/release-on-throw! sg.flybot.lasagna.sync.server/run-change! sg.flybot.lasagna.sync.server/start]
+   :choice/choice "It is tried anew, as if it had not been seen before. The server does not remember refusals or failures, so a late copy of a change the client was told is rejected can still be accepted and stored. If the accept function had saved the change before it failed, it may be saved twice."
+   :choice/number "choice-8"
+   :choice/others ["Remember refused change ids for a while and answer a late copy with the same refusal" "Try anew only after a failure, and let a refusal be final for that change id"]
+   :choice/question "If a change was refused, or the accept function failed on it, and a resent copy arrives afterwards, is it refused again or tried anew?"
+   :choice/state :stands
+   :choice/ticket "1-70"
+   :choice/why "The ruling says a change is no longer in progress once accept has answered or thrown, and that one resent then is handed over again. The mend therefore records only the changes being decided right now."}
+
+  {:choice/id #uuid "f3624302-1cc3-4e70-9add-6597e8fc8aa4"
+   :choice/about [sg.flybot.lasagna.sync.server/claim-change sg.flybot.lasagna.sync.server/receive-change! sg.flybot.lasagna.sync.server/start]
+   :choice/choice "The second is dropped without a word. The first is decided once, and its one accept or reject message counts for both. The client is not told that the change is still being worked on, and gets no second answer."
+   :choice/number "choice-6"
+   :choice/others ["Hand the resent change to the accept function again and leave it to the application to recognise it by its id" "Hold the resent change and send an answer for each time it was received" "Tell the client at once that the change is still in progress"]
+   :choice/question "When a client sends a change again while the server is still deciding on the first one, what happens to the second, and does it get an answer of its own?"
+   :choice/state :stands
+   :choice/ticket "1-70"
+   :choice/why "The ruling wants the change stored once and one answer to serve both, by likeness to a change resent after it was stored, which also counts once. It left open how often the answer is repeated. The answer goes out by subscription, so the mend takes one message to be enough."}
 
   {:choice/id #uuid "fc12ad09-6605-45d5-816a-f5fa89375090"
    :choice/about [sg.flybot.lasagna.sync.lww/counter-cell sg.flybot.lasagna.sync.lww/counter-seen sg.flybot.lasagna.sync.lww/ends-known sg.flybot.lasagna.sync.lww/resolved]

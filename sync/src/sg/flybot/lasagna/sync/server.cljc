@@ -54,15 +54,140 @@
     "Tell sync that data changed outside it; see `sync/notify`."))
 
 (defn- apply!
-  "Swap the registry in `reg` with `f` returning `[registry messages]`, then
-   send the messages."
-  [reg send f]
+  "Swap the server's state in `state` with `f` returning
+   `[state messages]`, then send the messages."
+  [state send f]
   (let [msgs (volatile! nil)]
-    (swap! reg (fn [r]
-                 (let [[r ms] (f r)]
-                   (vreset! msgs ms)
-                   r)))
+    (swap! state (fn [s]
+                   (let [[s ms] (f s)]
+                     (vreset! msgs ms)
+                     s)))
     (run! send @msgs)))
+
+(defn- with-registry
+  "The server's state with its registry changed by `f`, a fn of the registry
+   returning `[registry messages]`. Returns `[state messages]`."
+  {:examples {[{:registry 1 :running {} :claims 0} (fn [r] [(inc r) [:m]])]
+                [{:registry 2 :running {} :claims 0} [:m]]
+              [{:registry 1 :running {[:s :c1] 1} :claims 1} (fn [r] [r nil])]
+                [{:registry 1 :running {[:s :c1] 1} :claims 1} nil]}}
+  [state f]
+  (let [[r ms] (f (:registry state))] [(assoc state :registry r) ms]))
+
+(defn- claim-change
+  "Put `change`, `[sub change-id]`, in progress. Returns `[state claim]`: the
+   claim is a number of its own, to release it with, or nil when the change
+   is in progress already."
+  {:examples
+     {[{:running {} :claims 0} [:s :c1]] [{:running {[:s :c1] 1} :claims 1} 1]
+      ;; resent while its accept is still running
+      [{:running {[:s :c1] 1} :claims 1} [:s :c1]] [{:running {[:s :c1] 1}
+                                                     :claims 1} nil]
+      ;; another change-id, another subscription
+      [{:running {[:s :c1] 1} :claims 1} [:s :c2]]
+        [{:running {[:s :c1] 1 [:s :c2] 2} :claims 2} 2]
+      [{:running {[:s :c1] 1} :claims 1} [:t :c1]]
+        [{:running {[:s :c1] 1 [:t :c1] 2} :claims 2} 2]
+      ;; resent after it was released
+      [{:running {} :claims 1} [:s :c1]] [{:running {[:s :c1] 2} :claims 2} 2]}}
+  [{:keys [running claims] :as state} change]
+  (if (contains? running change)
+    [state nil]
+    (let [claim (inc claims)]
+      [(assoc state
+         :claims claim
+         :running (assoc running change claim)) claim])))
+
+(defn- claim!
+  "Claim `change` in `state`, see `claim-change`. Returns the claim or nil."
+  [state change]
+  (let [claimed (volatile! nil)]
+    (swap! state (fn [s]
+                   (let [[s claim] (claim-change s change)]
+                     (vreset! claimed claim)
+                     s)))
+    @claimed))
+
+(defn- release-change
+  "The state with `change` no longer in progress, if `claim` is what holds it:
+   one claimed again since then stays."
+  {:examples {[{:running {[:s :c1] 1 [:s :c2] 2} :claims 2} [:s :c1] 1]
+                {:running {[:s :c2] 2} :claims 2}
+              [{:running {[:s :c1] 2} :claims 2} [:s :c1] 1]
+                {:running {[:s :c1] 2} :claims 2}
+              [{:running {} :claims 1} [:s :c1] 1] {:running {} :claims 1}}}
+  [state change claim]
+  (cond-> state
+    (= claim (get-in state [:running change])) (update :running dissoc change)))
+
+(defn- release-on-throw!
+  "Call `f`. When it throws, `change` is no longer in progress."
+  [state change claim f]
+  (let [returned (volatile! false)]
+    (try (let [v (f)]
+           (vreset! returned true)
+           v)
+         (finally (when-not @returned
+                    (swap! state release-change change claim))))))
+
+(defn- proposal-step
+  "What is to be done with a proposed change, the result of `sync/propose`:
+   `:reject` it, `:commit` it without asking when it alters nothing, or ask
+   `:accept`."
+  {:examples {[{:error {:type :forbidden}}] :reject
+              [{:proposal {:paths []}}] :commit
+              [{:proposal {:paths [[:a]]}}] :accept}}
+  [{:keys [proposal error]}]
+  (cond error :reject
+        (empty? (:paths proposal)) :commit
+        :else :accept))
+
+(defn- run-change!
+  "Check the claimed change `msg` against the canonical state and do what
+   `proposal-step` says. Its answer releases it in the same swap, before the
+   messages are sent: one resent earlier is answered by them, one resent
+   later is checked against the state that has the answer."
+  [state send accept msg claim]
+  (let [{:keys [sub change-id]} msg
+        change [sub change-id]
+        settle! (fn [f]
+                  (apply! state
+                          send
+                          #(with-registry (release-change % change claim) f)))
+        {:keys [proposal error] :as proposed}
+          (sg.flybot.lasagna.sync/propose (:registry @state) sub msg)]
+    (case (proposal-step proposed)
+      :reject (settle! #(sg.flybot.lasagna.sync/reject %
+                                                       {:sub sub
+                                                        :change-id change-id}
+                                                       error))
+      :commit (settle! #(sg.flybot.lasagna.sync/commit % proposal))
+      :accept (accept
+                proposal
+                (fn [{:keys [error]}]
+                  (release-on-throw!
+                    state
+                    change
+                    claim
+                    (fn []
+                      (settle!
+                        (if error
+                          #(sg.flybot.lasagna.sync/reject % proposal error)
+                          #(sg.flybot.lasagna.sync/commit % proposal))))))))))
+
+(defn- receive-change!
+  "Handle the change `msg`, unless it is in progress already: then the answer
+   of the running one answers it too. `read-first!` is called with its
+   subscription before it is checked."
+  [state send accept read-first! msg]
+  (let [change [(:sub msg) (:change-id msg)]]
+    (when-let [claim (claim! state change)]
+      (release-on-throw! state
+                         change
+                         claim
+                         (fn []
+                           (read-first! (:sub msg))
+                           (run-change! state send accept msg claim))))))
 
 (defn start
   "A `Server`. Options:
@@ -70,20 +195,30 @@
    - `:send`     — fn of one server message (required)
    - `:accept`   — fn of `[proposal cb]` for `:replica` changes (default:
                    accept everything). It must call `cb`; an exception it
-                   throws goes to the caller of `receive!`."
+                   throws goes to the caller of `receive!`. While it runs for
+                   a change, the same change (same subscription and
+                   change-id) received again is not handed to it: its one
+                   answer answers both. Once it has answered or thrown, a
+                   change resent is handled anew."
   [{:keys [registry send accept] :or {accept (fn [_ cb] (cb {:result :ok}))}}]
   (assert (fn? send) "start needs a :send function")
-  (let [reg (atom registry)
-        apply! (partial sg.flybot.lasagna.sync.server/apply! reg send)
+  (let [;; :running is the changes in progress, {[sub change-id] claim}
+        state (atom {:registry registry :running {} :claims 0})
+        apply! (fn [f]
+                 (sg.flybot.lasagna.sync.server/apply! state
+                                                       send
+                                                       #(with-registry % f)))
         ;; before a change is answered: read what the source could not be
         ;; read at before, where the change's subscription reads
         read-first!
           (fn [sub]
-            (when (sg.flybot.lasagna.sync.subscription/unread? @reg sub)
+            (when (sg.flybot.lasagna.sync.subscription/unread? (:registry
+                                                                 @state)
+                                                               sub)
               (apply! (fn [r] (sg.flybot.lasagna.sync/read-unread r sub)))))]
     (reify
       Server
-        (registry [_] @reg)
+        (registry [_] (:registry @state))
         (receive! [this msg] (receive! this msg {}))
         (receive! [_ msg opts]
           (let [refusal (sg.flybot.lasagna.sync.message/refusal msg :reject)]
@@ -94,43 +229,27 @@
                     (apply! #(sg.flybot.lasagna.sync/handle % msg opts))
                   ;; the accept step; a change is checked against the canonical
                   ;; state
-                  :else (let [{:keys [sub change-id]} msg
-                              _ (read-first! sub)
-                              {:keys [proposal error]}
-                                (sg.flybot.lasagna.sync/propose @reg sub msg)]
-                          (cond error (apply! #(sg.flybot.lasagna.sync/reject
-                                                 %
-                                                 {:sub sub :change-id change-id}
-                                                 error))
-                                (empty? (:paths proposal))
-                                  (apply!
-                                    #(sg.flybot.lasagna.sync/commit % proposal))
-                                :else
-                                  (accept
-                                    proposal
-                                    (fn [{:keys [error]}]
-                                      (if error
-                                        (apply! #(sg.flybot.lasagna.sync/reject
-                                                   %
-                                                   proposal
-                                                   error))
-                                        (apply! #(sg.flybot.lasagna.sync/commit
-                                                   %
-                                                   proposal))))))))))
+                  :else (receive-change! state send accept read-first! msg))))
         (resync! [this pred] (resync! this pred {}))
         (resync! [_ pred opts]
           (apply! #(sg.flybot.lasagna.sync/resync-where % pred opts)))
         (detach! [_ ids]
           (let [now (sg.flybot.lasagna.sync.hlc/now-ms)]
-            (swap! reg
-              #(reduce (fn [r id]
-                         (sg.flybot.lasagna.sync.subscription/detach r id now))
-                 %
-                 ids))))
+            (:registry (swap! state update
+                         :registry
+                         #(reduce (fn [r id]
+                                    (sg.flybot.lasagna.sync.subscription/detach
+                                      r
+                                      id
+                                      now))
+                            %
+                            ids)))))
         (expire! [_ ttl]
-          (swap! reg sg.flybot.lasagna.sync.subscription/expire
-            (sg.flybot.lasagna.sync.hlc/now-ms)
-            ttl))
+          (:registry (swap! state update
+                       :registry
+                       sg.flybot.lasagna.sync.subscription/expire
+                       (sg.flybot.lasagna.sync.hlc/now-ms)
+                       ttl)))
         (notify! [this] (notify! this {}))
         (notify! [_ opts] (apply! #(sg.flybot.lasagna.sync/notify % opts))))))
 
@@ -402,5 +521,139 @@
      [{:type :error
        :sub nil
        :error {:type :bad-message :message "a message is a map"}}])
+  ;=> true
+)
+
+^:rct/test
+(comment
+  (= (let [lww (requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+           replica (fn [a]
+                     (lww {:actor a
+                           :now (constantly 1000)
+                           :collections {[:posts] :post/id}
+                           :types {'[:posts ?_ :likes] :counter}}))
+           likes (atom 0)
+           out (atom [])
+           held (atom [])
+           at [:posts {:post/id 1} :likes]
+           tree (fn [] {:posts [{:post/id 1 :likes @likes}]})
+           srv (start {:registry (sync/registry {:replica (replica "server")
+                                                 :source tree})
+                       :send (fn [m] (swap! out conj m))
+                       :accept (fn [{:keys [before after change-id]} cb]
+                                 (swap! held conj
+                                   [change-id
+                                    (fn []
+                                      (swap! likes +
+                                        (- (path/get-path after at 0)
+                                           (path/get-path before at 0)))
+                                      (cb {:result :ok}))]))})
+           _ (receive! srv
+                       {:type :subscribe
+                        :sub :s
+                        :mode :replica
+                        :scope []
+                        :pattern '{:posts ?all}}
+                       {:data tree})
+           c0 (reduce sync/receive (sync/client {:replica (replica "c")}) @out)
+           _ (reset! out [])
+           [_ msg] (sync/change c0
+                                :s
+                                :c1
+                                (update-in (sync/replica-data c0 :s) at inc))]
+       (receive! srv msg)
+       (reset! likes 5)
+       (notify! srv)
+       (receive! srv msg)
+       (run! (fn [[_ f]] (f)) @held)
+       {:likes-stored @likes :handed-over (mapv first @held)})
+     {:likes-stored 6 :handed-over [:c1]})
+  ;=> true
+  (= (let [lww (requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+           replica (fn [a]
+                     (lww {:actor a
+                           :now (constantly 1000)
+                           :collections {[:posts] :post/id}
+                           :types {'[:posts ?_ :likes] :counter}}))
+           likes (atom 0)
+           out (atom [])
+           held (atom [])
+           at [:posts {:post/id 1} :likes]
+           tree (fn [] {:posts [{:post/id 1 :likes @likes}]})
+           srv (start {:registry (sync/registry {:replica (replica "server")
+                                                 :source tree})
+                       :send (fn [m] (swap! out conj m))
+                       :accept (fn [{:keys [before after change-id]} cb]
+                                 (swap! held conj
+                                   [change-id
+                                    (fn []
+                                      (swap! likes +
+                                        (- (path/get-path after at 0)
+                                           (path/get-path before at 0)))
+                                      (cb {:result :ok}))]))})
+           sub-msg {:type :subscribe
+                    :sub :s
+                    :mode :replica
+                    :scope []
+                    :pattern '{:posts ?all}}
+           _ (receive! srv sub-msg {:data tree})
+           c0 (reduce sync/receive (sync/client {:replica (replica "c")}) @out)
+           _ (reset! out [])
+           [_ msg] (sync/change c0
+                                :s
+                                :c1
+                                (update-in (sync/replica-data c0 :s) at inc))]
+       (receive! srv msg)
+       (detach! srv [:s])
+       (expire! srv -1)
+       (receive! srv sub-msg {:data tree})
+       (receive! srv msg)
+       (run! (fn [[_ f]] (f)) @held)
+       {:likes-stored @likes :handed-over (mapv first @held)})
+     {:likes-stored 1 :handed-over [:c1]})
+  ;=> true
+  (= (let [lww (requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+           replica (fn [a]
+                     (lww {:actor a
+                           :now (constantly 1000)
+                           :collections {[:posts] :post/id}
+                           :types {'[:posts ?_ :likes] :counter}}))
+           likes (atom 0)
+           out (atom [])
+           asked (atom [])
+           self (atom nil)
+           at [:posts {:post/id 1} :likes]
+           tree (fn [] {:posts [{:post/id 1 :likes @likes}]})
+           srv (start {:registry (sync/registry {:replica (replica "server")
+                                                 :source tree})
+                       :send (fn [m] (swap! out conj m))
+                       :accept (fn [{:keys [before after change-id]} cb]
+                                 (when (= 1
+                                          (count (swap! asked conj change-id)))
+                                   (let [[s m] @self] (receive! s m)))
+                                 (swap! likes +
+                                   (- (path/get-path after at 0)
+                                      (path/get-path before at 0)))
+                                 (cb {:result :ok}))})
+           _ (receive! srv
+                       {:type :subscribe
+                        :sub :s
+                        :mode :replica
+                        :scope []
+                        :pattern '{:posts ?all}}
+                       {:data tree})
+           c0 (reduce sync/receive (sync/client {:replica (replica "c")}) @out)
+           _ (reset! out [])
+           [_ msg] (sync/change c0
+                                :s
+                                :c1
+                                (update-in (sync/replica-data c0 :s) at inc))]
+       (reset! self [srv msg])
+       (receive! srv msg)
+       {:likes-stored @likes
+        :handed-over @asked
+        :acked (boolean (some (fn [m] (= [:ack :c1] [(:type m) (:change-id m)]))
+                              @out))})
+     {:likes-stored 1 :handed-over [:c1] :acked true})
   ;=> true
 )
