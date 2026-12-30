@@ -51,7 +51,8 @@
             [sg.flybot.lasagna.sync.subscription :as subscription]
             [sg.flybot.lasagna.sync.client-view :as client-view]
             sg.flybot.lasagna.sync.canonical
-            sg.flybot.lasagna.sync.delivery))
+            sg.flybot.lasagna.sync.delivery
+            sg.flybot.lasagna.sync.proposal))
 
 (declare notify*)
 
@@ -1194,81 +1195,29 @@
      something the tree shows passes; deciding about those, and anything
      finer such as ownership, is for your accept function."
   [reg id {:keys [change-id delta]}]
-  (let [{:keys [replica check]} (::opts reg)
-        sub (get-in reg [::subs id])]
-    (cond
-      (nil? sub) (evaluation/error :unknown-subscription
-                                   (str "No subscription " (pr-str id)))
-      (not (subscription/replica? sub))
-        (evaluation/error
-          :not-replica
-          (str "Subscription " (pr-str id) " is not a :replica subscription"))
-      :else
-        (let [{verr :error actor :actor} (validate replica delta)]
-          (if-let [err (or verr (when check (check delta)))]
-            {:error err}
-            (let [state (get-in reg (subscription/state-path reg sub))
-                  before (as-data replica state)
-                  after (as-data replica (merge-delta replica state delta))
-                  paths (delta-paths replica delta)
-                  opts (::opts reg)
-                  tree (delay (evaluation/attempt opts
-                                                  {:sub id}
-                                                  #(visibility/scoped sub)))
-                  source (delay (evaluation/attempt opts
-                                                    {:sub id}
-                                                    #(evaluation/from-tree
-                                                       (fn []
-                                                         (evaluation/data-of
-                                                           (:source opts))))))
-                  ;; the checks read the tree and the source: one that cannot
-                  ;; be read now makes the change :unavailable, not :forbidden
-                  allowed (delay (evaluation/attempt
-                                   opts
-                                   {:sub id}
-                                   #(every? (partial
-                                              visibility/write-allowed?
-                                              (visibility/tree-shown opts @tree)
-                                              (visibility/tree-shown opts
-                                                                     @source)
-                                              after)
-                                            paths)))]
-              (cond
-                (not-every?
-                  (fn [p] (some #(path/covers? % p before after) (:reads sub)))
-                  paths)
-                  (evaluation/error
-                    :forbidden
-                    "Change outside the subscription's read-set")
-                ;; `before` is the canonical state, behind where the source
-                ;; could not be read: `:paths` could come out empty, and the
-                ;; change be acked without being saved
-                (subscription/behind? reg sub)
-                  (evaluation/error :unavailable subscription/behind-message)
-                (evaluation/unavailable? @tree) {:error (second @tree)}
-                (evaluation/unavailable? @source) {:error (second @source)}
-                (evaluation/unavailable? @allowed) {:error (second @allowed)}
-                (not @allowed)
-                  (evaluation/error
-                    :forbidden
-                    "Change to what the subscriber's tree does not show as it is")
-                :else
-                  (let [paths (filterv #(not= (path/get-path before % ::absent)
-                                              (path/get-path after % ::absent))
-                                paths)]
-                    {:proposal {:sub id
-                                :scope (:scope sub)
-                                :change-id change-id
-                                :delta delta
-                                :actor actor
-                                :tree @tree
-                                :paths paths
-                                :removed
-                                  (filterv #(= ::absent
-                                               (path/get-path after % ::absent))
-                                    paths)
-                                :before before
-                                :after after}}))))))))
+  (let [{:keys [replica check]} (:sg.flybot.lasagna.sync/opts reg)
+        sub (get-in reg [:sg.flybot.lasagna.sync/subs id])]
+    (if-let [[type message] (sg.flybot.lasagna.sync.proposal/unfit sub id)]
+      (sg.flybot.lasagna.sync.evaluation/error type message)
+      (let [{verr :error actor :actor} (validate replica delta)]
+        (if-let [err (or verr (when check (check delta)))]
+          {:error err}
+          (let [state (get-in reg
+                              (sg.flybot.lasagna.sync.subscription/state-path
+                                reg
+                                sub))
+                before (as-data replica state)
+                after (as-data replica (merge-delta replica state delta))]
+            (sg.flybot.lasagna.sync.proposal/proposed
+              reg
+              {:sub id
+               :scope (:scope sub)
+               :change-id change-id
+               :delta delta
+               :actor actor
+               :paths (delta-paths replica delta)
+               :before before
+               :after after})))))))
 
 ^:rct/test
 (comment
