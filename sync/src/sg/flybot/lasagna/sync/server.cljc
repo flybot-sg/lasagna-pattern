@@ -26,7 +26,8 @@
             [sg.flybot.lasagna.sync.hlc :as hlc]
             [sg.flybot.lasagna.sync.evaluation :as evaluation]
             [sg.flybot.lasagna.sync.path :as path]
-            sg.flybot.lasagna.sync.message))
+            sg.flybot.lasagna.sync.message
+            [sg.flybot.lasagna.sync.subscription :as subscription]))
 
 (defprotocol Server
   "A running server, made by `start`. It holds the registry; nothing else
@@ -77,7 +78,7 @@
         ;; read at before, where the change's subscription reads
         read-first!
           (fn [sub]
-            (when (sg.flybot.lasagna.sync/unread? @reg sub)
+            (when (sg.flybot.lasagna.sync.subscription/unread? @reg sub)
               (apply! (fn [r] (sg.flybot.lasagna.sync/read-unread r sub)))))]
     (reify
       Server
@@ -120,12 +121,13 @@
           (apply! #(sg.flybot.lasagna.sync/resync-where % pred opts)))
         (detach! [_ ids]
           (let [now (sg.flybot.lasagna.sync.hlc/now-ms)]
-            (swap! reg #(reduce (fn [r id]
-                                  (sg.flybot.lasagna.sync/detach r id now))
-                          %
-                          ids))))
+            (swap! reg
+              #(reduce (fn [r id]
+                         (sg.flybot.lasagna.sync.subscription/detach r id now))
+                 %
+                 ids))))
         (expire! [_ ttl]
-          (swap! reg sg.flybot.lasagna.sync/expire
+          (swap! reg sg.flybot.lasagna.sync.subscription/expire
             (sg.flybot.lasagna.sync.hlc/now-ms)
             ttl))
         (notify! [this] (notify! this {}))
@@ -321,10 +323,10 @@
   (mapv :post/id (:posts (sync/replica-data bob :bob))) ;=> [1]
   ;; a closed connection's subscriptions are detached, then expire
   (detach! srv [:bob1])
-  (contains? (sync/subscriptions (registry srv)) :bob1) ;=> true
+  (contains? (subscription/subscriptions (registry srv)) :bob1) ;=> true
   (expire! srv -1)
-  (contains? (sync/subscriptions (registry srv)) :bob1) ;=> false
-  (contains? (sync/subscriptions (registry srv)) :ann) ;=> true
+  (contains? (subscription/subscriptions (registry srv)) :bob1) ;=> false
+  (contains? (subscription/subscriptions (registry srv)) :ann) ;=> true
   ;;---------------------------------------------------------------------------
   ;; Counters end to end: two clients like the same post at the same time
   ;;---------------------------------------------------------------------------

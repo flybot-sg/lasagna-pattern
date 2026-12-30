@@ -13,7 +13,8 @@
             [sg.flybot.lasagna.sync.connection :as conn]
             [sg.flybot.lasagna.sync.lww :as lww]
             [sg.flybot.lasagna.sync.server :as server]
-            [sg.flybot.lasagna.sync.path :as path]))
+            [sg.flybot.lasagna.sync.path :as path]
+            [sg.flybot.lasagna.sync.subscription :as subscription]))
 
 ;;=============================================================================
 ;; Fixture: data, a sync server, Jetty
@@ -174,23 +175,33 @@
     (remote-sync/close! c)))
 
 (deftest clients-are-separate-test
-  (let [s1 (atom nil) s2 (atom nil)
+  (let [s1 (atom nil)
+        s2 (atom nil)
         c1 (client "c1" {})
         c2 (client "c2" {})]
     (reset! s1 (subscribe! c1 s1))
     (reset! s2 (subscribe! c2 s2))
     (testing "both use :mine, each gets its own subscription"
-      (is (= #{[(remote-sync/client-id c1) :mine] [(remote-sync/client-id c2) :mine]}
-             (sync/subscriptions (server/registry @srv)))))
+      (is (= #{[(remote-sync/client-id c1) :mine]
+               [(remote-sync/client-id c2) :mine]}
+             (subscription/subscriptions (server/registry @srv)))))
     (testing "concurrent likes from two clients both count"
       ;; sent together, so the server may accept them at the same time
-      (let [like (fn [c] (let [p (promise)]
-                           (conn/change! c :mine #(update-in % [:posts {:post/id 1} :likes] inc) #(deliver p %))
-                           p))
+      (let [like (fn [c]
+                   (let [p (promise)]
+                     (conn/change!
+                       c
+                       :mine
+                       #(update-in % [:posts {:post/id 1} :likes] inc)
+                       #(deliver p %))
+                     p))
             acks (mapv like [c1 c2])]
         (is (every? #(uuid? (:result (deref % 5000 nil))) acks)))
       (is (= 2 (get-in @db [1 :likes])))
-      (is (= 2 (eventually #(let [a (:likes (post s1 1)) b (:likes (post s2 1))] (when (= 2 a b) a))))))
+      (is (= 2
+             (eventually #(let [a (:likes (post s1 1))
+                                b (:likes (post s2 1))]
+                            (when (= 2 a b) a))))))
     (remote-sync/close! c1)
     (remote-sync/close! c2)))
 
@@ -210,33 +221,40 @@
 
 (deftest reconnect-test
   (let [seen (atom nil)
-        c    (client "c1" {:retry-ms [300 300]})
-        cid  (remote-sync/client-id c)]
+        c (client "c1" {:retry-ms [300 300]})
+        cid (remote-sync/client-id c)]
     (reset! seen (subscribe! c seen))
     (testing "a dropped connection detaches the client's subscriptions"
       (remote-sync/disconnect! @srv cid)
       (is (eventually #(not (remote-sync/open? c))))
-      (is (eventually #(get-in (server/registry @srv) [::sync/subs [cid :mine] :detached-at]))))
+      (is (eventually #(get-in (server/registry @srv)
+                               [::sync/subs [cid :mine] :detached-at]))))
     (testing "changes while disconnected arrive after reconnecting"
       (swap! db assoc-in [1 :title] "while away")
       (server/notify! @srv {:changes [['?_ :posts {:post/id 1}]]})
       (is (eventually #(remote-sync/open? c)))
-      (is (= "while away" (eventually #(#{"while away"} (:title (post seen 1))))))
-      (is (nil? (get-in (server/registry @srv) [::sync/subs [cid :mine] :detached-at]))))
+      (is (= "while away"
+             (eventually #(#{"while away"} (:title (post seen 1))))))
+      (is (nil? (get-in (server/registry @srv)
+                        [::sync/subs [cid :mine] :detached-at]))))
     (testing "an edit made offline reaches storage after reconnecting"
       (remote-sync/disconnect! @srv cid)
       (is (eventually #(not (remote-sync/open? c))))
       (let [r (promise)]
-        (conn/change! c :mine #(assoc-in % [:posts {:post/id 2} :title] "offline") #(deliver r %))
+        (conn/change! c
+                      :mine
+                      #(assoc-in % [:posts {:post/id 2} :title] "offline")
+                      #(deliver r %))
         (is (= "offline" (:title (post seen 2))) "shown at once")
         (is (uuid? (:result (deref r 5000 ::timeout))))
         (is (= "offline" (get-in @db [2 :title])))))
     (remote-sync/close! c)
     (testing "closing for good: subscriptions are detached, then expire"
-      (is (eventually #(get-in (server/registry @srv) [::sync/subs [cid :mine] :detached-at])))
+      (is (eventually #(get-in (server/registry @srv)
+                               [::sync/subs [cid :mine] :detached-at])))
       (Thread/sleep 5)
       (server/expire! @srv 1)
-      (is (empty? (sync/subscriptions (server/registry @srv)))))))
+      (is (empty? (subscription/subscriptions (server/registry @srv)))))))
 
 (deftest revoke-on-reconnect-test
   (let [seen (atom nil)

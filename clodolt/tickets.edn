@@ -1844,7 +1844,7 @@ It has 427 lines of code, docstrings, comments and :examples aside; more than 30
    :ticket/why "close! only sends a close frame and waits for the peer's; there is no abort, timeout or ping. On a half-open connection on-close never comes, so the connection stays open? and never reconnects."}
 
   {:ticket/id #uuid "69d1f406-64e6-4160-99e1-6d0e50b1cd1a"
-   :ticket/about [sg.flybot.lasagna.sync/behind?]
+   :ticket/about [sg.flybot.lasagna.sync.subscription/behind?]
    :ticket/number "1-49"
    :ticket/repro ";; One client's query that the source collection refuses makes every subscriber of that collection :unavailable
 ;; findings 93 — sync/src/sg/flybot/lasagna/sync.cljc:933

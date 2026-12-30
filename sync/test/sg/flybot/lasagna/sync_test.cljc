@@ -14,7 +14,8 @@
             [sg.flybot.lasagna.sync.evaluation :as evaluation]
             [sg.flybot.lasagna.sync.path :as path]
             [sg.flybot.lasagna.sync.value :as value]
-            [sg.flybot.lasagna.sync.visibility :as visibility]))
+            [sg.flybot.lasagna.sync.visibility :as visibility]
+            [sg.flybot.lasagna.sync.subscription :as subscription]))
 
 ;;=============================================================================
 ;; Helpers
@@ -486,7 +487,7 @@
                    (get-in (evaluation/run '{:posts ?all}
                                            (sync/replica-data c :s))
                            [:result 'all])))
-        reg (sync/detach reg :s 0)
+        reg (subscription/detach reg :s 0)
         ;; while the client is away: an edit and a deletion
         _ (swap! db assoc-in [1 :title] "ONE")
         _ (swap! db dissoc 3)
@@ -510,16 +511,20 @@
         (is (= ["ONE"] (titles c)))))))
 
 (deftest view-resume-test
-  (let [hidden   (atom #{})
-        data     (fn [] {:posts (vec (remove (comp @hidden :id) [{:id 1} {:id 2}]))})
-        sub      {:pattern '{:posts ?p} :data data}
-        [reg ms] (sync/subscribe (sync/registry {:history (sync/memory-history)}) :s sub)
-        c        (reduce sync/receive (sync/client) ms)
-        reg      (sync/detach reg :s 0)]
+  (let [hidden (atom #{})
+        data (fn []
+               {:posts (vec (remove (comp @hidden :id) [{:id 1} {:id 2}]))})
+        sub {:pattern '{:posts ?p} :data data}
+        [reg ms] (sync/subscribe (sync/registry {:history
+                                                   (sync/memory-history)})
+                                 :s
+                                 sub)
+        c (reduce sync/receive (sync/client) ms)
+        reg (subscription/detach reg :s 0)]
     (testing "resuming re-runs the pattern against the subscriber's tree now"
       (reset! hidden #{2})
       (let [[_ ms] (sync/subscribe reg :s (assoc sub :version 1))
-            c      (reduce sync/receive c ms)]
+            c (reduce sync/receive c ms)]
         (is (= [:push :resumed] (map :type ms)))
         (is (= {:version 2 :result '{p [{:id 1}]}} (sync/view c :s)))))))
 
@@ -687,7 +692,7 @@
       (reset! down? true)
       (let [[reg ms] (sync/subscribe reg0 :s sub)]
         (is (= [[:error :unavailable]] (types ms)))
-        (is (= #{:s} (sync/subscriptions reg)))
+        (is (= #{:s} (subscription/subscriptions reg)))
         (is (= :unavailable (proposal-error reg :s edit)))
         (testing "and a snapshot when it subscribes again, once it is back"
           (reset! down? false)
@@ -724,7 +729,7 @@
             (is (nil? (proposal-error reg :s edit))))
           (testing
             "resuming while it is down: :unavailable, and the client keeps its data"
-            (let [reg (sync/detach reg :s 0)
+            (let [reg (subscription/detach reg :s 0)
                   _ (reset! down? true)
                   [reg ms] (again reg c)
                   c (reduce sync/receive c ms)]
@@ -791,7 +796,7 @@
             _ (reset! down? true)
             _ (swap! db assoc-in [2 :title] "deux")
             [reg _] (sync/notify reg {:changes [['?_ :posts]]})
-            reg (sync/detach reg :s 0)]
+            reg (subscription/detach reg :s 0)]
         (reset! down? false)
         (is (= [] (second (sync/notify reg))))))
     (testing
@@ -875,7 +880,7 @@
     (testing
       "a notify while it is down: nothing pushed, nothing thrown, reported"
       (is (= [] ms))
-      (is (sync/unread? reg))
+      (is (subscription/unread? reg))
       (is (= [["source down" {:source #{[:posts]}}]] (take 1 @reports))))
     (testing "while it is down: snapshots and changes are :unavailable"
       (is (= [[:error :unavailable]]
@@ -900,7 +905,7 @@
         (is (= #{:s :o} (set (map :sub ms))))
         (is (every? (comp nil? :origin) ms))
         (is (= ["ONE" "two"] (titles c)))
-        (is (not (sync/unread? reg))))
+        (is (not (subscription/unread? reg))))
       (testing
         "a commit while it is down is acked, and what it read is read again"
         (let [p (:proposal (sync/propose reg
@@ -915,40 +920,53 @@
               c (reduce sync/receive c ms)]
           (is (= [:ack] (map :type (filter #(= :c (:change-id %)) ms))))
           (is (= ["ONE" "TWO"] (titles c)))
-          (is (sync/unread? reg))
+          (is (subscription/unread? reg))
           (reset! down? false)
           (let [[reg _] (sync/notify reg {:changes []})]
-            (is (not (sync/unread? reg)))
+            (is (not (subscription/unread? reg)))
             (is (= [:snapshot]
                    (map :type (second (sync/subscribe reg :t sub)))))))))))
 
 (deftest unreadable-source-path-test
   ;; #54 review: each path is read on its own, so one that always fails
   ;; holds back only its readers, and is dropped once no one reads it
-  (let [posts    (lookup-coll #(list {:post/id 1 :title "one"}))
-        broken   (lookup-coll #(throw (ex-info "no index" {})))
-        sub      (fn [k] {:pattern {k '?all} :mode :replica :scope [:member] :retry true
-                          :data {:member {:posts posts :broken posts}}})
-        reads    (atom 0)
-        reg      (sync/registry {:replica (replica "server") :source {:posts posts :broken broken}
-                                 :on-unavailable (fn [_ _] (swap! reads inc))})
+  (let [posts (lookup-coll #(list {:post/id 1 :title "one"}))
+        broken (lookup-coll #(throw (ex-info "no index" {})))
+        sub (fn [k]
+              {:pattern {k '?all}
+               :mode :replica
+               :scope [:member]
+               :retry true
+               :data {:member {:posts posts :broken posts}}})
+        reads (atom 0)
+        reg (sync/registry {:replica (replica "server")
+                            :source {:posts posts :broken broken}
+                            :on-unavailable (fn [_ _] (swap! reads inc))})
         [reg ms] (sync/subscribe reg :bad (sub :broken))
-        _        (is (= [[:error :unavailable]] (mapv (juxt :type (comp :type :error)) ms)))
+        _ (is (= [[:error :unavailable]]
+                 (mapv (juxt :type (comp :type :error)) ms)))
         [reg ms] (sync/subscribe reg :good (sub :posts))]
     (testing "a subscription reading elsewhere is not held back"
       (is (= [:snapshot] (map :type ms)))
-      (is (nil? (proposal-error reg :good {[:posts {:post/id 1} :title] (cell "uno")}))))
-    (testing "before a change, only the paths its subscription reads are read again"
-      (is (= [false true] [(sync/unread? reg :good) (sync/unread? reg :bad)]))
+      (is (nil? (proposal-error reg
+                                :good
+                                {[:posts {:post/id 1} :title] (cell "uno")}))))
+    (testing
+      "before a change, only the paths its subscription reads are read again"
+      (is (= [false true]
+             [(subscription/unread? reg :good)
+              (subscription/unread? reg :bad)]))
       (let [n @reads]
         (sync/read-unread reg :good)
         (is (= n @reads) "the failing path is not read for :good")
         (sync/read-unread reg :bad)
         (is (= (inc n) @reads))))
     (testing "the failing path stays unread while someone reads it"
-      (is (sync/unread? (first (sync/notify reg {:changes []})))))
+      (is (subscription/unread? (first (sync/notify reg {:changes []})))))
     (testing "and is dropped once no one does"
-      (is (not (sync/unread? (first (sync/notify (sync/unsubscribe reg :bad) {:changes []}))))))))
+      (is (not (subscription/unread?
+                 (first (sync/notify (subscription/unsubscribe reg :bad)
+                                     {:changes []}))))))))
 
 (deftest unread-origin-test
   ;; #54 review: what a commit reads from an earlier failure is not its own
@@ -1094,15 +1112,23 @@
 
 (deftest replica-subscription-checks-test
   (testing "an invalid pattern is refused for :replica too"
-    (let [[reg ms] (sync/subscribe (sync/registry {:replica (replica "server") :source {}})
-                                   :bad {:pattern '{:a (? :nope)} :mode :replica :data {}})]
-      (is (= :invalid-pattern (-> ms first :error :type)))
-      (is (= #{} (sync/subscriptions reg)))))
+    (let [[reg ms] (sync/subscribe
+                     (sync/registry {:replica (replica "server") :source {}})
+                     :bad
+                     {:pattern '{:a (? :nope)} :mode :replica :data {}})]
+      (is (= :invalid-pattern
+             (-> ms
+                 first
+                 :error
+                 :type)))
+      (is (= #{} (subscription/subscriptions reg)))))
   (testing "a replica push clears an earlier error"
     (let [c (-> (sync/client {:replica (replica "c")})
-                (sync/receive {:type :snapshot :sub :s :mode :replica :version 1 :delta {}})
+                (sync/receive
+                  {:type :snapshot :sub :s :mode :replica :version 1 :delta {}})
                 (sync/receive {:type :error :sub :s :error {:type :x}})
-                (sync/receive {:type :push :sub :s :base 1 :version 2 :delta {}}))]
+                (sync/receive
+                  {:type :push :sub :s :base 1 :version 2 :delta {}}))]
       (is (nil? (:error (sync/view c :s)))))))
 
 (deftest bad-message-test

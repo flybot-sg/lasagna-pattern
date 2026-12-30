@@ -47,7 +47,10 @@
             [sg.flybot.lasagna.sync.path :as path]
             [sg.flybot.lasagna.sync.value :as value]
             [sg.flybot.lasagna.sync.visibility :as visibility]
-            [sg.flybot.lasagna.sync.message :as message]))
+            [sg.flybot.lasagna.sync.message :as message]
+            [sg.flybot.lasagna.sync.subscription :as subscription]))
+
+(declare notify*)
 
 ;;=============================================================================
 ;; View deltas
@@ -256,14 +259,6 @@
      (cond-> {::opts opts ::subs {}}
        (:replica opts) (assoc ::canonical (empty-state (:replica opts)))))))
 
-(defn subscriptions
-  "Ids of the registry's subscriptions."
-  [reg]
-  (set (keys (::subs reg))))
-
-(defn- replica? [sub]
-  (= :replica (:mode sub)))
-
 (defn- entity-key
   "The path segment `replica` stores `entity` under, when it is put at query
    `q` of what is at `prefix`: its id, e.g. `{:post/id 1}`, in a declared
@@ -406,15 +401,6 @@
          (reduce (partial merge-delta replica) (empty-state replica) deltas)
          [[]]))
 
-(defn- state-path
-  "Where in the registry the canonical state of `:replica` subscription `sub`
-   is: the shared one, or that of its own read-set where it is kept apart
-   (see `set-apart`)."
-  [reg sub]
-  (if (contains? (::apart reg) (:reads sub))
-    [::apart (:reads sub)]
-    [::canonical]))
-
 (defn- shown-paths
   "The stored paths that read paths `paths` come to in a subscriber's own tree
    (`shown`, see `shown-for`): a query is the entity it finds there, under its
@@ -443,7 +429,7 @@
    (let [replica (:replica (::opts reg))]
      (restrict replica
                (slice replica
-                      (get-in reg (state-path reg sub))
+                      (get-in reg (subscription/state-path reg sub))
                       (shown-paths replica shown paths))
                shown
                seen))))
@@ -461,7 +447,8 @@
   [reg sub own held shown target]
   (let [{:keys [replica source] :as opts} (::opts reg)
         canonical (visibility/shown-by
-                    (as-data replica (get-in reg (state-path reg sub))))
+                    (as-data replica
+                             (get-in reg (subscription/state-path reg sub))))
         current (delay (visibility/tree-shown opts
                                               (evaluation/from-tree
                                                 #(evaluation/data-of source))))
@@ -484,14 +471,6 @@
       target
       (filter untold?
         (delta-paths replica (local-delta replica held target))))))
-
-(defn- unread-at?
-  "Could the source not be read at read path `path`, or at a part of it? A
-   failure above `path` does not count: `path` is then read on its own (see
-   `read-at`)."
-  [reg path]
-  (boolean (some #(and (<= (count path) (count %)) (path/overlap? path %))
-                 (::unread reg))))
 
 (defn- update-for
   "What brings the client of `:replica` subscription `sub` to what its tree
@@ -522,7 +501,7 @@
                                (slice replica (state-of delta) own))
                              shown
                              (:seen sub))
-        unread (filterv #(unread-at? reg %) (:reads sub))
+        unread (filterv #(subscription/unread-at? reg %) (:reads sub))
         kept (slice replica (merge-delta replica (:held sub) cut) unread)
         [visible seen] (visible-now
                          reg
@@ -582,9 +561,11 @@
                     deltas)]
     (reduce-kv
       (fn [[reg msgs] id sub]
-        (let [at (state-path reg sub)
+        (let [at (subscription/state-path reg sub)
               hit? (path/affected? (:reads sub) (get paths at []))]
-          (if-not (and (replica? sub) (not (:missed? sub)) (or hit? (due? sub)))
+          (if-not (and (subscription/replica? sub)
+                       (not (:missed? sub))
+                       (or hit? (due? sub)))
             [reg msgs]
             (let [r (evaluation/attempt
                       (::opts reg)
@@ -628,28 +609,12 @@
       [reg []]
       (::subs reg))))
 
-(defn- behind?
-  "Did the source fail to be read (see `read-source`) where subscription
-   `sub` reads? The canonical state is behind there."
-  [reg sub]
-  (let [unread (::unread reg)]
-    (boolean (and (seq unread) (path/affected? (:reads sub) unread)))))
-
-(def ^:private behind-message "Data unavailable: the source could not be read")
-
-(defn- source-read!
-  "Throws, as a tree that cannot be read (see `from-tree`), when `sub` is
-   `behind?`: a snapshot or digest of the canonical state would be wrong."
-  [reg sub]
-  (when (behind? reg sub)
-    (throw (ex-info behind-message {::unreadable true}))))
-
 (defn- replica-snapshot
   "A snapshot of subscription `id`, which starts what it has been sent
    afresh: `:held` is the replica state its client then has, `:seen` what
    `restrict` returned with it. Returns `[registry message]`."
   [reg id]
-  (source-read! reg (get-in reg [::subs id]))
+  (subscription/source-read! reg (get-in reg [::subs id]))
   (let [replica (:replica (::opts reg))
         sub (get-in reg [::subs id])
         [delta seen]
@@ -752,7 +717,7 @@
         before (::apart reg)
         reg (reduce #(set-apart %1 (:reads %2) (:held %2))
               reg
-              (filter replica? (vals (::subs reg))))
+              (filter subscription/replica? (vals (::subs reg))))
         [reg deltas failed]
           (reduce (fn [[reg deltas failed] reads]
                     (let [at [::apart reads]
@@ -786,7 +751,7 @@
            done (into (set done) (::unread reg))]
       (let [changed (into [] (mapcat #(delta-paths replica %)) (vals deltas))
             more (into #{}
-                       (comp (filter replica?)
+                       (comp (filter subscription/replica?)
                              (filter #(path/affected? (:reads %) changed))
                              (mapcat :reads)
                              (remove done))
@@ -811,11 +776,6 @@
            [reg d] (read-around reg d (into (set paths) later))]
        (push-replica reg d origin due?)))))
 
-(defn- replica-reads
-  "The paths the registry's `:replica` subscriptions read."
-  [reg]
-  (into #{} (comp (filter replica?) (mapcat :reads)) (vals (::subs reg))))
-
 (defn- read-earlier
   "Read the source where it could not be read before (`::unread`), except at
    `paths`, and push what changed, without `origin`: the change at hand did
@@ -823,7 +783,7 @@
    Returns `[registry messages]`."
   [reg paths]
   (let [paths (set paths)
-        reads (replica-reads reg)
+        reads (subscription/replica-reads reg)
         unread (into #{}
                      (filter #(or (contains? paths %)
                                   (path/affected? reads [%])))
@@ -848,15 +808,6 @@
    (let [[reg m0] (read-earlier reg paths)
          [reg m1] (read-paths reg paths origin due? nil)]
      [reg (into m0 m1)])))
-
-(defn unread?
-  "Is part of the registry's `:source` unread, because it could not be
-   read (see `registry`)? With `id`, where subscription `id` reads.
-   `read-unread` reads it again."
-  ([reg]
-   (boolean (seq (::unread reg))))
-  ([reg id]
-   (if-let [sub (get-in reg [::subs id])] (behind? reg sub) false)))
 
 (defn- catch-up
   "A snapshot for each `:replica` subscription that missed a push or its
@@ -927,7 +878,7 @@
 (defn- snapshot-digest
   "Digest of the data a `:replica` subscription would get in a snapshot now."
   [reg sub]
-  (source-read! reg sub)
+  (subscription/source-read! reg sub)
   (let [r (:replica (::opts reg))
         [shown _]
           (visible-now reg sub (visibility/shown-for (::opts reg) sub) nil)]
@@ -970,7 +921,7 @@
                        (= (:version sub) (:version (peek missed)))))
           ;; a digest of a tree that cannot be read now: no resume, and the
           ;; subscribe that follows tells the client it is unavailable
-          (let [d (when (replica? sub)
+          (let [d (when (subscription/replica? sub)
                     (evaluation/attempt
                       (::opts reg)
                       {:sub id}
@@ -978,35 +929,7 @@
             (when-not (evaluation/unavailable? d)
               (conj missed
                     (cond-> {:type :resumed :sub id :version (:version sub)}
-                      (replica? sub) (assoc :digest d))))))))))
-
-(defn unsubscribe
-  "Remove subscription `id`. Returns the registry."
-  [reg id]
-  (update reg ::subs dissoc id))
-
-(defn detach
-  "Mark subscription `id` as having lost its connection at time `now` (ms).
-   It keeps running and recording its history, so the client can resume it
-   by subscribing again with its `:version`, until `expire` removes it.
-   Returns the registry."
-  [reg id now]
-  (if (get-in reg [::subs id])
-    (assoc-in reg [::subs id :detached-at] now)
-    reg))
-
-(defn expire
-  "Remove subscriptions detached more than `ttl` ms before `now`. Returns
-   the registry."
-  [reg now ttl]
-  (update reg ::subs
-          (fn [subs]
-            (into {} (remove (fn [[_ sub]]
-                               (when-let [t (:detached-at sub)]
-                                 (> (- now t) ttl))))
-                  subs))))
-
-(declare notify*)
+                      (subscription/replica? sub) (assoc :digest d))))))))))
 
 (defn- merge-change
   "Merge `delta`, a change from subscription `id`, into the canonical state of
@@ -1017,7 +940,7 @@
   [reg id delta]
   (let [replica (:replica (::opts reg))
         own (some->> (get-in reg [::subs id])
-                     (state-path reg))
+                     (subscription/state-path reg))
         paths (delta-paths replica delta)
         whole (merge-delta replica (empty-state replica) delta)]
     (reduce
@@ -1051,7 +974,7 @@
   (let [{:keys [replica]} (::opts reg)
         ;; what could not be read before is read last, without the origin
         earlier (reduce disj (set (::unread reg)) paths)
-        now (reduce disj (into (replica-reads reg) paths) earlier)
+        now (reduce disj (into (subscription/replica-reads reg) paths) earlier)
         [reg deltas] (merge-change reg sub delta)
         ;; read before anything is pushed: a push shows entities whole, as
         ;; they are stored
@@ -1216,106 +1139,141 @@
 (comment
   (def db (atom {:posts [{:id 1 :title "Hello"}]}))
   (def pattern '{:posts ?posts})
-
   ;; subscribe -> snapshot
   (def step1 (subscribe (registry) :s1 {:pattern pattern :data #(deref db)}))
   (second step1)
   ;=> [{:type :snapshot :sub :s1 :version 1 :result '{posts [{:id 1 :title "Hello"}]}}]
-
   ;; nothing changed -> no messages
   (second (notify (first step1))) ;=> []
-
   ;; the user changes the data, then notifies
   (swap! db update :posts conj {:id 2 :title "World"})
   (def step2 (notify (first step1) {:origin :c1}))
-  (-> step2 second first (select-keys [:type :base :version :origin]))
+  (-> step2
+      second
+      first
+      (select-keys [:type :base :version :origin]))
   ;=> {:type :push :base 1 :version 2 :origin :c1}
-
   ;; client applies snapshot then push
   (def c (reduce receive (client) (concat (second step1) (second step2))))
   (view c :s1)
   ;=> {:version 2 :result '{posts [{:id 1 :title "Hello"} {:id 2 :title "World"}]}}
-
   ;; a push for the wrong base marks the view stale, keeping its result
-  (def c2 (receive c {:type :push :sub :s1 :base 5 :version 6 :delta {:replace {}}}))
+  (def c2
+    (receive c {:type :push :sub :s1 :base 5 :version 6 :delta {:replace {}}}))
   (stale c2) ;=> #{:s1}
   (:result (view c2 :s1)) ;=> (:result (view c :s1))
-
   ;; resync sends a fresh snapshot that clears it
   (def step3 (resync (first step2) :s1))
-  (-> step3 second first (select-keys [:type :version])) ;=> {:type :snapshot :version 3}
+  (-> step3
+      second
+      first
+      (select-keys [:type :version])) ;=> {:type :snapshot :version 3}
   (stale (reduce receive c2 (second step3))) ;=> #{}
-
   ;; invalid pattern -> error, not registered
-  (let [[reg msgs] (subscribe (registry) :bad {:pattern '{:a (? :nope)} :data {}})]
-    [(subscriptions reg) (-> msgs first :error :type)])
+  (let [[reg msgs]
+          (subscribe (registry) :bad {:pattern '{:a (? :nope)} :data {}})]
+    [(subscription/subscriptions reg)
+     (-> msgs
+         first
+         :error
+         :type)])
   ;=> [#{} :invalid-pattern]
-
   ;; a match error is reported once, then the result arrives as a snapshot
   (def flag (atom {:a {:b 1}}))
-  (def e1 (subscribe (registry) :s2 {:pattern '{:a {:b ?b}} :data #(deref flag)}))
+  (def e1
+    (subscribe (registry) :s2 {:pattern '{:a {:b ?b}} :data #(deref flag)}))
   (reset! flag {:a 1})
   (def e2 (notify (first e1)))
-  (-> e2 second first ((juxt :type (comp :type :error)))) ;=> [:error :match-failure]
+  (-> e2
+      second
+      first
+      ((juxt :type (comp :type :error)))) ;=> [:error :match-failure]
   (second (notify (first e2))) ;=> []
   (reset! flag {:a {:b 2}})
-  (-> (notify (first e2)) second first (select-keys [:type :base :version]))
+  (-> (notify (first e2))
+      second
+      first
+      (select-keys [:type :base :version]))
   ;=> {:type :push :base 1 :version 2}
-
   (second (resync (registry) :nope))
   ;=>> [{:type :error :sub :nope :error {:type :unknown-subscription}}]
-
-  (subscriptions (unsubscribe (first step1) :s1)) ;=> #{}
-
+  (subscription/subscriptions (subscription/unsubscribe (first step1) :s1)) ;=> #{}
   ;; handle: the same operations as client messages
-  (let [[reg msgs] (handle (registry) {:type :subscribe :sub :h :pattern '{:a ?a}} {:data {:a 1}})]
+  (let [[reg msgs] (handle (registry)
+                           {:type :subscribe :sub :h :pattern '{:a ?a}}
+                           {:data {:a 1}})]
     [(map :type msgs)
-     (subscriptions (first (handle reg {:type :unsubscribe :sub :h})))
-     (-> (handle reg {:type :bogus :sub :h}) second first :error :type)])
+     (subscription/subscriptions (first (handle reg
+                                                {:type :unsubscribe :sub :h})))
+     (-> (handle reg {:type :bogus :sub :h})
+         second
+         first
+         :error
+         :type)])
   ;=> [[:snapshot] #{} :unknown-message]
-
   ;; :changes skips subscriptions they cannot affect
   (def src (atom {:posts {1 {:title "a"} 2 {:title "b"}}}))
   (def runs (atom 0))
   (def data #(do (swap! runs inc) @src))
-  (def r0 (-> (registry)
-              (subscribe :p1 {:pattern '{:posts {1 ?p}} :data data}) first
-              (subscribe :p2 {:pattern '{:posts {2 ?p}} :data data}) first))
+  (def r0
+    (-> (registry)
+        (subscribe :p1 {:pattern '{:posts {1 ?p}} :data data})
+        first
+        (subscribe :p2 {:pattern '{:posts {2 ?p}} :data data})
+        first))
   (reset! runs 0)
   (swap! src assoc-in [:posts 2 :title] "B")
-  (let [[_ msgs] (notify r0 {:changes [[:posts 2]]})]
-    [@runs (map :sub msgs)])
+  (let [[_ msgs] (notify r0 {:changes [[:posts 2]]})] [@runs (map :sub msgs)])
   ;=> [1 [:p2]]
-
   ;; with a history, a reconnecting client catches up without a snapshot
   (def feed (atom {:n 0}))
-  (def h0 (first (subscribe (registry {:history (memory-history)}) :f
-                            {:pattern '{:n ?n} :data #(deref feed)})))
-  (def h1 (reduce (fn [reg i] (swap! feed assoc :n i) (first (notify reg))) h0 [1 2 3]))
-  (map :type (second (subscribe h1 :f {:pattern '{:n ?n} :data #(deref feed) :version 2})))
+  (def h0
+    (first (subscribe (registry {:history (memory-history)})
+                      :f
+                      {:pattern '{:n ?n} :data #(deref feed)})))
+  (def h1
+    (reduce (fn [reg i] (swap! feed assoc :n i) (first (notify reg)))
+      h0
+      [1 2 3]))
+  (map :type
+    (second
+      (subscribe h1 :f {:pattern '{:n ?n} :data #(deref feed) :version 2})))
   ;=> [:push :push :resumed]
-  (map (juxt :base :version) (butlast (second (subscribe h1 :f {:pattern '{:n ?n} :data #(deref feed) :version 2}))))
+  (map (juxt :base :version)
+    (butlast
+      (second
+        (subscribe h1 :f {:pattern '{:n ?n} :data #(deref feed) :version 2}))))
   ;=> [[2 3] [3 4]]
   ;; already up to date
   (second (subscribe h1 :f {:pattern '{:n ?n} :data #(deref feed) :version 4}))
   ;=> [{:type :resumed :sub :f :version 4}]
   ;; an unknown version, or a different pattern, gets a snapshot
-  (map :type (second (subscribe h1 :f {:pattern '{:n ?n} :data #(deref feed) :version 99}))) ;=> [:snapshot]
-  (map :type (second (subscribe h1 :f {:pattern '{:n ?m} :data #(deref feed) :version 4}))) ;=> [:snapshot]
+  (map :type
+    (second
+      (subscribe h1 :f {:pattern '{:n ?n} :data #(deref feed) :version 99}))) ;=> [:snapshot]
+  (map :type
+    (second
+      (subscribe h1 :f {:pattern '{:n ?m} :data #(deref feed) :version 4}))) ;=> [:snapshot]
   ;; without a history, only an up-to-date client resumes
-  (def nh (reduce (fn [reg i] (swap! feed assoc :n i) (first (notify reg)))
-                  (first (subscribe (registry) :f {:pattern '{:n ?n} :data #(deref feed)}))
-                  [4 5]))
-  (map :type (second (subscribe nh :f {:pattern '{:n ?n} :data #(deref feed) :version 2}))) ;=> [:snapshot]
-
+  (def nh
+    (reduce (fn [reg i] (swap! feed assoc :n i) (first (notify reg)))
+      (first (subscribe (registry) :f {:pattern '{:n ?n} :data #(deref feed)}))
+      [4 5]))
+  (map :type
+    (second
+      (subscribe nh :f {:pattern '{:n ?n} :data #(deref feed) :version 2}))) ;=> [:snapshot]
   ;; detached subscriptions live until they expire
-  (def d0 (detach h1 :f 1000))
-  (subscriptions (expire d0 5000 10000)) ;=> #{:f}
-  (subscriptions (expire d0 20000 10000)) ;=> #{}
+  (def d0 (subscription/detach h1 :f 1000))
+  (subscription/subscriptions (subscription/expire d0 5000 10000)) ;=> #{:f}
+  (subscription/subscriptions (subscription/expire d0 20000 10000)) ;=> #{}
   ;; resuming clears the detachment
-  (:detached-at (get-in (first (subscribe d0 :f {:pattern '{:n ?n} :data #(deref feed) :version 4})) [::subs :f]))
+  (:detached-at
+    (get-in
+      (first
+        (subscribe d0 :f {:pattern '{:n ?n} :data #(deref feed) :version 4}))
+      [::subs :f]))
   ;=> nil
-  )
+)
 
 (def run
   "`sg.flybot.lasagna.sync.evaluation/run`, which answers for it; here for those who call it here."
@@ -1421,7 +1379,7 @@
                                                    :retry? (boolean retry))
                                             (dissoc :detached-at)))
                         sub (get-in reg [::subs id])]
-                    (if (replica? sub)
+                    (if (subscription/replica? sub)
                       [reg resumed]
                       ;; a :view subscription follows its new tree at once: a push of
                       ;; the difference before :resumed, or an error after it
@@ -1465,27 +1423,27 @@
                                                     :unknown-subscription
                                                     (str "No subscription "
                                                          (pr-str id)))))]]
-          (replica? sub) (let [r (evaluation/attempt
-                                   (::opts reg)
-                                   {:sub id}
-                                   #(replica-snapshot
-                                      (update-in reg [::subs id :version] inc)
-                                      id))]
-                           (if (evaluation/unavailable? r)
-                             [(assoc-in reg [::subs id :missed?] true)
-                              (message/unavailable-msgs sub id (second r))]
-                             (let [[reg snap] r]
-                               [(update-in reg [::subs id] dissoc :missed?)
-                                [snap]])))
+          (subscription/replica? sub)
+            (let [r (evaluation/attempt
+                      (::opts reg)
+                      {:sub id}
+                      #(replica-snapshot
+                         (update-in reg [::subs id :version] inc)
+                         id))]
+              (if (evaluation/unavailable? r)
+                [(assoc-in reg [::subs id :missed?] true)
+                 (message/unavailable-msgs sub id (second r))]
+                (let [[reg snap] r]
+                  [(update-in reg [::subs id] dissoc :missed?) [snap]])))
           :else (let [[sub msg] (refresh (::opts reg) sub id {:snapshot? true})]
                   [(assoc-in reg [::subs id] sub) [msg]]))))
 
-(defn- notify*
+(defn ^:no-doc notify*
   [reg changes origin]
   (let [opts (::opts reg)
         [reg msgs] (reduce-kv
                      (fn [[reg msgs] id sub]
-                       (if (or (replica? sub)
+                       (if (or (subscription/replica? sub)
                                (not (path/affected? (:reads sub) changes)))
                          [reg msgs]
                          (let [[sub msg] (refresh opts sub id {:origin origin})]
@@ -1499,10 +1457,11 @@
         due? (fn [sub]
                (path/affected? (map (partial into (:scope sub)) (:reads sub))
                                changes))
-        replica-paths (into
-                        #{}
-                        (comp (filter replica?) (filter due?) (mapcat :reads))
-                        (vals (::subs reg)))]
+        replica-paths (into #{}
+                            (comp (filter subscription/replica?)
+                                  (filter due?)
+                                  (mapcat :reads))
+                            (vals (::subs reg)))]
     (let [[reg more] (read-source reg replica-paths origin due?)]
       [reg (into msgs more)])))
 
@@ -1756,7 +1715,7 @@
     (cond
       (nil? sub) (evaluation/error :unknown-subscription
                                    (str "No subscription " (pr-str id)))
-      (not (replica? sub))
+      (not (subscription/replica? sub))
         (evaluation/error
           :not-replica
           (str "Subscription " (pr-str id) " is not a :replica subscription"))
@@ -1764,7 +1723,7 @@
         (let [{verr :error actor :actor} (validate replica delta)]
           (if-let [err (or verr (when check (check delta)))]
             {:error err}
-            (let [state (get-in reg (state-path reg sub))
+            (let [state (get-in reg (subscription/state-path reg sub))
                   before (as-data replica state)
                   after (as-data replica (merge-delta replica state delta))
                   paths (delta-paths replica delta)
@@ -1800,7 +1759,8 @@
                 ;; `before` is the canonical state, behind where the source
                 ;; could not be read: `:paths` could come out empty, and the
                 ;; change be acked without being saved
-                (behind? reg sub) (evaluation/error :unavailable behind-message)
+                (subscription/behind? reg sub)
+                  (evaluation/error :unavailable subscription/behind-message)
                 (evaluation/unavailable? @tree) {:error (second @tree)}
                 (evaluation/unavailable? @source) {:error (second @source)}
                 (evaluation/unavailable? @allowed) {:error (second @allowed)}
@@ -1941,7 +1901,7 @@
                                 :scope scope
                                 :version version
                                 :retry retry})
-         :unsubscribe [(unsubscribe reg sub) []]
+         :unsubscribe [(subscription/unsubscribe reg sub) []]
          :resync (resync reg sub)
          [reg
           [(message/error-msg sub
@@ -1995,3 +1955,23 @@
 (def refusal
   "`sg.flybot.lasagna.sync.message/refusal`, which answers for it; here for those who call it here."
   sg.flybot.lasagna.sync.message/refusal)
+
+(def subscriptions
+  "`sg.flybot.lasagna.sync.subscription/subscriptions`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.subscription/subscriptions)
+
+(def unread?
+  "`sg.flybot.lasagna.sync.subscription/unread?`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.subscription/unread?)
+
+(def unsubscribe
+  "`sg.flybot.lasagna.sync.subscription/unsubscribe`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.subscription/unsubscribe)
+
+(def detach
+  "`sg.flybot.lasagna.sync.subscription/detach`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.subscription/detach)
+
+(def expire
+  "`sg.flybot.lasagna.sync.subscription/expire`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.subscription/expire)

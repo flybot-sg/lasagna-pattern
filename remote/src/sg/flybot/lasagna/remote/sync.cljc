@@ -59,7 +59,8 @@
             [sg.flybot.lasagna.remote.format :as format]
             [sg.flybot.lasagna.remote.sync.transport :as transport]
             #?@(:clj [[sg.flybot.lasagna.sync.server :as server]
-                      [ring.util.codec :as ring-codec]]))
+                      [ring.util.codec :as ring-codec]
+                      [sg.flybot.lasagna.sync.subscription :as subscription]]))
   #?(:clj (:import [java.util.concurrent CompletableFuture TimeUnit])))
 
 ;;=============================================================================
@@ -262,7 +263,7 @@
                                               :lost
                                               select-keys
                                               (map client-of
-                                                (sync/subscriptions
+                                                (subscription/subscriptions
                                                   (server/registry inner)))))))]
          (reify
            server/Server
@@ -356,8 +357,8 @@
                  (when (= ch (get-in old [:open cid :channel]))
                    (server/detach! inner
                                    (filter #(own? cid %)
-                                     (sync/subscriptions (server/registry
-                                                           inner))))
+                                     (subscription/subscriptions
+                                       (server/registry inner))))
                    (forget!))))))))
 
 #?(:clj
@@ -385,25 +386,24 @@
 ^:rct/test
 (comment
   (require '[sg.flybot.lasagna.sync.server :as server])
-
   ;; client ids
   (default-client-id {:query-string "client=abc"}) ;=> "abc"
   (default-client-id {:query-string "client=abc" :session/key "s1"}) ;=> "s1/abc"
   (default-client-id {:query-string "other=1"}) ;=> nil
   (default-client-id {}) ;=> nil
-
   ;; a server with fake channels, as a transport would report them
   (defrecord FakeChannel [sent]
     transport/Channel
-    (send! [_ msg] (swap! sent conj msg))
-    (close! [_ _] (reset! sent ::closed))
-    (wire-format [_] (format/edn)))
+      (send! [_ msg] (swap! sent conj msg))
+      (close! [_ _] (reset! sent ::closed))
+      (wire-format [_] (format/edn)))
   (defn channel [] (->FakeChannel (atom [])))
   (def db (atom {:n 1}))
-  (def srv (start {:registry (sync/registry) :data (fn [req] {:n (:n @db) :who (:who req)})}))
+  (def srv
+    (start {:registry (sync/registry)
+            :data (fn [req] {:n (:n @db) :who (:who req)})}))
   (map format/id (transport/formats srv)) ;=> [:transit-json :edn :transit-msgpack]
   (defn say [cid msg] (transport/received! srv cid msg))
-
   ;; two clients use the same subscription id, each with its own data
   (def a (channel))
   (def b (channel))
@@ -413,25 +413,27 @@
   (say "b" {:type :subscribe :sub :mine :pattern '{:who ?w}})
   (map :result @(:sent a)) ;=> '[{w "a"}]
   (map :result @(:sent b)) ;=> '[{w "b"}]
-  (sync/subscriptions (server/registry srv)) ;=> #{["a" :mine] ["b" :mine]}
+  (subscription/subscriptions (server/registry srv)) ;=> #{["a" :mine] ["b" :mine]}
   (clients srv) ;=> {"a" {:who "a"} "b" {:who "b"}}
-
   ;; pushes reach the right channel, with the client's own id
   (say "a" {:type :subscribe :sub :n :pattern '{:n ?n}})
   (swap! db update :n inc)
   (server/notify! srv)
   (map (juxt :type :sub) @(:sent a)) ;=> [[:snapshot :mine] [:snapshot :n] [:push :n]]
-
   ;; a message that is not one gets an error, nothing else happens
   (transport/received! srv "b" ::transport/unreadable) ;=> true
-  (-> @(:sent b) peek :error :type) ;=> :bad-message
+  (-> @(:sent b)
+      peek
+      :error
+      :type) ;=> :bad-message
   (transport/received! srv "b" {:no-type 1})
-  (-> @(:sent b) peek :error :type) ;=> :bad-message
-
+  (-> @(:sent b)
+      peek
+      :error
+      :type) ;=> :bad-message
   ;; and a message from a client that is not connected is dropped
   (say "nobody" {:type :subscribe :sub :x :pattern '{:n ?n}}) ;=> false
-  (contains? (sync/subscriptions (server/registry srv)) ["nobody" :x]) ;=> false
-
+  (contains? (subscription/subscriptions (server/registry srv)) ["nobody" :x]) ;=> false
   ;; the same client on a new channel replaces the old one
   (def a2 (channel))
   (transport/opened! srv "a" {:who "a"} a2)
@@ -439,54 +441,73 @@
   ;; the old channel closing then does not detach the new one's subscriptions
   (transport/closed! srv "a" a)
   (get-in (server/registry srv) [::sync/subs ["a" :mine] :detached-at]) ;=> nil
-
   ;; the current channel closing detaches them, so the client can resume
   (transport/closed! srv "b" b)
-  (number? (get-in (server/registry srv) [::sync/subs ["b" :mine] :detached-at])) ;=> true
+  (number? (get-in (server/registry srv)
+                   [::sync/subs ["b" :mine] :detached-at])) ;=> true
   (keys (clients srv)) ;=> ["a"]
-
   ;; resync! by client
   (reset! (:sent a2) [])
   (resync! srv (fn [cid _] (= "a" cid)))
   (map (juxt :type :sub) @(:sent a2)) ;=>> (fn [ms] (= #{[:snapshot :mine] [:snapshot :n]} (set ms)))
-
   ;; disconnect! closes the client's channel
   (disconnect! srv "a")
   @(:sent a2) ;=> ::closed
-
   ;; a tree that fails to build: reported, and unavailable to the client,
   ;; never an empty tree
   (def errors (atom []))
-  (def flaky (start {:registry (sync/registry)
-                     :data     (fn [req] (throw (ex-info "db down" {:who (:who req)})))
-                     :on-error (fn [e req] (swap! errors conj [(ex-message e) (:who req)]))}))
+  (def flaky
+    (start {:registry (sync/registry)
+            :data (fn [req] (throw (ex-info "db down" {:who (:who req)})))
+            :on-error (fn [e req]
+                        (swap! errors conj [(ex-message e) (:who req)]))}))
   (def f (channel))
   (transport/opened! flaky "f" {:who "f"} f)
-  (transport/received! flaky "f" {:type :subscribe :sub :mine :pattern '{:who ?w}})
-  (-> @(:sent f) peek :error :type) ;=> :unavailable
+  (transport/received! flaky
+                       "f"
+                       {:type :subscribe :sub :mine :pattern '{:who ?w}})
+  (-> @(:sent f)
+      peek
+      :error
+      :type) ;=> :unavailable
   @errors ;=> [["db down" "f"]]
-
   ;; a message that cannot be encoded: the server gets the exception, and the
   ;; client an error that does not say what it was
   (for [hook [nil (fn [e req] (swap! errors conj [(ex-message e) (:who req)]))]
         :let [sent (atom [])
-              out  (java.io.StringWriter.)
-              srv  (start {:registry (sync/registry) :data (constantly {:n 1}) :on-error hook})]]
+              out (java.io.StringWriter.)
+              srv (start {:registry (sync/registry)
+                          :data (constantly {:n 1})
+                          :on-error hook})]]
     (binding [*err* out]
-      (transport/opened! srv "f" {:who "f"} (reify transport/Channel
-                                              (send! [_ msg] (if (:result msg) (throw (ex-info "no handler" {})) (swap! sent conj msg)))
-                                              (close! [_ _])
-                                              (wire-format [_] (format/edn))))
-      (transport/received! srv "f" {:type :subscribe :sub :mine :pattern '{:n ?n}})
+      (transport/opened! srv
+                         "f"
+                         {:who "f"}
+                         (reify
+                           transport/Channel
+                             (send! [_ msg]
+                               (if (:result msg)
+                                 (throw (ex-info "no handler" {}))
+                                 (swap! sent conj msg)))
+                             (close! [_ _])
+                             (wire-format [_] (format/edn))))
+      (transport/received! srv
+                           "f"
+                           {:type :subscribe :sub :mine :pattern '{:n ?n}})
       [@sent (str out) (peek @errors)]))
   ;=>
-  [[[{:type :error :sub :mine :error {:type :encode :message "Internal server error"}}]
-    "remote.sync: a message cannot be encoded, give :on-error to log it - no handler\n" ["db down" "f"]]
-   [[{:type :error :sub :mine :error {:type :encode :message "Internal server error"}}] "" ["no handler" "f"]]]
-
+  [[[{:type :error
+      :sub :mine
+      :error {:type :encode :message "Internal server error"}}]
+    "remote.sync: a message cannot be encoded, give :on-error to log it - no handler\n"
+    ["db down" "f"]]
+   [[{:type :error
+      :sub :mine
+      :error {:type :encode :message "Internal server error"}}] ""
+    ["no handler" "f"]]]
   ;; :formats must have one
   (start {:registry (sync/registry) :data (constantly {}) :formats []}) ;throws=>> #:error{:message #"at least one format"}
-  )
+)
 
 ^:rct/test
 (comment
