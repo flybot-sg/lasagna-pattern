@@ -49,9 +49,9 @@
             [sg.flybot.lasagna.sync.visibility :as visibility]
             [sg.flybot.lasagna.sync.message :as message]
             [sg.flybot.lasagna.sync.subscription :as subscription]
-            [sg.flybot.lasagna.sync.entity :as entity]
             [sg.flybot.lasagna.sync.client-view :as client-view]
-            sg.flybot.lasagna.sync.canonical))
+            sg.flybot.lasagna.sync.canonical
+            sg.flybot.lasagna.sync.delivery))
 
 (declare notify*)
 
@@ -263,7 +263,8 @@
        (:replica opts) (assoc ::canonical (empty-state (:replica opts)))))))
 
 (defn- replica-fns
-  "What `sync.canonical` needs of `replica`, as the functions it is given."
+  "What `sync.canonical` and `sync.delivery` need of `replica`, as the
+   functions they are given."
   [replica]
   {:initial (fn [] (empty-state replica))
    :merged (fn [state delta] (merge-delta replica state delta))
@@ -272,240 +273,26 @@
            ([state after paths] (local-delta replica state after paths)))
    :data (fn [state] (as-data replica state))
    :touched (fn [delta] (delta-paths replica delta))
-   :part (fn [state paths] (slice replica state paths))})
-
-(defn- entity-key
-  "`sync.canonical/entity-key` for `replica`."
-  [replica prefix q entity]
-  (sg.flybot.lasagna.sync.canonical/entity-key (replica-fns replica)
-                                               prefix
-                                               q
-                                               entity))
-
-(defn- joined
-  "`sync.canonical/joined` for `replica`."
-  [replica deltas]
-  (sg.flybot.lasagna.sync.canonical/joined (replica-fns replica) deltas))
-
-(defn- shown-paths
-  "The stored paths that read paths `paths` come to in a subscriber's own tree
-   (`shown`, see `shown-for`): `sync.entity/shown-paths` for `replica`."
-  [replica shown paths]
-  (sg.flybot.lasagna.sync.entity/shown-paths (partial entity-key replica)
-                                             shown
-                                             paths))
-
-(defn- visible-now
-  "What `:replica` subscription `sub` may see now: its canonical state (see
-   `state-path`) under its read-set, or under `paths` of it, cut down to what
-   its own tree shows (`shown`, see `shown-for`), of a query just the entity
-   it finds there (see `shown-paths`). `seen` is as for `restrict`, nil to
-   start afresh. Returns `[delta seen]`, as `restrict` does."
-  ([reg sub shown seen] (visible-now reg sub (:reads sub) shown seen))
-  ([reg sub paths shown seen]
-   (let [replica (:replica (::opts reg))]
-     (restrict replica
-               (slice replica
-                      (get-in reg (subscription/state-path reg sub))
-                      (shown-paths replica shown paths))
-               shown
-               seen))))
-
-(defn- keep-untold
-  "`target`, the data subscriber `sub` is to hold, with what `held`, the
-   replica state it holds, has at the paths where the canonical state is
-   behind: the tree shows what the source has there, and sync has not read it
-   yet. The old value is not hidden, so it is not removed; the new one is
-   pushed once sync reads it. A value the tree shows otherwise than the
-   source, e.g. redacted, is hidden. So is what is outside `own`, what the
-   subscription reads in its tree now (see `shown-paths`): an entity its query
-   no longer finds is not kept, nor a whole value of which it now reads a
-   part."
-  [reg sub own held shown target]
-  (let [{:keys [replica source] :as opts} (::opts reg)
-        canonical (visibility/shown-by
-                    (as-data replica
-                             (get-in reg (subscription/state-path reg sub))))
-        current (delay (visibility/tree-shown opts
-                                              (evaluation/from-tree
-                                                #(evaluation/data-of source))))
-        held-data (as-data replica held)
-        own? (fn [path]
-               (some #(and (path/overlap? % path)
-                           (or (<= (count %) (count path))
-                               (map? (path/get-path held-data path nil))))
-                     own))
-        untold? (fn [path]
-                  (let [v (shown path ::absent)]
-                    (and (own? path)
-                         (= ::absent (path/get-path target path ::absent))
-                         (not= ::absent v)
-                         (value/same-value? v (@current path ::absent))
-                         (not (value/same-value? v
-                                                 (canonical path ::absent))))))]
-    (reduce (fn [data path]
-              (path/assoc-path data path (path/get-path held-data path nil)))
-      target
-      (filter untold?
-        (delta-paths replica (local-delta replica held target))))))
-
-(defn- update-for
-  "What brings the client of `:replica` subscription `sub` to what its tree
-   shows now, after `delta` was merged into its canonical state. Returns
-   `{:delta :held :seen}`, `:held` being the replica state the client then
-   has, and `:snapshot? true` when `:delta` is to replace what it holds.
-
-   `delta` is cut down to what the tree shows and the read-set covers, of a
-   query just the entity it finds in the tree (see `shown-paths`), without
-   removals of what the client does not hold. When that leaves the
-   client apart from its tree, because something became visible or hidden,
-   or a query finds another entity or none, the canonical cells it lacks are
-   added, and removals of what it may no longer hold. A cell that would lose
-   to an earlier removal is stamped anew. Where the replica cannot bring a
-   value back over a removal (a counter or set of an entity that was hidden),
-   it is a snapshot.
-
-   Where the source could not be read (see `unread-at?`), the client keeps
-   what it holds until it is."
-  [reg sub delta]
-  (let [replica (:replica (::opts reg))
-        state-of (partial merge-delta replica (empty-state replica))
-        shown (visibility/shown-for (::opts reg) sub)
-        own (shown-paths replica shown (:reads sub))
-        [cut sent] (restrict replica
-                             (if (= own (set (:reads sub)))
-                               delta
-                               (slice replica (state-of delta) own))
-                             shown
-                             (:seen sub))
-        unread (filterv #(subscription/unread-at? reg %) (:reads sub))
-        kept (slice replica (merge-delta replica (:held sub) cut) unread)
-        [visible seen] (visible-now
-                         reg
-                         sub
-                         (into #{} (remove (set unread)) (:reads sub))
-                         shown
-                         (when (seq unread) sent))
-        full (if (seq unread) (joined replica [visible kept]) visible)
-        full-state (state-of full)
-        target (as-data replica full-state)
-        held-data (as-data replica (:held sub))
-        has? (fn [data path] (not= ::absent (path/get-path data path ::absent)))
-        paths (delta-paths replica cut)
-        told (filterv #(or (has? held-data %) (has? target %)) paths)
-        cut (if (= (count told) (count paths))
-              cut
-              (slice replica (state-of cut) told))
-        held (merge-delta replica (:held sub) cut)
-        after (keep-untold reg sub own held shown target)
-        plain-after (evaluation/plain identity after)
-        ;; both: plain data does not say which entity it is when the id is
-        ;; not read, and `local-delta` may not see that a counter is gone
-        there? (fn [state]
-                 (and (empty? (delta-paths replica
-                                           (local-delta replica state after)))
-                      (value/same-value?
-                        (evaluation/plain identity (as-data replica state))
-                        plain-after)))]
-    (if (there? held)
-      {:delta cut :held held :seen seen}
-      (let [gap (delta-paths replica (local-delta replica held after))
-            more (slice replica full-state gap)
-            fix (local-delta replica (merge-delta replica held more) after)
-            d (joined replica [cut more fix])
-            held (merge-delta replica (:held sub) d)]
-        (if (there? held)
-          {:delta d :held held :seen seen}
-          {:delta full :held full-state :seen seen :snapshot? true})))))
+   :part (fn [state paths] (slice replica state paths))
+   :restricted (fn [delta shown seen] (restrict replica delta shown seen))})
 
 (defn- push-replica
-  "Push `deltas`, already merged into the canonical states, `{state-path
-   delta}` (see `state-path`; empty for none), to every `:replica`
-   subscription they can affect, each being told of its own state's. Those
-   that satisfy `due?` are brought up to date even if they do not: what a
-   tree shows can depend on data outside the subscription's read-set.
-
-   Each push brings the client to exactly what its own scoped tree now shows
-   under its read-set: what the change makes visible is sent whole, with the
-   cells withheld earlier, what it hides is removed if it had been sent, and
-   nothing is said of what the subscriber never received (see
-   `update-for`). Returns `[registry messages]`."
+  "`sync.delivery/push` for the registry's replica."
   [reg deltas origin due?]
-  (let [replica (:replica (::opts reg))
-        nothing (joined replica [])
-        paths (into {}
-                    (map (fn [[at delta]] [at (delta-paths replica delta)]))
-                    deltas)]
-    (reduce-kv
-      (fn [[reg msgs] id sub]
-        (let [at (subscription/state-path reg sub)
-              hit? (path/affected? (:reads sub) (get paths at []))]
-          (if-not (and (subscription/replica? sub)
-                       (not (:missed? sub))
-                       (or hit? (due? sub)))
-            [reg msgs]
-            (let [r (evaluation/attempt
-                      (::opts reg)
-                      {:sub id}
-                      #(update-for reg sub (if hit? (get deltas at) nothing)))]
-              (cond
-                ;; no change to miss: looked at again after the next one
-                (and (evaluation/unavailable? r) (not hit?)) [reg msgs]
-                ;; nothing pushed; the client is told, and subscribes
-                ;; again: `resume` refuses a subscription that missed a
-                ;; push, so it gets a snapshot once the tree is back
-                (evaluation/unavailable? r)
-                  [(assoc-in reg [::subs id :missed?] true)
-                   (into msgs (message/unavailable-msgs sub id (second r)))]
-                :else (let [{:keys [held seen snapshot?] d :delta} r
-                            base (:version sub)
-                            v (inc base)
-                            reg (update-in reg
-                                           [::subs id]
-                                           assoc
-                                           :held held
-                                           :seen seen)]
-                        (if (and (not snapshot?)
-                                 (empty? (delta-paths replica d)))
-                          [reg msgs]
-                          [(assoc-in reg [::subs id :version] v)
-                           (conj msgs
-                                 (if snapshot?
-                                   {:type :snapshot
-                                    :sub id
-                                    :mode :replica
-                                    :version v
-                                    :delta d}
-                                   (cond-> {:type :push
-                                            :sub id
-                                            :base base
-                                            :version v
-                                            :delta d}
-                                     (some? origin) (assoc :origin
-                                                      origin))))])))))))
-      [reg []]
-      (::subs reg))))
+  (sg.flybot.lasagna.sync.delivery/push
+    (replica-fns (:replica (:sg.flybot.lasagna.sync/opts reg)))
+    reg
+    deltas
+    origin
+    due?))
 
 (defn- replica-snapshot
-  "A snapshot of subscription `id`, which starts what it has been sent
-   afresh: `:held` is the replica state its client then has, `:seen` what
-   `restrict` returned with it. Returns `[registry message]`."
+  "`sync.delivery/snapshot` for the registry's replica."
   [reg id]
-  (subscription/source-read! reg (get-in reg [::subs id]))
-  (let [replica (:replica (::opts reg))
-        sub (get-in reg [::subs id])
-        [delta seen]
-          (visible-now reg sub (visibility/shown-for (::opts reg) sub) nil)]
-    [(update-in reg
-                [::subs id]
-                assoc
-                :seen seen
-                :held (merge-delta replica (empty-state replica) delta))
-     {:type :snapshot
-      :sub id
-      :mode :replica
-      :version (:version sub)
-      :delta delta}]))
+  (sg.flybot.lasagna.sync.delivery/snapshot
+    (replica-fns (:replica (:sg.flybot.lasagna.sync/opts reg)))
+    reg
+    id))
 
 (def reads
   "`sg.flybot.lasagna.sync.path/reads`, which answers for it; here for those who call it here."
@@ -657,14 +444,12 @@
           (let [[reg snap] r] [reg (conj msgs snap)]))))))
 
 (defn- snapshot-digest
-  "Digest of the data a `:replica` subscription would get in a snapshot now."
+  "`sync.delivery/snapshot-digest` for the registry's replica."
   [reg sub]
-  (subscription/source-read! reg sub)
-  (let [r (:replica (::opts reg))
-        [shown _]
-          (visible-now reg sub (visibility/shown-for (::opts reg) sub) nil)]
-    (value/digest (as-data r (merge-delta r (empty-state r) shown))
-                  (:handlers (::opts reg)))))
+  (sg.flybot.lasagna.sync.delivery/snapshot-digest
+    (replica-fns (:replica (:sg.flybot.lasagna.sync/opts reg)))
+    reg
+    sub))
 
 (defn- recorded
   "Record every `:push` in `msgs` in its subscription's history."
