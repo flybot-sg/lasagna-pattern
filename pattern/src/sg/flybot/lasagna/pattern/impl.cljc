@@ -1742,15 +1742,23 @@
     (? :first f p) (? :sub f) (? :sub p f) (? :case :a p :b p) (? :case p :a p :b p)]
   )
 
+(defn- rewrite-node
+  "What the first of `rules` that matches `x` returns, false included, or `x`
+   when none does. A rule matches when it returns anything other than nil."
+  [rules x]
+  ;; in a vector, so that some does not pass over false
+  (if-let [[y] (some #(let [y (% x)] (when (some? y) [y])) rules)]
+    y
+    x))
+
 (defn rewrite-pattern
   "Rewrite syntax sugar to core patterns, inner patterns first, see
    `walk-patterns`.
-   Each rule is a fn: pattern -> core-pattern or nil"
+   Each rule is a fn: pattern -> core-pattern or nil. The first rule that
+   returns anything other than nil, false included, replaces the pattern; only
+   nil means no match."
   [ptn rules]
-  ((fn rewrite [x]
-     (let [x (walk-patterns rewrite x)]
-       (or (some #(% x) rules) x)))
-   ptn))
+  ((fn rewrite [x] (rewrite-node rules (walk-patterns rewrite x))) ptn))
 
 ^:rct/test
 (comment
@@ -2633,19 +2641,28 @@
 
 (defn apply-rules
   "Apply rules recursively throughout a data structure (bottom-up).
-   Each node is transformed by the first matching rule.
+   Each node is replaced by what the first matching rule returns. A rule
+   matches when it returns anything other than nil, false included; only nil
+   means no match.
    Returns the fully transformed structure."
   [rules data]
-  (walk/postwalk
-   (fn [x]
-     (or (some #(% x) rules) x))
-   data))
+  (walk/postwalk #(rewrite-node rules %) data))
 
 ^:rct/test
 (comment
   ;; bottom-up, the first rule that matches a node wins
   (apply-rules [(rule (* 2 ?x) (+ ?x ?x)) (rule (+ 0 ?x) ?x)] '(+ 0 (* 2 y))) ;=> '(+ y y)
   )
+
+^:rct/test
+(comment
+  (= (apply-rules [(rule (id ?x) ?x)] '[(id false) (id 1)]) [false 1])
+  ;=> true
+  (= (apply-rules [(rule (and ?x false) false)] '(and a false)) false)
+  ;=> true
+  (= (rewrite-pattern '[(never ?x) 1] [(rule (never ?x) false)]) [false 1])
+  ;=> true
+)
 
 (defmacro match-fn
   "Create a pattern-matching function.
