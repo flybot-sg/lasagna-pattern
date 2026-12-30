@@ -30,24 +30,26 @@
    client's event stream is not open (the client then reconnects). With
    several server processes, a client's POSTs must reach the process that
    holds its event stream, e.g. through sticky sessions."
-  (:require
-   [clojure.string :as str]
-   [sg.flybot.lasagna.remote.format :as format]
-   [sg.flybot.lasagna.remote.sync.chunk :as chunk]
-   [sg.flybot.lasagna.remote.sync.transport :as transport]
-   #?(:clj [sg.flybot.lasagna.remote.sync :as remote-sync])
-   #?(:clj [ring.core.protocols :as ring-protocols])
-   #?(:clj [ring.util.codec :as ring-codec]))
-  #?(:clj
-     (:import
-      [java.io ByteArrayOutputStream IOException InputStream OutputStream]
-      [java.nio ByteBuffer]
-      [java.net URI URLEncoder]
-      [java.net.http HttpClient HttpClient$Version HttpRequest HttpRequest$BodyPublishers
-       HttpResponse$BodyHandler HttpResponse$BodySubscribers HttpResponse$BodyHandlers]
-      [java.util.concurrent CountDownLatch Executors ExecutorService RejectedExecutionException
-       ScheduledExecutorService ThreadFactory TimeUnit Flow$Subscriber Flow$Subscription]
-      [java.util.function BiConsumer])))
+  (:require [clojure.string :as str]
+            [sg.flybot.lasagna.remote.format :as format]
+            [sg.flybot.lasagna.remote.sync.chunk :as chunk]
+            [sg.flybot.lasagna.remote.sync.transport :as transport]
+            #?@(:clj [[sg.flybot.lasagna.remote.sync :as remote-sync]
+                      [ring.core.protocols :as ring-protocols]
+                      [ring.util.codec :as ring-codec]])
+            [sg.flybot.lasagna.remote.sync :as remote-sync]
+            [ring.core.protocols :as ring-protocols])
+  #?(:clj (:import
+            [java.io ByteArrayOutputStream IOException InputStream OutputStream]
+            [java.nio ByteBuffer]
+            [java.net URI URLEncoder]
+            [java.net.http HttpClient HttpClient$Version HttpRequest
+             HttpRequest$BodyPublishers HttpResponse$BodyHandler
+             HttpResponse$BodySubscribers HttpResponse$BodyHandlers]
+            [java.util.concurrent CountDownLatch Executors ExecutorService
+             RejectedExecutionException ScheduledExecutorService ThreadFactory
+             TimeUnit Flow$Subscriber Flow$Subscription]
+            [java.util.function BiConsumer])))
 
 (def ^:private default-heartbeat-ms
   "How often the server writes a comment on an idle stream, so that a gone
@@ -98,6 +100,13 @@
         "event" [(assoc state :event value) nil]
         [state nil]))))
 
+#?(:clj
+     (def ^:private close-grace-ms
+       "How long a stream that is closed with messages left to write may go
+   without any part of one written, until it is cut off: a slow client gets
+   them all, and one that does not read does not hold its request forever."
+       30000))
+
 (defn- text-formats [fs] (remove format/binary? fs))
 
 ^:rct/test
@@ -133,10 +142,10 @@
    (defonce ^:private scheduler
      (delay (Executors/newSingleThreadScheduledExecutor daemons))))
 
-#?(:clj
-   (defonce ^:private writers
-     ;; heartbeats are written here: a slow stream cannot hold up the others
-     (delay (Executors/newCachedThreadPool daemons))))
+#?(:clj (defonce ^:private writers
+          ;; streams are written here, by one thread at most for each (see
+          ;; `stream`): a slow one holds up neither its senders nor the others
+          (delay (Executors/newCachedThreadPool daemons))))
 
 #?(:clj
    (defn- query-param
@@ -169,52 +178,128 @@
      {:status status :headers {"Content-Type" "text/plain"} :body body}))
 
 #?(:clj
-   (defn- stream
-     "The event stream of client `cid`, in `fmt`: a channel reported to
-      `hub` while it is open."
-     [hub cid request fmt heartbeat-ms async?]
-     {:status  200
-      :headers {"Content-Type"      "text/event-stream; charset=utf-8"
-                "Cache-Control"     "no-cache"
-                "X-Accel-Buffering" "no"}
-      :body
-      (reify ring-protocols/StreamableResponseBody
-        (write-body-to-stream [_ _ out]
-          (let [^OutputStream out out
-                closed (atom false)
-                done   (CountDownLatch. 1)
-                beat   (atom nil)
-                ch     (volatile! nil)
-                end!   (fn []
-                         (when (compare-and-set! closed false true)
-                           (some-> ^java.util.concurrent.Future @beat (.cancel false))
-                           ;; recovered here: the stream may be broken already
-                           (try (.close out) (catch IOException _ nil))
-                           (.countDown done)
-                           (transport/closed! hub cid @ch)))
-                write! (fn [^String s]
-                         (locking out
-                           (when-not @closed
-                             ;; recovered here: a client gone as we write
-                             ;; ends its stream, and nothing else
-                             (try (.write out (format/utf8-bytes s))
-                                  (.flush out)
-                                  (catch IOException _ (end!))))))]
-            (vreset! ch (reify transport/Channel
-                          (send! [_ msg] (write! (event (format/encode fmt msg))))
-                          (close! [_ _] (end!))
-                          (wire-format [_] fmt)))
-            ;; reported before the headers go, so that the client's first
-            ;; POST finds it connected
-            (transport/opened! hub cid request @ch)
-            (write! (event "format" (format/token fmt)))
-            (reset! beat (.scheduleAtFixedRate ^ScheduledExecutorService @scheduler
-                                               (fn [] (.execute ^ExecutorService @writers #(write! ":\n\n")))
-                                               (long heartbeat-ms) (long heartbeat-ms) TimeUnit/MILLISECONDS))
-            (when @closed (some-> ^java.util.concurrent.Future @beat (.cancel false)))
-            ;; the sync arity holds the request until the stream ends; the
-            ;; async one returns, and closing `out` completes the response
-            (when-not async? (.await done)))))}))
+     (defn- stream
+       "The event stream of client `cid`, in `fmt`: a channel reported to
+      `hub` while it is open.
+
+      Sending never waits for the client to read: events are queued, and
+      written in the order they were sent by one thread of `writers`, which
+      the stream holds only while it has some to write. A client that does
+      not read delays no other, and gets all of them once it reads again. A
+      heartbeat is left out while events are waiting or being written.
+      Closing the channel does not wait either: the stream ends at once when
+      all that was sent is written, and otherwise after writing it, however
+      long that takes in all, unless nothing of it gets written for
+      `close-grace-ms`."
+       [hub cid request fmt heartbeat-ms async?]
+       {:status 200
+        :headers {"Content-Type" "text/event-stream; charset=utf-8"
+                  "Cache-Control" "no-cache"
+                  "X-Accel-Buffering" "no"}
+        :body
+          (reify
+            ring-protocols/StreamableResponseBody
+              (write-body-to-stream [_ _ out]
+                (let [^OutputStream out out
+                      left (atom false) ; takes no more messages
+                      ended (atom false) ; `out` is closed
+                      done (CountDownLatch. 1)
+                      beat (atom nil)
+                      ch (volatile! nil)
+                      ;; fns to run in order, and how many are not done yet
+                      queue (java.util.concurrent.ConcurrentLinkedQueue.)
+                      pending (atom 0)
+                      owed (atom 0) ; events not written yet, but for heartbeats
+                      progress (atom 0) ; grows as parts of events are written
+                      leave! (fn []
+                               (when (compare-and-set! left false true)
+                                 (some-> ^java.util.concurrent.Future @beat
+                                         (.cancel false))
+                                 (transport/closed! hub cid @ch)))
+                      end! (fn []
+                             (when (compare-and-set! ended false true)
+                               ;; recovered here: the stream may be broken already
+                               (try (.close out) (catch IOException _ nil))
+                               (.countDown done)
+                               (leave!)))
+                      drain! (fn []
+                               ;; recovered here: a client gone as we write
+                               ;; ends its stream, and nothing else
+                               (try ((.poll queue)) (catch Throwable _ (end!)))
+                               (when (pos? (swap! pending dec)) (recur)))
+                      start! (fn [] (.execute ^ExecutorService @writers drain!))
+                      ;; true when nothing is draining the queue: the caller
+                      ;; then has to `start!` it
+                      enqueue! (fn [f] (.add queue f) (= 1 (swap! pending inc)))
+                      ;; in parts, so that a long event shows its progress
+                      put! (fn [^String s]
+                             (when-not @ended
+                               (let [^bytes bs (format/utf8-bytes s)
+                                     n (alength bs)]
+                                 (loop [i 0]
+                                   (when (< i n)
+                                     (let [k (min 8192 (- n i))]
+                                       (.write out bs (int i) (int k))
+                                       (swap! progress inc)
+                                       (recur (+ i k)))))
+                                 (.flush out))))
+                      enqueue-event! (fn [s]
+                                       (swap! owed inc)
+                                       (enqueue!
+                                         (fn [] (put! s) (swap! owed dec))))
+                      ;; ends the stream once a whole `close-grace-ms` goes by
+                      ;; with no progress since `seen`
+                      cut-off! (fn cut-off! [seen]
+                                 (.schedule ^ScheduledExecutorService @scheduler
+                                            ^Runnable
+                                            (fn []
+                                              (when-not @ended
+                                                (let [n @progress]
+                                                  (if (= n seen)
+                                                    (.execute ^ExecutorService
+                                                              @writers
+                                                              end!)
+                                                    (cut-off! n)))))
+                                            (long close-grace-ms)
+                                            TimeUnit/MILLISECONDS))]
+                  (vreset! ch
+                           (reify
+                             transport/Channel
+                               (send! [_ msg]
+                                 (let [s (event (format/encode fmt msg))]
+                                   (when-not @left
+                                     (when (enqueue-event! s) (start!)))))
+                               (close! [_ _]
+                                 (when-not @left
+                                   (leave!)
+                                   (if (zero? @owed)
+                                     ;; not queued: a heartbeat may be stuck
+                                     (.execute ^ExecutorService @writers end!)
+                                     (do (when (enqueue! end!) (start!))
+                                         (cut-off! @progress)))
+                                   nil))
+                               (wire-format [_] fmt)))
+                  ;; first in the queue, before any message can be sent
+                  (enqueue-event! (event "format" (format/token fmt)))
+                  ;; reported before the headers go, so that the client's first
+                  ;; POST finds it connected
+                  (transport/opened! hub cid request @ch)
+                  (start!)
+                  (reset! beat (.scheduleAtFixedRate
+                                 ^ScheduledExecutorService @scheduler
+                                 (fn []
+                                   (when (and (zero? @pending)
+                                              (enqueue! #(put! ":\n\n")))
+                                     (start!)))
+                                 (long heartbeat-ms)
+                                 (long heartbeat-ms)
+                                 TimeUnit/MILLISECONDS))
+                  (when @left
+                    (some-> ^java.util.concurrent.Future @beat
+                            (.cancel false)))
+                  ;; the sync arity holds the request until the stream ends; the
+                  ;; async one returns, and closing `out` completes the response
+                  (when-not async? (.await done)))))}))
 
 #?(:clj
    (defn- read-limited
@@ -343,6 +428,101 @@
   ;; a POST then: 409
   (:status (h (req :post :ct "application/edn" :body "{:type :unsubscribe :sub :x}"))) ;=> 409
   )
+
+^:rct/test
+(comment
+  (=
+    (let [call (fn [s & xs] (apply (requiring-resolve s) xs))
+          hub (remote-sync/start {:registry (call
+                                              'sg.flybot.lasagna.sync/registry)
+                                  :data (fn [_] {:n (keyword "a\rb")})})
+          until (fn [f]
+                  (loop [i 200]
+                    (or (f) (when (pos? i) (Thread/sleep 10) (recur (dec i))))))
+          h (handler hub {:heartbeat-ms 60000})
+          sink (java.io.ByteArrayOutputStream.)
+          res (h {:request-method :get :query-string "client=a&format=edn"})]
+      (future (ring-protocols/write-body-to-stream (:body res) res sink))
+      (until #(str/includes? (str sink) "data: edn"))
+      (transport/received! hub "a" {:type :subscribe :sub :s :pattern '{:n ?n}})
+      (until #(str/includes? (str sink) ":error"))
+      (let [answer {:error-sent (str/includes? (str sink) ":error")}]
+        (remote-sync/disconnect! hub "a")
+        answer))
+    {:error-sent true})
+  ;=> true
+  (= (let [call (fn [s & xs] (apply (requiring-resolve s) xs))
+           n (atom 1)
+           hub (remote-sync/start {:registry (call
+                                               'sg.flybot.lasagna.sync/registry)
+                                   :data (fn [_] {:n @n})})
+           until (fn [f]
+                   (loop [i 200]
+                     (or (f)
+                         (when (pos? i) (Thread/sleep 10) (recur (dec i))))))
+           h (handler hub {:heartbeat-ms 20})
+           stuck (atom false)
+           release (java.util.concurrent.CountDownLatch. 1)
+           out (proxy [java.io.OutputStream] []
+                 (write
+                   ([b] (when @stuck (.await release)))
+                   ([b o l] (when @stuck (.await release)))))
+           res (h {:request-method :get :query-string "client=a&format=edn"})
+           waiting (fn []
+                     (count (filter (fn [^Thread t]
+                                      (and (= "lasagna-sync-sse" (.getName t))
+                                           (= Thread$State/BLOCKED
+                                              (.getState t))))
+                              (keys (Thread/getAllStackTraces)))))]
+       (future (ring-protocols/write-body-to-stream (:body res) res out))
+       (until #(seq (remote-sync/clients hub)))
+       (Thread/sleep 100)
+       (reset! stuck true)
+       (Thread/sleep 1000)
+       (let [k (waiting)]
+         (.countDown release)
+         (remote-sync/disconnect! hub "a")
+         {:more-than-5-threads-waiting-on-one-stream (> k 5)}))
+     {:more-than-5-threads-waiting-on-one-stream false})
+  ;=> true
+  (= (let [call (fn [s & xs] (apply (requiring-resolve s) xs))
+           hub (remote-sync/start {:registry (call
+                                               'sg.flybot.lasagna.sync/registry)
+                                   :data (fn [_] {:n 1})})
+           until (fn [f]
+                   (loop [i 200]
+                     (or (f)
+                         (when (pos? i) (Thread/sleep 10) (recur (dec i))))))
+           h (handler hub {:heartbeat-ms 20})
+           stuck (atom false)
+           release (java.util.concurrent.CountDownLatch. 1)
+           out (proxy [java.io.OutputStream] []
+                 (write
+                   ([b] (when @stuck (.await release)))
+                   ([b o l] (when @stuck (.await release)))))
+           res (h {:request-method :get :query-string "client=a&format=edn"})
+           held (fn []
+                  (count (filter (fn [st]
+                                   (some
+                                     (fn [^StackTraceElement e]
+                                       (str/starts-with?
+                                         (.getClassName e)
+                                         "sg.flybot.lasagna.remote.sync.sse$"))
+                                     st))
+                           (vals (Thread/getAllStackTraces)))))]
+       (future (ring-protocols/write-body-to-stream (:body res) res out))
+       (until #(seq (remote-sync/clients hub)))
+       (Thread/sleep 100)
+       (let [before (held)]
+         (reset! stuck true)
+         (Thread/sleep 1200)
+         (let [k (- (held) before)]
+           (.countDown release)
+           (remote-sync/disconnect! hub "a")
+           {:more-than-5-threads-added-by-one-stuck-stream (> k 5)})))
+     {:more-than-5-threads-added-by-one-stuck-stream false})
+  ;=> true
+)
 
 ;;=============================================================================
 ;; Client (CLJ and CLJS)
