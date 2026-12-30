@@ -53,7 +53,8 @@
             sg.flybot.lasagna.sync.delivery
             sg.flybot.lasagna.sync.proposal
             sg.flybot.lasagna.sync.replication
-            sg.flybot.lasagna.sync.result))
+            sg.flybot.lasagna.sync.result
+            sg.flybot.lasagna.sync.resumption))
 
 (declare notify*)
 
@@ -335,50 +336,18 @@
     sub))
 
 (defn- recorded
-  "Record every `:push` in `msgs` in its subscription's history."
+  "`sync.resumption/recorded` with the registry's `History`."
   [[reg msgs]]
-  [(reduce (fn [reg {:keys [type sub] :as msg}]
-             (if (and (= :push type) (get-in reg [::subs sub :history]))
-               (update-in reg [::subs sub :history] record msg)
-               reg))
-           reg
-           msgs)
-   msgs])
+  (sg.flybot.lasagna.sync.resumption/recorded record [reg msgs]))
 
 (defn- resume
-  "Messages that bring a client holding `version` of existing subscription
-   `id` up to date without a snapshot: the pushes it missed, then
-   `:resumed`. Nil when that is not possible.
-
-   The missed pushes were cut down to the subscriber's tree at the time,
-   which may since have changed (`data` is the new one). For a `:replica`
-   subscription, `:resumed` carries the digest of the data a snapshot would
-   give now; a client whose data differs asks for a `:resync`, which drops
-   what it may no longer see."
-  [reg id {:keys [pattern mode scope version data]}]
-  (let [sub (get-in reg [::subs id])]
-    (when (and sub
-               (some? version)
-               (not (:missed? sub))
-               (= pattern (:pattern sub))
-               (= (or mode :view) (or (:mode sub) :view))
-               (= (vec scope) (vec (:scope sub))))
-      (let [missed (cond (= version (:version sub)) []
-                         (:history sub) (since (:history sub) version))]
-        (when (and missed
-                   (or (empty? missed)
-                       (= (:version sub) (:version (peek missed)))))
-          ;; a digest of a tree that cannot be read now: no resume, and the
-          ;; subscribe that follows tells the client it is unavailable
-          (let [d (when (subscription/replica? sub)
-                    (evaluation/attempt
-                      (::opts reg)
-                      {:sub id}
-                      #(snapshot-digest reg (assoc sub :data data))))]
-            (when-not (evaluation/unavailable? d)
-              (conj missed
-                    (cond-> {:type :resumed :sub id :version (:version sub)}
-                      (subscription/replica? sub) (assoc :digest d))))))))))
+  "`sync.resumption/resume` with the registry's `History` and replica."
+  [reg id asked]
+  (sg.flybot.lasagna.sync.resumption/resume since
+                                            (partial snapshot-digest reg)
+                                            reg
+                                            id
+                                            asked))
 
 (defn commit
   "Apply an accepted proposal, after your accept function persisted it.
@@ -642,9 +611,8 @@
   (diff (:delta (:sg.flybot.lasagna.sync/opts reg)) old new))
 
 (defn- resubscribed
-  "Existing subscription `id` taken up again by a client that `msgs` bring up
-   to date (see `resume`). A `:view` subscription follows its new tree at
-   once."
+  "`sync.resumption/resubscribed` with the registry's `ViewDelta` and
+   `History`."
   {:examples {[{:sg.flybot.lasagna.sync/subs
                   {:s {:mode :replica :version 1 :data {:a 1} :detached-at 5}}}
                :s {:data {:a 2} :retry true}
@@ -658,25 +626,13 @@
                 [{:sg.flybot.lasagna.sync/subs
                     {:s {:mode :replica :version 1 :data {:a 1} :retry? false}}}
                  [{:type :resumed :sub :s :version 1 :digest "d"}]]}}
-  [reg id {:keys [data retry]} msgs]
-  (let [reg (update-in reg
-                       [:sg.flybot.lasagna.sync/subs id]
-                       #(-> %
-                            (assoc :data data
-                                   :retry? (boolean retry))
-                            (dissoc :detached-at)))]
-    (if (sg.flybot.lasagna.sync.subscription/replica?
-          (get-in reg [:sg.flybot.lasagna.sync/subs id]))
-      [reg msgs]
-      (let [[reg msg] (sg.flybot.lasagna.sync.result/followed
-                        (partial difference reg)
-                        reg
-                        id
-                        {})
-            version (get-in reg [:sg.flybot.lasagna.sync/subs id :version])]
-        ;; only the new push: the missed ones are in the history already
-        [(first (recorded [reg [msg]]))
-         (sg.flybot.lasagna.sync.result/resumed-messages msgs version msg)]))))
+  [reg id sub-opts msgs]
+  (sg.flybot.lasagna.sync.resumption/resubscribed (partial difference reg)
+                                                  record
+                                                  reg
+                                                  id
+                                                  sub-opts
+                                                  msgs))
 
 (defn subscribe
   "Add subscription `id` and evaluate it once. Returns `[registry messages]`,
