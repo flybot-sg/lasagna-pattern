@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `?_*` at the end of a sequence pattern does not visit what is left, and a lazy sequence in which nothing is replaced is not copied. `[(?x* :take 3) ?_*]` realizes the first elements of a lazy sequence only, where it used to realize all. An `:opaque` value among those left is not in the result's `:opaque`.
 - `sg.flybot.pullable` is now `sg.flybot.lasagna.pattern`, and its `impl`, `malli`, `schema` and `util` are under it, e.g. `sg.flybot.pullable.malli` is now `sg.flybot.lasagna.pattern.malli`. Change the namespace in each `require` - [#82](https://github.com/flybot-sg/lasagna-pattern/issues/82).
 - `$` in a `match-fn` body is the matched value, not the raw input. It holds the `:default` values and the result of a transform such as `:regex`, a `:schema` trims it, and on an `ILookup` the matcher puts only the looked-up keys in it - [#64](https://github.com/flybot-sg/lasagna-pattern/issues/64).
 - With a `:schema`, a bound variable held every key of its value. The matcher now drops the undeclared keys - [#65](https://github.com/flybot-sg/lasagna-pattern/issues/65).
