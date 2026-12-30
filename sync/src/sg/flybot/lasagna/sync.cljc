@@ -50,7 +50,8 @@
             [sg.flybot.lasagna.sync.message :as message]
             [sg.flybot.lasagna.sync.subscription :as subscription]
             [sg.flybot.lasagna.sync.entity :as entity]
-            [sg.flybot.lasagna.sync.client-view :as client-view]))
+            [sg.flybot.lasagna.sync.client-view :as client-view]
+            sg.flybot.lasagna.sync.canonical))
 
 (declare notify*)
 
@@ -261,97 +262,30 @@
      (cond-> {::opts opts ::subs {}}
        (:replica opts) (assoc ::canonical (empty-state (:replica opts)))))))
 
+(defn- replica-fns
+  "What `sync.canonical` needs of `replica`, as the functions it is given."
+  [replica]
+  {:initial (fn [] (empty-state replica))
+   :merged (fn [state delta] (merge-delta replica state delta))
+   :edit (fn
+           ([state after] (local-delta replica state after))
+           ([state after paths] (local-delta replica state after paths)))
+   :data (fn [state] (as-data replica state))
+   :touched (fn [delta] (delta-paths replica delta))
+   :part (fn [state paths] (slice replica state paths))})
+
 (defn- entity-key
-  "The path segment `replica` stores `entity` under, when it is put at query
-   `q` of what is at `prefix`: its id, e.g. `{:post/id 1}`, in a declared
-   collection, else `q` itself. Nil when the entity does not say its id."
+  "`sync.canonical/entity-key` for `replica`."
   [replica prefix q entity]
-  (let [none (empty-state replica)]
-    (try (some-> (delta-paths replica
-                              (local-delta replica
-                                           none
-                                           (path/assoc-path (as-data replica
-                                                                     none)
-                                                            (conj prefix q)
-                                                            entity)))
-                 first
-                 (nth (count prefix)))
-         ;; the replica refuses an entity without an id
-         (catch #?(:clj Exception
-                   :cljs :default)
-           _
-           nil))))
-
-(defn- source-reads
-  "What source tree `src` has for read path `path`, and what became there of
-   the entities it finds in `state`: `sync.entity/source-reads` for
-   `replica`."
-  [replica realize state src path]
-  (sg.flybot.lasagna.sync.entity/source-reads
-    (partial entity-key replica)
-    (fn [prefix q]
-      (sg.flybot.lasagna.sync.entity/stored-keys
-        (as-data replica state)
-        (delta-paths replica (slice replica state [(conj prefix q)]))
-        prefix
-        q))
-    realize
-    src
-    path))
-
-(defn- incorporate
-  "Bring the canonical state up to date with the source at `paths`, each
-   read on its own, entities under their id whatever query finds them (see
-   `source-reads`). Where one path finds a value whole and another a part of
-   it, it is stored whole; a part found alone takes the place of a whole value
-   stored before. Returns `[state delta failed]`: delta nil when nothing
-   changed, `failed` the paths the source could not be read at (see
-   `from-tree`), left as they are."
-  [{:keys [replica source realize] :or {realize identity} :as opts} state paths]
-  (let [src (evaluation/attempt opts
-                                {:source (set paths)}
-                                #(evaluation/from-tree
-                                   (fn [] (evaluation/data-of source))))]
-    (if (evaluation/unavailable? src)
-      [state nil (set paths)]
-      (let [found-at (fn [path]
-                       (evaluation/from-tree
-                         #(source-reads replica realize state src path)))
-            [found left failed] (reduce (fn [[found left failed] path]
-                                          (let [r (evaluation/attempt
-                                                    opts
-                                                    {:source #{path}}
-                                                    #(found-at path))]
-                                            (if (evaluation/unavailable? r)
-                                              [found left (conj failed path)]
-                                              [(into found (:found r))
-                                               (into left (:left r)) failed])))
-                                  [[] [] #{}]
-                                  paths)
-            outer (into #{} (map first) found)
-            entries (into left (remove #(path/below? outer (first %))) found)
-            before (as-data replica state)
-            after (reduce (fn [data [p v]]
-                            (if (= ::absent v)
-                              (path/remove-path data (path/whole-around data p))
-                              (path/assoc-path data p v)))
-                    before
-                    entries)
-            delta (local-delta replica
-                               state
-                               after
-                               (map #(path/whole-around before (first %))
-                                 entries))]
-        (if (empty? (delta-paths replica delta))
-          [state nil failed]
-          [(merge-delta replica state delta) delta failed])))))
+  (sg.flybot.lasagna.sync.canonical/entity-key (replica-fns replica)
+                                               prefix
+                                               q
+                                               entity))
 
 (defn- joined
-  "One delta holding what `deltas`, merged in order, come to."
+  "`sync.canonical/joined` for `replica`."
   [replica deltas]
-  (slice replica
-         (reduce (partial merge-delta replica) (empty-state replica) deltas)
-         [[]]))
+  (sg.flybot.lasagna.sync.canonical/joined (replica-fns replica) deltas))
 
 (defn- shown-paths
   "The stored paths that read paths `paths` come to in a subscriber's own tree
@@ -573,112 +507,40 @@
       :version (:version sub)
       :delta delta}]))
 
-(defn- inside-value?
-  "Is `path` inside a value that `state` stores whole? Replica state holds
-   either the whole value or what is below it, not both.
-   `sync.entity/inside-value?` for `replica`."
-  [replica state path]
-  (sg.flybot.lasagna.sync.entity/inside-value?
-    (partial entity-key replica)
-    (as-data replica state)
-    (fn [] (delta-paths replica (slice replica state [(vec path)])))
-    path))
+(def reads
+  "`sg.flybot.lasagna.sync.path/reads`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.path/reads)
 
 (defn- set-apart
-  "Give read-set `reads` a canonical state of its own (`::apart`) when one of
-   its paths is inside a value the shared state stores whole, for another
-   subscription (see `inside-value?`). It starts from `held`, what a client
-   with that read-set holds, or empty when nil, and is to be read from the
-   source. No path of a read-set is below another, so a state of its own
-   never holds a value whole above what it reads. Returns the registry."
+  "`sync.canonical/set-apart` for the registry's replica."
   [reg reads held]
-  (let [replica (:replica (::opts reg))]
-    (if (or (contains? (::apart reg) reads)
-            (not-any? #(inside-value? replica (::canonical reg) %) reads))
-      reg
-      (assoc-in reg [::apart reads] (or held (empty-state replica))))))
-
-(defn- read-state
-  "Incorporate the source at `paths` into the canonical state at `at` (see
-   `state-path`). A path below another of them is covered by it, and read on
-   its own only when that one cannot be read. Returns `[registry delta
-   failed]`: delta nil when nothing changed, `failed` the paths the source
-   could not be read at."
-  [reg at paths]
-  (let [{:keys [replica] :as opts} (::opts reg)]
-    (loop [state (get-in reg at)
-           delta nil
-           unread #{}
-           paths (set paths)]
-      (if (empty? paths)
-        [(assoc-in reg at state) delta unread]
-        (let [outer (into #{} (remove #(path/below? paths %)) paths)
-              [state d failed] (incorporate opts state outer)]
-          (recur state
-                 (if (and delta d) (joined replica [delta d]) (or d delta))
-                 (into unread failed)
-                 (into #{} (filter #(path/below? failed %)) paths)))))))
+  (sg.flybot.lasagna.sync.canonical/set-apart
+    (replica-fns (:replica (:sg.flybot.lasagna.sync/opts reg)))
+    reg
+    reads
+    held))
 
 (defn- read-at
-  "Incorporate the source at `paths` into the shared canonical state, except
-   inside a value it stores whole, and into the states kept apart that read
-   there. A subscription whose reads turn out to be inside such a value is
-   set apart (see `set-apart`). The paths the source cannot be read at stay
-   unread (`::unread`), the others are read. Returns `[registry deltas]`,
-   deltas being `{state-path delta}` of the states that changed."
+  "`sync.canonical/read-at` for the registry's replica."
   [reg paths]
-  (let [replica (:replica (::opts reg))
-        [reg d failed] (read-state
-                         reg
-                         [::canonical]
-                         (remove #(inside-value? replica (::canonical reg) %)
-                           paths))
-        before (::apart reg)
-        reg (reduce #(set-apart %1 (:reads %2) (:held %2))
-              reg
-              (filter subscription/replica? (vals (::subs reg))))
-        [reg deltas failed]
-          (reduce (fn [[reg deltas failed] reads]
-                    (let [at [::apart reads]
-                          [reg d more] (read-state reg
-                                                   at
-                                                   (if (contains? before reads)
-                                                     (filter reads paths)
-                                                     reads))]
-                      [reg (cond-> deltas d (assoc at d)) (into failed more)]))
-            [reg (if d {[::canonical] d} {}) failed]
-            (keys (::apart reg)))
-        unread (into (reduce disj (set (::unread reg)) paths) failed)]
-    [(if (seq unread) (assoc reg ::unread unread) (dissoc reg ::unread))
-     deltas]))
+  (sg.flybot.lasagna.sync.canonical/read-at
+    (replica-fns (:replica (:sg.flybot.lasagna.sync/opts reg)))
+    reg
+    paths))
 
 (defn- join-deltas
-  "`{state-path delta}` maps `a` and `b` as one, `b` merged after `a`."
+  "`sync.canonical/join-deltas` for `replica`."
   [replica a b]
-  (merge-with #(joined replica [%1 %2]) a b))
+  (sg.flybot.lasagna.sync.canonical/join-deltas (replica-fns replica) a b))
 
 (defn- read-around
-  "Incorporate the source wherever the `:replica` subscriptions that `deltas`
-   (see `read-at`) can affect read, except at the paths `done` and those that
-   are unread. A push shows entities whole, as they are stored, so the
-   canonical states may not be behind there. Returns `[registry deltas]`,
-   with what changed there in the deltas."
+  "`sync.canonical/read-around` for the registry's replica."
   [reg deltas done]
-  (let [replica (:replica (::opts reg))]
-    (loop [reg reg
-           deltas deltas
-           done (into (set done) (::unread reg))]
-      (let [changed (into [] (mapcat #(delta-paths replica %)) (vals deltas))
-            more (into #{}
-                       (comp (filter subscription/replica?)
-                             (filter #(path/affected? (:reads %) changed))
-                             (mapcat :reads)
-                             (remove done))
-                       (vals (::subs reg)))]
-        (if (empty? more)
-          [reg deltas]
-          (let [[reg ds] (read-at reg more)]
-            (recur reg (join-deltas replica deltas ds) (into done more))))))))
+  (sg.flybot.lasagna.sync.canonical/read-around
+    (replica-fns (:replica (:sg.flybot.lasagna.sync/opts reg)))
+    reg
+    deltas
+    done))
 
 (defn- read-paths
   "Incorporate the source at `paths` (see `read-at`), and around what
@@ -851,35 +713,13 @@
                       (subscription/replica? sub) (assoc :digest d))))))))))
 
 (defn- merge-change
-  "Merge `delta`, a change from subscription `id`, into the canonical state of
-   that subscription, and into each other one what of it fits there: what is
-   not inside a value stored whole and, in a state kept apart, is at or below
-   its reads. The rest reaches those from the source. Returns `[registry
-   deltas]`, as `read-at` does."
+  "`sync.canonical/merge-change` for the registry's replica."
   [reg id delta]
-  (let [replica (:replica (::opts reg))
-        own (some->> (get-in reg [::subs id])
-                     (subscription/state-path reg))
-        paths (delta-paths replica delta)
-        whole (merge-delta replica (empty-state replica) delta)]
-    (reduce
-      (fn [[reg deltas] [k reads :as at]]
-        (let [state (get-in reg at)
-              fits? (fn [path]
-                      (and (or (= ::canonical k)
-                               (contains? reads path)
-                               (path/below? reads path))
-                           (not (inside-value? replica state path))))
-              all? (or (= own at) (every? fits? paths))
-              part (if all? delta (slice replica whole (filterv fits? paths)))
-              part-paths (delta-paths replica part)]
-          ;; a slice also holds what is above its paths, which may not fit
-          (if (or (empty? part-paths) (not (or all? (every? fits? part-paths))))
-            [reg deltas]
-            [(assoc-in reg at (merge-delta replica state part))
-             (assoc deltas at part)])))
-      [reg {}]
-      (cons [::canonical] (map #(vector ::apart %) (keys (::apart reg)))))))
+  (sg.flybot.lasagna.sync.canonical/merge-change
+    (replica-fns (:replica (:sg.flybot.lasagna.sync/opts reg)))
+    reg
+    id
+    delta))
 
 (defn commit
   "Apply an accepted proposal, after your accept function persisted it.
@@ -1778,10 +1618,6 @@
   (= (message/message-problem (range 101)) "a message is a map")
   ;=> true
 )
-
-(def reads
-  "`sg.flybot.lasagna.sync.path/reads`, which answers for it; here for those who call it here."
-  sg.flybot.lasagna.sync.path/reads)
 
 (def overlap?
   "`sg.flybot.lasagna.sync.path/overlap?`, which answers for it; here for those who call it here."
