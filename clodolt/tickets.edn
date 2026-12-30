@@ -289,6 +289,17 @@ It explains: 2-73, A :reject that does not encode reaches the client as an :erro
    :ticket/title "A change whose accept throws gets no :reject: the client reconnects and resends it for ever"
    :ticket/why "received! lets the exception go to the transport; over SSE the POST is a 500, which closes the client's channel, and resubscribe! sends the change again. The callback of change! is never called and no subscription of the client stays connected."}
 
+  {:ticket/id #uuid "17cfc38f-fbe8-4c24-b2cf-395e6bbf799b"
+   :ticket/about [sg.flybot.lasagna.sync.connection]
+   :ticket/number "shape-25"
+   :ticket/source "the names and sizes of the namespaces"
+   :ticket/state :found
+   :ticket/title "sg.flybot.lasagna.sync.connection is too large for one responsibility"
+   :ticket/type :shape
+   :ticket/why "What sg.flybot.lasagna.sync.connection does is split into namespaces within it, each with one responsibility, and none has more than 300 lines of code.
+
+It has 336 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
+
   {:ticket/id #uuid "18ae5a92-d970-452a-8831-d38ff9ff36bf"
    :ticket/about [sg.flybot.lasagna.sync.connection/resubscribe*!]
    :ticket/number "1-60"
@@ -786,6 +797,28 @@ It explains: 1-45, A :replica subscription that reads by another key than the id
    :ticket/title "A change made from :on-status :open reaches the server before its subscription and is refused"
    :ticket/why "on-open publishes the channel and calls on-status before resubscribe!, so when the server no longer has the subscription (restart, expiry) the change gets :unknown-subscription, a :reject that rolls the edit back."}
 
+  {:ticket/id #uuid "2bf7088f-f463-401d-a8e5-32684d0f00ca"
+   :ticket/about [sg.flybot.lasagna.remote.http]
+   :ticket/number "shape-21"
+   :ticket/source "the names and sizes of the namespaces"
+   :ticket/state :found
+   :ticket/title "sg.flybot.lasagna.remote.http is too large for one responsibility"
+   :ticket/type :shape
+   :ticket/why "What sg.flybot.lasagna.remote.http does is split into namespaces within it, each with one responsibility, and none has more than 300 lines of code.
+
+It has 411 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
+
+  {:ticket/id #uuid "2cdd9a4d-c4b6-42f6-a89e-61e838d5c62b"
+   :ticket/about [sg.flybot.kanban.server.connector.github]
+   :ticket/number "shape-13"
+   :ticket/source "the names and sizes of the namespaces"
+   :ticket/state :found
+   :ticket/title "sg.flybot.kanban.server.connector.github is too large for one responsibility"
+   :ticket/type :shape
+   :ticket/why "What sg.flybot.kanban.server.connector.github does is split into namespaces within it, each with one responsibility, and none has more than 300 lines of code.
+
+It has 465 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
+
   {:ticket/id #uuid "2d7edd6d-c1e3-49f5-87d4-8b9c8d8b8c77"
    :ticket/about [sg.flybot.lasagna.pattern.impl/apply-rules]
    :ticket/number "2-66"
@@ -947,6 +980,17 @@ It explains: 1-45, A :replica subscription that reads by another key than the id
    :ticket/title "An Error thrown by one subscriber's data tree (e.g. a failed :pre) stops notify! for all"
    :ticket/why "data-thunk, from-tree, attempt and evaluate* catch only Exception on the JVM, so an AssertionError leaves the swap! and nobody is sent anything, though a :data that throws is documented to make only that tree unavailable. remote's HTTP side catches Throwable for this."}
 
+  {:ticket/id #uuid "33334814-4d4c-4f39-a60e-49484ca7f0b8"
+   :ticket/about [sg.flybot.lasagna.remote.sync.sse]
+   :ticket/number "shape-20"
+   :ticket/source "the names and sizes of the namespaces"
+   :ticket/state :found
+   :ticket/title "sg.flybot.lasagna.remote.sync.sse is too large for one responsibility"
+   :ticket/type :shape
+   :ticket/why "What sg.flybot.lasagna.remote.sync.sse does is split into namespaces within it, each with one responsibility, and none has more than 300 lines of code.
+
+It has 532 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
+
   {:ticket/id #uuid "3480b6a5-80de-481d-94c1-c31429c4cdbc"
    :ticket/about [sg.flybot.lasagna.pattern]
    :ticket/note "ClojureScript only: cannot be shown on the JVM"
@@ -1060,6 +1104,17 @@ Found while another was mended."}
    :ticket/state :open
    :ticket/title "One nil or non-number at a :counter path in the source makes notify and subscribe throw for everyone"
    :ticket/why "counter-cell throws, and incorporate calls local-delta outside attempt, so the exception leaves notify for all subscriptions instead of being kept to that path, as an unreadable path is."}
+
+  {:ticket/id #uuid "3b8dba1b-b2bf-4b99-a55c-51aea3f874ed"
+   :ticket/about [sg.flybot.kanban.ui.core]
+   :ticket/number "shape-14"
+   :ticket/source "the names and sizes of the namespaces"
+   :ticket/state :found
+   :ticket/title "sg.flybot.kanban.ui.core is too large for one responsibility"
+   :ticket/type :shape
+   :ticket/why "What sg.flybot.kanban.ui.core does is split into namespaces within it, each with one responsibility, and none has more than 300 lines of code.
+
+It has 440 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
 
   {:ticket/id #uuid "3c1a6c88-685b-48f1-b3b0-93fc3f0d8077"
    :ticket/about [sg.flybot.lasagna.sync.server/start sg.flybot.lasagna.sync/handle sg.flybot.lasagna.sync/message-problem]
@@ -1210,6 +1265,17 @@ Found while another was mended."}
    :ticket/title "A lazy repeat at the end of a sequence takes quadratic time"
    :ticket/why "try-lengths tries each length in turn, though the last element must reach the end anyway: [?_ ?more*] takes 3 to 5 s for 8,000 items and does not finish in 100 s for 100,000. The greedy ?more*! gives the same result in 5 ms."}
 
+  {:ticket/id #uuid "4c82e206-0984-43c1-81a6-5fcda7c94826"
+   :ticket/about [sg.flybot.lasagna.sync]
+   :ticket/number "shape-23"
+   :ticket/source "the names and sizes of the namespaces"
+   :ticket/state :open
+   :ticket/title "sg.flybot.lasagna.sync is too large for one responsibility"
+   :ticket/type :shape
+   :ticket/why "What sg.flybot.lasagna.sync does is split into namespaces within it, each with one responsibility, and none has more than 300 lines of code.
+
+It has 1333 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
+
   {:ticket/id #uuid "4d38228d-be22-43a3-851a-bc42f8ae93ad"
    :ticket/about [sg.flybot.lasagna.sync]
    :ticket/fixed-by "vyyxuuwnttnloonslmkuryrsqpqlrtzu"
@@ -1276,6 +1342,17 @@ Found while another was mended."}
    :ticket/title "rule hides a pattern that does not compile: it silently never matches"
    :ticket/why "rule maps every failure to nil, also the constant failure of a pattern that did not compile, and never looks at compile-failure, so the error shows nowhere."}
 
+  {:ticket/id #uuid "53d63225-db89-4dec-a6b3-683051253769"
+   :ticket/about [sg.flybot.kanban.server.connector]
+   :ticket/number "shape-12"
+   :ticket/source "the names and sizes of the namespaces"
+   :ticket/state :found
+   :ticket/title "sg.flybot.kanban.server.connector is too large for one responsibility"
+   :ticket/type :shape
+   :ticket/why "What sg.flybot.kanban.server.connector does is split into namespaces within it, each with one responsibility, and none has more than 300 lines of code.
+
+It has 513 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
+
   {:ticket/id #uuid "55495db5-d3e0-4655-94c3-c2b71d92db76"
    :ticket/about [sg.flybot.lasagna.pattern.impl/try-lengths]
    :ticket/number "1-14"
@@ -1303,6 +1380,17 @@ Found while another was mended."}
    :ticket/state :open
    :ticket/title "A repeat does not try another length when binding its own variable conflicts"
    :ticket/why "The bind of sym comes after the loop has settled on a length, so its conflict is the final result and a length that matches is never tried."}
+
+  {:ticket/id #uuid "560dfa10-6509-461f-8667-49b9f5fac0e2"
+   :ticket/about [sg.flybot.flybot-site.server.system.db]
+   :ticket/number "shape-9"
+   :ticket/source "the names and sizes of the namespaces"
+   :ticket/state :found
+   :ticket/title "sg.flybot.flybot-site.server.system.db is too large for one responsibility"
+   :ticket/type :shape
+   :ticket/why "What sg.flybot.flybot-site.server.system.db does is split into namespaces within it, each with one responsibility, and none has more than 300 lines of code.
+
+It has 599 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
 
   {:ticket/id #uuid "5c5813e5-c84f-4b48-90f7-ec7d2b750a0f"
    :ticket/about [sg.flybot.lasagna.sync/subscribe]
@@ -1386,6 +1474,17 @@ Found while another was mended."}
    :ticket/state :open
    :ticket/title "A :subscribe handled while its client's channel closes leaves a subscription nothing removes"
    :ticket/why "received! looks the client up and then subscribes; closed! in between detaches only what exists at that moment, so the new subscription has no :detached-at and expire! never drops it."}
+
+  {:ticket/id #uuid "5d3bec3b-0518-4d91-9b62-362dfce2cc12"
+   :ticket/about [sg.flybot.kanban.ui.core.views]
+   :ticket/number "shape-15"
+   :ticket/source "the names and sizes of the namespaces"
+   :ticket/state :found
+   :ticket/title "sg.flybot.kanban.ui.core.views is too large for one responsibility"
+   :ticket/type :shape
+   :ticket/why "What sg.flybot.kanban.ui.core.views does is split into namespaces within it, each with one responsibility, and none has more than 300 lines of code.
+
+It has 427 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
 
   {:ticket/id #uuid "5d53d881-1b02-4f28-b812-4f9a8e12eafa"
    :ticket/about [sg.flybot.lasagna.sync.lww/put]
@@ -1974,6 +2073,17 @@ Found while another was mended."}
    :ticket/title "apply-rules ignores a rule that rewrites to false"
    :ticket/why "(or (some #(% x) rules) x) takes a falsy template for no match, so the node stays as it was."}
 
+  {:ticket/id #uuid "727fee99-0308-456d-ac5c-cefc880f88bc"
+   :ticket/about [sg.flybot.lasagna.remote.sync]
+   :ticket/number "shape-22"
+   :ticket/source "the names and sizes of the namespaces"
+   :ticket/state :found
+   :ticket/title "sg.flybot.lasagna.remote.sync is too large for one responsibility"
+   :ticket/type :shape
+   :ticket/why "What sg.flybot.lasagna.remote.sync does is split into namespaces within it, each with one responsibility, and none has more than 300 lines of code.
+
+It has 306 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
+
   {:ticket/id #uuid "72d8a6be-09ba-4864-a340-fbdeca0efff4"
    :ticket/about [sg.flybot.lasagna.sync/refresh]
    :ticket/note "deliver-changed! in connection.cljc has the same gap: it compares with the last result and forgets the error in between."
@@ -2058,6 +2168,17 @@ Found while another was mended."}
    :ticket/title "A :view subscription whose first answer is :match-failure is forgotten by the client but kept by the server"
    :ticket/why "The registry keeps a subscription that does not match yet and sends its snapshot later, but the connection takes any first :error as final, drops all later messages and sends no :unsubscribe."}
 
+  {:ticket/id #uuid "7c6fec10-7952-46d1-baa3-a1b4dce53df2"
+   :ticket/about [sg.flybot.flybot-site.server.system]
+   :ticket/number "shape-10"
+   :ticket/source "the names and sizes of the namespaces"
+   :ticket/state :found
+   :ticket/title "sg.flybot.flybot-site.server.system is too large for one responsibility"
+   :ticket/type :shape
+   :ticket/why "What sg.flybot.flybot-site.server.system does is split into namespaces within it, each with one responsibility, and none has more than 300 lines of code.
+
+It has 400 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
+
   {:ticket/id #uuid "7f876a61-dc6d-4878-8c8b-af3421ef71ac"
    :ticket/about [sg.flybot.lasagna.sync/reads]
    :ticket/number "1-42"
@@ -2104,6 +2225,17 @@ Found while another was mended."}
 In all four runs, after a change, two entities in the source match {:slug \"x\"} and the subscriber's tree hides the first; the client ends with nil (or an empty :posts) instead of the visible one. :f3 shows the same subscription delivering post 2 correctly before the change, then nothing where post 3 is due; it happens with both entity-coll and a custom ILookup source, which fits the finders' account that only the source lookup's single match is read into the canonical state.
 
 Found while another was mended."}
+
+  {:ticket/id #uuid "8664c421-03ea-45c0-ae17-02e28792b16e"
+   :ticket/about [sg.flybot.flybot-site.ui.core.views]
+   :ticket/number "shape-8"
+   :ticket/source "the names and sizes of the namespaces"
+   :ticket/state :found
+   :ticket/title "sg.flybot.flybot-site.ui.core.views is too large for one responsibility"
+   :ticket/type :shape
+   :ticket/why "What sg.flybot.flybot-site.ui.core.views does is split into namespaces within it, each with one responsibility, and none has more than 300 lines of code.
+
+It has 938 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
 
   {:ticket/id #uuid "8859316a-071c-4b8b-9142-594a5a1fe221"
    :ticket/about [sg.flybot.lasagna.sync.lww/path-problem]
@@ -2335,6 +2467,17 @@ It explains: 1-48, An entity that a data change makes visible is sent only in pa
    :ticket/why "start: ((::start (meta m) m) mr) bypasses the wrapper of wrap-with-schema-filter, which still has the ::start of the inner :or, so nested undeclared keys come out
 
 Found while another was mended."}
+
+  {:ticket/id #uuid "9b8a7f63-2901-4266-a7bc-8a40631299c8"
+   :ticket/about [sg.flybot.lasagna.pattern.schema]
+   :ticket/number "shape-19"
+   :ticket/source "the names and sizes of the namespaces"
+   :ticket/state :found
+   :ticket/title "sg.flybot.lasagna.pattern.schema is too large for one responsibility"
+   :ticket/type :shape
+   :ticket/why "What sg.flybot.lasagna.pattern.schema does is split into namespaces within it, each with one responsibility, and none has more than 300 lines of code.
+
+It has 609 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
 
   {:ticket/id #uuid "9bde813b-ff00-4b69-b88f-766a835ec34a"
    :ticket/about [sg.flybot.lasagna.pattern.impl/match-fn]
@@ -3149,6 +3292,17 @@ Found while another was mended."}
    :ticket/type :shape
    :ticket/why "hlc defines the form [wall-ms counter] and how far the counter goes, while lww/hlc? checks that form itself and has to probe tick to learn the limit. A predicate for a valid timestamp in sg.flybot.lasagna.sync.hlc, beside tick and observe, would keep form and limit in one place, and could also decide about wall times of 2^53-1 ms or more. lww would then only call it and turn a false into :invalid-delta."}
 
+  {:ticket/id #uuid "c3f52b2b-f884-4a69-81cb-36c8f75de254"
+   :ticket/about [sg.flybot.kanban.server.system.db]
+   :ticket/number "shape-16"
+   :ticket/source "the names and sizes of the namespaces"
+   :ticket/state :found
+   :ticket/title "sg.flybot.kanban.server.system.db is too large for one responsibility"
+   :ticket/type :shape
+   :ticket/why "What sg.flybot.kanban.server.system.db does is split into namespaces within it, each with one responsibility, and none has more than 300 lines of code.
+
+It has 313 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
+
   {:ticket/id #uuid "c5b413c4-5ddc-4a4e-b5ac-63e3bdd3acec"
    :ticket/about [sg.flybot.lasagna.sync.lww/hlc?]
    :ticket/fixed-by "mrzlpqoksvootlwxqptzqqoslvlyqsrw"
@@ -3318,6 +3472,28 @@ Found while another was mended."}
    :ticket/state :fixed
    :ticket/title "handle and message-problem throw on a list message instead of answering :bad-message"
    :ticket/why "Both destructure the message as a map before testing map?; destructuring a list with an odd number of elements throws, as in server/receive!."}
+
+  {:ticket/id #uuid "cb99062e-5b3b-4c82-84b8-3ddd78f852b0"
+   :ticket/about [sg.flybot.kanban.server.system]
+   :ticket/number "shape-17"
+   :ticket/source "the names and sizes of the namespaces"
+   :ticket/state :found
+   :ticket/title "sg.flybot.kanban.server.system is too large for one responsibility"
+   :ticket/type :shape
+   :ticket/why "What sg.flybot.kanban.server.system does is split into namespaces within it, each with one responsibility, and none has more than 300 lines of code.
+
+It has 305 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
+
+  {:ticket/id #uuid "d056e1e7-0180-429a-9bcd-0cc30f981bd4"
+   :ticket/about [sg.flybot.lasagna.pattern.impl]
+   :ticket/number "shape-18"
+   :ticket/source "the names and sizes of the namespaces"
+   :ticket/state :found
+   :ticket/title "sg.flybot.lasagna.pattern.impl is too large for one responsibility"
+   :ticket/type :shape
+   :ticket/why "What sg.flybot.lasagna.pattern.impl does is split into namespaces within it, each with one responsibility, and none has more than 300 lines of code.
+
+It has 1242 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
 
   {:ticket/id #uuid "d465f99d-c766-4ec1-8dfa-de414a981885"
    :ticket/about [sg.flybot.lasagna.pattern.schema/accepts?]
@@ -3844,6 +4020,17 @@ Found while another was mended."}
    :ticket/title "A change with an entity id of another type makes the server throw instead of answering"
    :ticket/why "validate does not limit the type of an id, and get-path scans the merged collection in id order, so compare of a string and a number throws a ClassCastException out of receive!. The client gets no :reject and resends at each reconnect."}
 
+  {:ticket/id #uuid "f105bf12-1b9f-4467-8dc2-8e880ee963b2"
+   :ticket/about [sg.flybot.lasagna.sync.lww]
+   :ticket/number "shape-24"
+   :ticket/source "the names and sizes of the namespaces"
+   :ticket/state :found
+   :ticket/title "sg.flybot.lasagna.sync.lww is too large for one responsibility"
+   :ticket/type :shape
+   :ticket/why "What sg.flybot.lasagna.sync.lww does is split into namespaces within it, each with one responsibility, and none has more than 300 lines of code.
+
+It has 554 lines of code, docstrings, comments and :examples aside; more than 300 say that it holds several responsibilities."}
+
   {:ticket/id #uuid "f2dc894c-baef-4065-945e-95f12e2fc923"
    :ticket/about [sg.flybot.lasagna.sync/receive sg.flybot.lasagna.sync/resume sg.flybot.lasagna.sync/subscribe]
    :ticket/explains [{:ticket/id #uuid "39b5d92d-8bec-41fd-a970-6b807f3ab823"} {:ticket/id #uuid "5c5813e5-c84f-4b48-90f7-ec7d2b750a0f"} {:ticket/id #uuid "b25f3995-4c32-4d2c-913e-0b8ead518b7c"}]
@@ -3857,6 +4044,17 @@ Found while another was mended."}
 Refresh, subscribe, resume and the client's receive each judge currentness from different parts: a bare number, the last result, or the last error. An error in between, a restarted numbering or a missed replay therefore passes for current. One versioned state, holding the instance, the number and the result or error, would settle it in a single comparison.
 
 It explains: 1-53, The retry of a :view subscription that is still unavailable is answered :resumed, so the client stops retrying and stays stale; 1-52, Versions restart at 1 for each new subscription, so a :view client can resume a different one and keep old data; 2-88, :resumed clears :stale? of a :view although the client holds an older version."}
+
+  {:ticket/id #uuid "f68af8f9-ac19-472a-8be9-6dbc243344de"
+   :ticket/about [sg.flybot.kanban.server.connector sg.flybot.kanban.server.system]
+   :ticket/number "shape-11"
+   :ticket/source "the names and sizes of the namespaces"
+   :ticket/state :found
+   :ticket/title "No namespace answers for sg.flybot.kanban.server"
+   :ticket/type :shape
+   :ticket/why "A namespace sg.flybot.kanban.server says what sg.flybot.kanban.server.connector and sg.flybot.kanban.server.system are for together, and holds what is of both.
+
+In examples/kanban, connector and system are within sg.flybot.kanban.server by their names, and no namespace is: what takes both has no owner."}
 
   {:ticket/id #uuid "f8c8e2c2-96cc-41e9-a6fa-40e7b7f25e2d"
    :ticket/about [sg.flybot.lasagna.remote.sync.sse/stream]
