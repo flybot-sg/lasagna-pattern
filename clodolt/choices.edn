@@ -33,6 +33,16 @@
    :choice/ticket "2-74"
    :choice/why "The ruling left the form open. The mend's note says that nil or a plain string could be the id of another subscription of the same client, which would then take the error for its own, while the printed text still lets the client see which id was meant."}
 
+  {:choice/id #uuid "1d4b7e31-2471-45cc-b153-26b4f387e9fd"
+   :choice/about [sg.flybot.lasagna.pattern.impl/settles? sg.flybot.lasagna.pattern.impl/try-lengths]
+   :choice/choice "Only if a test has already met a value that may not be looked into. Otherwise the search ends at once with the binding conflict, as before, even if another length would have matched or would have met such a value. The same pattern can therefore find a match in a list with an error value that it would not look for in a list without one."
+   :choice/number "choice-15"
+   :choice/others ["Always stop at the first conflict, also when such a value was met before" "Always try the other lengths after a conflict, so that any length that fits is found"]
+   :choice/question "If one length of a variable-length part fits the rest of the list but its items conflict with a value the same variable already has, are the other lengths still tried?"
+   :choice/state :stands
+   :choice/ticket "1-12"
+   :choice/why "The ruling wants any matching length to be taken over an :opaque failure, while the mend's note wants every answer without an opaque value to stay as it was."}
+
   {:choice/id #uuid "4684c5ab-523b-41f5-89ca-b9bf16a7bbd2"
    :choice/about [sg.flybot.lasagna.remote.sync/encode-errors sg.flybot.lasagna.remote.sync/start]
    :choice/choice "It gets the general :encode error with the message \"Internal server error\", in place of the original one. The client is not told that its own message was malformed. The server's error handler is told only of the encoding failure, not of the original reason."
@@ -53,6 +63,16 @@
    :choice/ticket "2-94"
    :choice/why "The ruling asked only that both orders of arrival agree, and left open which edit wins. The mend's note says the time is not moved ahead so that a change refused because the clock was far ahead does not hold up those made once it is right."}
 
+  {:choice/id #uuid "878f8c2e-f8a3-4939-b155-b884c442abd3"
+   :choice/about [sg.flybot.lasagna.pattern.impl/mzrepeat sg.flybot.lasagna.pattern.impl/try-lengths]
+   :choice/choice "The first one met in the search. The element that stopped the variable-length part from growing comes first, then the failures of the lengths in the order they are tried, shortest first for a lazy part and longest first for a greedy one. Only that one is reported, so a remote caller sees one error with its path, and which one can depend on whether the part is lazy or greedy."
+   :choice/number "choice-14"
+   :choice/others ["Name the one of the attempt that got furthest into the list or deepest into the data" "Name the one that stands earliest in the list" "Report all the values that were met"]
+   :choice/question "When a list pattern with a variable-length part could fail on several values that may not be looked into (such as error values), which one does the failure name?"
+   :choice/state :stands
+   :choice/ticket "1-12"
+   :choice/why "The ruling says that which of two such values is named is not promised. The mend carries the first failure along through the search and needs no comparison between them."}
+
   {:choice/id #uuid "8b1f67da-d495-48bd-bead-f6a86b86aecd"
    :choice/about [sg.flybot.lasagna.sync.lww/counter-cell sg.flybot.lasagna.sync.lww/merge-counters sg.flybot.lasagna.sync.lww/replica]
    :choice/choice "One entry for every change ever made to it, kept and sent to subscribers until the state is rebuilt from the source. A counter that changes often therefore grows without limit in between."
@@ -62,6 +82,16 @@
    :choice/state :stands
    :choice/ticket "1-65"
    :choice/why "With its own tag, a refused change can be dropped whole and a resent one adds only itself. Sets already keep a tag for each add in the same way."}
+
+  {:choice/id #uuid "9e9b1fc3-fa67-4dfb-aa31-8f18622ae112"
+   :choice/about [sg.flybot.lasagna.pattern.impl/take-length]
+   :choice/choice "To the first such value among the items the variable-length part took. If the items hold none, because it was the variable's earlier value that could not be looked into, it points to where these items start, not to where the earlier value was found."
+   :choice/number "choice-16"
+   :choice/others ["Give no path, as before" "Point to the list as a whole" "Point to the place where the variable was first bound to the value that may not be looked into"]
+   :choice/question "When a variable used twice cannot be compared because one side holds a value that may not be looked into, which place in the list does the failure point to?"
+   :choice/state :stands
+   :choice/ticket "1-12"
+   :choice/why "The ruling asks for the path of the opaque element, which is known when it is among the items. For the other case it names no place, and the mend uses the position where the comparison was made."}
 
   {:choice/id #uuid "b85f0445-565a-4c78-88ce-9224f9888e9f"
    :choice/about [sg.flybot.lasagna.sync.server/claim-change sg.flybot.lasagna.sync.server/receive-change! sg.flybot.lasagna.sync.server/release-change sg.flybot.lasagna.sync.server/start]

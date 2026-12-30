@@ -983,24 +983,41 @@
   ;=>> [{:val [nil :end]} {:reason "expected end of sequence"}]
   )
 
+(defn- stopping-failure
+  "The :opaque failure in `result`, what a matcher gave for the element at
+   `index`, with that index in its path. Else nil."
+  {:examples {[nil 1] nil
+              [(vmr 1) 1] nil
+              [(fail "r" :val 1) 1] nil
+              [(fail "r" :opaque 1) 0] (fail "r" :opaque 1 [0] 1)
+              [(fail "r" :opaque 1 [:a] 1) 2] (fail "r" :opaque 1 [2 :a] 2)}}
+  [result index]
+  (when (= :opaque (:matcher-type result)) (nest-failure result index)))
+
 (defn- try-match-elements
   "Try to match elements from zipper using child matcher.
    Returns [items positions opaques] where items are matched elements,
    positions the zippers at each and after the last, and opaques maps an
-   item's index to the opaque values it met, by their path in the sequence."
+   item's index to the opaque values it met, by their path in the sequence.
+   Its metadata holds, as ::opaque-failure, the failure of the element that
+   ended the items when a test of it met an opaque value."
   [child zmr max-len]
   (loop [items []
          positions [(:val zmr)]
          opaques {}]
     (let [z (peek positions)
-          result (when-not (or (and max-len (>= (count items) max-len)) (zip/end? z))
+          result (when-not (or (and max-len (>= (count items) max-len))
+                               (zip/end? z))
                    (child (assoc (without-opaque zmr) :val (zip/node z))))]
       (if (or (nil? result) (failure? result))
-        [items positions opaques]
+        (with-meta [items positions opaques]
+          {::opaque-failure (stopping-failure result (index-of z))})
         (recur (conj items (:val result))
                (conj positions (zip-advance z))
                (cond-> opaques
-                 (:opaque result) (assoc (count items) (:opaque (nest-opaque result (index-of z))))))))))
+                 (:opaque result) (assoc (count items)
+                                    (:opaque (nest-opaque result
+                                                          (index-of z))))))))))
 
 ^:rct/test
 (comment
@@ -1017,25 +1034,81 @@
   ;=> {1 {[2] :e}}
   )
 
+(defn- take-length
+  "`zmr` with what `attempt`, the match of the rest after the first `len`
+   items, bound and met, and with these items bound to `sym` when there is
+   one. A failure when `sym` has another value: an :opaque one has the path of
+   the first opaque value in the items, or else of their start.
+   The vector is what try-match-elements returns."
+  {:examples {;; binds the items, or nothing without sym
+              [(vmr [nil nil]) [[1 2] [[nil nil]] {}] 1 (vmr [nil :end]) 'a]
+                (vmr [nil nil] '{a [1]})
+              [(vmr [nil nil]) [[1 2] [[nil nil]] {}] 1 (vmr [nil :end]) nil]
+                (vmr [nil nil])
+              ;; sym has another value
+              [(vmr [nil nil] '{a 1}) [[1] [[nil nil]] {}] 1
+               (vmr [nil :end] '{a 1}) 'a]
+                (fail "binding conflict for 'a'" :bind [nil nil])
+              ;; and an item holds an opaque value
+              [(vmr [nil nil] '{a 1}) [[:e] [[nil nil]] {0 {[0 :b] :e}}] 1
+               (vmr [nil :end] '{a 1}) 'a]
+                (fail "a test met an opaque value" :opaque :e [0 :b] 0)}}
+  [zmr [items positions opaques] len attempt sym]
+  (let [met (apply merge (keep (fn [[i o]] (when (< i len) o)) opaques))
+        result (cond-> (merge-vars zmr
+                                   (cond-> attempt
+                                     met (update :opaque merge met)))
+                 sym (-bind sym (unknown-or met (take len items))))]
+    (cond-> result
+      (= :opaque (:matcher-type result))
+        (assoc :path (or (ffirst met) [(index-of (first positions))])))))
+
+(defn- settles?
+  "Whether no other length is tried after one that gave `result`: it matches,
+   or the rest matched, as `attempt` tells, but its items do not fit their
+   variable. With an `opaque-fail`, the :opaque failure of a length, only a
+   match settles."
+  {:examples {[(vmr 1) (vmr 1) nil] true
+              [(vmr 1) (vmr 1) (fail "r" :opaque 1)] true
+              [(vmr 1) (fail "r" :bind 1) nil] true
+              [(vmr 1) (fail "r" :bind 1) (fail "r" :opaque 1)] false
+              [(fail "r" :val 1) (fail "r" :val 1) nil] false
+              [(fail "r" :opaque 1) (fail "r" :opaque 1) (fail "r" :opaque 1)]
+                false}}
+  [attempt result opaque-fail]
+  (or (not (failure? result))
+      (and (not (failure? attempt)) (nil? opaque-fail))))
+
 (defn- try-lengths
   "Try matching at different lengths in order, gives first success or failure:
    a step, which suspends when `nxt-matcher` may, as remember-failures does.
+   When no length matches, the failure is the first :opaque one, if any: that
+   of the element that ended the items, or of a length.
    `lengths` is a seq of lengths to try (e.g., (range min max) or (range max min -1)).
-   `items`, `positions` and `opaques` are what try-match-elements returns."
-  [zmr [items positions opaques :as found] lengths nxt-matcher sym]
-  (if-let [[len & more] (seq lengths)]
-    (then nxt-matcher
-          (assoc zmr :val (nth positions len))
-          (fn [attempt]
-            (if (failure? attempt)
-              (try-lengths zmr found more nxt-matcher sym)
-              (let [met (apply merge
-                          (keep (fn [[i o]] (when (< i len) o)) opaques))]
-                (cond-> (merge-vars zmr
-                                    (cond-> attempt
-                                      met (update :opaque merge met)))
-                  sym (-bind sym (unknown-or met (take len items))))))))
-    (fail "no length worked" :subseq items)))
+   `found` is what try-match-elements returns. `opaque-fail` is the :opaque
+   failure so far."
+  ([zmr found lengths nxt-matcher sym]
+   (try-lengths zmr
+                found
+                lengths
+                nxt-matcher
+                sym
+                (::opaque-failure (meta found))))
+  ([zmr [items positions :as found] lengths nxt-matcher sym opaque-fail]
+   (if-let [[len & more] (seq lengths)]
+     (then nxt-matcher
+           (assoc zmr :val (nth positions len))
+           (fn [attempt]
+             (let [result (if (failure? attempt)
+                            attempt
+                            (take-length zmr found len attempt sym))
+                   opaque-fail (or opaque-fail
+                                   (when (= :opaque (:matcher-type result))
+                                     result))]
+               (if (settles? attempt result opaque-fail)
+                 result
+                 (try-lengths zmr found more nxt-matcher sym opaque-fail)))))
+     (or opaque-fail (fail "no length worked" :subseq items)))))
 
 ^:rct/test
 (comment
@@ -1073,7 +1146,10 @@
   Options:
    - `max-len` if it's length is flexible (nil means unbounded - uses actual sequence length)
    - `greedy?` if true, match maximum first then backtrack; if false, match minimum first
-   - `sym` if we bind the whole sub-seq to a symbol"
+   - `sym` if we bind the whole sub-seq to a symbol
+  With a flexible length, it takes any length that matches. When none does, it
+  fails with :opaque, with the path and value of the opaque element, if an
+  attempt failed because a test met an opaque value or an Unknown."
   ([child min-len {:keys [max-len greedy? sym] :as opts}]
    (let [zc (mzone child)]
      (if (contains? opts :max-len)
@@ -1098,10 +1174,11 @@
                              (try-match-elements child zmr max-len)
                            item-count (count items)]
                        (if (< item-count min-len)
-                         (fail (str "need at least " min-len
-                                    " elements, got " item-count)
-                               :subseq
-                               items)
+                         (or (::opaque-failure (meta found))
+                             (fail (str "need at least " min-len
+                                        " elements, got " item-count)
+                                   :subseq
+                                   items))
                          ;; Generate length sequence based on greedy vs lazy
                          (let [lengths (if greedy?
                                          (range item-count (dec min-len) -1)
@@ -1145,6 +1222,26 @@
                  (vmr [1 2])))
     [false true])
   ;=> '[{a () r [1 2]} {a (1 2) r []}]
+)
+
+^:rct/test
+(comment
+  (= (select-keys ((compile-pattern '[(?_ :skip 1) :x] {:opaque :error})
+                    (vmr [:a {:error 1}]))
+                  [:matcher-type :path :value])
+     {:matcher-type :opaque :path [1] :value {:error 1}})
+  ;=> true
+  (= (select-keys ((compile-pattern '[?b ?b*! :x ?_*] {:opaque :error})
+                    (vmr [:k :m :x {:error 1}]))
+                  [:matcher-type :path :value])
+     {:matcher-type :opaque :path [3] :value {:error 1}})
+  ;=> true
+  (= (select-keys ((compile-pattern '[?_* (?a+ :when keyword?)]
+                                    {:opaque :error})
+                    (vmr [1 {:error 1}]))
+                  [:matcher-type :path :value])
+     {:matcher-type :opaque :path [1] :value {:error 1}})
+  ;=> true
 )
 
 (defn mzfilter
