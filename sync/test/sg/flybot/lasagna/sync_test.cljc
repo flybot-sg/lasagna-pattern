@@ -12,7 +12,8 @@
             [sg.flybot.lasagna.sync.server :as server]
             [sg.flybot.lasagna.sync.store :as store]
             [sg.flybot.lasagna.sync.evaluation :as evaluation]
-            [sg.flybot.lasagna.sync.path :as path]))
+            [sg.flybot.lasagna.sync.path :as path]
+            [sg.flybot.lasagna.sync.value :as value]))
 
 ;;=============================================================================
 ;; Helpers
@@ -162,42 +163,72 @@
 
 (deftest byte-arrays-test
   (testing "lww compares byte arrays by their bytes, anywhere in a leaf"
-    (let [r     (lww/replica {:actor "b" :collections {[:files] :path}})
-          d     (sync/local-delta r (sync/empty-state r) {:files [{:path "a" :content (utf8 "hi")
-                                                                   :parts [(utf8 "x")]}]})
-          s     (sync/merge-delta r (sync/empty-state r) d)]
-      (is (= {} (sync/local-delta r s {:files [{:path "a" :content (utf8 "hi") :parts [(utf8 "x")]}]}))
+    (let [r (lww/replica {:actor "b" :collections {[:files] :path}})
+          d (sync/local-delta
+              r
+              (sync/empty-state r)
+              {:files [{:path "a" :content (utf8 "hi") :parts [(utf8 "x")]}]})
+          s (sync/merge-delta r (sync/empty-state r) d)]
+      (is (= {}
+             (sync/local-delta
+               r
+               s
+               {:files [{:path "a" :content (utf8 "hi") :parts [(utf8 "x")]}]}))
           "the same bytes again are no edit")
-      (is (= 1 (count (sync/local-delta r s {:files [{:path "a" :content (utf8 "ho") :parts [(utf8 "x")]}]}))))
-      (is (= 1 (count (sync/local-delta r s {:files [{:path "a" :content (utf8 "hi") :parts [(utf8 "y")]}]})))
+      (is (= 1
+             (count (sync/local-delta r
+                                      s
+                                      {:files [{:path "a"
+                                                :content (utf8 "ho")
+                                                :parts [(utf8 "x")]}]}))))
+      (is (= 1
+             (count (sync/local-delta r
+                                      s
+                                      {:files [{:path "a"
+                                                :content (utf8 "hi")
+                                                :parts [(utf8 "y")]}]})))
           "inside a vector too")
-      (let [again (update-vals d (fn [cell] (update cell :value
-                                                    #(cond (string? %) %
-                                                           (vector? %) [(utf8 "x")]
-                                                           :else (utf8 "hi")))))]
+      (let [again (update-vals d
+                               (fn [cell]
+                                 (update cell
+                                         :value
+                                         #(cond (string? %) %
+                                                (vector? %) [(utf8 "x")]
+                                                :else (utf8 "hi")))))]
         (is (identical? (:data s) (:data (sync/merge-delta r s again)))
             "the same cell again, its bytes in other arrays, changes nothing"))
-      (is (= (count d) (count (first (sync/restrict r d (sync/shown-by {:files {{:path "a"} {:path "a"
-                                                                                           :content (utf8 "hi")
-                                                                                           :parts [(utf8 "x")]}}})
-                                                    nil))))
+      (is (= (count d)
+             (count (first (sync/restrict r
+                                          d
+                                          (sync/shown-by
+                                            {:files {{:path "a"}
+                                                       {:path "a"
+                                                        :content (utf8 "hi")
+                                                        :parts [(utf8 "x")]}}})
+                                          nil))))
           "a push is kept where the subscriber's tree shows the same bytes")))
   (testing "same-value?"
-    (is (sync/same-value? {:a [1 (utf8 "hi")]} {:a [1 (utf8 "hi")]}))
-    (is (not (sync/same-value? (utf8 "hi") (utf8 "ho"))))
-    (is (not (sync/same-value? [1 2] [1 3])))
-    (is (not (sync/same-value? {:a 1} {:a 1 :b 2})))
-    (is (sync/same-value? #{(utf8 "x") (utf8 "y")} #{(utf8 "y") (utf8 "x")}) "in sets too")
-    (is (not (sync/same-value? #{(utf8 "x") (utf8 "y")} (hash-set (utf8 "x") (utf8 "x")))))
-    (is (not (sync/same-value? {:x 1} (->Point 1))) "a record is not a plain map")
-    (is (sync/same-value? (->Point (utf8 "hi")) (->Point (utf8 "hi"))))
-    #?(:cljs (is (sync/same-value? (js/Uint8Array. #js [255]) (js/Int8Array. #js [-1])) "bytes, signed or not"))
-    #?(:cljs (is (not (sync/same-value? (js/Float64Array. #js [1]) (js/Float64Array. #js [1])))
+    (is (value/same-value? {:a [1 (utf8 "hi")]} {:a [1 (utf8 "hi")]}))
+    (is (not (value/same-value? (utf8 "hi") (utf8 "ho"))))
+    (is (not (value/same-value? [1 2] [1 3])))
+    (is (not (value/same-value? {:a 1} {:a 1 :b 2})))
+    (is (value/same-value? #{(utf8 "x") (utf8 "y")} #{(utf8 "y") (utf8 "x")})
+        "in sets too")
+    (is (not (value/same-value? #{(utf8 "x") (utf8 "y")}
+                                (hash-set (utf8 "x") (utf8 "x")))))
+    (is (not (value/same-value? {:x 1} (->Point 1)))
+        "a record is not a plain map")
+    (is (value/same-value? (->Point (utf8 "hi")) (->Point (utf8 "hi"))))
+    #?(:cljs (is (value/same-value? (js/Uint8Array. #js [255])
+                                    (js/Int8Array. #js [-1]))
+                 "bytes, signed or not"))
+    #?(:cljs (is (not (value/same-value? (js/Float64Array. #js [1])
+                                         (js/Float64Array. #js [1])))
                  "only byte arrays, as on the JVM")))
   (testing "digests count the bytes, the same on CLJ and CLJS"
-    (is (= (sync/digest {:a (utf8 "hi")}) (sync/digest {:a (utf8 "hi")})))
-    (is (not= (sync/digest {:a (utf8 "hi")}) (sync/digest {:a (utf8 "ho")})))
-    (is (= "3040646571-3888840146-26" (sync/digest {:a (utf8 "hé")})))))
+    (is (= (value/digest {:a (utf8 "hi")}) (value/digest {:a (utf8 "hi")})))
+    (is (not= (value/digest {:a (utf8 "hi")}) (value/digest {:a (utf8 "ho")})))
+    (is (= "3040646571-3888840146-26" (value/digest {:a (utf8 "hé")})))))
 
 (deftest byte-arrays-connection-test
   (let [tree    {:files (lookup-coll #(vector {:path "a" :content (utf8 "hi")}))}
@@ -392,13 +423,21 @@
            (is (until #(= ["ONE" "TWO"] (titles))))))))
 
 (deftest digest-test
-  (let [sample {:posts [{:post/id 1 :title "héllo 😀" :tags #{:b :a} :n 2.0 :x 0.5
+  (let [sample {:posts [{:post/id 1
+                         :title "héllo 😀"
+                         :tags #{:b :a}
+                         :n 2.0
+                         :x 0.5
                          :u #uuid "00000000-0000-0000-0000-000000000001"}]
-                'sym nil "k" [true false (list 1 2)]}]
-    (is (= "1231947900-3434353281-145" (sync/digest sample)) "the same on CLJ and CLJS")
-    (is (= (sync/digest sample) (sync/digest (into {} (reverse (seq sample))))))
-    (is (= (sync/digest {:a [1 2]}) (sync/digest {:a (lookup-coll (constantly [1 2]))})))
-    (is (not= (sync/digest {:a 1}) (sync/digest {:a 2})))))
+                'sym nil
+                "k" [true false (list 1 2)]}]
+    (is (= "1231947900-3434353281-145" (value/digest sample))
+        "the same on CLJ and CLJS")
+    (is (= (value/digest sample)
+           (value/digest (into {} (reverse (seq sample))))))
+    (is (= (value/digest {:a [1 2]})
+           (value/digest {:a (lookup-coll (constantly [1 2]))})))
+    (is (not= (value/digest {:a 1}) (value/digest {:a 2})))))
 
 (defrecord Money [cents currency])
 
@@ -406,16 +445,24 @@
   {'test/money {:type Money :write (juxt :cents :currency) :read (fn [[c cur]] (->Money c cur))}})
 
 (deftest edn-handlers-test
-  (let [msg {:price (->Money 500 "SGD") :tags #{(->Money 1 "USD")} :at #inst "2026-12-03T00:00:00.000-00:00"}
-        s   (sync-edn/write msg {:handlers handlers})]
+  (let [msg {:price (->Money 500 "SGD")
+             :tags #{(->Money 1 "USD")}
+             :at #inst "2026-12-03T00:00:00.000-00:00"}
+        s (sync-edn/write msg {:handlers handlers})]
     (testing "tagged elements, read back on either platform"
       (is (re-find #"#test/money \[500 \"SGD\"\]" s))
       (is (= msg (sync-edn/read s {:handlers handlers}))))
     (testing "a value without a handler fails when written"
-      (is (= :no-edn-handler (try (sync-edn/write msg) nil
-                                  (catch #?(:clj Exception :cljs :default) e (:type (ex-data e))))))))
+      (is (= :no-edn-handler
+             (try (sync-edn/write msg)
+                  nil
+                  (catch #?(:clj Exception
+                            :cljs :default)
+                    e
+                    (:type (ex-data e))))))))
   (testing "digests use the tagged form, the same on CLJ and CLJS"
-    (is (= "384610449-630961654-36" (sync/digest {:price (->Money 500 "SGD")} handlers)))))
+    (is (= "384610449-630961654-36"
+           (value/digest {:price (->Money 500 "SGD")} handlers)))))
 
 (deftest replica-resume-test
   (let [db (atom {1 {:post/id 1 :title "one"}

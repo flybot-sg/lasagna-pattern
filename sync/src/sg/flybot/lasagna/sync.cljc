@@ -43,30 +43,9 @@
    ```
 
    Messages are data, and sending them is the caller's job."
-  (:require [sg.flybot.lasagna.sync.edn :as sync-edn]
-            [sg.flybot.lasagna.sync.evaluation :as evaluation]
-            [sg.flybot.lasagna.sync.path :as path]))
-
-(defn- byte-array?
-  "A `byte[]` on the JVM; an `Int8Array`, `Uint8Array` or
-   `Uint8ClampedArray` in JavaScript. Other typed arrays are not."
-  [x]
-  #?(:clj  (bytes? x)
-     :cljs (or (instance? js/Uint8Array x) (instance? js/Int8Array x)
-               (instance? js/Uint8ClampedArray x))))
-
-#?(:cljs
-   (defn- unsigned-bytes [x] (js/Uint8Array. (.-buffer x) (.-byteOffset x) (.-byteLength x))))
-
-(defn- same-bytes? [a b]
-  #?(:clj  (java.util.Arrays/equals ^bytes a ^bytes b)
-     :cljs (let [a (unsigned-bytes a) b (unsigned-bytes b)]
-             (and (= (.-length a) (.-length b))
-                  (loop [i 0]
-                    (or (= i (.-length a))
-                        (and (== (aget a i) (aget b i)) (recur (inc i)))))))))
-
-(declare same-walk?)
+  (:require [sg.flybot.lasagna.sync.evaluation :as evaluation]
+            [sg.flybot.lasagna.sync.path :as path]
+            [sg.flybot.lasagna.sync.value :as value]))
 
 (defn shown-by
   "A `shown` fn for `restrict`: the value `tree` shows at a path, as plain
@@ -478,65 +457,6 @@
          (reduce (partial merge-delta replica) (empty-state replica) deltas)
          [[]]))
 
-(defn- same-elements?
-  "Sets `a` and `b`, of the same size: is each element of `a` the same
-   value as its own element of `b`? Elements one holds as the other does
-   (`contains?`) pair off at once; the rest, usually just byte arrays,
-   are matched one by one, greedily, which is enough since sameness is an
-   equivalence."
-  [a b]
-  (let [xs (remove #(contains? b %) a)
-        ys (filterv #(not (contains? a %)) b)]
-    (and (= (count xs) (count ys))
-         (loop [xs (seq xs) ys (transient ys)]
-           (if (nil? xs)
-             true
-             (let [x (first xs)
-                   n (count ys)
-                   i (loop [i 0]
-                       (cond (= i n)                    nil
-                             (same-walk? x (nth ys i))  i
-                             :else                      (recur (inc i))))]
-               ;; a match leaves by the last element taking its place
-               (and (some? i)
-                    (recur (next xs) (pop! (assoc! ys i (nth ys (dec n))))))))))))
-
-(defn- same-walk?
-  "`same-value?` in one walk: `=` only on what holds no collection."
-  [a b]
-  (cond
-    (identical? a b) true
-    (byte-array? a)  (and (byte-array? b) (same-bytes? a b))
-    (map? a)         (and (map? b) (= (count a) (count b))
-                          (or (not (or (record? a) (record? b))) (= (type a) (type b)))
-                          (reduce-kv (fn [_ k v]
-                                       (let [w (get b k ::absent)]
-                                         (if (and (not= ::absent w) (same-walk? v w)) true (reduced false))))
-                                     true a))
-    (set? a)         (and (set? b) (= (count a) (count b)) (same-elements? a b))
-    (sequential? a)  (and (sequential? b) (= (count a) (count b))
-                          (if (and (vector? a) (vector? b))
-                            (let [n (count a)]
-                              (loop [i 0]
-                                (or (= i n) (and (same-walk? (nth a i) (nth b i)) (recur (inc i))))))
-                            (loop [xs (seq a) ys (seq b)]
-                              (or (nil? xs) (and (same-walk? (first xs) (first ys)) (recur (next xs) (next ys)))))))
-    :else            (= a b)))
-
-(defn same-value?
-  "Are `a` and `b` the same value? `=`, except that byte arrays (`byte[]`
-   on the JVM; `Int8Array`, `Uint8Array` and `Uint8ClampedArray` in
-   JavaScript), anywhere in a map, set or sequential, compare by their
-   bytes: reading the same bytes again gives the same value.
-
-   Only values compare so: a byte array in a query segment or a key, e.g.
-   `{:file/hash <bytes>}`, still matches by identity. Use a string (hex,
-   base64) for an id or a lookup value."
-  [a b]
-  ;; `=` first: as fast as it is where the values are equal (the usual
-  ;; case), then one walk where it fails, never one per level
-  (or (= a b) (same-walk? a b)))
-
 (defn- state-path
   "Where in the registry the canonical state of `:replica` subscription `sub`
    is: the shared one, or that of its own read-set where it is kept apart
@@ -606,8 +526,9 @@
                     (and (own? path)
                          (= ::absent (path/get-path target path ::absent))
                          (not= ::absent v)
-                         (same-value? v (@current path ::absent))
-                         (not (same-value? v (canonical path ::absent))))))]
+                         (value/same-value? v (@current path ::absent))
+                         (not (value/same-value? v
+                                                 (canonical path ::absent))))))]
     (reduce (fn [data path]
               (path/assoc-path data path (path/get-path held-data path nil)))
       target
@@ -677,9 +598,9 @@
         there? (fn [state]
                  (and (empty? (delta-paths replica
                                            (local-delta replica state after)))
-                      (same-value? (evaluation/plain identity
-                                                     (as-data replica state))
-                                   plain-after)))]
+                      (value/same-value?
+                        (evaluation/plain identity (as-data replica state))
+                        plain-after)))]
     (if (there? held)
       {:delta cut :held held :seen seen}
       (let [gap (delta-paths replica (local-delta replica held after))
@@ -1051,102 +972,14 @@
                  (unavailable-msgs (get-in reg [::subs id]) id (second r)))]
           (let [[reg snap] r] [reg (conj msgs snap)]))))))
 
-;;-----------------------------------------------------------------------------
-;; Digests
-;;-----------------------------------------------------------------------------
-
-(defn- canon-number [x]
-  #?(:clj  (cond
-             (integer? x) (str x)
-             (and (float? x) (== x (Math/rint x)) (< (Math/abs (double x)) 9.0E15)) (str (long x))
-             :else (str x))
-     :cljs (if (and (js/Number.isInteger x) (< (js/Math.abs x) 9e15))
-             (.toFixed x 0)
-             (str x))))
-
-(defn- bytes-hash
-  "The length and two 32-bit hashes (FNV-1a, polynomial) of a byte array's
-   bytes, unsigned: the same on CLJ and CLJS, in one pass, without a
-   string of the bytes."
-  [x]
-  #?(:clj  (let [^bytes a x n (alength a)]
-             (loop [i 0 h1 2166136261 h2 0]
-               (if (< i n)
-                 (let [b (bit-and (aget a i) 0xff)]
-                   (recur (inc i)
-                          (bit-and (unchecked-multiply (bit-xor h1 b) 16777619) 0xffffffff)
-                          (bit-and (unchecked-add (unchecked-multiply h2 31) b) 0xffffffff)))
-                 (str n ":" h1 "-" h2))))
-     :cljs (let [a (unsigned-bytes x) n (.-length a)]
-             (loop [i 0 h1 2166136261 h2 0]
-               (if (< i n)
-                 (let [b (aget a i)]
-                   (recur (inc i)
-                          (unsigned-bit-shift-right (js/Math.imul (bit-xor h1 b) 16777619) 0)
-                          (unsigned-bit-shift-right (+ (js/Math.imul h2 31) b) 0)))
-                 (str n ":" h1 "-" h2))))))
-
-(defn- canon
-  "A string for plain data that is the same on CLJ and CLJS, whatever the
-   order of map and set entries."
-  [x]
-  (cond
-    (nil? x)        "n"
-    (string? x)     (str "s" (count x) ":" x)
-    (keyword? x)    (str "k" (subs (str x) 1))
-    (symbol? x)     (str "y" x)
-    (boolean? x)    (if x "T" "F")
-    (number? x)     (str "d" (canon-number x))
-    (uuid? x)       (str "u" x)
-    (inst? x)       (str "t" (inst-ms x))
-    (tagged-literal? x) (str "#" (:tag x) " " (canon (:form x)))
-    (map? x)        (str "{" (apply str (sort (map (fn [[k v]] (str (canon k) "=" (canon v) ",")) x))) "}")
-    (set? x)        (str "#{" (apply str (sort (map #(str (canon %) ",") x))) "}")
-    (sequential? x) (str "[" (apply str (map #(str (canon %) ",") x)) "]")
-    ;; by length and a hash of their bytes
-    (byte-array? x) (str "b" (bytes-hash x))
-    ;; by type and text, not pr-str, which may print an identity hash
-    :else           (str "?" #?(:clj (.getName (class x)) :cljs (pr-str (type x))) ":" x)))
-
-(defn- u32 [x]
-  #?(:clj (bit-and x 0xffffffff) :cljs (unsigned-bit-shift-right x 0)))
-
-(defn- mul32 [a b]
-  #?(:clj  (bit-and (unchecked-multiply (long a) (long b)) 0xffffffff)
-     :cljs (unsigned-bit-shift-right (js/Math.imul a b) 0)))
-
-(defn digest
-  "A digest of data, the same on CLJ and CLJS: equal data gives equal
-   digests, whatever the order of map and set entries, and collection
-   objects count as the vectors of their entries. Byte arrays count as
-   their bytes (see `same-value?`). With `handlers` (see
-   `sync.edn`), a value with a handler counts as its tagged form, so a
-   value and its counterpart on the other platform digest the same. Not
-   cryptographic."
-  ([x] (digest x nil))
-  ([x handlers]
-   (let [^String s (canon (cond-> (evaluation/plain identity x)
-                            (seq handlers) (sync-edn/tagged handlers false)))
-         n (count s)]
-     (loop [i 0
-            h1 2166136261
-            h2 0]
-       (if (< i n)
-         (let [c #?(:clj (int (.charAt s i))
-                    :cljs (.charCodeAt s i))]
-           (recur (inc i)
-                  (mul32 (bit-xor h1 c) 16777619) ; FNV-1a
-                  (u32 (+ (mul32 h2 31) c)))) ; polynomial
-         (str (u32 h1) "-" (u32 h2) "-" n))))))
-
 (defn- snapshot-digest
   "Digest of the data a `:replica` subscription would get in a snapshot now."
   [reg sub]
   (source-read! reg sub)
   (let [r (:replica (::opts reg))
         [shown _] (visible-now reg sub (shown-for (::opts reg) sub) nil)]
-    (digest (as-data r (merge-delta r (empty-state r) shown))
-            (:handlers (::opts reg)))))
+    (value/digest (as-data r (merge-delta r (empty-state r) shown))
+                  (:handlers (::opts reg)))))
 
 (defn- recorded
   "Record every `:push` in `msgs` in its subscription's history."
@@ -1408,55 +1241,45 @@
    rolls it back."
   [c {:keys [type sub] :as msg}]
   (case type
-    :snapshot
-    (if (= :replica (:mode msg))
-      (let [r (::replica c)]
-        (assoc-in c [::views sub] {:mode    :replica
-                                   :version (:version msg)
-                                   :state   (merge-delta r (empty-state r) (:delta msg))
-                                   :pending (or (:pending (view c sub)) {})}))
-      (assoc-in c [::views sub] (select-keys msg [:version :result])))
-
+    :snapshot (if (= :replica (:mode msg))
+                (let [r (::replica c)]
+                  (assoc-in c
+                    [::views sub]
+                    {:mode :replica
+                     :version (:version msg)
+                     :state (merge-delta r (empty-state r) (:delta msg))
+                     :pending (or (:pending (view c sub)) {})}))
+                (assoc-in c [::views sub] (select-keys msg [:version :result])))
     :push
-    (let [{:keys [version stale?] :as v} (view c sub)]
-      (cond
-        (not (and (some? version) (not stale?) (= version (:base msg))))
-        (assoc-in c [::views sub :stale?] true)
-
-        (= :replica (:mode v))
-        (-> c
-            (update-in [::views sub] dissoc :error)
-            (assoc-in [::views sub :version] (:version msg))
-            (update-in [::views sub :state] #(merge-delta (::replica c) % (:delta msg))))
-
-        :else
-        (assoc-in c [::views sub] {:version (:version msg)
-                                   :result  (patch (::delta c) (:result v) (:delta msg))})))
-
-    :resumed
-    (let [v (view c sub)]
-      (cond
-        (nil? v)
-        c
-
-        ;; a replica that differs from what a snapshot would give now, e.g.
-        ;; holding what its tree no longer shows: needs a resync
-        (and (= :replica (:mode v))
-             (contains? msg :digest)
-             (not= (:digest msg) (digest (as-data (::replica c) (:state v)) (::handlers c))))
-        (assoc-in c [::views sub :stale?] true)
-
-        :else
-        (update-in c [::views sub] dissoc :stale?)))
-
+      (let [{:keys [version stale?] :as v} (view c sub)]
+        (cond (not (and (some? version) (not stale?) (= version (:base msg))))
+                (assoc-in c [::views sub :stale?] true)
+              (= :replica (:mode v))
+                (-> c
+                    (update-in [::views sub] dissoc :error)
+                    (assoc-in [::views sub :version] (:version msg))
+                    (update-in [::views sub :state]
+                               #(merge-delta (::replica c) % (:delta msg))))
+              :else (assoc-in c
+                      [::views sub]
+                      {:version (:version msg)
+                       :result (patch (::delta c) (:result v) (:delta msg))})))
+    :resumed (let [v (view c sub)]
+               (cond (nil? v) c
+                     ;; a replica that differs from what a snapshot would give now, e.g.
+                     ;; holding what its tree no longer shows: needs a resync
+                     (and (= :replica (:mode v))
+                          (contains? msg :digest)
+                          (not= (:digest msg)
+                                (value/digest (as-data (::replica c) (:state v))
+                                              (::handlers c))))
+                       (assoc-in c [::views sub :stale?] true)
+                     :else (update-in c [::views sub] dissoc :stale?)))
     (:ack :reject)
-    (if (view c sub)
-      (update-in c [::views sub :pending] dissoc (:change-id msg))
-      c)
-
-    :error
-    (assoc-in c [::views sub :error] (:error msg))
-
+      (if (view c sub)
+        (update-in c [::views sub :pending] dissoc (:change-id msg))
+        c)
+    :error (assoc-in c [::views sub :error] (:error msg))
     c))
 
 ^:rct/test
@@ -1591,7 +1414,7 @@
   [shown source after path v]
   (if (not= ::absent v)
     (let [s (shown path ::absent)]
-      (or (same-value? v s)
+      (or (value/same-value? v s)
           ;; the delete exception. A path ending in a query is taken to
           ;; be an entity; sync does not know the replica's collections.
           ;; That is safe because the entity must be gone from `after`:
@@ -1631,7 +1454,8 @@
   (loop [n 1]
     (let [v (source path ::absent)]
       (or (allowed-at? shown source after path v)
-          (if (and (< n write-checks) (not (same-value? v (source path ::absent))))
+          (if (and (< n write-checks)
+                   (not (value/same-value? v (source path ::absent))))
             (recur (inc n))
             false)))))
 
@@ -1639,8 +1463,7 @@
   "Delta turning `old` into `new` with `ViewDelta` `d`, or nil when they are
    equal."
   [d old new]
-  (when-not (same-value? old new)
-    (-diff d old new)))
+  (when-not (value/same-value? old new) (-diff d old new)))
 
 (defn- refresh
   "Re-run a subscription. Returns `[sub message-or-nil]`.
@@ -2286,3 +2109,11 @@
 (def affected?
   "`sg.flybot.lasagna.sync.path/affected?`, which answers for it; here for those who call it here."
   sg.flybot.lasagna.sync.path/affected?)
+
+(def same-value?
+  "`sg.flybot.lasagna.sync.value/same-value?`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.value/same-value?)
+
+(def digest
+  "`sg.flybot.lasagna.sync.value/digest`, which answers for it; here for those who call it here."
+  sg.flybot.lasagna.sync.value/digest)

@@ -63,7 +63,8 @@
   (:require [sg.flybot.lasagna.sync :as sync]
             [sg.flybot.lasagna.sync.hlc :as hlc]
             [sg.flybot.lasagna.sync.evaluation :as evaluation]
-            [sg.flybot.lasagna.sync.path :as path]))
+            [sg.flybot.lasagna.sync.path :as path]
+            [sg.flybot.lasagna.sync.value :as value]))
 
 ;;=============================================================================
 ;; Entity collections
@@ -239,41 +240,55 @@
   [collections path before after]
   (if (identical? before after)
     nil
-    (let [after (if (= ::absent after) after (normalize-at collections path after))]
-      (cond
-        (identical? before after)
-        nil
-
-        ;; a removed entity is one tombstone, which also removes what this
-        ;; replica was never sent of it
-        (and (= ::absent after) (not= ::absent before)
-             (seq path) (contains? collections (pop path)))
-        [[path ::gone]]
-
-        (and (not= ::absent before) (not= ::absent after)
-             (container? collections path before) (container? collections path after))
-        (let [[changes added]
-              (reduce-kv (fn [acc k a]
-                           (let [b (get before k ::absent)]
-                             (if (identical? a b)
-                               acc
-                               [(into (acc 0) (diff-walk collections (conj path k) b a))
-                                (cond-> (acc 1) (= ::absent b) inc)])))
-                         [[] 0]
-                         after)]
-          ;; keys only in `before` exist only if the counts say so
-          (if (> (count before) (- (count after) added))
-            (into changes (mapcat (fn [[k b]]
-                                    (when-not (contains? after k)
-                                      (diff-walk collections (conj path k) b ::absent))))
-                  before)
-            changes))
-
-        :else
-        (let [old (if (= ::absent before) {} (into {} (leaves-of collections path before)))
-              new (if (= ::absent after) {} (into {} (leaves-of collections path after)))]
-          (concat (for [[p v] new :when (not (sync/same-value? v (get old p ::absent)))] [p v])
-                  (for [p (keys old) :when (not (contains? new p))] [p ::gone])))))))
+    (let [after
+            (if (= ::absent after) after (normalize-at collections path after))]
+      (cond (identical? before after) nil
+            ;; a removed entity is one tombstone, which also removes what this
+            ;; replica was never sent of it
+            (and (= ::absent after)
+                 (not= ::absent before)
+                 (seq path)
+                 (contains? collections (pop path)))
+              [[path ::gone]]
+            (and (not= ::absent before)
+                 (not= ::absent after)
+                 (container? collections path before)
+                 (container? collections path after))
+              (let [[changes added]
+                      (reduce-kv
+                        (fn [acc k a]
+                          (let [b (get before k ::absent)]
+                            (if (identical? a b)
+                              acc
+                              [(into (acc 0)
+                                     (diff-walk collections (conj path k) b a))
+                               (cond-> (acc 1) (= ::absent b) inc)])))
+                        [[] 0]
+                        after)]
+                ;; keys only in `before` exist only if the counts say so
+                (if (> (count before) (- (count after) added))
+                  (into
+                    changes
+                    (mapcat
+                      (fn [[k b]]
+                        (when-not (contains? after k)
+                          (diff-walk collections (conj path k) b ::absent))))
+                    before)
+                  changes))
+            :else (let [old (if (= ::absent before)
+                              {}
+                              (into {} (leaves-of collections path before)))
+                        new (if (= ::absent after)
+                              {}
+                              (into {} (leaves-of collections path after)))]
+                    (concat (for [[p v] new
+                                  :when (not (value/same-value?
+                                               v
+                                               (get old p ::absent)))]
+                              [p v])
+                            (for [p (keys old)
+                                  :when (not (contains? new p))]
+                              [p ::gone])))))))
 
 (defn- diff-at
   "`diff-walk` limited to the subtrees at `paths`, for an `after` that is
@@ -384,12 +399,13 @@
   "Merge `delta` into `trie`. Returns `[trie changed-paths]`."
   [trie delta]
   (reduce-kv (fn [[trie changed] path cell]
-               (let [path    (vec path)
+               (let [path (vec path)
                      current (get-in trie (conj path ::cell))
-                     merged  (merge-cell current cell)]
-                 (if (sync/same-value? merged current)
+                     merged (merge-cell current cell)]
+                 (if (value/same-value? merged current)
                    [trie changed]
-                   [(assoc-in trie (conj path ::cell) merged) (conj changed path)])))
+                   [(assoc-in trie (conj path ::cell) merged)
+                    (conj changed path)])))
              [trie []]
              delta))
 
@@ -704,8 +720,8 @@
                        (let [d (- real v)]
                          (<= (max d (- d)) (* 1e-14 (reduce + totals)))))))
           (and (contains? cell :set) (or (nil? v) (seqable? v)))
-            (sync/same-value? real (set v))
-          :else (sync/same-value? real v))))
+            (value/same-value? real (set v))
+          :else (value/same-value? real v))))
 
 (defn replica
   "An LWW `Replica` for one actor.

@@ -2588,7 +2588,7 @@ It has 609 lines of code, docstrings, comments and :examples aside; more than 30
    :ticket/why "record trims with subvec, and conj on a subvec extends the same underlying vector, which keeps every push ever recorded reachable. The README sets up memory-history for every replica server."}
 
   {:ticket/id #uuid "9d6b4c38-32bd-4f5d-a5e1-77f8495a48d6"
-   :ticket/about [sg.flybot.lasagna.sync/canon-number]
+   :ticket/about [sg.flybot.lasagna.sync.value/canon-number]
    :ticket/note "The check compares the JVM text with what JavaScript prints"
    :ticket/number "2-86"
    :ticket/repro "(ns chk.g86
@@ -2709,7 +2709,7 @@ It has 609 lines of code, docstrings, comments and :examples aside; more than 30
    :ticket/why "unknown-tag? is true for any \\u, and refuse-tagged-values! then throws for each transit tagged value; transit-js represents the built-in scalars f and r as tagged values, so they are taken for unknown tags."}
 
   {:ticket/id #uuid "a6fd9cea-c871-40b8-a65a-9cfe7deefb93"
-   :ticket/about [sg.flybot.lasagna.sync/canon]
+   :ticket/about [sg.flybot.lasagna.sync.value/canon]
    :ticket/note "Needs a ClojureScript client; not shown on the JVM."
    :ticket/number "1-51"
    :ticket/severity :low
