@@ -80,13 +80,11 @@
 
 (deftest match-fn-constrained-test
   ;; NOTE: :when requires runtime eval which needs SCI configured
-  ;; Skip :when tests in CLJS for now, covered by Clojure RCT tests
+  ;; Skip :when tests in CLJS for now, covered by the tests on Clojure
   #?(:cljs nil
-     :default
-     (testing ":when constraint"
-       (is (= 4 ((match-fn (?x :when even?) ?x) 4)))
-       (is (failure? ((match-fn (?x :when even?) ?x) 3)))))
-
+     :default (testing ":when constraint"
+                (is (= 4 ((match-fn (?x :when even?) ?x) 4)))
+                (is (failure? ((match-fn (?x :when even?) ?x) 3)))))
   (testing ":default on nil"
     (is (= 42 ((match-fn {:a (?x :default 42)} ?x) {:a nil})))
     (is (= 42 ((match-fn {:a (?x :default 42)} ?x) {})))))

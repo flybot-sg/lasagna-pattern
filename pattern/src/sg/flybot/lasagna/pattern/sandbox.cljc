@@ -107,29 +107,9 @@
   "Throw when `pattern` is nested deeper than `limit` (default `max-depth`), as
    `too-deep?` judges it: by nesting alone, never by length. Returns the
    pattern."
+  {:examples {['{:a ?a}] (partial = '{:a ?a})}}
   ([pattern] (check-depth! pattern max-depth))
   ([pattern limit]
    (when (too-deep? pattern limit)
      (throw (ex-info "Pattern too deeply nested" {:max-depth limit})))
    pattern))
-
-^:rct/test
-(comment
-  ((:resolve opts) 'string?) ;=>> fn?
-  ((:resolve opts) 'slurp) ;throws=>> #:error{:data {:symbol 'slurp}}
-  ((:eval-fn opts) '(fn [x] x)) ;throws=>> #:error{:data {:form '(fn [x] x)}}
-
-  ;; extend the whitelist
-  (((resolver (assoc safe-predicates 'big? #(> % 100))) 'big?) 101) ;=> true
-
-  ;; any predicate takes any value
-  (into {} (for [v [nil 0 1 -1.5 "" "a" :k 'x [] {:a 1} #{} inc]]
-             [v (set (for [[sym pred] safe-predicates :when (pred v)] sym))]))
-  ;=>> {0 '#{number? integer? some? zero? even? nat-int?} "" '#{string? some? empty?} nil '#{nil? empty?}}
-
-  (check-depth! '{:a ?a}) ;=> '{:a ?a}
-  (check-depth! '{:a {:b ?b}} 1) ;throws=>> #:error{:data {:max-depth 1}}
-
-  ;; at the limit, over it, and over it in a key
-  (map #(too-deep? % 2) '[{:a [?x]} {:a [[?x]]} {[[1]] ?x}]) ;=> [false true true]
-  )

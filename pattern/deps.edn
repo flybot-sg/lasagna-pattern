@@ -1,25 +1,22 @@
 {:paths ["src"]
  :deps {org.clojure/clojure {:mvn/version "1.12.4"}}
  :aliases
- {:dev {:extra-paths ["test"]
-        :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}
-                     io.github.robertluo/rich-comment-tests {:mvn/version "1.1.82"}
-                     ;; bb gen-clr-rct
-                     sg.flybot/rct-clr {:mvn/version "0.1.2"}
-                     nrepl/nrepl {:mvn/version "1.5.2"}
-                     cider/cider-nrepl {:mvn/version "0.58.0"}
-                     ;; Optional: SCI for sandboxed eval (also enables CLJS support)
-                     org.babashka/sci {:mvn/version "0.12.51"}
-                     ;; Optional: Malli schemas (sg.flybot.lasagna.pattern.malli)
-                     metosin/malli {:mvn/version "0.20.0"}}}
-  :rct {:exec-fn com.mjdowney.rich-comment-tests.test-runner/run-tests-in-file-tree!
-        :exec-args {:dirs #{"src" "test"}}}
-  ;; bb cljs-test: shadow-cljs compiles test/ to a node test runner
-  :cljs {:extra-paths ["test"]
-         :extra-deps {thheller/shadow-cljs {:mvn/version "3.3.5"}
-                      org.babashka/sci {:mvn/version "0.12.51"}
-                      metosin/malli {:mvn/version "0.20.0"}}}
-  :kaocha {:main-opts ["-m" "kaocha.runner"]}
-  :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.12"}
-                 slipset/deps-deploy {:mvn/version "0.2.2"}}
-          :ns-default build}}}
+   {:dev {:extra-paths ["test"]
+          :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}
+                       sg.flybot/lasagna-testing {:local/root "../testing"}
+                       nrepl/nrepl {:mvn/version "1.5.2"}
+                       cider/cider-nrepl {:mvn/version "0.58.0"}
+                       ;; Optional: SCI for sandboxed eval (also enables CLJS support)
+                       org.babashka/sci {:mvn/version "0.12.51"}
+                       ;; Optional: Malli schemas (sg.flybot.lasagna.pattern.malli)
+                       metosin/malli {:mvn/version "0.20.0"}}}
+    ;; bb cljs-test: shadow-cljs compiles test/ to a node test runner
+    :cljs {:extra-paths ["test"]
+           :extra-deps {thheller/shadow-cljs {:mvn/version "3.3.5"}
+                        sg.flybot/lasagna-testing {:local/root "../testing"}
+                        org.babashka/sci {:mvn/version "0.12.51"}
+                        metosin/malli {:mvn/version "0.20.0"}}}
+    :kaocha {:main-opts ["-m" "kaocha.runner"]}
+    :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.12"}
+                   slipset/deps-deploy {:mvn/version "0.2.2"}}
+            :ns-default build}}}
