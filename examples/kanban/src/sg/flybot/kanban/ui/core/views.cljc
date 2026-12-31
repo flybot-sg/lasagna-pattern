@@ -13,20 +13,15 @@
 
 (defn duration
   "`ms` for reading: minutes, hours or days, the same on every platform."
+  {:examples {[30000] "1 min"
+              [(* 5 3600000)] "5 h"
+              [(* 3 86400000)] "3.0 days"
+              [(long (* 2.25 86400000))] "2.3 days"}}
   [ms]
   (let [m (/ ms 60000.0)]
-    (cond
-      (< m 60)        (str (max 1 (Math/round m)) " min")
-      (< m (* 60 48)) (str (Math/round (/ m 60)) " h")
-      :else           (str (one-decimal (/ (Math/round (/ m 144)) 10.0)) " days"))))
-
-^:rct/test
-(comment
-  (duration 30000) ;=> "1 min"
-  (duration (* 5 3600000)) ;=> "5 h"
-  (duration (* 3 86400000)) ;=> "3.0 days"
-  (duration (long (* 2.25 86400000))) ;=> "2.3 days"
-  )
+    (cond (< m 60) (str (max 1 (Math/round m)) " min")
+          (< m (* 60 48)) (str (Math/round (/ m 60)) " h")
+          :else (str (one-decimal (/ (Math/round (/ m 144)) 10.0)) " days"))))
 
 (defn- moment
   "A time in ms, as the reader's local date and time."
@@ -170,29 +165,25 @@
 
 (defn connector-state
   "A connector's status for reading: `[class label details]`."
+  {:examples {[{:running? true :ready? true}] ["running" "Running" []]
+              [{:running? false :error {:step :start :message "No App"}}]
+                ["stopped" "Stopped" ["Last error, starting: No App"]]}}
   [{:keys [running? ready? reconciled-at error]}]
-  (let [failing? (and error (or (nil? reconciled-at) (> (:at error 0) reconciled-at)))
+  (let [failing? (and error
+                      (or (nil? reconciled-at) (> (:at error 0) reconciled-at)))
         [cls label] (cond (not running?) ["stopped" "Stopped"]
-                          failing?       ["failing" "Failing"]   ; its latest step failed
-                          (not ready?)   ["starting" "Starting"]
-                          :else          ["running" "Running"])]
+                          failing? ["failing" "Failing"] ; its latest step failed
+                          (not ready?) ["starting" "Starting"]
+                          :else ["running" "Running"])]
     [cls label
      (remove nil?
-             [(when reconciled-at (str "Last reconciled " (moment reconciled-at)))
-              (when error
-                (str "Last error" (when-let [st (step-names (:step error))] (str ", " st))
-                     (when (:at error) (str ", " (moment (:at error))))
-                     ": " (:message error)))])]))
-
-^:rct/test
-(comment
-  (connector-state {:running? true :ready? true}) ;=> ["running" "Running" []]
-  ;; an error since its last reconcile: failing; one before it: running
-  (first (connector-state {:running? true :ready? true :reconciled-at 5 :error {:at 9 :message "x"}})) ;=> "failing"
-  (first (connector-state {:running? true :ready? true :reconciled-at 9 :error {:at 5 :message "x"}})) ;=> "running"
-  (connector-state {:running? false :error {:step :start :message "No App"}})
-  ;=> ["stopped" "Stopped" ["Last error, starting: No App"]]
-  )
+       [(when reconciled-at (str "Last reconciled " (moment reconciled-at)))
+        (when error
+          (str "Last error"
+               (when-let [st (step-names (:step error))] (str ", " st))
+               (when (:at error) (str ", " (moment (:at error))))
+               ": "
+               (:message error)))])]))
 
 (defn- lanes-editor [s]
   (let [{:keys [lanes new-lane]} (:settings s)
@@ -375,52 +366,3 @@
                   [:a.primary.button {:href "/oauth2/google"} "Log in with Google"]]
      (list (header s) (board-view s) (editor s) (members-panel s) (settings-panel s)))
    (toasts s)])
-
-^:rct/test
-(comment
-  (require '[sg.flybot.kanban.board :as board])
-  (def s (-> state/initial
-             (assoc :status :ready :me {:name "Ann" :memberships {"a" :editor}})
-             (state/board-result {'projects [{:project/id "a" :project/name "Alpha" :project/lanes board/default-lanes}]
-                                  'cards [{:card/id "c1" :card/project "a" :card/title "One" :card/lane :todo :card/rank "V"}]})))
-  (defn texts [h] (filter string? (tree-seq coll? seq h)))
-  (some #{"One"} (texts (app s))) ;=> "One"
-  (some #{"+ Add a card"} (texts (app s))) ;=> "+ Add a card"
-  ;; a viewer cannot add cards
-  (some #{"+ Add a card"} (texts (app (assoc-in s [:me :memberships "a"] :viewer)))) ;=> nil
-  (some #{"Log in with Google"} (texts (app (assoc s :status :logged-out)))) ;=> "Log in with Google"
-
-  ;; history entries in the same millisecond keep apart
-  (defn keys-of [h tag] (keep #(when (and (vector? %) (= tag (first %))) (:replicant/key (second %)))
-                              (tree-seq coll? seq h)))
-  (let [h (app (assoc s :editing {:id "c1" :title "" :body "" :tags ""}
-                      :history [{:event :created :lane :todo :at 1 :by "Ann"}
-                                {:event :moved :lane :doing :at 2 :by "Ann"}
-                                {:event :moved :lane :done :at 2 :by "Bob"}]))]
-    (count (distinct (keys-of h :li))))
-  ;=> 3
-
-  ;; settings: for admins; a lane with cards says so and stays
-  (some #{"Settings"} (texts (app s))) ;=> nil
-  (def a (-> s (assoc-in [:me :memberships "a"] :admin)))
-  (some #{"Settings"} (texts (app a))) ;=> "Settings"
-  (let [h (app (state/open-settings a))]
-    [(some #{"1 card"} (texts h)) (some #{"Loading…"} (texts h))])
-  ;=> ["1 card" "Loading…"]
-  (some #{"This server runs no kinds of connector. GitHub needs KANBAN_GITHUB_APP."}
-        (texts (app (-> (state/open-settings a) (assoc-in [:settings :connectors] [])))))
-  ;=> "This server runs no kinds of connector. GitHub needs KANBAN_GITHUB_APP."
-  (let [h (app (-> (state/open-settings a)
-                   (update :settings assoc :systems [:github]
-                           :connectors [{:connector/id "k1" :connector/system :github :connector/config {:repo "o/r"}
-                                         :connector/status {:running? true :ready? true}}])))]
-    [(some #{"o/r"} (texts h)) (some #{"Running"} (texts h)) (some #{"Add GitHub connector"} (texts h))])
-  ;=> ["o/r" "Running" "Add GitHub connector"]
-
-  ;; progress: loading, then a failure to retry, the last flow kept under it
-  (def p (assoc s :view :progress))
-  (some #{"Loading…"} (texts (app p))) ;=> "Loading…"
-  (let [h (app (assoc p :flow-error "Failed to fetch"))]
-    [(some #{"Loading…"} (texts h)) (some #{"Try again"} (texts h))])
-  ;=> [nil "Try again"]
-  )

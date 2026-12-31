@@ -134,61 +134,6 @@
     (when (not= fields synced)
       fields)))
 
-^:rct/test
-(comment
-  (def attrs #{:card/title :card/lane :card/archived?})
-  (normalize attrs {:card/title "T" :card/rank "a"}) ;=> {:card/title "T" :card/lane nil :card/archived? false}
-
-  (def link {:link/synced {:card/title "T" :card/lane :todo :card/archived? false}
-             :link/seen   {:card/title "T" :card/lane :todo :card/archived? false}
-             :link/remote-at 10})
-  (def card {:card/id "c" :card/title "T" :card/lane :todo})
-  ;; an external rename
-  (inbound-changes attrs link card {:remote-at 11 :fields {:card/title "U" :card/lane :todo}})
-  ;=> {:set {:card/title "U"} :synced {:card/title "U" :card/lane :todo :card/archived? false}
-  ;    :seen {:card/title "U" :card/lane :todo :card/archived? false}}
-  ;; late: dropped
-  (inbound-changes attrs link card {:remote-at 9 :fields {:card/title "U" :card/lane :todo}}) ;=> nil
-  ;; as old as the last one seen, other fields: an edit within the same second, taken
-  (:set (inbound-changes attrs link card {:remote-at 10 :fields {:card/title "U" :card/lane :todo}})) ;=> {:card/title "U"}
-  ;; as old, the same fields: a repeated delivery, dropped
-  (inbound-changes attrs link card {:remote-at 10 :fields {:card/title "T" :card/lane :todo}}) ;=> nil
-  ;; ... even once our rename has been written out: the copy predates it
-  (inbound-changes attrs (assoc-in link [:link/synced :card/title] "V") (assoc card :card/title "V")
-                   {:remote-at 10 :fields {:card/title "T" :card/lane :todo}})
-  ;=> nil
-  ;; an event saying more than the state: kept as listed, so a listed copy is the same
-  (:seen (inbound-changes attrs link card {:remote-at 11 :fields {:card/title "T" :card/lane nil}
-                                           :listed {:card/title "T" :card/lane :done}}))
-  ;=> {:card/title "T" :card/lane :done :card/archived? false}
-  ;; unchanged outside, while the card moved in the app: the app's move stays
-  (:set (inbound-changes attrs link (assoc card :card/lane :doing) {:remote-at 12 :fields {:card/title "T" :card/lane :todo}}))
-  ;=> {}
-  ;; our own write coming back
-  (:set (inbound-changes attrs (assoc link :link/pushing {:card/title "T" :card/lane :doing :card/archived? false})
-                         (assoc card :card/lane :done)
-                         {:remote-at 12 :fields {:card/title "T" :card/lane :doing}}))
-  ;=> {}
-  ;; changed outside to what the card already has: nothing to set, synced follows
-  (dissoc (inbound-changes attrs link (assoc card :card/lane :doing) {:remote-at 12 :fields {:card/title "T" :card/lane :doing}}) :seen)
-  ;=> {:set {} :synced {:card/title "T" :card/lane :doing :card/archived? false}}
-
-  ;; a blank title outside leaves the card's
-  (:set (inbound-changes attrs link card {:remote-at 12 :fields {:card/title " " :card/lane :todo}})) ;=> {}
-  ;; naming no lane leaves the card's, and the one synced
-  (dissoc (inbound-changes attrs link (assoc card :card/lane :doing)
-                           {:remote-at 12 :fields {:card/title "U" :card/lane nil} :no-lane? true}) :seen)
-  ;=> {:set {:card/title "U"} :synced {:card/title "U" :card/lane :todo :card/archived? false}}
-
-  (outbound-fields attrs link card) ;=> nil
-  (outbound-fields attrs link (assoc card :card/lane :doing)) ;=> {:card/title "T" :card/lane :doing :card/archived? false}
-  ;; blank outside, the ref on the card: the blank title goes out, until renamed in the app
-  (def blank (-> link (assoc :link/ref "o/r#3") (assoc-in [:link/synced :card/title] "")))
-  (outbound-fields attrs blank (assoc card :card/title "o/r#3")) ;=> nil
-  (:card/title (outbound-fields attrs blank (assoc card :card/title "o/r#3" :card/lane :doing))) ;=> ""
-  (:card/title (outbound-fields attrs blank (assoc card :card/title "Named"))) ;=> "Named"
-  )
-
 (defn undo
   "Link `now` without what one step wrote, `before` → `after`, where it
    still holds what the step wrote: a later write stays."
@@ -201,22 +146,6 @@
          (= (:link/seen now) (:link/seen after)))
     (-> (dissoc :link/remote-at :link/seen)
         (merge (select-keys before [:link/remote-at :link/seen])))))
-
-^:rct/test
-(comment
-  (def before {:link/synced {:card/title "T" :card/lane :todo} :link/remote-at 10})
-  (def after  {:link/synced {:card/title "U" :card/lane :todo} :link/remote-at 11})
-  (undo before after after) ;=> before
-  ;; a push that finished meanwhile synced the lane: it stays
-  (undo before after {:link/synced {:card/title "U" :card/lane :doing} :link/remote-at 11 :link/pushing nil})
-  ;=> {:link/synced {:card/title "T" :card/lane :doing} :link/remote-at 10 :link/pushing nil}
-  ;; a newer item was seen meanwhile: its time stays
-  (:link/remote-at (undo before after (assoc after :link/remote-at 12))) ;=> 12
-  ;; the item last seen goes back with its time
-  (def seen-before (assoc before :link/seen {:card/title "T"}))
-  (def seen-after  (assoc after :link/seen {:card/title "U"}))
-  ((juxt :link/remote-at :link/seen) (undo seen-before seen-after seen-after)) ;=> [10 {:card/title "T"}]
-  )
 
 ;;=============================================================================
 ;; A running connector

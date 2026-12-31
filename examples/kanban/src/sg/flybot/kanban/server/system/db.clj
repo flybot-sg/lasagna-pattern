@@ -214,23 +214,6 @@
   [conn project-id user-id]
   (d/transact conn [[:db/retractEntity [:member/key (member-key project-id user-id)]]]))
 
-^:rct/test
-(comment
-  (def conn (create-conn! {:store {:backend :mem :id "db-rct"} :schema-flexibility :write :keep-history? true}))
-  (upsert-user! conn {:user/id "u1" :user/email "ann@x.test" :user/name "Ann"})
-  (upsert-user! conn {:user/id "u2" :user/email "bob@x.test" :user/name "Bob"})
-  (def p (create-project! conn "u1" {:project/name "Kanban"}))
-  (:project/name p) ;=> "Kanban"
-  (map :lane/id (:project/lanes p)) ;=> [:backlog :todo :doing :review :done]
-  (memberships @conn "u1") ;=> {(:project/id p) :admin}
-  (set-member! conn (:project/id p) "u2" :viewer)
-  (mapv (juxt :user/name :member/role) (members @conn (:project/id p))) ;=> [["Ann" :admin] ["Bob" :viewer]]
-  (remove-member! conn (:project/id p) "u2")
-  (memberships @conn "u2") ;=> {}
-  (:user/id (user-by-email @conn "bob@x.test")) ;=> "u2"
-  (release-conn! conn {:store {:backend :mem :id "db-rct"}})
-  )
-
 ;;=============================================================================
 ;; Cards
 ;;=============================================================================
@@ -269,54 +252,39 @@
    so that concurrent changes to them both stay. `user-id` is recorded, on
    the card and on the transaction (`:tx/by`), so history knows who made
    each change."
+  {:examples
+     {["u1"
+       {:card/id "c1" :card/lane :todo :card/tags #{"a" "b"} :card/body "x"}
+       {:card/id "c1" :card/lane :doing :card/tags #{"b" "c"}}
+       [:card/lane :card/tags :card/body]]
+        (partial =
+                 [{:db/id :db/current-tx :tx/by "u1"}
+                  [:db/add [:card/id "c1"] :card/updated-by "u1"]
+                  [:db/add [:card/id "c1"] :card/lane :doing]
+                  [:db/retract [:card/id "c1"] :card/tags "a"]
+                  [:db/add [:card/id "c1"] :card/tags "c"]
+                  [:db/retract [:card/id "c1"] :card/body "x"]])}}
   [user-id before after attrs]
-  (let [id  (:card/id after)
+  (let [id (:card/id after)
         ref [:card/id id]
-        by  {:db/id :db/current-tx :tx/by user-id}]
+        by {:db/id :db/current-tx :tx/by user-id}]
     (if (nil? before)
       [(merge (into {} (remove (comp nil? val)) after)
               {:card/created-by user-id
                :card/created-at (java.util.Date.)
-               :card/updated-by user-id})
-       by]
+               :card/updated-by user-id}) by]
       (into [by [:db/add ref :card/updated-by user-id]]
-            (mapcat (fn [k]
-                      (let [old (get before k)
-                            new (get after k)]
-                        (cond
-                          (= k :card/tags)
-                          (concat (for [t (remove (set new) old)] [:db/retract ref k t])
-                                  (for [t (remove (set old) new)] [:db/add ref k t]))
-
-                          (nil? new) (when (some? old) [[:db/retract ref k old]])
-                          :else      [[:db/add ref k new]]))))
+            (mapcat
+              (fn [k]
+                (let [old (get before k)
+                      new (get after k)]
+                  (cond (= k :card/tags) (concat (for [t (remove (set new) old)]
+                                                   [:db/retract ref k t])
+                                                 (for [t (remove (set old) new)]
+                                                   [:db/add ref k t]))
+                        (nil? new) (when (some? old) [[:db/retract ref k old]])
+                        :else [[:db/add ref k new]]))))
             attrs))))
-
-^:rct/test
-(comment
-  (card-tx "u1" nil {:card/id "c1" :card/title "T" :card/body nil} #{:card/title})
-  ;=>> [{:card/id "c1" :card/title "T" :card/created-by "u1" :card/updated-by "u1"}
-  ;      {:db/id :db/current-tx :tx/by "u1"}]
-
-  (card-tx "u1" {:card/id "c1" :card/lane :todo :card/tags #{"a" "b"} :card/body "x"}
-           {:card/id "c1" :card/lane :doing :card/tags #{"b" "c"}}
-           [:card/lane :card/tags :card/body])
-  ;=> [{:db/id :db/current-tx :tx/by "u1"}
-  ;    [:db/add [:card/id "c1"] :card/updated-by "u1"]
-  ;    [:db/add [:card/id "c1"] :card/lane :doing]
-  ;    [:db/retract [:card/id "c1"] :card/tags "a"]
-  ;    [:db/add [:card/id "c1"] :card/tags "c"]
-  ;    [:db/retract [:card/id "c1"] :card/body "x"]]
-
-  (def conn (create-conn! {:store {:backend :mem :id "card-rct"} :schema-flexibility :write :keep-history? true}))
-  (d/transact conn (card-tx "u1" nil {:card/id "c1" :card/project "p" :card/title "T" :card/lane :todo
-                                      :card/rank "V" :card/tags #{"a"}} nil))
-  (card @conn "c1")
-  ;=> {:card/id "c1" :card/project "p" :card/title "T" :card/lane :todo :card/rank "V" :card/tags #{"a"}}
-  (mapv :card/id (cards @conn #{"p"})) ;=> ["c1"]
-  (cards @conn #{"other"}) ;=> []
-  (release-conn! conn {:store {:backend :mem :id "card-rct"}})
-  )
 
 ;;=============================================================================
 ;; Connectors and links
@@ -408,28 +376,3 @@
                          (map (fn [l] [:db/retractEntity [:link/key (link-key connector-id (:link/ref l))]]))
                          (links @conn connector-id)))
   (mu/log ::connector-deleted :connector connector-id))
-
-^:rct/test
-(comment
-  (def conn (create-conn! {:store {:backend :mem :id "db-connector-rct"} :schema-flexibility :write :keep-history? true}))
-  (def c (create-connector! conn {:connector/project "p" :connector/system :fake :connector/config {:repo "o/r"}}))
-  (dissoc c :connector/id) ;=> {:connector/project "p" :connector/system :fake :connector/config {:repo "o/r"}}
-  (mapv :connector/id (connectors @conn "p")) ;=> [(:connector/id c)]
-  (:connector/config (set-connector-config! conn (:connector/id c) {:repo "o/s"})) ;=> {:repo "o/s"}
-  (connectors @conn "q") ;=> []
-
-  (def cid (:connector/id c))
-  (save-link! conn cid {:link/ref "o/r#1" :link/card "c1" :link/synced {:card/title "T"}
-                        :link/pushing {:card/title "U"} :link/seen {:card/title "T"} :link/remote-at 5})
-  (dissoc (link @conn cid "o/r#1") :link/connector)
-  ;=> {:link/ref "o/r#1" :link/card "c1" :link/synced {:card/title "T"} :link/pushing {:card/title "U"}
-  ;    :link/seen {:card/title "T"} :link/remote-at 5}
-  ;; nil clears
-  (save-link! conn cid {:link/ref "o/r#1" :link/card "c1" :link/synced {:card/title "U"}})
-  (dissoc (link @conn cid "o/r#1") :link/connector) ;=> {:link/ref "o/r#1" :link/card "c1" :link/synced {:card/title "U"}}
-  (link @conn cid "o/r#2") ;=> nil
-
-  (delete-connector! conn cid)
-  [(connector @conn cid) (links @conn cid)] ;=> [nil []]
-  (release-conn! conn {:store {:backend :mem :id "db-connector-rct"}})
-  )

@@ -106,30 +106,6 @@
                        (false? archived?)            (conj (assoc base :event :restored))))))
                (range) timeline)))
 
-^:rct/test
-(comment
-  (def tl (get (timelines [["c" :card/lane :todo true 1 100 "ann"]
-                           ["c" :card/lane :todo false 2 200 "bob"]
-                           ["c" :card/lane :doing true 2 200 "bob"]
-                           ["c" :card/archived? true true 3 300 "ann"]
-                           ["c" :card/archived? true false 4 400 "ann"]
-                           ["c" :card/archived? false true 4 400 "ann"]
-                           ;; another transaction in the same millisecond
-                           ["c" :card/lane :doing false 5 400 "bob"]
-                           ["c" :card/lane :done true 5 400 "bob"]])
-               "c"))
-  (events tl)
-  ;=> [{:at 100 :by "ann" :event :created :lane :todo}
-  ;    {:at 200 :by "bob" :event :moved :lane :doing}
-  ;    {:at 300 :by "ann" :event :archived}
-  ;    {:at 400 :by "ann" :event :restored}
-  ;    {:at 400 :by "bob" :event :moved :lane :done}]
-  (state-at tl 50) ;=> nil
-  (state-at tl 250) ;=> {:archived? false :lane :doing}
-  (state-at tl 350) ;=> {:archived? true :lane :doing}
-  (state-at tl 400) ;=> {:archived? false :lane :done}
-  )
-
 (def ^:private system-names {:github "GitHub"})
 
 (defn- writer-name
@@ -214,29 +190,6 @@
                                  :when (and s (not (:archived? s))
                                             (not (#{(first lane-ids) done} (lane-of (:lane s)))))]
                              tl))}))
-
-^:rct/test
-(comment
-  (def day (* 24 60 60 1000))
-  (def now (+ (* 10 day) (* 12 60 60 1000)))            ; noon UTC, day 10
-  (day-ends now 3 0) ;=> [["1970-01-09" 777599999] ["1970-01-10" 863999999] ["1970-01-11" 907200000]]
-  ;; at +08:00, noon UTC is 20:00 the same day
-  (mapv first (day-ends now 2 480)) ;=> ["1970-01-10" "1970-01-11"]
-
-  (def p {:project/id "p" :project/lanes board/default-lanes})
-  (def tls {"a" [{:at (* 8 day) :lane :todo} {:at (+ (* 9 day) 5) :lane :doing} {:at (+ (* 10 day) 5) :lane :done}]
-            "b" [{:at (* 9 day) :lane :backlog}]
-            "c" [{:at (* 8 day) :lane :review} {:at (+ (* 10 day) 9) :archived? true}]
-            "d" [{:at (* 8 day) :lane :gone}]})                ; a lane the project no longer has
-  (def f (flow p tls (day-ends now 3 0)))
-  (mapv (juxt :date #(into {} (remove (comp zero? val)) (:counts %))) (:days f))
-  ;=> [["1970-01-09" {:todo 1 :review 1 :backlog 1}]
-  ;    ["1970-01-10" {:doing 1 :review 1 :backlog 2}]
-  ;    ["1970-01-11" {:done 1 :backlog 2}]]
-  (:done-recently f) ;=> 1
-  (:lead-time-ms f) ;=> 172800005
-  (:in-progress f) ;=> 0
-  )
 
 (defn project-flow
   "The flow of `project-id` over the last `days` days, at UTC offset

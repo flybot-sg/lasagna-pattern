@@ -10,23 +10,23 @@
         ring/ring-session-timeout {:mvn/version "0.3.0"}
         io.replikativ/datahike {:mvn/version "0.6.1555"}
         sg.flybot/oie {:mvn/version "0.1.1"}
-        io.github.studer-l/ring-oauth2 {:git/sha "db75c05284aa2a3458025ebb124efe9d3c14439b"} ;; fork: adds refresh token support (unmerged upstream)
+        io.github.studer-l/ring-oauth2
+          {:git/sha "db75c05284aa2a3458025ebb124efe9d3c14439b"} ;; fork: adds refresh token support (unmerged upstream)
         metosin/malli {:mvn/version "0.20.0"}
         com.brunobonacci/mulog {:mvn/version "0.10.1"}
         metosin/jsonista {:mvn/version "0.3.13"}
         no.cjohansen/replicant {:mvn/version "2025.12.1"}}
  :aliases
- {:dev {:extra-paths ["dev" "test"]
-        :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}
-                     io.github.robertluo/rich-comment-tests {:mvn/version "1.1.82"}
-                     ring/ring-mock {:mvn/version "0.6.2"}
-                     nrepl/nrepl {:mvn/version "1.5.2"}
-                     cider/cider-nrepl {:mvn/version "0.58.0"}}}
-  :rct {:exec-fn com.mjdowney.rich-comment-tests.test-runner/run-tests-in-file-tree!
-        :exec-args {:dirs #{"src" "test"}}}
-  :kaocha {:extra-paths ["test"]
-           :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}}
-           :main-opts ["-m" "kaocha.runner"]}
-  :run {:main-opts ["-m" "sg.flybot.kanban.server.system"]}
-  :cljs {:extra-deps {thheller/shadow-cljs {:mvn/version "3.3.5"}
-                      com.cognitect/transit-cljs {:mvn/version "0.8.280"}}}}}
+   {:dev {:extra-paths ["dev" "test"]
+          :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}
+                       sg.flybot/lasagna-testing {:local/root "../../testing"}
+                       ring/ring-mock {:mvn/version "0.6.2"}
+                       nrepl/nrepl {:mvn/version "1.5.2"}
+                       cider/cider-nrepl {:mvn/version "0.58.0"}}}
+    :kaocha {:extra-paths ["test"]
+             :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}}
+             :main-opts ["-m" "kaocha.runner"]}
+    :run {:main-opts ["-m" "sg.flybot.kanban.server.system"]}
+    :cljs {:extra-deps {thheller/shadow-cljs {:mvn/version "3.3.5"}
+                        sg.flybot/lasagna-testing {:local/root "../../testing"}
+                        com.cognitect/transit-cljs {:mvn/version "0.8.280"}}}}}

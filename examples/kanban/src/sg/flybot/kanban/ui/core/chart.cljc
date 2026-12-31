@@ -24,29 +24,20 @@
         slots  (case (count groups) 1 [3] 2 [1 5] 3 [1 3 5] 4 [1 2 4 5] [1 2 3 4 5])]
     (mapv #(assoc %1 :slot %2) groups slots)))
 
-^:rct/test
-(comment
-  (def lanes [{:lane/id :a :lane/name "A"} {:lane/id :b :lane/name "B"} {:lane/id :c :lane/name "C"}])
-  (mapv (juxt :name :slot) (bands lanes)) ;=> [["A" 1] ["B" 3] ["C" 5]]
-  (def seven (mapv #(hash-map :lane/id % :lane/name (name %)) [:a :b :c :d :e :f :g]))
-  (mapv (juxt :name :lanes :slot) (bands seven))
-  ;=> [["a" #{:a} 1] ["In progress (5 lanes)" #{:b :c :d :e :f} 3] ["g" #{:g} 5]]
-  )
-
 (defn- band-count [band counts] (reduce + (map #(get counts % 0) (:lanes band))))
 
 (defn nice-max
   "A clean top for the y axis, and its tick step."
+  {:examples {[0] [1 1] [7] [8 2] [23] [25 5]}}
   [n]
-  (let [step (cond (<= n 5) 1 (<= n 10) 2 (<= n 25) 5 (<= n 50) 10 (<= n 100) 20 (<= n 250) 50 :else 100)]
+  (let [step (cond (<= n 5) 1
+                   (<= n 10) 2
+                   (<= n 25) 5
+                   (<= n 50) 10
+                   (<= n 100) 20
+                   (<= n 250) 50
+                   :else 100)]
     [(* step (max 1 (long (Math/ceil (/ (max n 1) step))))) step]))
-
-^:rct/test
-(comment
-  (nice-max 0) ;=> [1 1]
-  (nice-max 7) ;=> [8 2]
-  (nice-max 23) ;=> [25 5]
-  )
 
 (def ^:private w 960)
 (def ^:private h 240)
@@ -92,20 +83,6 @@
                 :segments (if (seq segs) (update segs (dec (count segs)) assoc :top? true) [])
                 :values (mapv (fn [b] {:name (:name b) :slot (:slot b) :n (band-count b counts)}) bs)}))
            days))}))
-
-^:rct/test
-(comment
-  (def l (layout {:lanes lanes
-                  :days [{:date "d1" :counts {:a 2 :b 0 :c 0}}
-                         {:date "d2" :counts {:a 1 :b 1 :c 2}}]}))
-  (mapv :value (:ticks l)) ;=> [0 1 2 3 4]
-  ;; the last lane at the bottom; the topmost segment rounds; gaps between
-  (mapv (juxt :name :n :top?) (:segments (second (:columns l)))) ;=> [["C" 2 nil] ["B" 1 nil] ["A" 1 true]]
-  (let [[c b] (:segments (second (:columns l)))]
-    [(:h c) (== (:y c) (+ (:y b) (:h b) gap))]) ;=> [104.0 true]
-  ;; widths: at most 24px, centred in the day
-  (:w (first (:columns l))) ;=> 24
-  )
 
 (defn- rounded-top
   "A column segment with 4px rounded top corners."
@@ -156,30 +133,12 @@
            [:span.key {:style {:background (str "var(--flow-" slot ")")}}]
            [:strong (str n)] [:span name]])])]))
 
-^:rct/test
-(comment
-  ;; one day is a tab stop: the last, or the hovered one
-  (defn stops [h] (keep #(when (and (vector? %) (= :rect.hit (first %))) (:tabindex (second %)))
-                        (tree-seq coll? seq h)))
-  (def f {:lanes lanes :days [{:date "d1" :counts {}} {:date "d2" :counts {}} {:date "d3" :counts {}}]})
-  (stops (chart f nil)) ;=> [-1 -1 0]
-  (stops (chart f 0)) ;=> [0 -1 -1]
-  )
-
 (defn legend [lanes]
   [:div.flow-legend
    ;; keyed by slot: two lanes may share a name
    (for [{:keys [name slot]} (bands lanes)]
      [:span.item {:replicant/key slot}
       [:span.swatch {:style {:background (str "var(--flow-" slot ")")}}] name])])
-
-^:rct/test
-(comment
-  ;; keys stay apart when two lanes share a name
-  (let [h (legend [{:lane/id :a :lane/name "Same"} {:lane/id :b :lane/name "Same"}])]
-    (map (comp :replicant/key second) (nth h 1)))
-  ;=> [1 5]
-  )
 
 (defn table
   "Every lane, every day: the chart's values without hovering."

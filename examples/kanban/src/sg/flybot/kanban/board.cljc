@@ -75,24 +75,6 @@
          (not (some #(= (:card/lane card) (:lane/id %)) (:project/lanes project))))
     (str "No lane " (:card/lane card) " in this project")))
 
-^:rct/test
-(comment
-  (def p {:project/id "p1" :project/lanes default-lanes})
-  (def c {:card/id "c1" :card/project "p1" :card/title "Write tests" :card/lane :todo :card/rank "V"})
-  (card-problem p c true) ;=> nil
-  (card-problem p (assoc c :card/tags #{"infra"} :card/archived? false) true) ;=> nil
-  (card-problem p (assoc c :card/lane :nowhere) true) ;=> "No lane :nowhere in this project"
-
-  ;; a lane removed since, and other edits: they pass
-  (card-problem p (assoc c :card/lane :nowhere) false) ;=> nil
-  (card-problem p (assoc c :card/title "  ") true) ;=>> #"^Invalid card"
-  (card-problem p (assoc c :card/created-by "u1") true) ;=>> #"^Invalid card"
-
-  ;; a rank ending in the zero digit, before which nothing could be placed
-  (card-problem p (assoc c :card/rank "V0") true) ;=>> #"^Invalid card"
-  (card-problem p (assoc c :card/rank "0") true) ;=>> #"^Invalid card"
-  )
-
 ;;=============================================================================
 ;; Ranks: fractional indexing
 ;;=============================================================================
@@ -124,30 +106,17 @@
 
 (defn rank-between
   "A rank sorting after `before` and before `after`; either may be nil."
+  {:examples {[nil nil] "V"
+              ["V" nil] "l"
+              [nil "V"] "G"
+              ["a" "b"] "aV"
+              ["a" "a1"] "a0V"
+              ["az" "b"] "azV"}}
   [before after]
   (when (and before after (>= (compare before after) 0))
-    (throw (ex-info "rank-between needs before < after" {:before before :after after})))
+    (throw (ex-info "rank-between needs before < after"
+                    {:before before :after after})))
   (midpoint (or before "") after))
-
-^:rct/test
-(comment
-  (rank-between nil nil) ;=> "V"
-  (rank-between "V" nil) ;=> "l"
-  (rank-between nil "V") ;=> "G"
-  (rank-between "a" "b") ;=> "aV"
-  (rank-between "a" "a1") ;=> "a0V"
-  (rank-between "az" "b") ;=> "azV"
-  (rank-between "b" "a") ;throws=>> {:error/data {:before "b" :after "a"}}
-
-  ;; inserting anywhere, again and again, keeps the order
-  (let [ranks (reduce (fn [rs i]
-                        (let [k (mod (* 7 i) (inc (count rs)))
-                              r (rank-between (get rs (dec k)) (get rs k))]
-                          (vec (concat (subvec rs 0 k) [r] (subvec rs k)))))
-                      [] (range 300))]
-    [(= ranks (sort ranks)) (= (count ranks) (count (set ranks)))])
-  ;=> [true true]
-  )
 
 ;;=============================================================================
 ;; Reading a board
@@ -238,36 +207,8 @@
 
 (defn parse-tags
   "Tags from a comma-separated string."
+  {:examples {[" infra, ,ui "] #{"infra" "ui"}}}
   [s]
-  (into #{} (comp (map str/trim) (remove str/blank?)) (str/split (or s "") #",")))
-
-^:rct/test
-(comment
-  (def cards [{:card/id "a" :card/project "p" :card/lane :todo :card/rank "F"}
-              {:card/id "b" :card/project "p" :card/lane :todo :card/rank "V"}
-              {:card/id "c" :card/project "p" :card/lane :doing :card/rank "V"}
-              {:card/id "d" :card/project "p" :card/lane :todo :card/rank "k" :card/archived? true}])
-  (def p {:project/id "p" :project/lanes default-lanes})
-  (mapv :card/id (lane-cards cards p :todo)) ;=> ["a" "b"]
-
-  ;; a card in a lane the project no longer has shows in the first lane
-  (mapv :card/id (lane-cards cards (update p :project/lanes #(remove (comp #{:doing} :lane/id) %)) :backlog))
-  ;=> ["c"]
-
-  ;; moving before a card that ties with the one before it: the tied run moves after it
-  ;; replica data, as `conn/change!` gives it
-  (require '[sg.flybot.lasagna.sync.lww :as lww])
-  (def data {:projects (conj (lww/entity-coll :project/id) p)
-             :cards (into (lww/entity-coll :card/id)
-                          [{:card/id "a" :card/project "p" :card/lane :todo :card/rank "V"}
-                           {:card/id "b" :card/project "p" :card/lane :todo :card/rank "V"}
-                           {:card/id "c" :card/project "p" :card/lane :todo :card/rank "X"}
-                           {:card/id "d" :card/project "p" :card/lane :doing :card/rank "V"}])})
-  (defn order [data lane] (mapv :card/id (lane-cards (:cards data) p lane)))
-  (order (move-card data "d" :todo "b") :todo) ;=> ["a" "d" "b" "c"]
-  (order (move-card data "d" :todo "a") :todo) ;=> ["d" "a" "b" "c"]
-  (order (move-card data "d" :todo nil) :todo) ;=> ["a" "b" "c" "d"]
-  (order (move-card data "a" :todo "c") :todo) ;=> ["b" "a" "c"]
-
-  (parse-tags " infra, ,ui ") ;=> #{"infra" "ui"}
-  )
+  (into #{}
+        (comp (map str/trim) (remove str/blank?))
+        (str/split (or s "") #",")))

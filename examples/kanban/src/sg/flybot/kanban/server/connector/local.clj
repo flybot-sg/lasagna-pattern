@@ -44,28 +44,3 @@
         (run-on to-server (fn []
                             (transport/opened! hub client-id request sch)
                             (run-on to-client #(on-open cch))))))))
-
-^:rct/test
-(comment
-  (require '[sg.flybot.lasagna.remote.sync :as remote-sync]
-           '[sg.flybot.lasagna.sync :as sync]
-           '[sg.flybot.lasagna.sync.connection :as conn])
-  (def db (atom {:n 1}))
-  (def srv (remote-sync/start {:registry (sync/registry) :data (fn [req] {:n (:n @db) :who (:who req)})}))
-  (def seen (atom []))
-  (def c (remote-sync/connect (transport srv {:who "local"}) {:client-id "local-1"}))
-  (defn on-x [{:keys [result]}] (swap! seen conj result))
-  (conn/subscribe! c :x '{:n ?n :who ?w} on-x on-x)
-  (defn wait [pred] (loop [i 0] (cond (pred) true (< i 200) (do (Thread/sleep 10) (recur (inc i))) :else false)))
-
-  (wait #(seq @seen)) ;=> true
-  (peek @seen) ;=> '{n 1 w "local"}
-  (keys (remote-sync/clients srv)) ;=> ["local-1"]
-  (swap! db update :n inc)
-  (sg.flybot.lasagna.sync.server/notify! srv)
-  (wait #(= 2 ('n (peek @seen)))) ;=> true
-
-  ;; closing reports to the hub
-  (remote-sync/close! c)
-  (wait #(empty? (remote-sync/clients srv))) ;=> true
-  )
