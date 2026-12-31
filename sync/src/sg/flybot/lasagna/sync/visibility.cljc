@@ -354,11 +354,47 @@
             (if (= :sg.flybot.lasagna.sync/absent value) (:path deepest) path))]
     (mapv #(subvec p 0 %) (range 1 (count p)))))
 
+(defn- opened
+  "The value `v` of a tree, opened by `realize`, as its kind is judged; `v`
+   itself when it cannot be opened, whatever is thrown, since a lookup may
+   answer below it all the same. Nothing in the opened value is realized."
+  {:examples {[identity [1]] [1]
+              [force (delay ["a"])] ["a"]
+              [force (delay nil)] nil
+              [(fn [_] (throw (ex-info "cannot be opened" {}))) {:a 1}] {:a 1}
+              [(fn [_]
+                 (throw (#?(:clj AssertionError.
+                            :cljs js/Error.)
+                         "cannot be opened"))) {:a 1}]
+                {:a 1}}}
+  [realize v]
+  (try (realize v)
+       (catch #?(:clj Throwable
+                 :cljs :default)
+         _
+         v)))
+
+(defn- opened-list-entered?
+  "Does `segment` go by index or element into what `realize` opens `v` to
+   (see `list-entered?` and `opened`)? For a query `v` is not opened."
+  {:examples {[identity 0 ["a"]] true
+              [force 0 (delay ["a"])] true
+              [force 0 (delay "a")] true
+              [force :a (delay #{:a})] true
+              [force :a (delay {:a 1})] false
+              [force {:id 1} (delay [{:id 1}])] false
+              [identity 0 nil] false
+              [(fn [_] (throw (ex-info "cannot be opened" {}))) :a {:a 1}]
+                false}}
+  [realize segment v]
+  (and (not (map? segment)) (list-entered? segment (opened realize v))))
+
 (defn- with-lists
   "`at`, what `source-at` answered for `path`, with `:lists`: each string,
    list or set of `source` that `path` enters by index or element above the
-   deepest existing part, as its `:path` and `:plain` data. Of the other
-   parts only the kind is looked at."
+   deepest existing part, as its `:path` and `:plain` data. What counts is
+   the kind of the opened value, not of its holder (see
+   `opened-list-entered?`). Of the other parts only the kind is looked at."
   {:examples {[(shown-by {:a ["x"]}) [:a 0] {:value "x"}]
                 {:value "x" :lists [{:path [:a] :plain ["x"]}]}
               [(shown-by {:m {:a ["x"]}}) [:m :a 0] {:value "x"}]
@@ -366,13 +402,14 @@
               [(shown-by {:a [{:id 1}]}) [:a {:id 1}] {:value {:id 1}}]
                 {:value {:id 1} :lists []}}}
   [source path at]
-  (let [as-list (fn [part]
-                  (source part
-                          nil
-                          (fn [realize v]
-                            (when (list-entered? (nth path (count part)) v)
-                              {:path part
-                               :plain (evaluation/plain realize v)}))))]
+  (let [as-list
+          (fn [part]
+            (source
+              part
+              nil
+              (fn [realize v]
+                (when (opened-list-entered? realize (nth path (count part)) v)
+                  {:path part :plain (evaluation/plain realize v)}))))]
     (assoc at :lists (into [] (keep as-list) (parts-above path at)))))
 
 (defn- source-again
@@ -440,6 +477,11 @@
    judged so: a shown field in them may be written though its siblings are
    masked, left out or unreadable, and those siblings are not read.
 
+   This holds equally when either tree holds the string, list or set behind
+   a value that `realize` must open: what counts is the kind of the opened
+   value, not of its holder. A holder above that value or deepest part that
+   cannot be opened, whatever is thrown, is judged by its own kind.
+
    A `java.util.List` or `java.util.Set`, on either side, counts as a list
    or set in all of this, and a Java collection equals a Clojure one with
    the same contents."
@@ -495,5 +537,40 @@
   ;=> true
   (= (must-match? :x (java.util.ArrayList. [:a :b]) (java.util.ArrayList.))
      true)
+  ;=> true
+)
+
+^:rct/test
+(comment
+  (= (with-lists (shown-by {:a (delay ["x"])} force) [:a 0] {:value "x"})
+     {:value "x" :lists [{:path [:a] :plain ["x"]}]})
+  ;=> true
+  (= (let [hold (fn [v]
+                  (reify
+                    clojure.lang.IDeref
+                      (deref [_] v)
+                    clojure.lang.ILookup
+                      (valAt [_ k] (get v k))
+                      (valAt [_ k nf] (get v k nf))))
+           realize (fn [x] (if (instance? clojure.lang.IDeref x) (deref x) x))]
+       (write-allowed? (shown-by {:name (hold "a*")} realize)
+                       (shown-by {:name (hold "ab")} realize)
+                       {}
+                       [:name 0]))
+     false)
+  ;=> true
+  (= (let [hold (fn [v]
+                  (reify
+                    clojure.lang.IDeref
+                      (deref [_] v)
+                    clojure.lang.ILookup
+                      (valAt [_ k] (get v k))
+                      (valAt [_ k nf] (get v k nf))))
+           realize (fn [x] (if (instance? clojure.lang.IDeref x) (deref x) x))]
+       (write-allowed? (shown-by {:tags (hold #{:a})} realize)
+                       (shown-by {:tags (hold #{:a :secret})} realize)
+                       {:tags #{}}
+                       [:tags :a]))
+     false)
   ;=> true
 )

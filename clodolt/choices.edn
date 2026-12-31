@@ -113,6 +113,16 @@
    :choice/ticket "1-12"
    :choice/why "The ruling asks for the path of the opaque element, which is known when it is among the items. For the other case it names no place, and the mend uses the position where the comparison was made."}
 
+  {:choice/id #uuid "b4b8650c-919d-4fe7-972d-1ebe61667aa0"
+   :choice/about [sg.flybot.lasagna.sync.visibility/opened sg.flybot.lasagna.sync.visibility/opened-list-entered? sg.flybot.lasagna.sync.visibility/write-allowed?]
+   :choice/choice "It is judged without knowing what is inside. Whatever is thrown on opening, including serious errors such as a stack overflow, is swallowed, and the unopened holder is judged by its own kind. A holder that only answers lookups then does not count as a list or set, so the write is allowed if the addressed value itself is shown exactly as the source has it. A list or set that could not be opened, and may be partly hidden from the subscriber, is therefore not checked, and nobody is told of the failure at this step. This is now documented as a promise."
+   :choice/number "choice-19"
+   :choice/others ["Allow the write but report the failure to the server's error handler" "Let the failure through, so that the change is answered as unavailable and can be tried again" "Refuse the write as forbidden, since it cannot be shown that no partly hidden list or set lies in between" "Swallow only ordinary exceptions and let serious errors make the check fail"]
+   :choice/question "If a path to be written passes through a value that must first be opened (such as a deferred one), and opening it fails, is the write refused, put off as unavailable, or judged without knowing what is inside?"
+   :choice/state :stands
+   :choice/ticket "found-15"
+   :choice/why "The ruling speaks of the kind of the opened value and does not say what holds when there is none. A lookup may still answer below a holder that cannot be opened, and such writes were allowed before. The mend's note says that a first version, which caught only ordinary exceptions, made some of them fail, so the catch was widened to keep them as they were."}
+
   {:choice/id #uuid "b85f0445-565a-4c78-88ce-9224f9888e9f"
    :choice/about [sg.flybot.lasagna.sync.server/claim-change sg.flybot.lasagna.sync.server/receive-change! sg.flybot.lasagna.sync.server/release-change sg.flybot.lasagna.sync.server/start]
    :choice/choice "It stays in progress for as long as the server runs. Every resend of it is silently dropped, also after the client reconnects, subscribes again or its subscription has expired. There is no time limit and no way to clear it, so the client's change stays pending until the server restarts."
