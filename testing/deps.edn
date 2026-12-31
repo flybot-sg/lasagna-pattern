@@ -1,0 +1,5 @@
+{:paths ["src"]
+ :deps {org.clojure/clojure {:mvn/version "1.12.4"}}
+ :aliases {:dev {:extra-paths ["test"]
+                 :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}}}
+           :kaocha {:main-opts ["-m" "kaocha.runner"]}}}
