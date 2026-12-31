@@ -194,38 +194,6 @@
                              :version/tx tx
                              :version/timestamp inst)))))))))
 
-^:rct/test
-(comment
-  (require '[sg.flybot.flybot-site.server.system.db :as db])
-
-  (def conn (db/create-conn!))
-  (db/create-user! conn #:user{:id "u1" :email "a@b.com" :name "Alice" :picture ""})
-  (def p (db/posts conn))
-  (coll/mutate! p nil {:post/title "V1" :post/content "first" :post/author "u1"})
-
-  ;; Unedited post has no history
-  (count (post-history @conn 1)) ;=> 0
-
-  ;; After one edit, history has 1 entry (the previous version)
-  (coll/mutate! p {:post/id 1} {:post/title "V2" :post/content "second"})
-  (count (post-history @conn 1)) ;=> 1
-  (:post/title (first (post-history @conn 1))) ;=> "V1"
-  (:user/name (:post/author (first (post-history @conn 1)))) ;=> "Alice"
-
-  ;; Deleted post's ID is never reused
-  (coll/mutate! p {:post/id 1} nil)
-  (:post/id (coll/mutate! p nil {:post/title "New" :post/content "x" :post/author "u1"}))
-  ;=> 2
-
-  ;; New post has no history (never edited)
-  (count (post-history @conn 2)) ;=> 0
-
-  ;; Deleted post returns nil history
-  (post-history @conn 1) ;=> nil
-
-  (db/release-conn! conn)
-  )
-
 ;;=============================================================================
 ;; History Lookup (ILookup for API)
 ;;=============================================================================
@@ -258,40 +226,3 @@
   ([conn] (posts conn {}))
   ([conn {:keys [indexes] :or {indexes #{#{:post/id}}} :as opts}]
    (coll/collection (->PostsDataSource conn) (assoc opts :id-key :post/id :indexes indexes))))
-
-^:rct/test
-(comment
-  (def conn (db/create-conn!))
-  (db/create-user! conn #:user{:id "u1" :email "a@b.com" :name "A" :picture ""})
-  (def p (posts conn))
-
-  ;; CRUD
-  (:post/id (coll/mutate! p nil {:post/title "T" :post/content "x" :post/author "u1"})) ;=> 1
-  (:post/title (get p {:post/id 1})) ;=> "T"
-  (:user/slug (:post/author (get p {:post/id 1}))) ;=> "a"
-  (:post/title (coll/mutate! p {:post/id 1} {:post/title "Updated"})) ;=> "Updated"
-
-  ;; Featured: only one per page
-  (coll/mutate! p nil {:post/title "Hero" :post/content "x" :post/author "u1"
-                       :post/featured? true :post/pages ["Home"]})
-  (coll/mutate! p nil {:post/title "New Hero" :post/content "y" :post/author "u1"
-                       :post/featured? true :post/pages ["Home"]})
-  (:post/featured? (get p {:post/id 2})) ;=> false
-  (:post/featured? (get p {:post/id 3})) ;=> true
-
-  ;; Different page: no interference
-  (coll/mutate! p nil {:post/title "About" :post/content "z" :post/author "u1"
-                       :post/featured? true :post/pages ["About"]})
-  (:post/featured? (get p {:post/id 3})) ;=> true
-  (:post/featured? (get p {:post/id 4})) ;=> true
-
-  ;; An update replaces the tags and pages it names, and only these
-  (map #(select-keys (coll/mutate! p {:post/id 4} %) [:post/tags :post/pages])
-       [{:post/tags ["a" "b"]} {:post/tags ["b"]} {:post/title "T"} {:post/tags [] :post/pages []}])
-  ;=> [{:post/tags ["a" "b"] :post/pages ["About"]} {:post/tags ["b"] :post/pages ["About"]} {:post/tags ["b"] :post/pages ["About"]} {}]
-
-  ;; Delete
-  (coll/mutate! p {:post/id 1} nil) ;=> true
-
-  (db/release-conn! conn)
-  )

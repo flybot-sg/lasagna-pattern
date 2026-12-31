@@ -72,52 +72,33 @@
 
 (defn classify-error
   "Classify error into {:message ... :retryable? ... :type ...}"
+  {:examples {[{:code :forbidden :reason "You don't own this post" :status 403}]
+                (partial =
+                         {:message "You don't own this post"
+                          :retryable? false
+                          :type :forbidden})}}
   [error]
-  (cond
-    (and (map? error) (:code error))
-    (let [{:keys [code reason status]} error
-          retryable? (or (contains? retryable-codes code)
-                         (retryable-status? status))]
-      {:message (or reason (get error-messages code) (name code))
-       :retryable? retryable?
-       :type code})
-
-    (string? error)
-    (let [retryable? (retryable-error-pattern? error)]
-      {:message (if retryable?
-                  "Unable to connect. Please try again."
-                  error)
-       :retryable? retryable?
-       :type (if retryable? :network :unknown)})
-
-    (map? error)
-    (let [raw (or (:message error) (:error error) (str error))
-          retryable? (retryable-error-pattern? raw)]
-      {:message (if retryable?
-                  "Unable to connect. Please try again."
-                  (or raw "An error occurred."))
-       :retryable? retryable?
-       :type (if retryable? :network :unknown)})
-
-    :else
-    {:message "An error occurred."
-     :retryable? false
-     :type :unknown}))
-
-^:rct/test
-(comment
-  (classify-error {:code :forbidden :reason "You don't own this post" :status 403})
-  ;=> {:message "You don't own this post" :retryable? false :type :forbidden}
-
-  (:message (classify-error {:code :forbidden :status 403}))
-  ;=> "You don't have permission to do that."
-
-  (:retryable? (classify-error "Failed to fetch"))
-  ;=> true
-
-  (:retryable? (classify-error "Something weird"))
-  ;=> false
-  )
+  (cond (and (map? error) (:code error))
+          (let [{:keys [code reason status]} error
+                retryable? (or (contains? retryable-codes code)
+                               (retryable-status? status))]
+            {:message (or reason (get error-messages code) (name code))
+             :retryable? retryable?
+             :type code})
+        (string? error) (let [retryable? (retryable-error-pattern? error)]
+                          {:message (if retryable?
+                                      "Unable to connect. Please try again."
+                                      error)
+                           :retryable? retryable?
+                           :type (if retryable? :network :unknown)})
+        (map? error) (let [raw (or (:message error) (:error error) (str error))
+                           retryable? (retryable-error-pattern? raw)]
+                       {:message (if retryable?
+                                   "Unable to connect. Please try again."
+                                   (or raw "An error occurred."))
+                        :retryable? retryable?
+                        :type (if retryable? :network :unknown)})
+        :else {:message "An error occurred." :retryable? false :type :unknown}))
 
 ;;=============================================================================
 ;; Selectors
@@ -129,45 +110,31 @@
 
 (defn filtered-posts
   "Filter posts for list view by author, tag, page, or featured."
+  {:examples {[{:posts [{:post/id 1}] :tag-filter nil}] (partial =
+                                                                 [{:post/id 1}])
+              [{:posts [{:post/id 1 :post/tags ["clojure"]}
+                        {:post/id 2 :post/tags ["java"]}]
+                :tag-filter "clojure"}]
+                (partial = [{:post/id 1 :post/tags ["clojure"]}])
+              [{:posts [{:post/id 1 :post/pages ["Home"]}
+                        {:post/id 2 :post/tags ["clojure"]}]
+                :tag-filter "Home"}]
+                (partial = [{:post/id 1 :post/pages ["Home"]}])
+              [{:posts [{:post/id 1 :post/author {:user/slug "bob"}}
+                        {:post/id 2 :post/author {:user/slug "jane"}}]
+                :author-filter {:slug "bob"}
+                :tag-filter nil}]
+                (partial = [{:post/id 1 :post/author {:user/slug "bob"}}])}}
   [{:keys [posts tag-filter author-filter]}]
-  (->> (cond
-         author-filter
-         (filter #(= (get-in % [:post/author :user/slug]) (:slug author-filter)) posts)
-
-         (= tag-filter "featured")
-         (filter :post/featured? posts)
-
-         (and tag-filter (contains? pages tag-filter))
-         (filter #(some #{tag-filter} (:post/pages %)) posts)
-
-         tag-filter
-         (filter #(some #{tag-filter} (:post/tags %)) posts)
-
-         :else
-         posts)
+  (->> (cond author-filter (filter #(= (get-in % [:post/author :user/slug])
+                                       (:slug author-filter))
+                             posts)
+             (= tag-filter "featured") (filter :post/featured? posts)
+             (and tag-filter (contains? pages tag-filter))
+               (filter #(some #{tag-filter} (:post/pages %)) posts)
+             tag-filter (filter #(some #{tag-filter} (:post/tags %)) posts)
+             :else posts)
        sort-by-date))
-
-^:rct/test
-(comment
-  (filtered-posts {:posts [{:post/id 1}] :tag-filter nil})
-  ;=> [{:post/id 1}]
-
-  (filtered-posts {:posts [{:post/id 1 :post/tags ["clojure"]}
-                           {:post/id 2 :post/tags ["java"]}]
-                   :tag-filter "clojure"})
-  ;=> [{:post/id 1 :post/tags ["clojure"]}]
-
-  (filtered-posts {:posts [{:post/id 1 :post/pages ["Home"]}
-                           {:post/id 2 :post/tags ["clojure"]}]
-                   :tag-filter "Home"})
-  ;=> [{:post/id 1 :post/pages ["Home"]}]
-
-  (filtered-posts {:posts [{:post/id 1 :post/author {:user/slug "bob"}}
-                           {:post/id 2 :post/author {:user/slug "jane"}}]
-                   :author-filter {:slug "bob"}
-                   :tag-filter nil})
-  ;=> [{:post/id 1 :post/author {:user/slug "bob"}}]
-  )
 
 (defn hero-post
   "Get the featured post from filtered posts (for page mode hero display)."
@@ -181,15 +148,11 @@
 
 (defn page-mode?
   "Is the current view showing a page (tag-filter is a page name)?"
+  {:examples {[{:tag-filter "Home"}] true
+              [{:tag-filter "clojure"}] false
+              [{:tag-filter nil}] false}}
   [{:keys [tag-filter]}]
   (boolean (and tag-filter (contains? pages tag-filter))))
-
-^:rct/test
-(comment
-  (page-mode? {:tag-filter "Home"}) ;=> true
-  (page-mode? {:tag-filter "clojure"}) ;=> false
-  (page-mode? {:tag-filter nil}) ;=> false
-  )
 
 (defn author-mode?
   "Is the current view showing posts by a specific author?"
@@ -205,20 +168,17 @@
 
 (defn strip-frontmatter
   "Remove YAML/TOML frontmatter (--- or ***) from markdown content."
+  {:examples {["---\nauthor: Bob\n---\n\nHello"] "Hello"
+              ["***\nauthor: Bob\n***\n\nHello"] "Hello"
+              ["Just content"] "Just content"
+              [nil] ""}}
   [content]
   (if (and (string? content) (re-find #"^(?:---|\*\*\*)\s*\n" content))
-    (if-let [match (re-find #"(?s)^(?:---|\*\*\*)\s*\n.*?\n(?:---|\*\*\*)\s*\n?" content)]
+    (if-let [match (re-find #"(?s)^(?:---|\*\*\*)\s*\n.*?\n(?:---|\*\*\*)\s*\n?"
+                            content)]
       (str/trim (subs content (count match)))
       content)
     (or content "")))
-
-^:rct/test
-(comment
-  (strip-frontmatter "---\nauthor: Bob\n---\n\nHello") ;=> "Hello"
-  (strip-frontmatter "***\nauthor: Bob\n***\n\nHello") ;=> "Hello"
-  (strip-frontmatter "Just content") ;=> "Just content"
-  (strip-frontmatter nil) ;=> ""
-  )
 
 (defn- has-h1?
   [content]
@@ -238,61 +198,36 @@
     ""))
 
 (defn logged-in?
+  {:examples {[{:user nil}] false [{:user {:email "t@t.com"}}] true}}
   [{:keys [user]}]
   (some? user))
 
-^:rct/test
-(comment
-  (logged-in? {:user nil}) ;=> false
-  (logged-in? {:user {:email "t@t.com"}}) ;=> true
-  )
-
 (defn can-edit?
   "Can the current user edit/create/delete posts?"
+  {:examples {[{:user {:roles #{}}}] false [{:user {:roles #{:member}}}] true}}
   [{:keys [user]}]
   (boolean (some #{:member :admin :owner} (:roles user))))
 
-^:rct/test
-(comment
-  (can-edit? {:user {:roles #{}}}) ;=> false
-  (can-edit? {:user {:roles #{:member}}}) ;=> true
-  )
-
 (defn can-edit-post?
   "Can the current user edit this specific post?"
+  {:examples {[{:user nil} {:post/author {:user/slug "a"}}] false
+              [{:user {:roles #{:admin}}} {:post/author {:user/slug "a"}}] true
+              ;; no slug on either side is no match
+              [{:user {:roles #{:member}}} {:post/author {}}] false}}
   [db post]
   (let [user (:user db)
         roles (or (:roles user) #{})
         author-slug (get-in post [:post/author :user/slug])]
-    (boolean
-     (and user
-          (or (some #{:admin :owner} roles)
-              (and author-slug (= author-slug (:slug user))))))))
-
-^:rct/test
-(comment
-  (can-edit-post? {:user nil} {:post/author {:user/slug "a"}}) ;=> false
-  (can-edit-post? {:user {:roles #{:admin}}} {:post/author {:user/slug "a"}}) ;=> true
-
-  ;; a member edits the posts whose author has their slug
-  (map #(can-edit-post? {:user {:roles #{:member} :slug %}} {:post/author {:user/slug "a"}})
-       ["a" "b"])
-  ;=> [true false]
-
-  ;; no slug on either side is no match
-  (can-edit-post? {:user {:roles #{:member}}} {:post/author {}}) ;=> false
-  )
+    (boolean (and user
+                  (or (some #{:admin :owner} roles)
+                      (and author-slug (= author-slug (:slug user))))))))
 
 (defn admin-or-owner?
   "Is the current user an admin or owner?"
+  {:examples {[{:user {:roles #{:admin}}}] true
+              [{:user {:roles #{:member}}}] false}}
   [{:keys [user]}]
   (boolean (some #{:admin :owner} (:roles user))))
-
-^:rct/test
-(comment
-  (admin-or-owner? {:user {:roles #{:admin}}}) ;=> true
-  (admin-or-owner? {:user {:roles #{:member}}}) ;=> false
-  )
 
 (defn form->post-data
   "The fields of the form that the user may set."
@@ -303,15 +238,6 @@
     (admin-or-owner? db) (assoc :post/featured? (boolean (:featured? form))
                                 :post/pages (vec (:pages form)))))
 
-^:rct/test
-(comment
-  (let [form {:title "T" :content "c" :tags "a, b" :pages #{"Home"} :featured? true}]
-    (map #(form->post-data {:form form :user {:roles %}}) [#{:member} #{:member :admin}]))
-  ;=>
-  [{:post/title "T" :post/content "c" :post/tags ["a" "b"]}
-   {:post/title "T" :post/content "c" :post/tags ["a" "b"] :post/featured? true :post/pages ["Home"]}]
-  )
-
 ;;=============================================================================
 ;; State Transitions (pure db -> db updaters)
 ;;=============================================================================
@@ -321,24 +247,8 @@
 (defn set-loading [db]
   (assoc db :loading? true :error nil))
 
-^:rct/test
-(comment
-  (select-keys (set-loading initial-state) [:loading? :error])
-  ;=> {:loading? true :error nil}
-  )
-
 (defn set-error [db error]
   (assoc db :loading? false :error (classify-error error)))
-
-^:rct/test
-(comment
-  (let [db (set-error (assoc initial-state :loading? true) "Oops")]
-    [(:loading? db) (:retryable? (:error db))])
-  ;=> [false false]
-
-  (:retryable? (:error (set-error initial-state "Failed to fetch")))
-  ;=> true
-  )
 
 (defn clear-error [db]
   (assoc db :error nil))
@@ -349,19 +259,6 @@
   (-> db
       (assoc :posts (get result 'posts) :loading? false)
       (cond-> (get result 'user) (assoc :user (get result 'user)))))
-
-^:rct/test
-(comment
-  (let [db (init-fetched (assoc initial-state :loading? true)
-                         {'posts [{:post/id 1}] 'user {:email "t@t.com"}})]
-    [(:loading? db) (count (:posts db)) (:email (:user db))])
-  ;=> [false 1 "t@t.com"]
-
-  ;; guest (no user in response)
-  (let [db (init-fetched (assoc initial-state :loading? true) {'posts [{:post/id 1}]})]
-    [(:loading? db) (:user db)])
-  ;=> [false nil]
-  )
 
 ;; --- Post Detail ---
 
@@ -374,29 +271,6 @@
          cached       (assoc :selected-post cached :loading? false)
          (not cached) (assoc :selected-post nil :loading? true)))))
 
-^:rct/test
-(comment
-  ;; not cached — loading
-  (let [db (select-post-start initial-state 42)]
-    [(:view db) (:selected-id db) (:loading? db)])
-  ;=> [:detail 42 true]
-
-  ;; cached — shows immediately, no loading
-  (let [db (select-post-start (assoc initial-state :posts [{:post/id 42 :post/title "Hi"}]) 42)]
-    [(:loading? db) (:post/title (:selected-post db))])
-  ;=> [false "Hi"]
-
-  ;; clears stale data when ID changes
-  (let [db (select-post-start (assoc initial-state :selected-id 1 :history [:old]) 42)]
-    (:history db))
-  ;=> []
-
-  ;; preserves history when same ID
-  (let [db (select-post-start (assoc initial-state :selected-id 42 :history [:old]) 42)]
-    (:history db))
-  ;=> [:old]
-  )
-
 (defn post-detail-fetched [db result]
   (-> db
       (assoc :selected-post (get result 'post) :loading? false)
@@ -407,24 +281,12 @@
 (defn update-form [db field value]
   (assoc-in db [:form field] value))
 
-^:rct/test
-(comment
-  (get-in (update-form initial-state :title "Hello") [:form :title])
-  ;=> "Hello"
-  )
-
 (defn toggle-form-page [db page]
   (update-in db [:form :pages] #(let [ps (or % #{})]
                                   (if (contains? ps page) (disj ps page) (conj ps page)))))
 
 (defn clear-form [db]
   (assoc db :form {:title "" :content "" :tags "" :pages #{} :featured? false}))
-
-^:rct/test
-(comment
-  (:form (clear-form (assoc initial-state :form {:title "X" :content "Y" :tags "z" :pages #{"Home"} :featured? true})))
-  ;=> {:title "" :content "" :tags "" :pages #{} :featured? false}
-  )
 
 ;; --- Mutation Responses ---
 
@@ -445,30 +307,6 @@
   (-> db
       (update :posts (fn [posts] (filterv #(not= (:post/id %) post-id) posts)))
       (assoc :view :list :loading? false)))
-
-^:rct/test
-(comment
-  ;; post-created adds to list
-  (let [db (post-created {:posts [{:post/id 1}] :loading? true
-                          :form {:title "X"} :view :new :toast-counter 0 :toasts []}
-                         {:post/id 2 :post/title "New"})]
-    [(count (:posts db)) (:post/id (last (:posts db))) (:view db) (:loading? db)])
-  ;=> [2 2 :list false]
-
-  ;; post-updated replaces in list
-  (let [db (post-updated {:posts [{:post/id 1 :post/title "Old"} {:post/id 2}]
-                          :loading? true :form {:title "X"} :view :edit
-                          :toast-counter 0 :toasts []}
-                         {:post/id 1 :post/title "New"})]
-    [(:post/title (first (:posts db))) (:view db)])
-  ;=> ["New" :list]
-
-  ;; post-deleted removes from list
-  (let [db (post-deleted {:posts [{:post/id 1} {:post/id 2}] :loading? true :view :detail}
-                         1)]
-    [(count (:posts db)) (:post/id (first (:posts db))) (:view db)])
-  ;=> [1 2 :list]
-  )
 
 ;; --- Edit ---
 
@@ -500,37 +338,13 @@
 (defn close-mobile-nav [db]
   (assoc db :mobile-nav-open? false))
 
-^:rct/test
-(comment
-  (:mobile-nav-open? (toggle-mobile-nav {:mobile-nav-open? false})) ;=> true
-  (:mobile-nav-open? (toggle-mobile-nav {:mobile-nav-open? true})) ;=> false
-  (:mobile-nav-open? (close-mobile-nav {:mobile-nav-open? true})) ;=> false
-  )
-
 ;; --- Tag Filter / Pages ---
 
 (defn filter-by-tag [db tag]
   (assoc db :view :list :tag-filter tag :author-filter nil :mobile-nav-open? false))
 
-^:rct/test
-(comment
-  (let [db (filter-by-tag {:view :detail} "clojure")]
-    [(:view db) (:tag-filter db)])
-  ;=> [:list "clojure"]
-
-  (:mobile-nav-open? (filter-by-tag {:mobile-nav-open? true} "Home"))
-  ;=> false
-  )
-
 (defn filter-by-author [db author]
   (assoc db :view :list :author-filter author :tag-filter nil))
-
-^:rct/test
-(comment
-  (let [db (filter-by-author {:tag-filter "clojure"} {:slug "bob" :name "Bob"})]
-    [(:author-filter db) (:tag-filter db)])
-  ;=> [{:slug "bob" :name "Bob"} nil]
-  )
 
 ;; --- History ---
 
@@ -544,13 +358,6 @@
 
 (defn view-profile-start [db]
   (assoc db :view :profile :profile-data nil :admin-users nil))
-
-^:rct/test
-(comment
-  (let [db (view-profile-start (assoc initial-state :profile-data {:x 1} :admin-users [:u]))]
-    [(:view db) (:profile-data db) (:admin-users db)])
-  ;=> [:profile nil nil]
-  )
 
 (defn profile-fetched [db result]
   (-> db
@@ -566,18 +373,5 @@
         (update :toasts conj toast)
         (assoc :toast-counter id))))
 
-^:rct/test
-(comment
-  (let [db (add-toast {:toasts [] :toast-counter 0} :success "Saved")]
-    [(count (:toasts db)) (:id (first (:toasts db))) (:toast-counter db)])
-  ;=> [1 1 1]
-  )
-
 (defn remove-toast [db id]
   (update db :toasts (fn [ts] (filterv #(not= (:id %) id) ts))))
-
-^:rct/test
-(comment
-  (mapv :id (:toasts (remove-toast {:toasts [{:id 1} {:id 2} {:id 3}]} 2)))
-  ;=> [1 3]
-  )

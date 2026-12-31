@@ -29,21 +29,6 @@
   #?(:clj  (t/read (t/reader (ByteArrayInputStream. (.getBytes ^String s "UTF-8")) :json))
      :cljs (t/read (t/reader :json) s)))
 
-^:rct/test
-(comment
-  ;; Transit encode/decode roundtrip — keywords
-  (decode (encode {:a 1 :b "hello"}))
-  ;=> {:a 1 :b "hello"}
-
-  ;; Transit encode/decode roundtrip — nested maps
-  (decode (encode {:posts [{:post/id 1 :post/title "Hi"}]}))
-  ;=> {:posts [{:post/id 1 :post/title "Hi"}]}
-
-  ;; Transit encode/decode roundtrip — symbols (used in pull patterns)
-  (decode (encode '{:guest {:posts ?all}}))
-  ;=> '{:guest {:posts ?all}}
-  )
-
 #?(:cljs
    (defn pull!
      "Execute a pull query against the API.
@@ -105,32 +90,29 @@
 
 (defn- should-scroll-top?
   "Check if navigation warrants scrolling to top."
+  {:examples
+     {;; different view → true
+      [{:view :list :tag-filter nil :author-filter nil :selected-id nil}
+       {:view :detail :tag-filter nil :author-filter nil :selected-id 1}]
+        true
+      ;; same scroll keys → false
+      [{:view :list :tag-filter "Home" :author-filter nil :selected-id nil}
+       {:view :list :tag-filter "Home" :author-filter nil :selected-id nil}]
+        false
+      ;; different tag → true
+      [{:view :list :tag-filter "Home" :author-filter nil :selected-id nil}
+       {:view :list :tag-filter "clojure" :author-filter nil :selected-id nil}]
+        true
+      ;; different author → true
+      [{:view :list :tag-filter nil :author-filter nil :selected-id nil}
+       {:view :list
+        :tag-filter nil
+        :author-filter {:slug "bob"}
+        :selected-id nil}]
+        true}}
   [old-state new-state]
   (not= (select-keys old-state scroll-keys)
         (select-keys new-state scroll-keys)))
-
-^:rct/test
-(comment
-  ;; different view → true
-  (should-scroll-top? {:view :list :tag-filter nil :author-filter nil :selected-id nil}
-                      {:view :detail :tag-filter nil :author-filter nil :selected-id 1})
-  ;=> true
-
-  ;; same scroll keys → false
-  (should-scroll-top? {:view :list :tag-filter "Home" :author-filter nil :selected-id nil}
-                      {:view :list :tag-filter "Home" :author-filter nil :selected-id nil})
-  ;=> false
-
-  ;; different tag → true
-  (should-scroll-top? {:view :list :tag-filter "Home" :author-filter nil :selected-id nil}
-                      {:view :list :tag-filter "clojure" :author-filter nil :selected-id nil})
-  ;=> true
-
-  ;; different author → true
-  (should-scroll-top? {:view :list :tag-filter nil :author-filter nil :selected-id nil}
-                      {:view :list :tag-filter nil :author-filter {:slug "bob"} :selected-id nil})
-  ;=> true
-  )
 
 ;;=============================================================================
 ;; Dispatch

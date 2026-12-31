@@ -11,7 +11,8 @@
         io.replikativ/datahike-s3 {:mvn/version "0.1.13"}
         clj-commons/clj-yaml {:mvn/version "1.0.29"}
         sg.flybot/oie {:mvn/version "0.1.1"}
-        io.github.studer-l/ring-oauth2 {:git/sha "db75c05284aa2a3458025ebb124efe9d3c14439b"} ;; fork: adds refresh token support (unmerged upstream)
+        io.github.studer-l/ring-oauth2
+          {:git/sha "db75c05284aa2a3458025ebb124efe9d3c14439b"} ;; fork: adds refresh token support (unmerged upstream)
         cheshire/cheshire {:mvn/version "6.1.0"}
         metosin/malli {:mvn/version "0.20.0"}
         pinyin4clj/pinyin4clj {:mvn/version "0.3.0"}
@@ -21,22 +22,22 @@
         com.cognitect.aws/s3 {:mvn/version "871.2.41.20"}
         no.cjohansen/replicant {:mvn/version "2025.12.1"}}
  :aliases
- {:dev {:extra-paths ["dev" "test"]
-        :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}
-                     io.github.robertluo/rich-comment-tests {:mvn/version "1.1.82"}
-                     clj-http/clj-http {:mvn/version "3.13.1"}
-                     nrepl/nrepl {:mvn/version "1.5.2"}
-                     cider/cider-nrepl {:mvn/version "0.58.0"}}}
-  :rct {:exec-fn com.mjdowney.rich-comment-tests.test-runner/run-tests-in-file-tree!
-        :exec-args {:dirs #{"src" "test"}}}
-  :kaocha {:extra-paths ["test"]
-           :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}}
-           :main-opts ["-m" "kaocha.runner"]}
-  :run {:main-opts ["-m" "sg.flybot.flybot-site.server.system"]}
-  :cljs {:extra-deps {thheller/shadow-cljs {:mvn/version "3.3.5"}
-                      com.cognitect/transit-cljs {:mvn/version "0.8.280"}}}
-  :jib {:paths ["src"]
-        :extra-deps {io.github.atomisthq/jibbit {:git/url "https://github.com/skydread1/jibbit.git"
-                                                 :git/sha "7bcb146c911431541fde86c3eebac95ac32d98e3"}} ;; fork: adds entry-point to jibbit config (atomisthq/jibbit#24)
-        :ns-default jibbit.core
-        :ns-aliases {jib jibbit.core}}}}
+   {:dev {:extra-paths ["dev" "test"]
+          :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}
+                       sg.flybot/lasagna-testing {:local/root "../../testing"}
+                       clj-http/clj-http {:mvn/version "3.13.1"}
+                       nrepl/nrepl {:mvn/version "1.5.2"}
+                       cider/cider-nrepl {:mvn/version "0.58.0"}}}
+    :kaocha {:extra-paths ["test"]
+             :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}}
+             :main-opts ["-m" "kaocha.runner"]}
+    :run {:main-opts ["-m" "sg.flybot.flybot-site.server.system"]}
+    :cljs {:extra-deps {thheller/shadow-cljs {:mvn/version "3.3.5"}
+                        sg.flybot/lasagna-testing {:local/root "../../testing"}
+                        com.cognitect/transit-cljs {:mvn/version "0.8.280"}}}
+    :jib {:paths ["src"]
+          :extra-deps {io.github.atomisthq/jibbit
+                         {:git/url "https://github.com/skydread1/jibbit.git"
+                          :git/sha "7bcb146c911431541fde86c3eebac95ac32d98e3"}} ;; fork: adds entry-point to jibbit config (atomisthq/jibbit#24)
+          :ns-default jibbit.core
+          :ns-aliases {jib jibbit.core}}}}

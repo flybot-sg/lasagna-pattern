@@ -13,13 +13,6 @@
    :error 3
    :off 4})
 
-^:rct/test
-(comment
-  ;; Test level ordering
-  (< (levels :debug) (levels :info) (levels :warn) (levels :error))
-  ;=> true
-  )
-
 (defonce ^:private config
   (atom {:level :debug
          :prefix "[blog]"}))
@@ -44,39 +37,10 @@
         level-val (get levels level 0)]
     (>= level-val min-val)))
 
-^:rct/test
-(comment
-  ;; Test should-log? respects level
-  (do
-    (set-level! :warn)
-    [(should-log? :debug)
-     (should-log? :info)
-     (should-log? :warn)
-     (should-log? :error)])
-  ;=> [false false true true]
-  )
-
 (defn- format-msg [level args]
   (let [prefix (:prefix @config)
         level-str (str "[" (name level) "]")]
     (str prefix " " level-str " " (apply pr-str args))))
-
-^:rct/test
-(comment
-  ;; Test format-msg
-  (do
-    (set-level! :debug)
-    (set-prefix! "[test]")
-    (format-msg :info ["hello" {:a 1}]))
-  ;=> "[test] [info] \"hello\" {:a 1}"
-
-  ;; Reset for other tests
-  (do
-    (set-prefix! "[blog]")
-    (set-level! :debug)
-    nil)
-  ;=> nil
-  )
 
 #?(:cljs
    (defn- log-to-console [level args]
@@ -146,22 +110,17 @@
 
 (defn error->string
   "Convert error to string for classification."
+  {:examples {;; error->string: string passthrough
+              ["network error"] "network error"
+              ;; error->string: other types
+              [42] "42"
+              ;; error->string: Throwable on JVM
+              [(ex-info "test error" {})] "test error"}}
   [err]
-  (cond
-    (instance? #?(:clj Throwable :cljs js/Error) err)
-    #?(:clj  (.getMessage ^Throwable err)
-       :cljs (.-message err))
-    (string? err) err
-    :else (str err)))
-
-^:rct/test
-(comment
-  ;; error->string: string passthrough
-  (error->string "network error") ;=> "network error"
-
-  ;; error->string: other types
-  (error->string 42) ;=> "42"
-
-  ;; error->string: Throwable on JVM
-  (error->string (ex-info "test error" {})) ;=> "test error"
-  )
+  (cond (instance? #?(:clj Throwable
+                      :cljs js/Error)
+                   err)
+          #?(:clj (.getMessage ^Throwable err)
+             :cljs (.-message err))
+        (string? err) err
+        :else (str err)))

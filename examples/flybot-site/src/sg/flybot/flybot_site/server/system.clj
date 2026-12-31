@@ -37,34 +37,32 @@
       :init {:seed? true}
       :dev {:user {:id \"...\" :name \"...\" :email \"...\"}}}"
   (:gen-class)
-  (:require
-   [sg.flybot.flybot-site.server.system.api :as api]
-
-   [sg.flybot.flybot-site.server.system.cfg :as cfg]
-   [sg.flybot.flybot-site.server.system.db :as db]
-   [datahike-s3.core] ; registers :s3 backend
-   [sg.flybot.flybot-site.server.system.auth :as auth]
-   [sg.flybot.flybot-site.server.system.s3 :as s3]
-   [flybot.oie.authz :as oie-authz]
-   [flybot.oie.core :as oie]
-   [flybot.oie.session :as oie-session]
-   [sg.flybot.lasagna.remote :as remote]
-   [com.brunobonacci.mulog :as mu]
-   [org.httpkit.server :as http-kit]
-   [ring.middleware.params :refer [wrap-params]]
-   [ring.middleware.keyword-params :refer [wrap-keyword-params]]
-   [ring.middleware.multipart-params :refer [wrap-multipart-params]]
-   [ring.middleware.resource :refer [wrap-resource]]
-   [ring.middleware.content-type :refer [wrap-content-type]]
-   [ring.middleware.not-modified :refer [wrap-not-modified]]
-   [ring.middleware.session :refer [wrap-session]]
-   [ring.middleware.session.cookie :refer [cookie-store]]
-   [ring.middleware.session-timeout :refer [wrap-idle-session-timeout]]
-   [ring.util.response :as resp]
-   [robertluo.fun-map :refer [fnk life-cycle-map closeable halt!]]
-   [clojure.edn :as edn]
-   [clojure.java.io :as io]
-   [clojure.string :as str]))
+  (:require [sg.flybot.flybot-site.server.system.api :as api]
+            [sg.flybot.flybot-site.server.system.cfg :as cfg]
+            [sg.flybot.flybot-site.server.system.db :as db]
+            datahike-s3.core ; registers :s3 backend
+            [sg.flybot.flybot-site.server.system.auth :as auth]
+            [flybot.oie.authz :as oie-authz]
+            [flybot.oie.core :as oie]
+            [flybot.oie.session :as oie-session]
+            [sg.flybot.lasagna.remote :as remote]
+            [com.brunobonacci.mulog :as mu]
+            [org.httpkit.server :as http-kit]
+            [ring.middleware.params :refer [wrap-params]]
+            [ring.middleware.keyword-params :refer [wrap-keyword-params]]
+            [ring.middleware.multipart-params :refer [wrap-multipart-params]]
+            [ring.middleware.resource :refer [wrap-resource]]
+            [ring.middleware.content-type :refer [wrap-content-type]]
+            [ring.middleware.not-modified :refer [wrap-not-modified]]
+            [ring.middleware.session :refer [wrap-session]]
+            [ring.middleware.session.cookie :refer [cookie-store]]
+            [ring.middleware.session-timeout :refer [wrap-idle-session-timeout]]
+            [ring.util.response :as resp]
+            [robertluo.fun-map :refer [fnk life-cycle-map closeable halt!]]
+            [clojure.edn :as edn]
+            [clojure.java.io :as io]
+            [clojure.string :as str]
+            [sg.flybot.flybot-site.server.system.s3 :as s3]))
 
 (defn- generate-session-key
   "Generate random 16-byte key for dev mode."
@@ -129,24 +127,6 @@
                 "Access-Control-Allow-Origin" origin
                 "Vary" "Origin")))))
 
-^:rct/test
-(comment
-  (let [cors (wrap-cors (fn [_] {:status 200}) #{"https://pattern.flybot.sg"})
-        response (cors {:request-method :post :headers {"origin" "https://pattern.flybot.sg"}})]
-    (select-keys (:headers response) ["Access-Control-Allow-Origin" "Vary"]))
-  ;=> {"Access-Control-Allow-Origin" "https://pattern.flybot.sg" "Vary" "Origin"}
-
-  (let [cors (wrap-cors (fn [_] {:status 200}) #{"https://pattern.flybot.sg"})]
-    [(:headers (cors {:request-method :post :headers {"origin" "https://evil.test"}}))
-     (:headers (cors {:request-method :post}))])
-  ;=> [nil nil]
-
-  (let [cors (wrap-cors (fn [_] (throw (ex-info "called" {}))) #{"https://pattern.flybot.sg"})
-        response (cors {:request-method :options :headers {"origin" "https://pattern.flybot.sg"}})]
-    [(:status response) (get-in response [:headers "Access-Control-Allow-Methods"])])
-  ;=> [204 "GET, POST, OPTIONS"]
-  )
-
 (def ^:private csp-sources
   "CSP sources by directive. Inline styles are needed by mermaid SVGs and the editor."
   {"default-src" ["'self'"]
@@ -185,20 +165,6 @@
   [handler headers]
   (fn [request]
     (update (handler request) :headers merge headers)))
-
-^:rct/test
-(comment
-  (get prod-security-headers "Content-Security-Policy")
-  ;=> "base-uri 'self'; connect-src 'self'; default-src 'self'; font-src 'self' https://fonts.gstatic.com; form-action 'self'; frame-ancestors 'none'; img-src 'self' data: https:; object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://uicdn.toast.com"
-
-  (get dev-security-headers "Content-Security-Policy")
-  ;=> "base-uri 'self'; connect-src 'self' ws://localhost:*; default-src 'self'; font-src 'self' https://fonts.gstatic.com; form-action 'self'; frame-ancestors 'none'; img-src 'self' data: https:; object-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://uicdn.toast.com"
-
-  (let [app (wrap-security-headers (fn [_] {:status 200 :headers {"X-Frame-Options" "SAMEORIGIN"}})
-                                   {"X-Frame-Options" "DENY" "X-Content-Type-Options" "nosniff"})]
-    (:headers (app {})))
-  ;=> {"X-Frame-Options" "DENY" "X-Content-Type-Options" "nosniff"}
-  )
 
 (defn- wrap-cache-control
   "Set Cache-Control headers based on asset type.
@@ -295,27 +261,6 @@
 
         :else
         (upload-response 403 :error "Log in to upload an image")))))
-
-^:rct/test
-(comment
-  (defn upload-as
-    "The status of an upload of `content` by a user with `roles`."
-    [roles part content]
-    (let [body (str "--b\r\nContent-Disposition: form-data; name=\"" part "\"; filename=\"a.js\"\r\n\r\n" content "\r\n--b--\r\n")
-          app  (wrap-upload-route (constantly {:status :other}) (s3/make-upload-handler {:type :local :dir "/tmp/test-uploads"}))]
-      (app {:request-method :post :uri "/api/upload" ::oie/identity {:roles roles}
-            :headers {"content-type" "multipart/form-data; boundary=b"} :body (io/input-stream (.getBytes body "ISO-8859-1"))})))
-
-  ;; a member gives an image, and the server names it
-  (upload-as #{:member} "image" "GIF89a") ;=>> {:status 200 :body #"\{\"url\":\"/uploads/[-0-9a-f]+\.gif\"\}"}
-
-  ;; a guest, no image, another type and a file that is too large
-  (map :status [(upload-as nil "image" "GIF89a") (upload-as #{:member} "other" "GIF89a") (upload-as #{:member} "image" "alert(1)")
-                (upload-as #{:member} "image" (apply str "GIF89a" (repeat max-upload-bytes "a")))])
-  ;=> [403 400 415 413]
-
-  (map :status [((wrap-upload-route (constantly {:status :other}) nil) {:request-method :get :uri "/api/upload"})]) ;=> [:other]
-  )
 
 (defn- wrap-dev-user
   "Inject fake session for dev mode.

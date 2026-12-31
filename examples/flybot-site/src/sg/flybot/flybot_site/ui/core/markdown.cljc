@@ -180,15 +180,16 @@
      (.sanitize DOMPurify (.parse marked-instance s))))
 
 (defn render-markdown
-  "Markdown to hiccup. CLJ: the text in a pre (for RCT). CLJS: marked +
+  "Markdown to hiccup. CLJ: the text in a pre (for tests). CLJS: marked +
    highlight.js, with diagrams drawn once the element is in the DOM."
   [content]
   (let [body (db/strip-frontmatter content)]
     #?(:clj [:pre body]
        :cljs (when (seq body)
-               [:div {:innerHTML (md->html body)
-                      :replicant/on-mount draw-diagrams!
-                      :replicant/on-update draw-diagrams!}]))))
+               [:div
+                {:innerHTML (md->html body)
+                 :replicant/on-mount draw-diagrams!
+                 :replicant/on-update draw-diagrams!}]))))
 
 (defn markdown->text
   "Markdown to plain text, through the DOM so HTML entities decode."

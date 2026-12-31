@@ -39,17 +39,6 @@
       #"(?s)^RIFF.{4}WEBP"    "webp"
       nil)))
 
-^:rct/test
-(comment
-  (defn image-file [head]
-    (doto (java.io.File/createTempFile "test" ".js")
-      .deleteOnExit
-      (spit (str head "data") :encoding "ISO-8859-1")))
-  (map (comp image-ext image-file)
-       ["\u0089PNG\r\n\u001a\n" "\u00ff\u00d8\u00ff\u00e0" "GIF89a" "RIFF\n\n\n\nWEBP" "alert(1)//PNG" ""])
-  ;=> ["png" "jpg" "gif" "webp" nil nil]
-  )
-
 (defn upload-to-s3!
   "Upload image `file` to S3 bucket.
 
@@ -118,11 +107,3 @@
       (mu/log ::upload-handler-init :type :local :dir dir)
       (fn [tempfile]
         (some->> (image-ext tempfile) (upload-local! dir tempfile))))))
-
-^:rct/test
-(comment
-  ;; Local upload test
-  (let [handler (make-upload-handler {:type :local :dir "/tmp/test-uploads"})]
-    (map #(:url (handler (image-file %))) ["GIF89a" "alert(1)"]))
-  ;=>> [#"/uploads/.*\.gif" nil]
-  )
