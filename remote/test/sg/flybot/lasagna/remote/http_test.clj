@@ -1,16 +1,18 @@
 (ns sg.flybot.lasagna.remote.http-test
   "Tests for HTTP transport implementation"
-  (:require
-   [clojure.test :refer [deftest is testing]]
-   [malli.core :as m]
-   [ring.adapter.jetty :as jetty]
-   [sg.flybot.lasagna.collection :as coll]
-   [sg.flybot.lasagna.pattern.malli :as pm]
-   [sg.flybot.lasagna.remote :as remote]
-   [sg.flybot.lasagna.remote.client :as client]
-   [sg.flybot.lasagna.remote.format :as format]
-   [sg.flybot.lasagna.remote.http :as http]
-   [sg.flybot.lasagna.remote.malli :as rm]))
+  (:require [sg.flybot.lasagna.testing :refer [like? thrown]]
+            [sg.flybot.lasagna.pattern.sandbox :as sandbox]
+            [clojure.test :refer [deftest is testing]]
+            [malli.core :as m]
+            [ring.adapter.jetty :as jetty]
+            [sg.flybot.lasagna.collection :as coll]
+            [sg.flybot.lasagna.pattern.malli :as pm]
+            [sg.flybot.lasagna.remote :as remote]
+            [sg.flybot.lasagna.remote.client :as client]
+            [sg.flybot.lasagna.remote.format :as format]
+            [sg.flybot.lasagna.remote.http :as http :refer
+             [decode default-ex->error encode execute make-handler]]
+            [sg.flybot.lasagna.remote.malli :as rm]))
 
 ;;=============================================================================
 ;; Encoding Tests
@@ -489,4 +491,431 @@
       (testing "schema returns the schema the server serves"
         (is (= {:schema {:at :any}} (client/schema (client/connect url)))))
       (finally (.stop jetty)))))
+
+(defn- test-crashing-api-fn [_ctx] (throw (ex-info "Service unavailable" {})))
+
+(deftest decode-test
+  ;; encode/decode with handlers, or with a Format
+  (let [date-handlers {'time/date {:type java.time.LocalDate
+                                   :write str
+                                   :read #(java.time.LocalDate/parse %)}}]
+    (is (= (decode (encode {:at (java.time.LocalDate/of 2026 12 3)}
+                           :transit-json
+                           {:handlers date-handlers})
+                   :transit-json
+                   {:handlers date-handlers})
+           {:at (java.time.LocalDate/of 2026 12 3)}))
+    (is (= {:a 1} (decode (encode {:a 1} (format/edn)) (format/edn))))))
+
+(deftest missing-param-test
+  ;; in a key, in a value; a nil param is named, and $ alone is no param
+  (is (= '[$q $b nil]
+         (map #(#'http/missing-param % {:v nil})
+           '[{:a {[$q $v] ?r}} {:a $b} {:a $v :b $}]))))
+
+(deftest print-ex->error-test
+  ;; prints an exception, not a refusal
+  (is
+    (=
+      [[:execution-error
+        "remote: exception, give :ex->error to log it - boom\n"]
+       [:execution-error
+        "remote: exception, give :ex->error to log it - java.lang.NullPointerException\n"]
+       [:invalid-query ""]]
+      (for [e [(ex-info "boom" {}) (NullPointerException.)
+               (ex-info "No index" (coll/error :invalid-query "No index"))]
+            :let [out (java.io.StringWriter.)]]
+        [(:code (binding [*err* out] (#'http/print-ex->error e nil)))
+         (str out)]))))
+
+(deftest response->http-status-test
+  ;; an error the library returns has a status
+  (is (= [403 422]
+         (map #(#'http/response->http-status {:errors [{:code %}]})
+           [:forbidden :invalid-mutation]))))
+
+(deftest misplaced-write-test
+  ;; only a lone write key in maps nested from the root is in place
+  (is (= [nil [nil {:x 1}] [nil {:x 1}] [nil {:y 1}] [nil {:x 1}]]
+         (map #'http/misplaced-write
+           ['{:a {[nil {:x 1}] ?r} :b ?b} '{:a {[nil {:x 1}] ?r :b ?b}}
+            '{:a (? :or {[nil {:x 1}] ?r})}
+            '{:a {[nil {:x 1}] {[nil {:y 1}] ?r}}}
+            '{:a (? :map [nil {:x 1}] ?r)}]))))
+
+(deftest read-backs-test
+  ;; the path of each write key, through keys that are not writes
+  (is (= '{[:a [nil {:x 1}]] ?r [:b {:id 1} [{:id 1} nil]] ?d}
+         (into
+           {}
+           (#'http/read-backs
+            '{:a {[nil {:x 1}] ?r} :b {{:id 1} {[{:id 1} nil] ?d}} :c ?c})))))
+
+(deftest branch-by-value?-test
+  ;; at the root, on the way, or in a union on the way; not below the write,
+  ;; nor for a key that the map itself declares
+  (is
+    (= [true true true true false false false]
+       (let [items (fn [post] [:or [:vector post] [:map-of :any post]])
+             tagged [:multi {:dispatch :type} [:a [:map [:items (items :any)]]]]
+             path [:org :items [nil {}]]]
+         (map (fn [[s path]] (#'http/branch-by-value? (pm/schema s) path))
+           [[[:multi {:dispatch :type} [:a [:map [:org :any]]]] path]
+            [[:map [:org tagged]] path]
+            [[:map [:org [:or :string tagged]]] path]
+            [[:or :string [:map [:org tagged]]] path]
+            [[:map [:org [:map [:items (items tagged)]]]] path]
+            [[:map
+              [:org [:map [:items (items :any)] [:malli.core/default tagged]]]]
+             path] [:any path]])))))
+
+(deftest compile-opts-test
+  ;; the caller's :resolve and :eval-fn replace the sandbox's
+  (is (= {:resolve :r :eval-fn :e}
+         (select-keys (#'http/compile-opts {:resolve :r :eval-fn :e} nil 1)
+                      [:resolve :eval-fn])))
+  (is (= 250000 (:max-steps (#'http/compile-opts nil nil 4)))))
+
+(deftest execute-test
+  ;; the sandbox refuses a predicate off its list, and a deep pattern
+  (is (= [{:code :invalid-pattern
+           :reason "Predicate not allowed in sandboxed patterns"}
+          {:code :invalid-pattern :reason "Pattern too deeply nested"}]
+         (let [api (fn [_] {:data {:xs [1 2]}})]
+           (map #(-> (execute api %)
+                     :errors
+                     first)
+             ['{:xs (?x :when slurp)}
+              (reduce (fn [p _] {:a p}) '?x (range 5000))]))))
+  ;; and a match that takes too many steps
+  (is (= {:errors [{:code :invalid-pattern
+                    :reason "The match takes too many steps"}]}
+         (with-redefs [sandbox/max-steps 100]
+           (execute (fn [_] {:data {:xs (range 40)}}) '{:xs [?a* ?b* :end]}))))
+  (let [denied (coll/error :forbidden "No")
+        serving (fn serving [data] (constantly {:data data}))]
+    ;; --- reads ---
+    ;; a pattern that does not fit the schema is invalid, not forbidden
+    (is (like? [{:code :invalid-pattern}]
+               (:errors (execute (fn [_]
+                                   {:data {:r {:name "A"}}
+                                    :schema {:r {:name :string}}})
+                                 '{:r [?x]}))))
+    ;; a test of an error fails its path, under a schema too
+    (is (= {:errors [{:code :forbidden :reason "No" :path [:role]}]}
+           (execute (fn [_] {:data {:role denied} :schema {:role :keyword}})
+                    '{:role :admin})))
+    ;; an error at the root drops each variable under it, and has no path
+    (is (= {:errors [{:code :forbidden :reason "No"}]}
+           (execute (serving denied) '{:items ?all})))
+    ;; --- writes: a [query value] key ---
+    ;; the writes run first, so the reads see them
+    (is (= '{all [{:id 1 :name "A"} {:id 2 :name "B"}] id 2}
+           (let [items (coll/collection (coll/atom-source
+                                          {:initial [{:id 1 :name "A"}]}))]
+             (execute (serving {:all (coll/read-only items) :w items})
+                      '{:all ?all :w {[nil {:name "B"}] {:id ?id}}}))))
+    ;; a refused write fails its path
+    (is (= {:errors [{:code :forbidden :reason "No" :path [:items]}]}
+           (execute (serving {:items (coll/wrap-mutable (coll/collection
+                                                          (coll/atom-source))
+                                                        (fn [_ _ _] denied))})
+                    '{:items {[nil {:name "X"}] ?r}})))
+    ;; a write under an error does not run, and reports the error
+    (is (= [[{:code :forbidden :reason "No" :path [:private]}] 0]
+           (let [items (coll/collection (coll/atom-source))]
+             [(:errors (execute (serving {:private (assoc denied :items items)})
+                                '{:private {:items {[nil {:name "X"}] ?r}}}))
+              (count items)])))
+    ;; a write and a test under the same error report it once
+    (is (= {:errors [{:code :forbidden :reason "No" :path [:private]}]}
+           (execute (serving {:private denied})
+                    '{:private {:items {[nil {:name "X"}] ?r} :role :admin}})))
+    ;; a write that throws fails its path only
+    (is (= ['{n 1}
+            [{:code :execution-error
+              :reason "Internal server error"
+              :path [:items]}]]
+           (let [boom (coll/wrap-mutable (coll/collection (coll/atom-source))
+                                         (fn [_ _ _]
+                                           (throw (ex-info "disk full" {}))))
+                 r (execute (serving {:items boom :n 1})
+                            '{:items {[nil {:name "X"}] ?r} :n ?n})]
+             [r (#'http/partial-errors r)])))
+    ;; a read-back that does not match fails its path only: the write ran
+    (is (= [{} [[:match-failure [:items :id]]] 1]
+           (let [items (coll/collection (coll/atom-source))
+                 r (execute (serving {:items items})
+                            '{:items {[nil {:name "X"}]
+                                        {:id (?i :when string?)}}})]
+             [r (map (juxt :code :path) (#'http/partial-errors r))
+              (count items)])))
+    ;; a read that binds a variable a read-back bound differently fails
+    (is (= ['{x "X"}
+            [{:code :binding-conflict :reason "binding conflict for 'x'"}]]
+           (let [r (execute (serving {:items (coll/collection
+                                               (coll/atom-source))
+                                      :n "Y"})
+                            '{:n ?x :items {[nil {:name "X"}] {:name ?x}}})]
+             [r (#'http/partial-errors r)])))
+    ;; a read-back or a read that throws fails its path only: the writes ran
+    (is (= ['{id 1}
+            [{:code :execution-error :reason "Internal server error" :path [:w]}
+             {:code :execution-error :reason "Internal server error"}]]
+           (let [boom (coll/lookup {:x (delay (throw (ex-info "down" {})))})
+                 r (execute (serving {:items (coll/collection
+                                               (coll/atom-source))
+                                      :w (coll/wrap-mutable (coll/lookup {})
+                                                            (fn [_ _ _] boom))
+                                      :boom boom})
+                            '{:items {[nil {:name "X"}] {:id ?id}}
+                              :w {[nil {:a 1}] {:x ?x}}
+                              :boom {:x ?y}})]
+             [r (#'http/partial-errors r)])))
+    ;; as does a lazy value that throws once realized, or the path of a write
+    (is (= ['{id 1}
+            [["No index for query" [:posts {:slug "a"}]]
+             ["Internal server error" nil]]]
+           (let [boom (coll/lookup {:x (delay (throw (ex-info "down" {})))})
+                 r (execute (serving
+                              {:items (coll/collection (coll/atom-source))
+                               :posts (coll/collection (coll/atom-source))
+                               :boom boom})
+                            '{:items {[nil {:name "X"}] {:id ?id}}
+                              :posts {{:slug "a"} {[nil {:n 1}] ?w}}
+                              :boom ?b})]
+             [r (map (juxt :reason :path) (#'http/partial-errors r))])))
+    ;; and an Error, which is no Exception
+    (is (= ['{id 1} [:execution-error]]
+           (let [r (execute (serving {:items (coll/collection
+                                               (coll/atom-source))
+                                      :me (coll/lookup
+                                            {:x (delay (assert false "no"))})})
+                            '{:items {[nil {:name "X"}] {:id ?id}} :me ?me})]
+             [r (map :code (#'http/partial-errors r))])))
+    ;; a write key not alone in its map runs nothing
+    (is (= [[{:code :invalid-pattern
+              :reason
+                "A write must be the only key of a map nested from the root"}]
+            {:id 1}]
+           (let [items (coll/collection (coll/atom-source {:initial [{:id
+                                                                        1}]}))]
+             [(:errors (execute (serving {:items items})
+                                '{:items {{:id 1} ?old [{:id 1} {:n 2}] ?new}}))
+              (get items {:id 1})])))
+    ;; nor does a pattern that does not compile, wherever it is
+    (is (= [#{[:invalid-pattern]} 0]
+           (let [items (coll/collection (coll/atom-source))]
+             [(set (for [bad '[?r* (?r* :take "a") (?r? :take 1) [(?_ :skip -1)]
+                               {:id (? :term)} {:id (? :-> (? :any) (? :term))}
+                               (? :-> (? :one ?x) (? :any)) (? :val 1 2)
+                               (? or 1 2)]
+                         pattern [{:items {[nil {:name "X"}] bad}}
+                                  {:items {[nil {:name "X"}] '?r} :n bad}]]
+                     (map :code
+                       (:errors (execute (serving {:items items :n 1})
+                                         pattern))))) (count items)])))
+    ;; a part the schema refuses runs nothing
+    (is (like? [[{:code :schema-violation}] 0]
+               (let [items (coll/collection (coll/atom-source))]
+                 [(:errors (execute (fn [_]
+                                      {:data {:items items}
+                                       :schema {:items :any}})
+                                    '{:items {[nil {:name "X"}] ?r} :other ?o}))
+                  (count items)])))
+    ;; as does a lookup or a write by a field that the key schema does not list, right or wrong
+    (is (= [#{[:schema-violation]} 1]
+           (let [items (coll/collection (coll/atom-source
+                                          {:initial [{:id 1 :pw "s"}]}))
+                 by-id [:map [:id :int]]
+                 schema (pm/schema [:map
+                                    [:items
+                                     [:map-of [:or by-id [:tuple by-id :nil]]
+                                      by-id]]])]
+             [(set (for [pw ["s" "x"]
+                         k [{:id 1 :pw pw} [{:id 1 :pw pw} nil]]]
+                     (map :code
+                       (:errors (execute (constantly {:data {:items items}
+                                                      :schema schema})
+                                         {:items {k '?r}}))))) (count items)])))
+    ;; a create with such a field runs only when the schema of the item hides nothing
+    (is (= [[[:schema-violation] []] [[] [{:id 1 :title "b" :extra 1}]]]
+           (for [item [[:map [:title :string]] :any]
+                 :let [items (coll/collection (coll/atom-source))
+                       schema (pm/schema [:map
+                                          [:items
+                                           [:map-of
+                                            [:tuple :nil
+                                             [:map [:title :string]]] item]]])]]
+             [(map :code
+                (:errors (execute (constantly {:data {:items items}
+                                               :schema schema})
+                                  '{:items {[nil {:title "b" :extra 1}] ?r}})))
+              (coll/realize items)])))
+    ;; as does a write under a schema that picks its branch from the value
+    (is (like? [[{:code :invalid-pattern :path [:org :items]}] 0]
+               (let [items (coll/collection (coll/atom-source))
+                     org [:multi {:dispatch :type}
+                          [:a [:map [:items [:map-of :any :any]]]]
+                          [:b [:map [:n :int]]]]]
+                 [(:errors (execute (fn [_]
+                                      {:data {:org {:type :b :items items}}
+                                       :schema {:org (pm/schema org)}})
+                                    '{:org {:items {[nil {:name "X"}] ?r}}}))
+                  (count items)])))
+    ;; a Malli schema without pm/schema fails every request, and no write runs
+    (let [shown {:ex->error (fn [e _]
+                              {:code :execution-error :reason (ex-message e)})}]
+      (is (= [#{[:execution-error true]} [{:id 1}]]
+             (let [items (coll/collection (coll/atom-source {:initial [{:id
+                                                                          1}]}))
+                   raw [:or [:vector :any]
+                        [:map-of [:tuple :nil [:map [:n :int]]] :any]]]
+               [(set (for [schema [{:items raw} [:map [:items raw]]
+                                   (m/schema [:map [:items raw]])]
+                           pattern '[{:items {[{:id 1} nil] ?r}}
+                                     {:items {[nil {:n "x"}] ?r}} {:items ?all}]
+                           {:keys [code reason]}
+                             (:errors (execute (constantly {:data {:items items}
+                                                            :schema schema})
+                                               pattern
+                                               shown))]
+                       [code (boolean (re-find #"pm/schema" reason))]))
+                (coll/realize items)])))
+      ;; so does a :schema without a value. No :schema key checks nothing
+      (is (like? [[[{:code :execution-error :reason #":schema has no value"}]
+                   [{:code :execution-error}]] 1 '{r true}]
+                 (let [items (coll/collection (coll/atom-source {:initial
+                                                                   [{:id 1}]}))]
+                   [(for [schema [nil false]]
+                      (:errors (execute (constantly {:data {:items items}
+                                                     :schema schema})
+                                        '{:items {[{:id 1} nil] ?r}}
+                                        shown))) (count items)
+                    (execute (constantly {:data {:items items}})
+                             '{:items {[{:id 1} nil] ?r}})])))
+      ;; as does an unknown key in :errors
+      (is (= [[{:code :execution-error
+                :reason ":errors takes only :codes, got (:detect)"}] 0]
+             (let [items (coll/collection (coll/atom-source))]
+               [(:errors (execute (constantly {:data {:items items}
+                                               :errors {:detect :error}})
+                                  '{:items {[nil {:name "X"}] ?r}}
+                                  shown)) (count items)])))
+      ;; --- :ex->error hook ---
+      ;; the hook gets the throwable and {:pattern :context}, and what it
+      ;; returns is the wire error
+      (is (= [[{:code :unavailable :reason "Service unavailable"}]
+              {:pattern '{:x ?x} :context {:req 1}}]
+             (let [seen (atom nil)
+                   res (execute test-crashing-api-fn
+                                '{:x ?x}
+                                {:context {:req 1}
+                                 :ex->error (fn [e hctx]
+                                              (reset! seen hctx)
+                                              {:code :unavailable
+                                               :reason (ex-message e)})})]
+               [(:errors res) @seen]))))))
+
+(deftest named-params?-test
+  (is (= [true true true false false]
+         (map #'http/named-params? [nil {:a 1} {"a" 1} [:a 1] {1 2}]))))
+
+(deftest make-handler-test
+  ;; make-handler threads :ex->error; :context in hook is the ring request
+  (is (= [500 "Service unavailable" "/api"]
+         (let [seen (atom nil)
+               handler (make-handler test-crashing-api-fn
+                                     {:ex->error (fn [e hctx]
+                                                   (reset! seen [e hctx])
+                                                   (default-ex->error e))})
+               resp (handler {:request-method :post
+                              :uri "/api"
+                              :headers {"content-type" "application/edn"
+                                        "accept" "application/edn"}
+                              :body (encode {:pattern '{:x ?x}} :edn)})
+               [e hctx] @seen]
+           [(:status resp) (ex-message e) (:uri (:context hctx))])))
+  ;; a response a format cannot encode: an :encode-error with the reason of the hook
+  (is (= [[500 [{:code :encode-error :reason "Internal server error"}]]
+          [500
+           [{:code :encode-error
+             :reason ["No handler for java.time.LocalDate" '{:at ?at}]}]]]
+         (for
+           [hook [nil
+                  (fn [e hctx]
+                    {:code :x :reason [(ex-message e) (:pattern hctx)]})]
+            :let [api (fn [_] {:data {:at (java.time.LocalDate/of 2026 12 3)}})
+                  handler
+                    (make-handler api {:formats [(format/edn)] :ex->error hook})
+                  resp (handler {:request-method :post
+                                 :uri "/api"
+                                 :headers {"content-type" "application/edn"}
+                                 :body (encode {:pattern '{:at ?at}} :edn)})]]
+           [(:status resp) (:errors (decode (:body resp) :edn))])))
+  ;; 200 when a write ran: a 500 would tell the client to send it again
+  (is
+    (= [200 :encode-error]
+       (let [api (fn [_]
+                   {:data {:items (coll/collection (coll/atom-source))
+                           :at (java.time.LocalDate/of 2026 12 3)}})
+             handler (make-handler api {:formats [(format/edn)]})
+             resp (handler {:request-method :post
+                            :uri "/api"
+                            :headers {"content-type" "application/edn"}
+                            :body (encode {:pattern '{:items {[nil {:name "X"}]
+                                                                {:id ?id}}
+                                                      :at ?at}}
+                                          :edn)})]
+         [(:status resp)
+          (-> (decode (:body resp) :edn)
+              :errors
+              first
+              :code)])))
+  ;; :formats must have one
+  (is (like? #:error{:message #"at least one format"}
+             (thrown (fn [] (make-handler (fn [_] {}) {:formats []})))))
+  ;; also for the schema
+  (is (= [500
+          {:errors [{:code :execution-error :reason "Internal server error"}]}
+          ["Service unavailable" "/api/_schema"]]
+         (let [seen (atom nil)
+               resp ((make-handler test-crashing-api-fn
+                                   {:ex->error (fn [e hctx]
+                                                 (reset! seen [(ex-message e)
+                                                               (:uri (:context
+                                                                       hctx))])
+                                                 (default-ex->error e))})
+                      {:request-method :get
+                       :uri "/api/_schema"
+                       :headers {"accept" "application/edn"}})]
+           [(:status resp) (decode (:body resp) :edn) @seen])))
+  ;; throwing hook escapes the handler, not mislabeled :decode-error 400
+  (is (like? #:error{:message "hook bug"}
+             (thrown (fn []
+                       (let [handler (make-handler
+                                       test-crashing-api-fn
+                                       {:ex->error (fn [_ _]
+                                                     (throw (ex-info "hook bug"
+                                                                     {})))})]
+                         (handler {:request-method :post
+                                   :uri "/api"
+                                   :headers {"content-type" "application/edn"}
+                                   :body (encode {:pattern '{:x ?x}}
+                                                 :edn)}))))))
+  ;; a malformed body, one nested too deep, and params that are no map
+  (is (= [[400 :decode-error] [400 :decode-error] [400 :invalid-request]]
+         (let [handler (make-handler test-crashing-api-fn {})]
+           (for [body ["{unbalanced" (apply str (repeat 20000 "["))
+                       "{:pattern {:a $a} :params [1]}"]
+                 :let [resp (handler {:request-method :post
+                                      :uri "/api"
+                                      :headers {"content-type" "application/edn"
+                                                "accept" "application/edn"}
+                                      :body (.getBytes body)})]]
+             [(:status resp)
+              (-> (decode (:body resp) :edn)
+                  :errors
+                  first
+                  :code)])))))
 

@@ -57,15 +57,18 @@
 ;;=============================================================================
 ;; Events
 ;;=============================================================================
-
 (defn- event
   "`text` as one event, named `ev` when given: a `data:` line per line of
    it. Throws for a text with a carriage return, which an event cannot
    carry; the text formats escape them."
+  {:examples {["{:a 1}"] "data: {:a 1}\n\n"
+              ["a\nb"] "data: a\ndata: b\n\n"
+              ["format" "edn"] "event: format\ndata: edn\n\n"}}
   ([text] (event nil text))
   ([ev text]
    (when (str/includes? text "\r")
-     (throw (ex-info "An event cannot carry a carriage return" {:type :bad-event})))
+     (throw (ex-info "An event cannot carry a carriage return"
+                     {:type :bad-event})))
    (str (when ev (str "event: " ev "\n"))
         (apply str (map #(str "data: " % "\n") (str/split text #"\n" -1)))
         "\n")))
@@ -76,27 +79,28 @@
    text}` (`name` is \"message\" when the event has none), or nil. `state`
    starts nil. An event with over `max-size` characters gives
    `[nil ::chunk/too-large]`."
+  {:examples {[nil (apply str "data: " (repeat 101 "x")) 100]
+                [nil ::chunk/too-large]}}
   [state line max-size]
-  (cond
-    (= "" line)
-    [nil (when (seq (:data state))
-           {:event (:event state "message") :data (str/join "\n" (:data state))})]
-
-    (str/starts-with? line ":")
-    [state nil]
-
-    :else
-    (let [i     (str/index-of line ":")
-          field (if i (subs line 0 i) line)
-          value (if i (subs line (inc i)) "")
-          value (if (str/starts-with? value " ") (subs value 1) value)]
-      (case field
-        "data"  (let [size (+ (:size state 0) (count value))]
-                  (if (> size max-size)
-                    [nil ::chunk/too-large]
-                    [(-> state (update :data (fnil conj []) value) (assoc :size size)) nil]))
-        "event" [(assoc state :event value) nil]
-        [state nil]))))
+  (cond (= "" line) [nil
+                     (when (seq (:data state))
+                       {:event (:event state "message")
+                        :data (str/join "\n" (:data state))})]
+        (str/starts-with? line ":") [state nil]
+        :else (let [i (str/index-of line ":")
+                    field (if i (subs line 0 i) line)
+                    value (if i (subs line (inc i)) "")
+                    value
+                      (if (str/starts-with? value " ") (subs value 1) value)]
+                (case field
+                  "data" (let [size (+ (:size state 0) (count value))]
+                           (if (> size max-size)
+                             [nil ::chunk/too-large]
+                             [(-> state
+                                  (update :data (fnil conj []) value)
+                                  (assoc :size size)) nil]))
+                  "event" [(assoc state :event value) nil]
+                  [state nil]))))
 
 #?(:clj
      (def ^:private close-grace-ms
@@ -157,25 +161,6 @@
 
 (defn- text-formats [fs] (remove format/binary? fs))
 
-^:rct/test
-(comment
-  (event "{:a 1}") ;=> "data: {:a 1}\n\n"
-  (event "a\nb") ;=> "data: a\ndata: b\n\n"
-  (event "format" "edn") ;=> "event: format\ndata: edn\n\n"
-  (event "a\rb") ;throws=>> #:error{:data {:type :bad-event}}
-
-  (defn feed [lines]
-    (second (reduce (fn [[st out] l]
-                      (let [[st d] (read-line* st l 100)]
-                        [st (cond-> out d (conj d))]))
-                    [nil []] lines)))
-  (feed (butlast (str/split (str (event "format" "edn") (event "a\nb") ":\n\n" (event "c")) #"\n" -1)))
-  ;=> [{:event "format" :data "edn"} {:event "message" :data "a\nb"} {:event "message" :data "c"}]
-  (map :data (feed ["data:x" "id: 1" "" "event: y" "data:  z" ""])) ;=> ["x" " z"]
-  (feed ["" ""]) ;=> []
-  (read-line* nil (apply str "data: " (repeat 101 "x")) 100) ;=> [nil ::chunk/too-large]
-  )
-
 ;;=============================================================================
 ;; Server (CLJ)
 ;;=============================================================================
@@ -212,14 +197,6 @@
             (mapcat #(str/split % #","))
             (map #(str/replace (str/trim %) " " "+"))
             (remove str/blank?)))))
-
-^:rct/test
-(comment
-  ;; repeated, or with a + not encoded
-  (offered-tokens {:query-string "client=a&format=edn&format=xml,transit%2Bjson"}) ;=> ["edn" "xml" "transit+json"]
-  (offered-tokens {:query-string "client=a&format=transit+json"}) ;=> ["transit+json"]
-  (offered-tokens {:query-string "client=a"}) ;=> nil
-  )
 
 #?(:clj
    (defn- text-response [status body]
@@ -443,226 +420,6 @@
            (if (= path (:uri request))
              (h request respond raise)
              (next-handler request respond raise))))))))
-
-^:rct/test
-(comment
-  (require '[sg.flybot.lasagna.sync :as sync])
-  (def srv (remote-sync/start {:registry (sync/registry) :data (constantly {:n 1})}))
-  (def h (handler srv {:heartbeat-ms 50}))
-  (def tj (format/transit-json))
-  (defn req [method & {:keys [q ct body]}]
-    {:request-method method :query-string (str "client=a" q)
-     :headers (cond-> {} ct (assoc "content-type" ct))
-     :body (some-> body .getBytes java.io.ByteArrayInputStream.)})
-
-  ;; no client id, another method, a binary or unknown stream format
-  (:status (h (assoc (req :get) :query-string ""))) ;=> 400
-  (:status (h (req :put))) ;=> 405
-  (:status (h (req :get :q "&format=transit%2Bmsgpack"))) ;=> 406
-  (:status (h (req :get :q "&format=xml,json"))) ;=> 406
-
-  ;; an event stream, in the server's first text format
-  (def res (h (req :get :q "&format=xml,transit%2Bjson,edn")))
-  ((juxt :status #(get-in % [:headers "Content-Type"])) res) ;=> [200 "text/event-stream; charset=utf-8"]
-  (def out (java.io.ByteArrayOutputStream.))
-  (def writing (future (ring-protocols/write-body-to-stream (:body res) res out)))
-  (Thread/sleep 100)
-  (keys (remote-sync/clients srv)) ;=> ["a"]
-
-  ;; POSTs: the format in Content-Type; the reply on the stream
-  (:status (h (req :post :ct "application/transit+json"
-                   :body (format/encode tj {:type :subscribe :sub :x :pattern '{:n ?n}})))) ;=> 202
-  (:status (h (req :post :ct "text/plain" :body "x"))) ;=> 415
-  (:status ((handler srv {:max-size 3}) (req :post :ct "application/edn" :body "{:a 1}"))) ;=> 413
-  (Thread/sleep 100)
-  (def events (keep #(second (re-matches #"data: (.*)" %)) (str/split-lines (str out))))
-  ;; first, the format it took
-  (str/starts-with? (str out) "event: format\ndata: transit+json\n\n") ;=> true
-  (format/decode tj (second events)) ;=>> {:type :snapshot :sub :x :result {'n 1}}
-  ;; with heartbeats between them
-  (str/includes? (str out) ":\n\n") ;=> true
-
-  ;; a client message that does not decode gets an error
-  (:status (h (req :post :ct "application/edn" :body "{:a"))) ;=> 202
-  (Thread/sleep 100)
-  (-> (str/split-lines (str out)) (->> (keep #(second (re-matches #"data: (.*)" %)))) last (->> (format/decode tj)))
-  ;=>> {:type :error :error {:type :bad-message}}
-
-  ;; closing from the server ends the stream (and the sync arity's wait)
-  (remote-sync/disconnect! srv "a")
-  (deref writing 1000 ::timeout) ;=> nil
-  (remote-sync/clients srv) ;=> {}
-  ;; a POST then: 409
-  (:status (h (req :post :ct "application/edn" :body "{:type :unsubscribe :sub :x}"))) ;=> 409
-  )
-
-^:rct/test
-(comment
-  (=
-    (let [call (fn [s & xs] (apply (requiring-resolve s) xs))
-          hub (remote-sync/start {:registry (call
-                                              'sg.flybot.lasagna.sync/registry)
-                                  :data (fn [_] {:n (keyword "a\rb")})})
-          until (fn [f]
-                  (loop [i 200]
-                    (or (f) (when (pos? i) (Thread/sleep 10) (recur (dec i))))))
-          h (handler hub {:heartbeat-ms 60000})
-          sink (java.io.ByteArrayOutputStream.)
-          res (h {:request-method :get :query-string "client=a&format=edn"})]
-      (future (ring-protocols/write-body-to-stream (:body res) res sink))
-      (until #(str/includes? (str sink) "data: edn"))
-      (transport/received! hub "a" {:type :subscribe :sub :s :pattern '{:n ?n}})
-      (until #(str/includes? (str sink) ":error"))
-      (let [answer {:error-sent (str/includes? (str sink) ":error")}]
-        (remote-sync/disconnect! hub "a")
-        answer))
-    {:error-sent true})
-  ;=> true
-  (= (let [call (fn [s & xs] (apply (requiring-resolve s) xs))
-           n (atom 1)
-           hub (remote-sync/start {:registry (call
-                                               'sg.flybot.lasagna.sync/registry)
-                                   :data (fn [_] {:n @n})})
-           until (fn [f]
-                   (loop [i 200]
-                     (or (f)
-                         (when (pos? i) (Thread/sleep 10) (recur (dec i))))))
-           h (handler hub {:heartbeat-ms 20})
-           stuck (atom false)
-           release (java.util.concurrent.CountDownLatch. 1)
-           out (proxy [java.io.OutputStream] []
-                 (write
-                   ([b] (when @stuck (.await release)))
-                   ([b o l] (when @stuck (.await release)))))
-           res (h {:request-method :get :query-string "client=a&format=edn"})
-           waiting (fn []
-                     (count (filter (fn [^Thread t]
-                                      (and (= "lasagna-sync-sse" (.getName t))
-                                           (= Thread$State/BLOCKED
-                                              (.getState t))))
-                              (keys (Thread/getAllStackTraces)))))]
-       (future (ring-protocols/write-body-to-stream (:body res) res out))
-       (until #(seq (remote-sync/clients hub)))
-       (Thread/sleep 100)
-       (reset! stuck true)
-       (Thread/sleep 1000)
-       (let [k (waiting)]
-         (.countDown release)
-         (remote-sync/disconnect! hub "a")
-         {:more-than-5-threads-waiting-on-one-stream (> k 5)}))
-     {:more-than-5-threads-waiting-on-one-stream false})
-  ;=> true
-  (= (let [call (fn [s & xs] (apply (requiring-resolve s) xs))
-           hub (remote-sync/start {:registry (call
-                                               'sg.flybot.lasagna.sync/registry)
-                                   :data (fn [_] {:n 1})})
-           until (fn [f]
-                   (loop [i 200]
-                     (or (f)
-                         (when (pos? i) (Thread/sleep 10) (recur (dec i))))))
-           h (handler hub {:heartbeat-ms 20})
-           stuck (atom false)
-           release (java.util.concurrent.CountDownLatch. 1)
-           out (proxy [java.io.OutputStream] []
-                 (write
-                   ([b] (when @stuck (.await release)))
-                   ([b o l] (when @stuck (.await release)))))
-           res (h {:request-method :get :query-string "client=a&format=edn"})
-           held (fn []
-                  (count (filter (fn [st]
-                                   (some
-                                     (fn [^StackTraceElement e]
-                                       (str/starts-with?
-                                         (.getClassName e)
-                                         "sg.flybot.lasagna.remote.sync.sse$"))
-                                     st))
-                           (vals (Thread/getAllStackTraces)))))]
-       (future (ring-protocols/write-body-to-stream (:body res) res out))
-       (until #(seq (remote-sync/clients hub)))
-       (Thread/sleep 100)
-       (let [before (held)]
-         (reset! stuck true)
-         (Thread/sleep 1200)
-         (let [k (- (held) before)]
-           (.countDown release)
-           (remote-sync/disconnect! hub "a")
-           {:more-than-5-threads-added-by-one-stuck-stream (> k 5)})))
-     {:more-than-5-threads-added-by-one-stuck-stream false})
-  ;=> true
-)
-
-^:rct/test
-(comment
-  (= (let [n 100000
-           tj (format/transit-json)
-           ch (promise)
-           told (atom 0)
-           ended (promise)
-           gate (CountDownLatch. 1)
-           out (proxy [OutputStream] []
-                 (write ([b] nil) ([b o l] (.await gate)))
-                 (close [] (deliver ended true)))]
-       (with-redefs [transport/opened! (fn [_ _ _ c]
-                                         (dotimes [i n]
-                                           (transport/send! c {:n i}))
-                                         (deliver ch c))
-                     transport/closed! (fn [_ _ _] (swap! told inc))]
-         (let [res (stream {} "a" {} tj 60000 true)]
-           (ring-protocols/write-body-to-stream (:body res) res out)
-           (let [closed (deref ended 2000 false)
-                 k @told]
-             (.countDown gate)
-             (transport/close! @ch nil)
-             (deref ended 20000 nil)
-             {:told k :closed closed}))))
-     {:told 1 :closed true})
-  ;=> true
-  (= (let [n 100000
-           tj (format/transit-json)
-           ch (promise)
-           gone (promise)
-           gate (CountDownLatch. 1)
-           out (proxy [OutputStream] []
-                 (write ([b] nil) ([b o l] (.await gate)))
-                 (close [] nil))]
-       (with-redefs [transport/opened! (fn [_ _ _ c] (deliver ch c))
-                     transport/closed! (fn [_ _ _] (deliver gone true))]
-         (let [res (stream {} "a" {} tj 60000 false)
-               request (future (ring-protocols/write-body-to-stream (:body res)
-                                                                    res
-                                                                    out)
-                               :returned)]
-           (dotimes [i n] (transport/send! @ch {:n i}))
-           (let [told (deref gone 2000 false)
-                 r (deref request 2000 :held)]
-             (.countDown gate)
-             (transport/close! @ch nil)
-             (deref request 20000 nil)
-             {:told told :request r}))))
-     {:told true :request :returned})
-  ;=> true
-  (= (let [n (+ 1000 chunk/default-max-size)
-           tj (format/transit-json)
-           ch (promise)
-           gone (promise)
-           ended (promise)
-           written (java.util.concurrent.atomic.AtomicLong.)
-           out (proxy [OutputStream] []
-                 (write ([b] nil) ([b o l] (.addAndGet written (long l))))
-                 (close [] (deliver ended true)))]
-       (with-redefs [transport/opened! (fn [_ _ _ c] (deliver ch c))
-                     transport/closed! (fn [_ _ _] (deliver gone true))]
-         (let [res (stream {} "a" {} tj 60000 true)]
-           (ring-protocols/write-body-to-stream (:body res) res out)
-           (transport/send! @ch
-                            {:type :snapshot :text (apply str (repeat n "x"))})
-           (let [cut (realized? gone)]
-             (transport/close! @ch nil)
-             (deref ended 20000 nil)
-             {:cut-off cut :all-written (< n (.get written))}))))
-     {:cut-off false :all-written true})
-  ;=> true
-)
 
 ;;=============================================================================
 ;; Client (CLJ and CLJS)

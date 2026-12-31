@@ -6,30 +6,31 @@
         com.cognitect/transit-cljs {:mvn/version "0.8.280"}
         ring/ring-core {:mvn/version "1.15.3"}}
  :aliases
- {:dev {:extra-paths ["test"]
-        :override-deps {sg.flybot/lasagna-pattern {:local/root "../pattern"}
-                        sg.flybot/lasagna-collection {:local/root "../collection"}}
-        ;; Optional: sync between processes (require sg.flybot.lasagna.remote.sync)
-        :extra-deps {sg.flybot/lasagna-sync {:local/root "../sync"}
-                     ;; Optional: CBOR (require sg.flybot.lasagna.remote.format.cbor)
-                     org.replikativ/boring {:mvn/version "0.1.31"}
-                     ring/ring-jetty-adapter {:mvn/version "1.15.3"}
-                     lambdaisland/kaocha {:mvn/version "1.91.1392"}
-                     io.github.robertluo/rich-comment-tests {:mvn/version "1.1.82"}
-                     metosin/malli {:mvn/version "0.20.0"}
-                     nrepl/nrepl {:mvn/version "1.5.2"}
-                     cider/cider-nrepl {:mvn/version "0.58.0"}}}
-  :rct {:exec-fn com.mjdowney.rich-comment-tests.test-runner/run-tests-in-file-tree!
-        :exec-args {:dirs #{"src"}}}
-  :kaocha {:main-opts ["-m" "kaocha.runner"]}
-  ;; bb cljs-test: shadow-cljs compiles test/ to a node test runner; the
-  ;; sync server it talks to runs with :dev
-  :cljs {:extra-paths ["test"]
-         :override-deps {sg.flybot/lasagna-pattern {:local/root "../pattern"}
-                         sg.flybot/lasagna-collection {:local/root "../collection"}}
-         :extra-deps {thheller/shadow-cljs {:mvn/version "3.3.5"}
-                      sg.flybot/lasagna-sync {:local/root "../sync"}
-                      org.replikativ/boring {:mvn/version "0.1.31"}}}
-  :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.12"}
-                 slipset/deps-deploy {:mvn/version "0.2.2"}}
-          :ns-default build}}}
+   {:dev {:extra-paths ["test"]
+          :override-deps {sg.flybot/lasagna-pattern {:local/root "../pattern"}
+                          sg.flybot/lasagna-collection {:local/root
+                                                          "../collection"}}
+          ;; Optional: sync between processes (require sg.flybot.lasagna.remote.sync)
+          :extra-deps {sg.flybot/lasagna-sync {:local/root "../sync"}
+                       ;; Optional: CBOR (require sg.flybot.lasagna.remote.format.cbor)
+                       org.replikativ/boring {:mvn/version "0.1.31"}
+                       ring/ring-jetty-adapter {:mvn/version "1.15.3"}
+                       lambdaisland/kaocha {:mvn/version "1.91.1392"}
+                       sg.flybot/lasagna-testing {:local/root "../testing"}
+                       metosin/malli {:mvn/version "0.20.0"}
+                       nrepl/nrepl {:mvn/version "1.5.2"}
+                       cider/cider-nrepl {:mvn/version "0.58.0"}}}
+    :kaocha {:main-opts ["-m" "kaocha.runner"]}
+    ;; bb cljs-test: shadow-cljs compiles test/ to a node test runner; the
+    ;; sync server it talks to runs with :dev
+    :cljs {:extra-paths ["test"]
+           :override-deps {sg.flybot/lasagna-pattern {:local/root "../pattern"}
+                           sg.flybot/lasagna-collection {:local/root
+                                                           "../collection"}}
+           :extra-deps {thheller/shadow-cljs {:mvn/version "3.3.5"}
+                        sg.flybot/lasagna-testing {:local/root "../testing"}
+                        sg.flybot/lasagna-sync {:local/root "../sync"}
+                        org.replikativ/boring {:mvn/version "0.1.31"}}}
+    :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.12"}
+                   slipset/deps-deploy {:mvn/version "0.2.2"}}
+            :ns-default build}}}

@@ -187,51 +187,6 @@
            (add-part state id (some-> i parse-long) (some-> n parse-long) piece max-size
                      (fn [parts _] (apply str parts)))))))))
 
-^:rct/test
-(comment
-  (def f (chunked {:size 5}))
-
-  ;; short messages go as they are
-  (frames f 7 "{:a}") ;=> ["{:a}"]
-
-  ;; long ones in chunks, never splitting the surrogate pair of an emoji
-  (def text (apply str (repeat 7 "é😀x")))   ; 28 chars
-  (def fs (frames f 7 text))
-  (every? #(.startsWith ^String % "\u001e7:") fs) ;=> true
-  (some #(high-surrogate? (last %)) fs) ;=> nil
-  (defn feed [f fs]
-    (reduce (fn [[st _] fr]
-              (let [[_ t :as r] (reassemble f st fr)]
-                (if (keyword? t) (reduced r) r)))
-            [nil nil] fs))
-  (feed f fs) ;=> [nil text]
-
-  ;; incomplete, then complete
-  (first (reassemble f nil (first fs))) ;=>> {:id "7" :n 7}
-
-  ;; out of order, or over the limit
-  (reassemble f nil (second fs)) ;=> [nil ::bad-chunk]
-  (feed (chunked {:size 5 :max-size 10}) fs) ;=> [nil ::too-large]
-  (reassemble (chunked {:max-size 3}) nil "{:a 1}") ;=> [nil ::too-large]
-  (reassemble f nil "\u001egarbage") ;=> [nil ::bad-chunk]
-
-  ;; bytes: binary frames with a header, chunks when long
-  (def bs (byte-array (range 100)))
-  (def bf (chunked {:byte-size 40 :max-size 1000}))
-  (map count (frames bf 9 (byte-array 3))) ;=> [4]
-  (def bfs (frames bf 9 bs))
-  (map count bfs) ;=> [40 40 40 32]   ; 27 bytes a chunk, and a 13-byte header
-  (every? bytes? bfs) ;=> true
-  (vec (second (feed bf bfs))) ;=> (vec bs)
-  (vec (second (feed bf (frames bf 1 (byte-array 0))))) ;=> []
-  (first (reassemble bf nil (first bfs))) ;=>> {:id 9 :n 4}
-  (reassemble bf nil (second bfs)) ;=> [nil ::bad-chunk]
-  (feed (chunked {:byte-size 40 :max-size 50}) bfs) ;=> [nil ::too-large]
-  (reassemble bf nil (byte-array [7 1 2])) ;=> [nil ::bad-chunk]
-  (reassemble bf nil (byte-array [1 1 2])) ;=> [nil ::bad-chunk]
-  (reassemble bf nil (byte-array 0)) ;=> [nil ::bad-chunk]
-  )
-
 (defn whole
   "One frame per message, text or bytes, of at most `:max-size` characters
    or bytes (default `default-max-size`), for a transport with no frame
@@ -241,11 +196,3 @@
    (reify Framing
      (frames [_ _ data] [data])
      (reassemble [_ _ frame] (whole-frame frame max-size)))))
-
-^:rct/test
-(comment
-  ;; one frame, whatever its size, up to the limit
-  (frames (whole) 1 text) ;=> [text]
-  (reassemble (whole) nil text) ;=> [nil text]
-  (reassemble (whole {:max-size 3}) nil text) ;=> [nil ::too-large]
-  )

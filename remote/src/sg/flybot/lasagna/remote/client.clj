@@ -118,8 +118,3 @@
   "Get the URL of a connected API."
   [api-fn]
   (:url (meta api-fn)))
-
-^:rct/test
-(comment
-  (url (connect "http://localhost/api")) ;=> "http://localhost/api"
-  )
