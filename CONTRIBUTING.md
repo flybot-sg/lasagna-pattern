@@ -58,8 +58,7 @@ All tasks are run from the repository root.
 | Task | Description |
 |------|-------------|
 | `bb list` | List all components |
-| `bb test [component]` | Run the Kaocha suites: Rich Comment Tests (RCT), in the source files, and integration tests |
-| `bb rct [component]` | Run the RCT only, for fast feedback |
+| `bb test [component]` | Run the Kaocha suites: the `:examples` of functions, in the source files, and the tests under `test/` |
 | `bb cljr-test [component]` | Run every suite on ClojureCLR (needs `cljr`) |
 | `bb cljs-test [component]` | Run the ClojureScript suites on node (components with a `cljs-test` task) |
 | `bb dev <component>` | Start REPL with dev config |
@@ -69,6 +68,21 @@ All tasks are run from the repository root.
 | `bb server <component>` | Start backend server (if component supports it) |
 
 Without `[component]`, a task runs for all of them.
+
+### Tests
+
+A pure function says what it does in the `:examples` of its metadata, a map of its arguments to the answer:
+
+```clojure
+(defn add
+  "The sum of `a` and `b`."
+  {:examples {[1 2] 3
+              [0 0] zero?}}
+  [a b]
+  (+ a b))
+```
+
+Each component has a test that runs them all. What does not fit an example, such as state, setup or an error, is a `deftest` under `test/`, in the namespace of the function with `-test` added. The component `testing` holds what tests share: `like?` for a part of an answer, `thrown` for an error.
 
 ### ClojureCLR
 
@@ -80,10 +94,10 @@ dotnet tool install --global Clojure.Cljr --version 0.1.0-beta1
 ```
 
 ```bash
-bb cljr-test [component]   # generate the RCT test file, run every suite on ClojureCLR
+bb cljr-test [component]   # run every suite on ClojureCLR
 ```
 
-`cljr` reads each component's `deps-clr.edn`. [rct-clr](https://github.com/flybot-sg/rct-clr) turns the RCT blocks under `src` into a `clojure.test` file in `test-clr/` (generated, not committed). Malli has no CLR port, so RCT blocks that need it live under `test/`. `remote` and `sync` do not run on ClojureCLR.
+`cljr` reads each component's `deps-clr.edn`. Malli has no CLR port, so the tests that need it are left out there. `remote` and `sync` do not run on ClojureCLR.
 
 ## Pull requests
 
