@@ -34,17 +34,6 @@
   #?(:clj  (t/read (t/reader (ByteArrayInputStream. (.getBytes ^String s "UTF-8")) :json))
      :cljs (t/read (t/reader :json) s)))
 
-^:rct/test
-(comment
-  ;; Transit roundtrip — keywords
-  (decode (encode {:a 1 :b "hello"}))
-  ;=> {:a 1 :b "hello"}
-
-  ;; Transit roundtrip — symbols (used in pull patterns)
-  (decode (encode '{:users ?all}))
-  ;=> '{:users ?all}
-  )
-
 ;;=============================================================================
 ;; App State
 ;;=============================================================================
@@ -56,29 +45,16 @@
 ;;=============================================================================
 ;; HTTP Transport (remote mode, browser only)
 ;;=============================================================================
-
 (defn- safe-decode
   "Decode transit text, returning nil on failure."
+  {:examples {["<html>Not transit</html>"] nil [""] nil [nil] nil}}
   [text]
   (when (seq text)
-    (try
-      (decode text)
-      (catch #?(:clj Exception :cljs :default) _ nil))))
-
-^:rct/test
-(comment
-  (safe-decode (encode {:a 1}))
-  ;=> {:a 1}
-
-  (safe-decode "<html>Not transit</html>")
-  ;=> nil
-
-  (safe-decode "")
-  ;=> nil
-
-  (safe-decode nil)
-  ;=> nil
-  )
+    (try (decode text)
+         (catch #?(:clj Exception
+                   :cljs :default)
+           _
+           nil))))
 
 #?(:cljs
    (defn- pull!

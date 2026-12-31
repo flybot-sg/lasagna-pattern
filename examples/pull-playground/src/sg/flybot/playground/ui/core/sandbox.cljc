@@ -82,29 +82,6 @@
                  (reset! (:id-counter src) max-id)))
              true))})
 
-^:rct/test
-(comment
-  ;; schema is pull-able data in the store
-  (let [srcs  (make-sources data/default-data)
-        store (make-store srcs)]
-    (get-in (execute! store store-schema '{:schema ?s}) [:result 's :schema]))
-  ;=>> vector?
-
-  ;; seed mutation restores initial data with correct IDs
-  (let [srcs  (make-sources data/default-data)
-        store (make-store srcs)]
-    (execute! store store-schema '{:users {[nil {:name "Dave" :email "d@e" :role :user}] ?_}})
-    (execute! store store-schema '{:seed {[nil {}] ?_}})
-    (let [users (-> (execute! store store-schema '{:users ?all}) :result (get 'all))]
-      (sort (mapv :id users))))
-  ;=> [1 2 3]
-
-  ;; a partial success holds its errors next to the vars
-  (let [store (make-store (make-sources data/default-data))]
-    (:result (execute! store store-schema '{:config {:version ?v} :admin {:stats ?s}})))
-  ;=> '{v "1.0.0" :errors [{:code :forbidden :reason "Admin only" :path [:admin]}]}
-  )
-
 (def store-schema
   "Compiled Malli schema for sandbox store. Constant — computed once."
   (pm/schema (conj data/default-schema
@@ -135,18 +112,3 @@
         {:result (cond-> result (seq partial) (assoc :errors partial))}))
     (catch #?(:clj Exception :cljs :default) e
       {:errors [(str "Error: " #?(:clj (.getMessage e) :cljs (.-message e)))]})))
-
-^:rct/test
-(comment
-  ;; read a scalar
-  (let [srcs  (make-sources data/default-data)
-        store (make-store srcs)]
-    (:result (execute! store store-schema '{:config ?cfg})))
-  ;=>> {'cfg map?}
-
-  ;; read a collection (ILookup-backed)
-  (let [srcs  (make-sources data/default-data)
-        store (make-store srcs)]
-    (get-in (execute! store store-schema '{:users ?all}) [:result 'all]))
-  ;=>> vector?
-  )

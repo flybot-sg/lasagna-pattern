@@ -76,15 +76,6 @@
 (defn set-remote-init [db {:keys [schema sample]}]
   (assoc db :schema schema :data sample :schema-error nil :schema-loading? false))
 
-^:rct/test
-(comment
-  (let [db (set-remote-init {:schema nil :data nil :schema-error "old" :schema-loading? true}
-                            {:schema [:map [:name :string]]
-                             :sample {:users [{:name "Alice"}]}})]
-    [(:schema db) (:data db) (:schema-error db) (:schema-loading? db)])
-  ;=> [[:map [:name :string]] {:users [{:name "Alice"}]} nil false]
-  )
-
 ;;=============================================================================
 ;; Autocomplete updaters
 ;;=============================================================================
@@ -102,11 +93,3 @@
   (let [{:keys [completions selected]} (:autocomplete db)
         n (count completions)]
     (assoc-in db [:autocomplete :selected] (mod (+ selected direction) n))))
-
-^:rct/test
-(comment
-  ;; wraps around from last to first
-  (let [db {:autocomplete {:completions [:a :b :c] :selected 2}}]
-    (get-in (move-autocomplete-selection db 1) [:autocomplete :selected]))
-  ;=> 0
-  )

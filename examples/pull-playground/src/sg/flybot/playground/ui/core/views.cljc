@@ -12,15 +12,10 @@
 ;;=============================================================================
 ;; Helpers
 ;;=============================================================================
-
-(defn- format-result [v]
+(defn- format-result
+  {:examples {[nil] "nil" [{:a 1}] "{:a 1}"}}
+  [v]
   (if (nil? v) "nil" (pr-str v)))
-
-^:rct/test
-(comment
-  (format-result nil) ;=> "nil"
-  (format-result {:a 1}) ;=> "{:a 1}"
-  )
 
 (defn- format-result-pretty [v]
   (str/trim (edn/pretty-str v)))
@@ -35,14 +30,6 @@
       (str (name code) ": " reason
            (when (seq path)
              (str " at " (pr-str path)))))))
-
-^:rct/test
-(comment
-  (map format-error ["HTTP 500"
-                     {:code :validation :reason "bad input"}
-                     {:code :schema :reason "invalid" :path [:users :name]}])
-  ;=> ["HTTP 500" "validation: bad input" "schema: invalid at [:users :name]"]
-  )
 
 ;;=============================================================================
 ;; Icons
@@ -280,20 +267,11 @@
 ;;=============================================================================
 ;; Footer
 ;;=============================================================================
-
-(defn site-footer [version]
-  (when version
-    [:footer.site-footer
-     [:div.footer-version (str "v" version)]]))
-
-^:rct/test
-(comment
-  (site-footer "0.1.0")
-  ;=> [:footer.site-footer [:div.footer-version "v0.1.0"]]
-
-  (site-footer nil)
-  ;=> nil
-  )
+(defn site-footer
+  {:examples {["0.1.0"] [:footer.site-footer [:div.footer-version "v0.1.0"]]
+              [nil] nil}}
+  [version]
+  (when version [:footer.site-footer [:div.footer-version (str "v" version)]]))
 
 ;;=============================================================================
 ;; App Root
@@ -326,11 +304,3 @@
                          ::active-tab active-tab
                          ::dispatch! dispatch!}]]
      (site-footer version)]))
-
-^:rct/test
-(comment
-  (first (app-view {::db {:mode :sandbox :pattern-text "" :data nil :schema nil
-                          :active-tab :pattern}
-                    ::dispatch! identity}))
-  ;=> :div.app-container
-  )

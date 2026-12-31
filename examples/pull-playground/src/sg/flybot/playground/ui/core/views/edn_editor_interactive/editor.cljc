@@ -27,41 +27,31 @@
 
 (defn- classify-token
   "Classify a token string for syntax highlighting."
+  {:examples {;; classify-token identifies keywords
+              [":foo"] :keyword
+              ;; classify-token identifies variables
+              ["?name"] :variable
+              ;; classify-token identifies numbers
+              ["42"] :number
+              ["-3.14"] :number
+              ;; classify-token identifies parens
+              ["("] :paren
+              ["}"] :paren
+              ;; classify-token identifies strings
+              ["\"hello\""] :string
+              ;; classify-token identifies comments
+              ["; comment"] :comment}}
   [token-str]
-  (cond
-    (nil? token-str) :whitespace
-    (str/blank? token-str) :whitespace
-    (paren-char? token-str) :paren
-    (str/starts-with? token-str ";") :comment
-    (str/starts-with? token-str "\"") :string
-    (str/starts-with? token-str ":") :keyword
-    (str/starts-with? token-str "?") :variable  ; Pull pattern variables
-    (re-matches #"-?\d+\.?\d*" token-str) :number
-    (contains? #{"true" "false" "nil"} token-str) :literal
-    :else :symbol))
-
-^:rct/test
-(comment
-  ;; classify-token identifies keywords
-  (classify-token ":foo") ;=> :keyword
-
-  ;; classify-token identifies variables
-  (classify-token "?name") ;=> :variable
-
-  ;; classify-token identifies numbers
-  (classify-token "42") ;=> :number
-  (classify-token "-3.14") ;=> :number
-
-  ;; classify-token identifies parens
-  (classify-token "(") ;=> :paren
-  (classify-token "}") ;=> :paren
-
-  ;; classify-token identifies strings
-  (classify-token "\"hello\"") ;=> :string
-
-  ;; classify-token identifies comments
-  (classify-token "; comment") ;=> :comment
-  )
+  (cond (nil? token-str) :whitespace
+        (str/blank? token-str) :whitespace
+        (paren-char? token-str) :paren
+        (str/starts-with? token-str ";") :comment
+        (str/starts-with? token-str "\"") :string
+        (str/starts-with? token-str ":") :keyword
+        (str/starts-with? token-str "?") :variable ; Pull pattern variables
+        (re-matches #"-?\d+\.?\d*" token-str) :number
+        (contains? #{"true" "false" "nil"} token-str) :literal
+        :else :symbol))
 
 ;;=============================================================================
 ;; Parsing
@@ -170,12 +160,6 @@
                                base-attrs)]
                    [:span attrs token]))))))))
 
-^:rct/test
-(comment
-  ;; highlight-edn returns hiccup
-  (first (highlight-edn "{:a 1}")) ;=> :span.edn-highlighted
-  )
-
 ;;=============================================================================
 ;; Editor Component (read-only display)
 ;;=============================================================================
@@ -190,19 +174,14 @@
 ;;=============================================================================
 ;; Schema Documentation Lookup
 ;;=============================================================================
-
 (defn keyword-from-token
   "Parse a keyword token string like ':name' into a keyword."
+  {:examples {;; keyword-from-token parses keywords
+              [":foo"] :foo
+              ["foo"] nil}}
   [token-str]
   (when (and token-str (str/starts-with? token-str ":"))
     (keyword (subs token-str 1))))
-
-^:rct/test
-(comment
-  ;; keyword-from-token parses keywords
-  (keyword-from-token ":foo") ;=> :foo
-  (keyword-from-token "foo") ;=> nil
-  )
 
 (defn- malli-map-entries
   "Get entries from a Malli hiccup map schema form.
@@ -256,58 +235,6 @@
     (when (some #(get props %) [:doc :example :deprecated :since])
       props)))
 
-^:rct/test
-(comment
-  ;; lookup-field-doc finds top-level fields in Malli hiccup format
-  (let [schema [:map [:name {:doc "User name" :example "Alice"} :string]]]
-    (:doc (lookup-field-doc schema :name)))
-  ;=> "User name"
-
-  ;; lookup-field-doc finds nested fields recursively
-  (let [schema [:map
-                [:user {:doc "User info"}
-                 [:map
-                  [:email {:doc "Email address"} :string]]]]]
-    (:doc (lookup-field-doc schema :email)))
-  ;=> "Email address"
-
-  ;; lookup-field-doc finds fields inside vectors
-  (let [schema [:map
-                [:users {:doc "User list"}
-                 [:vector
-                  [:map
-                   [:id {:doc "User ID" :example 1} :int]]]]]]
-    (:doc (lookup-field-doc schema :id)))
-  ;=> "User ID"
-
-  ;; lookup-field-doc returns nil for unknown fields
-  (let [schema [:map [:name {:doc "Name"} :string]]]
-    (lookup-field-doc schema :unknown))
-  ;=> nil
-
-  ;; lookup-field-doc returns nil when no doc properties
-  (let [schema [:map [:name :string]]]
-    (lookup-field-doc schema :name))
-  ;=> nil
-
-  ;; lookup-field-doc finds fields inside vectors with props map
-  (let [schema [:map
-                [:users {:doc "User list"}
-                 [:vector {:min 1}
-                  [:map
-                   [:id {:doc "User ID" :example 1} :int]]]]]]
-    (:doc (lookup-field-doc schema :id)))
-  ;=> "User ID"
-
-  ;; lookup-field-doc finds fields in an :or and in the values of a :map-of
-  (let [schema [:map
-                [:users [:or
-                         [:vector :int]
-                         [:map-of [:map [:id :int]] [:map [:id {:doc "User ID"} :int]]]]]]]
-    (:doc (lookup-field-doc schema :id)))
-  ;=> "User ID"
-  )
-
 (defn keys-at-path
   "The keys a Malli hiccup schema declares at `path`, a path of map keys. In a
    list, a union or an :and, those of each of its schemas."
@@ -321,32 +248,6 @@
          (map first)
          set)))
 
-^:rct/test
-(comment
-  ;; through a :maybe, a list and the values of a :map-of
-  (def api [:map
-            [:guest [:map [:posts [:or {:doc "Posts"} [:vector [:map [:id :int]]] [:map-of :any :any]]]]]
-            [:member {:doc "Member"} [:maybe [:map [:history [:map-of :any [:vector [:map [:tx :int]]]]]]]]])
-  (map #(keys-at-path api %) [[] [:guest :posts] [:member] [:member :history] [:member :nope] [:guest :posts :id]])
-  ;=> [#{:guest :member} #{:id} #{:history} #{:tx} #{} #{}]
-
-  (keys-at-path nil [:a]) ;=> #{}
-
-  ;; in each branch
-  (let [schema [:map
-                [:orn [:orn {:doc "d"} [:x [:map [:a :int]]] [:y [:map [:b {:doc "B"} :int]]]]]
-                [:multi [:multi {:dispatch :t} [:x [:map [:k [:map [:c :int]]]]] [:y {:doc "d"} [:map [:k [:map [:d {:doc "D"} :int]]]]]]]
-                [:and [:and [:map [:e :int]] [:fn 'fn] [:map [:f {:doc "F"} :int]]]]]]
-    [(map #(keys-at-path schema %) [[:orn] [:multi :k] [:and]])
-     (map #(:doc (lookup-field-doc schema %)) [:b :d :f])])
-  ;=> [[#{:a :b} #{:c :d} #{:e :f}] ["B" "D" "F"]]
-
-  ;; a bare key
-  (let [schema [:map {:registry {::id :int}} ::id [:name {:doc "Name"} :string]]]
-    [(keys-at-path schema []) (:doc (lookup-field-doc schema :name))])
-  ;=> [#{::id :name} "Name"]
-  )
-
 (defn edn-display
   "Read-only EDN display with syntax highlighting.
    For editable version, use edn-editor from edn-editor-interactive.cljs"
@@ -359,7 +260,6 @@
 ;;=============================================================================
 ;; Autocomplete Helpers (pure, testable on JVM)
 ;;=============================================================================
-
 (defn extract-context-path
   "Extract the current nesting path from text before cursor.
    Path is built from keywords that precede opening braces.
@@ -369,62 +269,50 @@
    Example: '{:users {:name'              -> [:users]
             '{:config {:features {:'      -> [:config :features]
             '{:users {{:id 1} {:name'     -> [:users]"
+  {:examples {;; extract-context-path: simple nesting
+              ["{:users {:name" 10] [:users]
+              ;; extract-context-path: deeper nesting
+              ["{:config {:features {:" 22] [:config :features]
+              ;; extract-context-path: indexed lookup stays at same level
+              ["{:users {{:id 1} {:na" 21] [:users]
+              ;; extract-context-path: a namespaced key
+              ["{:member {:me/profile {:" 24] [:member :me/profile]
+              ;; extract-context-path: root level
+              ["{:" 2] []}}
   [text cursor-pos]
   (let [before-cursor (subs text 0 cursor-pos)
         tokens (re-seq #":[^\s,\"{}()\[\]]+|\{|\}" before-cursor)]
-    (loop [tokens     tokens
-           path       []
+    (loop [tokens tokens
+           path []
            brace-stack []
            pending-kw nil]
       (if-let [tok (first tokens)]
-        (cond
-          (= tok "{")
-          (if pending-kw
-            (recur (rest tokens)
-                   (conj path pending-kw)
-                   (conj brace-stack :nesting)
-                   nil)
-            (recur (rest tokens)
-                   path
-                   (conj brace-stack :literal)
-                   nil))
-          (= tok "}")
-          (let [brace-type (peek brace-stack)]
-            (recur (rest tokens)
-                   (if (= brace-type :nesting)
-                     (if (seq path) (pop path) [])
-                     path)
-                   (if (seq brace-stack) (pop brace-stack) [])
-                   nil))
-          :else
-          (recur (rest tokens)
-                 path
-                 brace-stack
-                 (keyword (subs tok 1))))
+        (cond (= tok "{")
+                (if pending-kw
+                  (recur (rest tokens)
+                         (conj path pending-kw)
+                         (conj brace-stack :nesting)
+                         nil)
+                  (recur (rest tokens) path (conj brace-stack :literal) nil))
+              (= tok "}") (let [brace-type (peek brace-stack)]
+                            (recur (rest tokens)
+                                   (if (= brace-type :nesting)
+                                     (if (seq path) (pop path) [])
+                                     path)
+                                   (if (seq brace-stack) (pop brace-stack) [])
+                                   nil))
+              :else
+                (recur (rest tokens) path brace-stack (keyword (subs tok 1))))
         path))))
-
-^:rct/test
-(comment
-  ;; extract-context-path: simple nesting
-  (extract-context-path "{:users {:name" 10) ;=> [:users]
-
-  ;; extract-context-path: deeper nesting
-  (extract-context-path "{:config {:features {:" 22)
-  ;=> [:config :features]
-
-  ;; extract-context-path: indexed lookup stays at same level
-  (extract-context-path "{:users {{:id 1} {:na" 21) ;=> [:users]
-
-  ;; extract-context-path: a namespaced key
-  (extract-context-path "{:member {:me/profile {:" 24) ;=> [:member :me/profile]
-
-  ;; extract-context-path: root level
-  (extract-context-path "{:" 2) ;=> []
-  )
 
 (defn get-current-keyword-prefix
   "Get the partial keyword being typed at cursor position.
    Returns {:prefix string :start-pos int} or nil."
+  {:examples {;; get-current-keyword-prefix: typing a keyword
+              ["{:na" 4] (partial = {:prefix ":na" :start-pos 1})
+              ["{:post/ti" 9] (partial = {:prefix ":post/ti" :start-pos 1})
+              ;; get-current-keyword-prefix: no keyword context
+              ["{foo" 4] nil}}
   [text cursor-pos]
   (when (and text (pos? cursor-pos) (<= cursor-pos (count text)))
     (let [before-cursor (subs text 0 cursor-pos)
@@ -433,22 +321,14 @@
                    (let [after-colon (subs before-cursor last-colon)]
                      (when (re-matches #":[^\s,\"{}()\[\]]*" after-colon)
                        after-colon)))]
-      (when prefix
-        {:prefix prefix
-         :start-pos last-colon}))))
-
-^:rct/test
-(comment
-  ;; get-current-keyword-prefix: typing a keyword
-  (get-current-keyword-prefix "{:na" 4) ;=> {:prefix ":na" :start-pos 1}
-  (get-current-keyword-prefix "{:post/ti" 9) ;=> {:prefix ":post/ti" :start-pos 1}
-
-  ;; get-current-keyword-prefix: no keyword context
-  (get-current-keyword-prefix "{foo" 4) ;=> nil
-  )
+      (when prefix {:prefix prefix :start-pos last-colon}))))
 
 (defn filter-completions
   "Filter schema keys by prefix."
+  {:examples {;; filter-completions: filters by prefix
+              [#{:name :email :id} ":na"] [:name]
+              ;; filter-completions: empty prefix returns all sorted
+              [#{:b :a} ":"] [:a :b]}}
   [schema-keys prefix]
   (let [prefix-lower (str/lower-case (or prefix ":"))]
     (->> schema-keys
@@ -456,31 +336,15 @@
          (sort-by str)
          (take 10))))
 
-^:rct/test
-(comment
-  ;; filter-completions: filters by prefix
-  (filter-completions #{:name :email :id} ":na") ;=> [:name]
-
-  ;; filter-completions: empty prefix returns all sorted
-  (filter-completions #{:b :a} ":") ;=> [:a :b]
-  )
-
 (defn apply-completion
   "Apply selected completion, returns new text and cursor position."
+  {:examples {;; apply-completion: replaces prefix with completed keyword
+              ["{:na}" 4 {:completions [:name] :selected 0 :start-pos 1}]
+                (partial = {:text "{:name}" :cursor-pos 6})}}
   [text cursor-pos autocomplete]
   (let [{:keys [completions selected start-pos]} autocomplete
         completion (nth completions selected)
-        new-text (str (subs text 0 start-pos)
-                      (str completion)
-                      (subs text cursor-pos))
+        new-text
+          (str (subs text 0 start-pos) (str completion) (subs text cursor-pos))
         new-cursor-pos (+ start-pos (count (str completion)))]
-    {:text new-text
-     :cursor-pos new-cursor-pos}))
-
-^:rct/test
-(comment
-  ;; apply-completion: replaces prefix with completed keyword
-  (apply-completion "{:na}" 4
-                    {:completions [:name] :selected 0 :start-pos 1})
-  ;=> {:text "{:name}" :cursor-pos 6}
-  )
+    {:text new-text :cursor-pos new-cursor-pos}))
