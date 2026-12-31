@@ -35,6 +35,10 @@
 
    The counter never goes above `max-counter` while the wall time is below
    2^53-1 ms: where it would, the timestamp is the start of the next ms."
+  {:examples {[[100 0] 200] [200 0]
+              [[100 3] 100] [100 4]
+              ;; a clock behind wall time still moves forward
+              [[300 0] 200] [300 1]}}
   [[t _ :as clock] now]
   (if (> now t) [now 0] (advance clock)))
 
@@ -44,6 +48,9 @@
 
    The counter never goes above `max-counter` while the wall time is below
    2^53-1 ms: where it would, the clock is the start of the next ms."
+  {:examples {[[100 0] [150 2] 120] [150 3]
+              [[100 5] [100 2] 90] [100 6]
+              [[100 0] [90 0] 200] [200 0]}}
   [[t c :as clock] [rt rc :as remote] now]
   (let [t' (max t rt now)]
     (cond (= t' t rt) (advance [t' (max c rc)])
@@ -53,6 +60,7 @@
 
 (defn later
   "The later of two timestamps."
+  {:examples {[[100 1] [100 2]] [100 2]}}
   [a b]
   (if (neg? (compare a b)) b a))
 
@@ -60,26 +68,9 @@
   "Is `ts` more than `max-drift` ms ahead of `now`? A server should refuse
    such timestamps so that a client with a fast clock cannot win every
    conflict."
+  {:examples {[[10000 0] 1000 5000] true [[5000 0] 1000 5000] false}}
   [[t _] now max-drift]
   (> t (+ now max-drift)))
-
-^:rct/test
-(comment
-  (tick [100 0] 200) ;=> [200 0]
-  (tick [100 3] 100) ;=> [100 4]
-  ;; a clock behind wall time still moves forward
-  (tick [300 0] 200) ;=> [300 1]
-
-  (observe [100 0] [150 2] 120) ;=> [150 3]
-  (observe [100 5] [100 2] 90)  ;=> [100 6]
-  (observe [100 0] [90 0] 200)  ;=> [200 0]
-
-  (neg? (compare [100 9] [101 0])) ;=> true
-  (later [100 1] [100 2]) ;=> [100 2]
-
-  (too-far? [10000 0] 1000 5000) ;=> true
-  (too-far? [5000 0] 1000 5000) ;=> false
-  )
 
 (defn timestamp?
   "Is `x` a valid timestamp, `[wall-ms counter]`: both non-negative ints, the

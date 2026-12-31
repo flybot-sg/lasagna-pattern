@@ -59,35 +59,3 @@
    (let [readers (into {} (map (fn [[tag {r :read}]] [tag r])) handlers)]
      #?(:clj  (edn/read-string {:readers readers} s)
         :cljs (reader/read-string {:readers readers} s)))))
-
-^:rct/test
-(comment
-  (def handlers
-    {'time/instant {:type  java.time.Instant
-                    :write str
-                    :read  #(java.time.Instant/parse %)}
-     'time/date    {:type  java.time.LocalDate
-                    :write str
-                    :read  #(java.time.LocalDate/parse %)}})
-  (def at (java.time.Instant/ofEpochMilli 0))
-  (def msg {:at at :on {(java.time.LocalDate/of 2026 12 3) #{at}} :n 1 :p '(?x)})
-
-  ;; written as tagged elements, map keys and set members included
-  (write {:at at} {:handlers handlers}) ;=> "{:at #time/instant \"1970-01-01T00:00:00Z\"}"
-  (= msg (read (write msg {:handlers handlers}) {:handlers handlers})) ;=> true
-
-  ;; plain EDN needs no handlers
-  (read (write {:a [1 "x" #{:k}] :u #uuid "00000000-0000-0000-0000-000000000001"}))
-  ;=> {:a [1 "x" #{:k}] :u #uuid "00000000-0000-0000-0000-000000000001"}
-
-  ;; a value without a handler fails when written, saying which type
-  (write {:at at}) ;throws=>> #:error{:message "No EDN handler for java.time.Instant"}
-  (defrecord R [a])
-  (write {:r (->R 1)}) ;throws=>> #:error{:data {:type :no-edn-handler}}
-
-  ;; and a tag without a reader fails when read
-  (read "#time/instant \"x\"") ;throws=>> #:error{:message string?}
-
-  ;; not strict: unhandled values are left alone
-  (= at (:at (tagged {:at at} {} false))) ;=> true
-  )

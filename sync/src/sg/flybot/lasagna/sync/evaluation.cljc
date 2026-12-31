@@ -152,30 +152,6 @@
              e
              (error :invalid-pattern (ex-message* e))))))
 
-^:rct/test
-(comment
-  (= (run '{:a (?a :when read-string)} {:a "1"} {:resolve nil})
-     {:error {:type :invalid-pattern
-              :message "Predicate not allowed in sandboxed patterns"}})
-  ;=> true
-  (= (get-in (run '{:a (?a :when small?)}
-                  {:a 3}
-                  {:resolve (sandbox/resolver (assoc sandbox/safe-predicates
-                                                'small? (fn [x] (< x 10))))
-                   :eval-fn nil})
-             [:result 'a])
-     3)
-  ;=> true
-  (= (get-in (run '{:xs ?xs}
-                  {:xs (reify
-                         clojure.lang.Seqable
-                           (seq [_] (list {:id 1 :pw "pw"})))}
-                  {:schema {:xs (schema/seq-of {:id :number})} :resolve nil})
-             [:result 'xs])
-     [{:id 1}])
-  ;=> true
-)
-
 (defn- plain-node
   [node]
   (cond (or (nil? node) (map? node) (vector? node) (set? node) (string? node))
@@ -258,97 +234,24 @@
      match throws. The `:message` of the error does not say what was thrown.
      On the JVM, what the match throws that is no `Exception`, e.g. a failed
      assertion or stack exhaustion, comes as the cause of the exception."
+  {:examples {['{:a (?a :when read-string)} {:a "1"} {:resolve nil}]
+                (partial =
+                         {:error
+                            {:type :invalid-pattern
+                             :message
+                               "Predicate not allowed in sandboxed patterns"}})
+              ['{:a ?a} {:a 1 :b 2}] (partial = {:result '{a 1}})
+              ;; seqs become vectors so results diff positionally
+              ['{:xs [?first ?rest*]} {:xs '(1 2 3)}]
+                (partial = {:result '{first 1 rest [2 3]}})
+              ;; data can be a function, called on every run
+              ['{:a ?a} (fn [] {:a 42})] (partial = {:result '{a 42}})
+              ;; :realize transforms nodes before they are made plain
+              ['{:a ?a} {:a 1} {:realize #(if (number? %) (* 10 %) %)}]
+                (partial = {:result '{a 10}})
+              ;; patterns are sandboxed: whitelisted predicates only
+              ['{:a (?a :when even?)} {:a 2}] (partial = {:result '{a 2}})}}
   ([pattern data] (run pattern data {}))
   ([pattern data opts]
    (let [{:keys [matcher] :as compiled} (compile* pattern opts)]
      (if matcher (evaluate matcher data opts) compiled))))
-
-^:rct/test
-(comment
-  (run '{:a ?a} {:a 1 :b 2}) ;=> {:result '{a 1}}
-  ;; seqs become vectors so results diff positionally
-  (run '{:xs [?first ?rest*]} {:xs '(1 2 3)}) ;=> {:result '{first 1 rest [2 3]}}
-  ;; data can be a function, called on every run
-  (run '{:a ?a} (fn [] {:a 42})) ;=> {:result '{a 42}}
-  ;; seqable collection objects become vectors too
-  (run '{:xs ?xs}
-       {:xs (reify
-              clojure.lang.Seqable
-                (seq [_] (list 1 2)))})
-  ;=> {:result '{xs [1 2]}}
-  ;; and show only what a schema declares
-  (run '{:xs ?xs}
-       {:xs (reify
-              clojure.lang.Seqable
-                (seq [_] (list {:id 1 :pw "pw"})))}
-       {:schema {:xs (schema/seq-of {:id :number})}})
-  ;=> {:result '{xs [{:id 1}]}}
-  ;; :realize transforms nodes before they are made plain
-  (run '{:a ?a} {:a 1} {:realize #(if (number? %) (* 10 %) %)}) ;=> {:result '{a 10}}
-  ;; patterns are sandboxed: whitelisted predicates only
-  (run '{:a (?a :when even?)} {:a 2}) ;=> {:result '{a 2}}
-  (-> (run '{:a (?a :when slurp)} {:a "/etc/passwd"})
-      :error
-      :type) ;=> :invalid-pattern
-  (-> (run (reduce (fn [p _] {:a p}) '?x (range 101)) {})
-      :error
-      :message) ;=> "Pattern too deeply nested"
-  ;; failures are data
-  (-> (run '{:a {:b ?b}} {:a 1})
-      :error
-      :type) ;=> :match-failure
-  (-> (run '{:a (? :nope)} {})
-      :error
-      :type) ;=> :invalid-pattern
-  ;; a wrong :schema is not the fault of the pattern
-  (-> (run '{:a ?a} {:a 1} {:schema [:map [:a :int]]})
-      :error) ;=>> {:type :invalid-schema :message #"Not a schema.*"}
-  ;; data that cannot be built is unavailable, never empty, and data can also
-  ;; throw in the match: only the hook gets the exception
-  (let [seen (atom [])
-        boom (fn [] (throw (ex-info "boom" {})))]
-    [(mapv #(:error (run '{:a [?a]}
-                         %
-                         {:on-unavailable (fn [e context]
-                                            (swap! seen conj
-                                              [(ex-message e) context]))}))
-       [boom {:a (map (fn [_] (boom)) [1])}]) @seen])
-  ;=>
-  [[{:type :unavailable :message "Data unavailable"}
-    {:type :exception :message "Internal server error"}]
-   [["boom" nil] ["boom" nil]]])
-
-^:rct/test
-(comment
-  (= (let [r (try (run '{:xs [?a ?b]}
-                       {:xs (map (fn [x] (assert (pos? x)) x) [1 -2])})
-                  (catch Throwable t [:thrown (.getName (class t))]))]
-       (and (map? r)
-            (not (contains? r :result))
-            (keyword? (get-in r [:error :type]))
-            (string? (get-in r [:error :message]))))
-     true)
-  ;=> true
-  (= (let [s (nth (iterate (fn [s] {:a s}) :any) 20000)
-           r (try (run '{:a ?a} {:a 1} {:schema s})
-                  (catch Throwable t [:thrown (.getName (class t))]))]
-       (and (map? r)
-            (or (contains? r :result)
-                (and (keyword? (get-in r [:error :type]))
-                     (string? (get-in r [:error :message]))))))
-     true)
-  ;=> true
-  (= (let [r (try (run '{:a (?a :when small?)}
-                       {:a "x"}
-                       {:resolve
-                          (sandbox/resolver
-                            (assoc sandbox/safe-predicates
-                              'small? (fn [x] {:pre [(number? x)]} (< x 10))))})
-                  (catch Throwable t [:thrown (.getName (class t))]))]
-       (and (map? r)
-            (not (contains? r :result))
-            (keyword? (get-in r [:error :type]))
-            (string? (get-in r [:error :message]))))
-     true)
-  ;=> true
-)

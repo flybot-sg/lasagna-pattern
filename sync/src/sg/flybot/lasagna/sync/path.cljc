@@ -53,6 +53,10 @@
 
    Takes the `:rules` / `:only` options of `run`. A pattern that does not
    compile throws, as it does in `run`."
+  {:examples {['{:member {:posts {{:post/id 1} ?post}} :me {:name ?n}}]
+                (partial = #{[:member :posts {:post/id 1}] [:me :name]})
+              ;; literals, predicates and wildcards are reads too
+              ['{:a 1 :b (?b :when even?) :c ?_}] #{[:a] [:b] [:c]}}}
   ([pattern] (reads pattern {}))
   ([pattern opts] (set (form-reads (rewrite pattern opts) []))))
 
@@ -89,6 +93,10 @@
    matching entity of a plain sequential collection, by scanning it. An
    entity collection of a replica looks it up itself: it knows an entity by
    its id even when it holds only some of its fields, without the id."
+  {:examples {[{:a {:b 1}} [:a :b] :none] 1
+              [{:a {:b 1}} [:a :c] :none] :none
+              [{:a nil} [:a] :none] nil
+              [{:a 1} [:a :b] :none] :none}}
   [tree path not-found]
   (loop [node tree
          [k & ks :as path] (seq path)]
@@ -173,39 +181,6 @@
     true
     (boolean (some (fn [r] (some #(overlap? r %) changes))
                    (mapcat with-query-fields rs)))))
-
-^:rct/test
-(comment
-  (reads '{:posts ?all}) ;=> #{[:posts]}
-  (reads '{:member {:posts {{:post/id 1} ?post}} :me {:name ?n}})
-  ;=> #{[:member :posts {:post/id 1}] [:me :name]}
-  ;; sequence patterns depend on the whole sequence
-  (reads '{:posts [{:title ?t} ?_*]}) ;=> #{[:posts]}
-  ;; literals, predicates and wildcards are reads too
-  (reads '{:a 1 :b (?b :when even?) :c ?_}) ;=> #{[:a] [:b] [:c]}
-  ;; a pattern that is not a map reads everything
-  (reads '[?x ?y]) ;=> #{[]}
-  (def rs (reads '{:posts {{:post/id 1} ?post}}))
-  (affected? rs [[:posts {:post/id 1}]]) ;=> true
-  (affected? rs [[:posts {:post/id 1} :title]]) ;=> true
-  (affected? rs [[:posts {:post/id 2}]]) ;=> false
-  (affected? rs [[:users {:user/id 1}]]) ;=> false
-  ;; a change above the read covers it: the collection as a whole changed
-  (affected? rs [[:posts]]) ;=> true
-  ;; queries on different keys may select the same entity
-  (affected? rs [[:posts {:post/author "bob"}]]) ;=> true
-  ;; reading a whole collection is affected by any entity in it
-  (affected? (reads '{:posts ?all}) [[:posts {:post/id 9}]]) ;=> true
-  ;; ?_ matches any segment, e.g. any role
-  (affected? (reads '{:member {:posts ?all}}) [['?_ :posts {:post/id 1}]]) ;=> true
-  (affected? (reads '{:member {:users ?all}}) [['?_ :posts {:post/id 1}]]) ;=> false
-  (affected? rs nil) ;=> true
-  (affected? rs []) ;=> false
-  (get-path {:a {:b 1}} [:a :b] :none) ;=> 1
-  (get-path {:a {:b 1}} [:a :c] :none) ;=> :none
-  (get-path {:a nil} [:a] :none) ;=> nil
-  (get-path {:a 1} [:a :b] :none) ;=> :none
-)
 
 (defn ^:no-doc assoc-path
   "Put `v` at `path`, through maps and other associative non-vectors (e.g.

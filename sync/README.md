@@ -283,7 +283,6 @@ Costs and the remaining limits are in the [design](./lasagna-sync-design.md#9-ri
 ## Development
 
 ```bash
-bb test sync        # JVM: clojure.test suite and RCT (kaocha)
-bb rct sync         # JVM: RCT only
+bb test sync        # JVM: every test (kaocha)
 bb cljs-test sync   # CLJS: clojure.test suite on node
 ```

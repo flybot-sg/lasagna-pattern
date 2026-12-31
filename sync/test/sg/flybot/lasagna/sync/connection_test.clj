@@ -1,0 +1,280 @@
+(ns sg.flybot.lasagna.sync.connection-test
+  (:require [clojure.test :refer [deftest is]]
+            [sg.flybot.lasagna.sync :as sync]
+            [sg.flybot.lasagna.sync.connection :refer
+             [change! connect listen! receive! restore! resubscribe! subscribe!
+              unsubscribe! view]]
+            [sg.flybot.lasagna.sync.lww :as lww]
+            [sg.flybot.lasagna.sync.path :as path]
+            [sg.flybot.lasagna.sync.server :as server]
+            [sg.flybot.lasagna.sync.store :as store]))
+
+(deftest connect-test
+  ;; an in-memory "transport": the server registry in an atom
+  (let [db (atom {:posts [{:id 1}]})
+        reg (atom (sync/registry))
+        outbox (atom [])
+        ; server -> client, delivered by `flush!`
+        sent (atom [])
+        ; every client message
+        to-server (fn to-server [msg]
+                    (swap! sent conj msg)
+                    (let [[r msgs] (sync/handle @reg msg {:data #(deref db)})]
+                      (reset! reg r)
+                      (swap! outbox into msgs)))
+        conn (connect {:send to-server})
+        flush! (fn flush! []
+                 (let [msgs @outbox]
+                   (reset! outbox [])
+                   (doseq [m msgs] (receive! conn m))))
+        first-result (atom nil)
+        changes (atom [])]
+    (subscribe! conn
+                :posts
+                '{:posts ?posts}
+                #(swap! changes conj %)
+                #(reset! first-result %))
+    (flush!)
+    (is (= {:result '{posts [{:id 1}]}} @first-result))
+    ;; the user changes data and notifies; the listener sees the change
+    (swap! db update :posts conj {:id 2})
+    (let [notify! (fn notify! []
+                    (let [[r msgs] (sync/notify @reg)]
+                      (reset! reg r)
+                      (swap! outbox into msgs)))]
+      (notify!)
+      (flush!)
+      (is (= {:result '{posts [{:id 1} {:id 2}]}} (last @changes)))
+      ;; a push for a version the client does not hold triggers a resync
+      (receive!
+        conn
+        {:type :push :sub :posts :base 99 :version 100 :delta {:replace {}}})
+      (is (= {:type :resync :sub :posts} (last @sent)))
+      (flush!)
+      (is (= '{posts [{:id 1} {:id 2}]} (:result (view conn :posts))))
+      (is (nil? (:stale? (view conn :posts))))
+      ;; an invalid pattern fails the subscribe callback and is forgotten
+      (let [bad (atom nil)]
+        (subscribe! conn :bad '{:a (? :nope)} (fn [_]) #(reset! bad %))
+        (flush!)
+        (is (= :invalid-pattern
+               (-> @bad
+                   :error
+                   :type)))
+        (is (nil? (view conn :bad)))
+        ;; resubscribe! after a reconnect
+        (let [again (atom nil)]
+          (resubscribe! conn #(reset! again %))
+          (is (= {:result #{:posts}} @again))
+          (let [done (atom nil)]
+            (unsubscribe! conn :posts #(reset! done %))
+            (is (= {:result :posts} @done))
+            (is (nil? (view conn :posts)))
+            ;;---------------------------------------------------------------------------
+            ;; :replica mode through sync.server
+            ;;---------------------------------------------------------------------------
+            (let [store (atom {:todos {{:id 1}
+                                         {:id 1 :text "milk" :done false}}})
+                  todos-tree (reify
+                               clojure.lang.ILookup
+                                 (valAt [this q] (.valAt this q nil))
+                                 (valAt [_ q nf] (get-in @store [:todos q] nf))
+                               clojure.lang.Seqable
+                                 (seq [_] (seq (vals (:todos @store)))))
+                  layout {:collections {[:todos] :id}}
+                  to-client (atom [])
+                  srv (server/start
+                        {:registry (sync/registry
+                                     {:replica (lww/replica (assoc layout
+                                                              :actor "server"))
+                                      :source {:todos todos-tree}})
+                         :send #(swap! to-client conj %)
+                         :accept (fn [{:keys [paths after]} cb]
+                                   (if (some #(= :text (peek %)) paths)
+                                     (cb {:error {:type :forbidden
+                                                  :message
+                                                    "text is read-only"}})
+                                     (do (doseq [p paths]
+                                           (swap! store assoc-in
+                                             (into [:todos] (rest p))
+                                             (path/get-path after p nil)))
+                                         (cb {:result :ok}))))})
+                  rconn (connect {:send #(server/receive!
+                                           srv
+                                           %
+                                           {:data {:me {:todos todos-tree}}})
+                                  :replica (lww/replica (assoc layout
+                                                          :actor "me"))})
+                  pump! (fn pump! []
+                          (let [msgs @to-client]
+                            (reset! to-client [])
+                            (doseq [m msgs] (receive! rconn m))))
+                  seen (atom [])
+                  first-todo (atom nil)]
+              (subscribe! rconn
+                          :todos
+                          '{:todos ?all}
+                          {:mode :replica :scope [:me]}
+                          #(swap! seen conj %)
+                          #(reset! first-todo %))
+              (pump!)
+              (is (= {:result '{all [{:id 1 :text "milk" :done false}]}}
+                     @first-todo))
+              ;; an accepted change: shown at once, then acked
+              (let [ok (atom nil)]
+                (change! rconn
+                         :todos
+                         #(assoc-in % [:todos {:id 1} :done] true)
+                         #(reset! ok %))
+                (is (= {:result '{all [{:id 1 :text "milk" :done true}]}}
+                       (last @seen)))
+                (is (nil? @ok))
+                (pump!)
+                (is (true? (uuid? (:result @ok))))
+                (is (true? (get-in @store [:todos {:id 1} :done])))
+                ;; a rejected change: shown at once, rolled back on reject
+                (let [no (atom nil)]
+                  (change! rconn
+                           :todos
+                           #(assoc-in % [:todos {:id 1} :text] "eggs")
+                           #(reset! no %))
+                  (is (= "eggs"
+                         (-> (last @seen)
+                             :result
+                             (get 'all)
+                             first
+                             :text)))
+                  (pump!)
+                  (is (= :forbidden
+                         (-> @no
+                             :error
+                             :type)))
+                  (is (= "milk"
+                         (-> (last @seen)
+                             :result
+                             (get 'all)
+                             first
+                             :text)))
+                  ;; a paths hint compares only where the edit is
+                  (let [hinted (atom nil)]
+                    (change! rconn
+                             :todos
+                             #(assoc-in % [:todos {:id 1} :done] false)
+                             {:paths [[:todos {:id 1}]]}
+                             #(reset! hinted %))
+                    (pump!)
+                    (is (true? (uuid? (:result @hinted))))
+                    (is (false? (get-in @store [:todos {:id 1} :done])))
+                    ;; an edit that changes nothing
+                    (let [same (atom nil)]
+                      (change! rconn :todos identity #(reset! same %))
+                      (is (= {:result nil} @same))
+                      ;;---------------------------------------------------------------------------
+                      ;; Offline: a store keeps subscriptions and pending changes across restarts
+                      ;;---------------------------------------------------------------------------
+                      (let [disk (store/memory-store)
+                            online? (atom true)
+                            conn-with-store
+                              (fn conn-with-store []
+                                (connect {:send #(when @online?
+                                                   (server/receive!
+                                                     srv
+                                                     %
+                                                     {:data
+                                                        {:me {:todos
+                                                                todos-tree}}}))
+                                          :replica (lww/replica (assoc layout
+                                                                  :actor "me"))
+                                          :store disk}))
+                            c1 (conn-with-store)]
+                        (subscribe! c1
+                                    :t
+                                    '{:todos ?all}
+                                    {:mode :replica :scope [:me]}
+                                    (fn [_])
+                                    (fn [_]))
+                        (doseq [m @to-client] (receive! c1 m))
+                        (reset! to-client [])
+                        ;; offline: an edit stays pending and is saved
+                        (reset! online? false)
+                        (change! c1
+                                 :t
+                                 #(assoc-in % [:todos {:id 1} :done] true)
+                                 (fn [_]))
+                        (is (= 1
+                               (count (:pending (:view (:result
+                                                         (let [r (atom nil)]
+                                                           (sync/load-item
+                                                             disk
+                                                             :t
+                                                             #(reset! r %))
+                                                           @r)))))))
+                        ;; restart: a new connection restores the view and the pending edit
+                        (let [c2 (conn-with-store)
+                              restored (atom nil)]
+                          (restore! c2 #(reset! restored %))
+                          (is (= {:result #{:t}} @restored))
+                          (let [heard (atom nil)]
+                            (listen! c2 :t #(reset! heard %))
+                            (is (true? (-> @heard
+                                           :result
+                                           (get 'all)
+                                           first
+                                           :done)))
+                            (is (false? (get-in @store [:todos {:id 1} :done])))
+                            ;; back online: resubscribe! resumes and sends the pending edit
+                            (reset! online? true)
+                            (resubscribe! c2 (fn [_]))
+                            (doseq [m @to-client] (receive! c2 m))
+                            (reset! to-client [])
+                            (is (true? (get-in @store [:todos {:id 1} :done])))
+                            (is (= {} (:pending (view c2 :t))))
+                            ;; unsubscribing removes it from the store
+                            (unsubscribe! c2 :t (fn [_]))
+                            (is (= {:result #{}}
+                                   (let [r (atom nil)]
+                                     (sync/item-keys disk #(reset! r %))
+                                     @r)))
+                            ;; change! needs a :replica subscription
+                            (let [nope (atom nil)]
+                              (change! conn :posts identity #(reset! nope %))
+                              (is (= :not-replica
+                                     (-> @nope
+                                         :error
+                                         :type)))
+                              (let [saved-version
+                                      (fn saved-version [s id]
+                                        (let [r (atom nil)]
+                                          (sync/load-item s id #(reset! r %))
+                                          (get-in @r [:result :view :version])))
+                                    ;; pushes are saved once per :persist-ms, not one by one
+                                    n (atom 0)
+                                    reg (atom (sync/registry))
+                                    disk (store/memory-store)
+                                    c-ref (atom nil)
+                                    c (connect
+                                        {:send
+                                           (fn [m]
+                                             (let [[r ms] (sync/handle
+                                                            @reg
+                                                            m
+                                                            {:data #(hash-map
+                                                                      :n
+                                                                      @n)})]
+                                               (reset! reg r)
+                                               (run! #(receive! @c-ref %) ms)))
+                                         :store disk
+                                         :persist-ms 100})
+                                    _ (reset! c-ref c)]
+                                (subscribe! c :n '{:n ?n} (fn [_]) (fn [_]))
+                                (is (= 1 (saved-version disk :n)))
+                                (dotimes [_ 5]
+                                  (swap! n inc)
+                                  (let [[r ms] (sync/notify @reg)]
+                                    (reset! reg r)
+                                    (run! #(receive! c %) ms)))
+                                (is (= 6 (:version (view c :n))))
+                                (is (= 1 (saved-version disk :n)))
+                                (Thread/sleep 300)
+                                (is (= 6
+                                       (saved-version disk :n)))))))))))))))))))

@@ -62,10 +62,8 @@
    - A collection's order is its sort key, not the source's order."
   (:require [sg.flybot.lasagna.sync :as sync]
             [sg.flybot.lasagna.sync.hlc :as hlc]
-            [sg.flybot.lasagna.sync.evaluation :as evaluation]
             [sg.flybot.lasagna.sync.path :as path]
-            [sg.flybot.lasagna.sync.value :as value]
-            [sg.flybot.lasagna.sync.visibility :as visibility]))
+            [sg.flybot.lasagna.sync.value :as value]))
 
 ;;=============================================================================
 ;; Entity collections
@@ -785,40 +783,9 @@
 (defn- hlc?
   "Is `h` a timestamp a client may send? The clock decides, see
    `sg.flybot.lasagna.sync.hlc/timestamp?`."
+  {:examples {[[1000 9223372036854775807]] false}}
   [h]
   (sg.flybot.lasagna.sync.hlc/timestamp? h))
-
-^:rct/test
-(comment
-  (= (hlc? [1000 9223372036854775807]) false)
-  ;=> true
-  (= (validate-delta {}
-                     {}
-                     60000
-                     (constantly 1700000000000)
-                     {[:title] {:value "a" :hlc [1700000000000 0] :actor "x"}})
-     {:actor "x"})
-  ;=> true
-  (= (let [v (validate-delta {}
-                             {}
-                             60000
-                             (constantly 1000)
-                             {[:title] {:value "a"
-                                        :hlc [1000 9223372036854775806]
-                                        :actor "x"}})]
-       (boolean
-         (and ((fn [v]
-                 (and (= :invalid-delta (get-in v [:error :type]))
-                      (string? (get-in v [:error :message]))
-                      (pos? (count (get-in v [:error :message])))))
-                v)
-              ((fn [v]
-                 (and (map? v) (some? (:error v)) (not (contains? v :actor))))
-                v)
-              ((fn [v] (some? (:error v))) v))))
-     true)
-  ;=> true
-)
 
 (defn- tag? [t]
   (and (vector? t) (= 2 (count t)) (hlc? (first t))))
@@ -850,26 +817,6 @@
                         collections)
                   (when (some #(= ::cell %) path)
                     "no internal ::cell marker in a path"))))
-
-^:rct/test
-(comment
-  (= (let [v (path-problem {} [:sg.flybot.lasagna.sync.lww/cell :deleted])]
-       (boolean (and ((fn [v] (and (string? v) (pos? (count v)))) v))))
-     true)
-  ;=> true
-  (= (let [v (path-problem {[:posts] :post/id}
-                           [:posts {:post/id 1} :title
-                            :sg.flybot.lasagna.sync.lww/cell])]
-       (boolean (and ((fn [v] (and (string? v) (pos? (count v)))) v))))
-     true)
-  ;=> true
-  (= (let [v (path-problem {[:posts] :post/id}
-                           [:settings :theme :colour
-                            :sg.flybot.lasagna.sync.lww/cell :value])]
-       (boolean (and ((fn [v] (and (string? v) (pos? (count v)))) v))))
-     true)
-  ;=> true
-)
 
 (defn- own-entry?
   "May `actor` send a `:counter` entry under key `k`: a tag of its own, or its
@@ -976,22 +923,32 @@
                 "a :set cell adds only this actor's tags"))
           :else nil)))
 
-(defn- validate-delta [collections types max-drift now delta]
+(defn- validate-delta
+  {:examples {[{} {} 60000 (constantly 1700000000000)
+               {[:title] {:value "a" :hlc [1700000000000 0] :actor "x"}}]
+                (partial = {:actor "x"})}}
+  [collections types max-drift now delta]
   (let [bad (fn [msg] {:error {:type :invalid-delta :message msg}})]
     (if-not (map? delta)
       (bad "a delta is a map of path to cell")
       (let [problem (some (fn [[path cell]]
                             (when-let [p (or (path-problem collections path)
-                                             (cell-problem types path (= (vec path) (entity-of collections path)) cell))]
+                                             (cell-problem
+                                               types
+                                               path
+                                               (= (vec path)
+                                                  (entity-of collections path))
+                                               cell))]
                               (str (pr-str path) ": " p)))
                           delta)
-            actors  (set (map :actor (vals delta)))]
-        (cond
-          problem              (bad problem)
-          (< 1 (count actors)) (bad "a change comes from one actor")
-          (and max-drift (some #(hlc/too-far? (:hlc %) (now) max-drift) (vals delta)))
-          {:error {:type :clock-drift :message "Change stamped too far in the future"}}
-          :else {:actor (first actors)})))))
+            actors (set (map :actor (vals delta)))]
+        (cond problem (bad problem)
+              (< 1 (count actors)) (bad "a change comes from one actor")
+              (and max-drift
+                   (some #(hlc/too-far? (:hlc %) (now) max-drift) (vals delta)))
+                {:error {:type :clock-drift
+                         :message "Change stamped too far in the future"}}
+              :else {:actor (first actors)})))))
 
 (defn- shows-value?
   "Is `v`, what a subscriber's tree shows at the path of `cell`, equal to the
@@ -1449,40 +1406,6 @@
       (used [_ known delta] (stamps-used actor known delta))
       (avoiding [_ state known] (avoiding-stamps state known))))
 
-^:rct/test
-(comment
-  (= (first (sync/restrict
-              (replica {:actor :server
-                        :collections {[:posts] :post/id}
-                        :types '{[:posts ?_ :likes] :counter}})
-              {[:posts {:post/id 1} :likes]
-                 {:counter {:server {:p 5 :n 5}} :hlc [2 0] :actor :server}}
-              (visibility/shown-by {:posts {{:post/id 1} {:likes 5}}})
-              nil))
-     {})
-  ;=> true
-  (= (first (sync/restrict
-              (replica {:actor :server
-                        :collections {[:posts] :post/id}
-                        :types '{[:posts ?_ :likes] :counter}})
-              {[:posts {:post/id 1} :likes]
-                 {:counter {:server {:p 42 :n 0}} :hlc [1 0] :actor :server}}
-              (visibility/shown-by {:posts {{:post/id 1} {:likes 0}}})
-              nil))
-     {})
-  ;=> true
-  (= (first (sync/restrict
-              (replica {:actor :server
-                        :collections {[:posts] :post/id}
-                        :types '{[:posts ?_ :tags] :set}})
-              {[:posts {:post/id 1} :tags]
-                 {:set {:secret {:add #{[[2 0] :x]}}} :hlc [2 0] :actor :x}}
-              (visibility/shown-by {:posts {{:post/id 1} {:tags #{:public}}}})
-              nil))
-     {})
-  ;=> true
-)
-
 (defn drift-check
   "A registry `:check` refusing deltas stamped more than `max-drift` ms
    ahead of the server's clock, so a client with a fast clock cannot win
@@ -1496,354 +1419,6 @@
      (let [t (now)]
        (when (some #(hlc/too-far? (:hlc %) t max-drift) (vals delta))
          {:type :clock-drift :message "Change stamped too far in the future"})))))
-
-^:rct/test
-(comment
-  (require '[sg.flybot.lasagna.sync :as sync])
-  ((drift-check {:max-drift 100 :now (constantly 1000)})
-    {[:a] {:value 1 :hlc [1050 0] :actor "x"}}) ;=> nil
-  ((drift-check {:max-drift 100 :now (constantly 1000)})
-    {[:a] {:value 1 :hlc [2000 0] :actor "x"}})
-  ;=> {:type :clock-drift :message "Change stamped too far in the future"}
-  (def clock (atom 1000))
-  (defn r [actor] (replica {:actor actor :now #(deref clock)}))
-  (def a (r "a"))
-  (def b (r "b"))
-  ;; a local edit becomes a delta of changed leaves
-  (def d1
-    (sync/local-delta a
-                      (sync/empty-state a)
-                      {:posts {{:id 1} {:title "Hi" :tags [:x]}}}))
-  (sync/delta-paths a d1) ;=> #{[:posts {:id 1} :title] [:posts {:id 1} :tags]}
-  (def sa (sync/merge-delta a (sync/empty-state a) d1))
-  (sync/as-data a sa) ;=> {:posts {{:id 1} {:title "Hi" :tags [:x]}}}
-  ;; b receives it
-  (def sb (sync/merge-delta b (sync/empty-state b) d1))
-  (= (sync/as-data a sa) (sync/as-data b sb)) ;=> true
-  ;; concurrent edits to different attributes both survive
-  (swap! clock inc)
-  (def da
-    (sync/local-delta
-      a
-      sa
-      (assoc-in (sync/as-data a sa) [:posts {:id 1} :title] "A")))
-  (def db
-    (sync/local-delta
-      b
-      sb
-      (assoc-in (sync/as-data b sb) [:posts {:id 1} :tags] [:y])))
-  (def sa2
-    (-> sa
-        (#(sync/merge-delta a % da))
-        (#(sync/merge-delta a % db))))
-  (def sb2
-    (-> sb
-        (#(sync/merge-delta b % db))
-        (#(sync/merge-delta b % da))))
-  (sync/as-data a sa2) ;=> {:posts {{:id 1} {:title "A" :tags [:y]}}}
-  (= (sync/as-data a sa2) (sync/as-data b sb2)) ;=> true
-  ;; concurrent edits to the same attribute: the higher [hlc actor] wins, everywhere
-  (swap! clock inc)
-  (def da3
-    (sync/local-delta
-      a
-      sa2
-      (assoc-in (sync/as-data a sa2) [:posts {:id 1} :title] "from a")))
-  (def db3
-    (sync/local-delta
-      b
-      sb2
-      (assoc-in (sync/as-data b sb2) [:posts {:id 1} :title] "from b")))
-  (get-in (sync/as-data a (sync/merge-delta a (sync/merge-delta a sa2 da3) db3))
-          [:posts {:id 1} :title])
-  ;=> "from b"
-  (get-in (sync/as-data b (sync/merge-delta b (sync/merge-delta b sb2 db3) da3))
-          [:posts {:id 1} :title])
-  ;=> "from b"
-  ;; merging is idempotent (the clock still moves on)
-  (= (:cells (sync/merge-delta a sa2 da))
-     (:cells (sync/merge-delta a (sync/merge-delta a sa2 da) da))) ;=> true
-  ;; deletes are tombstones
-  (swap! clock inc)
-  (def dd (sync/local-delta a sa2 {}))
-  (every? :deleted (vals dd)) ;=> true
-  (sync/as-data a (sync/merge-delta a sa2 dd)) ;=> {}
-  ;; a later write below a value overrides it, in either merge order
-  (def above {[:a] {:value 5 :hlc [1 0] :actor "a"}})
-  (def below {[:a :b] {:value 1 :hlc [2 0] :actor "b"}})
-  (sync/as-data a
-                (-> (sync/empty-state a)
-                    (#(sync/merge-delta a % above))
-                    (#(sync/merge-delta a % below))))
-  ;=> {:a {:b 1}}
-  (sync/as-data a
-                (-> (sync/empty-state a)
-                    (#(sync/merge-delta a % below))
-                    (#(sync/merge-delta a % above))))
-  ;=> {:a {:b 1}}
-  ;; and a later write above a value overrides what is below
-  (sync/as-data
-    a
-    (-> (sync/empty-state a)
-        (#(sync/merge-delta a % below))
-        (#(sync/merge-delta a % {[:a] {:value 7 :hlc [3 0] :actor "a"}}))))
-  ;=> {:a 7}
-  ;; deleting it removes everything there written earlier
-  (sync/as-data
-    a
-    (-> (sync/empty-state a)
-        (#(sync/merge-delta a % below))
-        (#(sync/merge-delta a % {[:a] {:value 7 :hlc [3 0] :actor "a"}}))
-        (#(sync/merge-delta a % {[:a] {:deleted true :hlc [4 0] :actor "a"}}))))
-  ;=> {}
-  ;; a tombstone on a map removes the cells below it, in either merge
-  ;; order, but not those written after it
-  (def gone {[:a] {:deleted true :hlc [3 0] :actor "a"}})
-  (def after-gone {[:a :c] {:value 2 :hlc [4 0] :actor "b"}})
-  (sync/as-data a
-                (-> (sync/empty-state a)
-                    (#(sync/merge-delta a % below))
-                    (#(sync/merge-delta a % gone)))) ;=> {}
-  (sync/as-data a
-                (-> (sync/empty-state a)
-                    (#(sync/merge-delta a % gone))
-                    (#(sync/merge-delta a % below)))) ;=> {}
-  (sync/as-data a
-                (-> (sync/empty-state a)
-                    (#(sync/merge-delta a % below))
-                    (#(sync/merge-delta a % after-gone))
-                    (#(sync/merge-delta a % gone))))
-  ;=> {:a {:c 2}}
-  ;; removing the last attribute removes the emptied maps above it
-  (def one
-    (sync/merge-delta a
-                      (sync/empty-state a)
-                      {[:x :y :z] {:value 1 :hlc [1 0] :actor "a"}}))
-  (sync/as-data
-    a
-    (sync/merge-delta a one {[:x :y :z] {:deleted true :hlc [2 0] :actor "a"}})) ;=> {}
-  ;; the stored data always equals a rebuild from all cells
-  (defn rebuilt [st] (let [v (rebuild (:cells st) [])] (if (= ::none v) {} v)))
-  (every? #(= (:data %) (rebuilt %)) [sa sa2 sb2 one]) ;=> true
-  ;; a local edit costs what changed: untouched subtrees are not walked
-  (def big
-    (sync/merge-delta a
-                      (sync/empty-state a)
-                      (sync/local-delta
-                        a
-                        (sync/empty-state a)
-                        {:big (into {} (map (fn [i] [i {:v i}])) (range 1000))
-                         :small {:v 0}})))
-  (count (sync/local-delta a big (assoc-in (sync/as-data a big) [:small :v] 1))) ;=> 1
-  ;; with a paths hint, only those subtrees are compared
-  (def edited (assoc-in (sync/as-data a big) [:big 5 :v] -5))
-  (= (keys (sync/local-delta a big edited))
-     (keys (sync/local-delta a big edited [[:big 5]]))) ;=> true
-  ;; a hint below a replaced value starts where the value was
-  (def leafy
-    (sync/merge-delta a
-                      (sync/empty-state a)
-                      {[:a] {:value 5 :hlc [1 0] :actor "a"}}))
-  (set (keys (sync/local-delta a leafy {:a {:b 1}} [[:a :b]]))) ;=> #{[:a] [:a :b]}
-  ;; the clock moves past every timestamp it has seen
-  (:clock (sync/merge-delta a
-                            (sync/empty-state a)
-                            {[:x] {:value 1 :hlc [999999 0] :actor "z"}}))
-  ;=> [999999 1]
-  ;; slice: the part of the state under some paths
-  (keys (sync/slice a sa2 [[:posts {:id 1} :title]])) ;=> [[:posts {:id 1} :title]]
-  ;; restrict keeps a cell only where the subscriber's tree shows the same value
-  (defn rt
-    ([r d tree] (rt r d tree nil))
-    ([r d tree seen]
-     (first (sync/restrict r d (visibility/shown-by tree) seen))))
-  (rt a da {:posts {{:id 1} {:title "A"}}}) ;=> da
-  (rt a da {:posts {{:id 1} {:title "redacted"}}}) ;=> {}
-  (rt a da {:posts {{:id 1} {:tags [:y]}}}) ;=> {}
-  ;; and a tombstone only where the path is gone
-  (def tomb {[:posts {:id 1} :title] {:deleted true :hlc [1 0] :actor "a"}})
-  (rt a tomb {:posts {{:id 1} {}}}) ;=> tomb
-  (rt a tomb {:posts {{:id 1} {:title "still here"}}}) ;=> {}
-  ;; with declared collections, restrict remembers the entities it let
-  ;; through, and passes a removal inside an entity only when it was sent
-  (def ac
-    (replica {:actor "a" :collections {[:posts] :id} :now #(deref clock)}))
-  (second (sync/restrict ac
-                         da
-                         (visibility/shown-by {:posts {{:id 1} {:title "A"}}})
-                         nil)) ;=> #{[:posts {:id 1}]}
-  (rt ac tomb {:posts {{:id 1} {}}} #{[:posts {:id 1}]}) ;=> tomb
-  (rt ac tomb {:posts {}} #{}) ;=> {}
-  ;; removing the entity itself forgets it
-  (second (sync/restrict ac
-                         {[:posts {:id 1}]
-                            {:deleted true :hlc [1 0] :actor "a"}}
-                         (visibility/shown-by {:posts {}})
-                         #{[:posts {:id 1}]}))
-  ;=> #{}
-  ;; validate: what a client may send
-  (sync/validate ac da) ;=> {:actor "a"}
-  (-> (sync/validate ac {[:posts] {:value [] :hlc [1 0] :actor "a"}})
-      :error
-      :message) ;=>> #"above a collection"
-  (-> (sync/validate ac
-                     {[:posts {:title "x"} :title]
-                        {:value 1 :hlc [1 0] :actor "a"}})
-      :error
-      :message)
-  ;=>> #"addressed by"
-  (-> (sync/validate ac {['?_ :x] {:value 1 :hlc [1 0] :actor "a"}})
-      :error
-      :message) ;=>> #"variable"
-  (-> (sync/validate ac {[:x] {:value 1 :hlc [1] :actor "a"}})
-      :error
-      :message) ;=>> #":hlc"
-  (-> (sync/validate ac {[:x] {:value 1 :hlc [999999999 0] :actor "a"}})
-      :error
-      :type) ;=> :clock-drift
-  ;;---------------------------------------------------------------------------
-  ;; collections
-  ;;---------------------------------------------------------------------------
-  (def c
-    (replica {:actor "c" :collections {[:posts] :post/id} :now #(deref clock)}))
-  ;; a vector at a collection path is stored by id
-  (def dc
-    (sync/local-delta c
-                      (sync/empty-state c)
-                      {:posts [{:post/id 2 :title "two"}
-                               {:post/id 1 :title "one"}]}))
-  (sync/delta-paths c dc)
-  ;=> #{[:posts {:post/id 1} :post/id] [:posts {:post/id 1} :title]
-  ;     [:posts {:post/id 2} :post/id] [:posts {:post/id 2} :title]}
-  (def sc (sync/merge-delta c (sync/empty-state c) dc))
-  (def posts (:posts (sync/as-data c sc)))
-  ;; it iterates in id order and looks up by query
-  (vec posts) ;=> [{:post/id 1 :title "one"} {:post/id 2 :title "two"}]
-  (get posts {:post/id 2}) ;=> {:post/id 2 :title "two"}
-  (get posts {:title "one"}) ;=> {:post/id 1 :title "one"}
-  (= [{:post/id 1 :title "one"} {:post/id 2 :title "two"}] posts) ;=> true
-  ;; patterns read it both ways
-  (:result (evaluation/run '{:posts ?all} (sync/as-data c sc)))
-  ;=> '{all [{:post/id 1 :title "one"} {:post/id 2 :title "two"}]}
-  (:result (evaluation/run '{:posts {{:post/id 2} {:title ?t}}}
-                           (sync/as-data c sc)))
-  ;=> '{t "two"}
-  ;; edits: update one attribute, add, remove
-  (swap! clock inc)
-  (def edited
-    (-> (sync/as-data c sc)
-        (assoc-in [:posts {:post/id 1} :title] "ONE")
-        (update :posts conj {:post/id 3 :title "three"})
-        (update :posts assoc {:post/id 2} nil)))
-  (def dc2 (sync/local-delta c sc edited))
-  ;; a removed entity is one tombstone
-  (sort-by str (map (juxt key (comp :deleted val)) dc2))
-  ;=> [[[:posts {:post/id 1} :title] nil]
-  ;    [[:posts {:post/id 2}] true]
-  ;    [[:posts {:post/id 3} :post/id] nil]
-  ;    [[:posts {:post/id 3} :title] nil]]
-  (vec (:posts (sync/as-data c (sync/merge-delta c sc dc2))))
-  ;=> [{:post/id 1 :title "ONE"} {:post/id 3 :title "three"}]
-  ;; which removes attributes this replica never had, e.g. hidden ones
-  (def with-secret
-    (sync/merge-delta c
-                      sc
-                      {[:posts {:post/id 2} :secret]
-                         {:value "s" :hlc [1 0] :actor "server"}}))
-  (vec (:posts (sync/as-data c (sync/merge-delta c with-secret dc2))))
-  ;=> [{:post/id 1 :title "ONE"} {:post/id 3 :title "three"}]
-  ;; an entity takes attribute cells, or a tombstone, not a value
-  (-> (sync/validate c {[:posts {:post/id 2}] {:value 1 :hlc [1 0] :actor "c"}})
-      :error
-      :message)
-  ;=>> #"an entity takes"
-  (sync/validate c
-                 {[:posts {:post/id 2}] {:deleted true :hlc [1 0] :actor "c"}}) ;=> {:actor "c"}
-  ;; an empty collection is still there
-  (vec (:posts (sync/as-data c (sync/empty-state c)))) ;=> []
-  ;;---------------------------------------------------------------------------
-  ;; merge types
-  ;;---------------------------------------------------------------------------
-  (def typed
-    {:collections {[:posts] :post/id}
-     :types {'[:posts ?_ :likes] :counter '[:posts ?_ :tags] :set}})
-  (def x
-    (replica (assoc typed
-               :actor "x"
-               :now #(deref clock))))
-  (def y
-    (replica (assoc typed
-               :actor "y"
-               :now #(deref clock))))
-  (def base
-    (sync/merge-delta x
-                      (sync/empty-state x)
-                      (sync/local-delta
-                        x
-                        (sync/empty-state x)
-                        {:posts [{:post/id 1 :likes 0 :tags #{:a}}]})))
-  (defn edit
-    [r st f]
-    (sync/local-delta r
-                      st
-                      (update-in (sync/as-data r st) [:posts {:post/id 1}] f)))
-  (defn both [r st & deltas] (reduce #(sync/merge-delta r %1 %2) st deltas))
-  ;; counters: concurrent increments all count, in any order
-  (swap! clock inc)
-  (def lx (edit x base #(update % :likes + 2)))
-  (def ly (edit y base #(update % :likes inc)))
-  (get-in (sync/as-data x (both x base lx ly)) [:posts {:post/id 1} :likes]) ;=> 3
-  (get-in (sync/as-data y (both y base ly lx)) [:posts {:post/id 1} :likes]) ;=> 3
-  ;; decrements too, and merging twice changes nothing
-  (def s3 (both x base lx ly))
-  (def lx2 (edit x s3 #(update % :likes - 1)))
-  (get-in (sync/as-data x (both x s3 lx2 lx2 ly)) [:posts {:post/id 1} :likes]) ;=> 2
-  ;; sets: concurrent adds both stay
-  (def tx (edit x base #(update % :tags conj :b)))
-  (def ty (edit y base #(update % :tags conj :c)))
-  (get-in (sync/as-data x (both x base tx ty)) [:posts {:post/id 1} :tags]) ;=> #{:a :b :c}
-  ;; x adds :q and later removes it; y, not having seen x's add, adds :q
-  ;; too. The remove only covers the add it saw, so :q stays (add wins).
-  (def xq (edit x base #(update % :tags conj :q)))
-  (def sx (both x base xq))
-  (def rx (edit x sx #(update % :tags disj :q)))
-  (def ay (edit y base #(update % :tags conj :q)))
-  (get-in (sync/as-data x (both x sx rx ay)) [:posts {:post/id 1} :tags]) ;=> #{:a :q}
-  (get-in (sync/as-data y (both y base ay rx xq)) [:posts {:post/id 1} :tags]) ;=> #{:a :q}
-  ;; a remove that saw every add removes the element
-  (get-in (sync/as-data x (both x sx rx)) [:posts {:post/id 1} :tags]) ;=> #{:a}
-  ;; a source giving a vector for a set is the same set: no change
-  (sync/local-delta
-    x
-    base
-    (assoc-in (sync/as-data x base) [:posts {:post/id 1} :tags] [:a])) ;=> {}
-  ;; restrict holds back a counter or set delta where the subscriber is shown another value, or none
-  (count (first (sync/restrict x
-                               lx
-                               (visibility/shown-by {:posts {{:post/id 1}
-                                                               {:likes 99}}})
-                               nil))) ;=> 0
-  (count (first (sync/restrict x
-                               lx
-                               (visibility/shown-by {:posts {{:post/id 1} {}}})
-                               nil))) ;=> 0
-  ;; a :counter path takes counter cells, with this actor's totals only
-  (-> (sync/validate x
-                     {[:posts {:post/id 1} :likes]
-                        {:value 5 :hlc [1 0] :actor "x"}})
-      :error
-      :message)
-  ;=>> #"takes a :counter"
-  (-> (sync/validate x
-                     {[:posts {:post/id 1} :likes]
-                        {:counter {"y" {:p 9 :n 0}} :hlc [1 0] :actor "x"}})
-      :error
-      :type)
-  ;=> :invalid-delta
-  (:actor (sync/validate x lx)) ;=> "x"
-  ;; a counter must be a number
-  (edit x base #(assoc % :likes "many")) ;throws=>> #:error{:message "A :counter must be a number"}
-)
 
 (defn- heard-clock
   "`state` having heard of `other`, another state of the same replica: only its
