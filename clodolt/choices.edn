@@ -33,6 +33,16 @@
    :choice/ticket "2-74"
    :choice/why "The ruling left the form open. The mend's note says that nil or a plain string could be the id of another subscription of the same client, which would then take the error for its own, while the printed text still lets the client see which id was meant."}
 
+  {:choice/id #uuid "11b9ed67-6e60-495c-8149-e92038e94bad"
+   :choice/about [sg.flybot.lasagna.remote.sync.ws/same-origin? sg.flybot.lasagna.remote.sync.ws/with-port]
+   :choice/choice "Yes, when the Host header names no port. Only host and port are compared, and a missing port is filled in from the page's own scheme on both sides, so both http://app.example and https://app.example match the Host app.example. An insecure page on the same host name can therefore open the WebSocket of the secure site, and there is no option to forbid it."
+   :choice/number "choice-22"
+   :choice/others ["Compare the scheme too, using the scheme of the request as the server sees it" "Compare the scheme with what a proxy reports, such as X-Forwarded-Proto, when the application says it trusts it" "Let the application state its own full origin and compare with that"]
+   :choice/question "Does a page loaded over plain http count as the same origin as the https site on the same host?"
+   :choice/state :stands
+   :choice/ticket "1-36"
+   :choice/why "The ruling compares with Host and left a differing scheme open. The mend's note says that a server behind a proxy that ends TLS does not see the browser's scheme, so comparing it could refuse the site's own pages."}
+
   {:choice/id #uuid "1663b280-78db-4022-b377-19697c6fb457"
    :choice/about [sg.flybot.lasagna.sync.replication/failed-now sg.flybot.lasagna.sync.replication/in-doubt sg.flybot.lasagna.sync.replication/read-paths sg.flybot.lasagna.sync.replication/read-with-doubted sg.flybot.lasagna.sync/registry]
    :choice/choice "It tells them apart by trying. Each time a read fails, sync also reads every overlapping path that other replica subscriptions read, each on its own, before anything is pushed. Those that can be read go on, and those that fail become :unavailable. This is repeated at every retry for as long as a refused query stays subscribed, with no limit or delay. One client's refused query therefore causes extra reads of the source, possibly of the whole collection, on each of these occasions, and the refusal is reported each time."
@@ -62,6 +72,16 @@
    :choice/state :stands
    :choice/ticket "found-16"
    :choice/why "The ruling says that a Java collection equals a Clojure one with the same contents, but speaks only of judging write permission. The mend's note says the general comparison is left unchanged so that replicas and digests are not affected, and that without the wider comparison some equal contents would be refused."}
+
+  {:choice/id #uuid "4422bc91-1e20-42ef-b5bd-e189ebb1d5d1"
+   :choice/about [sg.flybot.lasagna.remote.sync.ws/handler sg.flybot.lasagna.remote.sync.ws/origin-allowed? sg.flybot.lasagna.remote.sync.ws/wrap-sync]
+   :choice/choice "No. By default, an upgrade whose Origin header differs from the host and port of its Host header is answered 403 with the text \"Origin not allowed\", and no WebSocket is opened. Applications that serve their pages from another host or port than the sync server, or that sit behind a proxy which changes the Host header, stop working until they list their origins. Requests without an Origin header are let through as before."
+   :choice/number "choice-21"
+   :choice/others ["Accept foreign origins by default but log a warning when no allowed origins are set" "Leave upgrades open by default, offer the check as an option, and state the danger in the documentation" "Refuse foreign origins only when the request carries a session or cookies" "Require the application to state its allowed origins before the handler can be made"]
+   :choice/question "May a web page from another site open a sync WebSocket when the application has said nothing about it?"
+   :choice/state :stands
+   :choice/ticket "1-36"
+   :choice/why "The ruling holds that a foreign page using a visitor's cookie breaks the promise that a client id is tied to authenticated state. Not all who ruled agreed: some found that no promise settles a refusal by default, only that the documentation had to be mended."}
 
   {:choice/id #uuid "4684c5ab-523b-41f5-89ca-b9bf16a7bbd2"
    :choice/about [sg.flybot.lasagna.remote.sync/encode-errors sg.flybot.lasagna.remote.sync/start]
@@ -122,6 +142,26 @@
    :choice/state :stands
    :choice/ticket "1-12"
    :choice/why "The ruling asks for the path of the opaque element, which is known when it is among the items. For the other case it names no place, and the mend uses the position where the comparison was made."}
+
+  {:choice/id #uuid "a0717b85-800d-4480-8a10-35d917df2dc6"
+   :choice/about [sg.flybot.lasagna.remote.sync.ws/origin-allowed? sg.flybot.lasagna.remote.sync.ws/same-origin?]
+   :choice/choice "It is refused with 403 like a foreign site, and so is any request that has an Origin but no Host header. Such a client can connect only if the application lists that exact string, for example \"null\", among the allowed origins, which then lets in every page that sends it."
+   :choice/number "choice-24"
+   :choice/others ["Answer 400 for a malformed or empty Origin, to tell it from a foreign one" "Refuse \"null\" always, even when it is listed" "Treat an empty or \"null\" Origin like a missing one and let it through"]
+   :choice/question "What happens to a request whose Origin header is there but names no ordinary web site, such as \"null\" from a sandboxed frame or local file, an empty one, or the custom scheme of an app or browser extension?"
+   :choice/state :stands
+   :choice/ticket "1-36"
+   :choice/why "The ruling left an empty Origin open. The mend lets through only a missing Origin, as the sign of a client that is not a browser, and counts as the same origin only an http or https one that matches Host."}
+
+  {:choice/id #uuid "b14e64e8-007c-4a57-bef2-4608b85c9d90"
+   :choice/about [sg.flybot.lasagna.remote.sync.ws/handler sg.flybot.lasagna.remote.sync.ws/origin-allowed?]
+   :choice/choice "Only by a fixed collection of full origins, given as :allowed-origins when the handler is made. Each must equal the Origin header character for character, including scheme, port and letter case. There are no patterns for subdomains, no function that decides per request, and no setting that allows every origin. A mistyped entry, such as one with a trailing slash, is not reported and simply never matches."
+   :choice/number "choice-23"
+   :choice/others ["Accept patterns, such as all subdomains of a host" "Also accept a function of the origin or the request, so that the list can change or depend on the tenant" "Normalise the entries, or refuse malformed ones when the handler is made" "Offer a value that allows every origin or turns the check off"]
+   :choice/question "How can an application say which other origins may connect?"
+   :choice/state :stands
+   :choice/ticket "1-36"
+   :choice/why "The ruling asks only for an option by which an origin is explicitly allowed. Exact comparison keeps out lookalike origins that merely start with an allowed one, which the mend tried."}
 
   {:choice/id #uuid "b4b8650c-919d-4fe7-972d-1ebe61667aa0"
    :choice/about [sg.flybot.lasagna.sync.visibility/opened sg.flybot.lasagna.sync.visibility/opened-list-entered? sg.flybot.lasagna.sync.visibility/write-allowed?]

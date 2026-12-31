@@ -30,6 +30,64 @@
       [java.net.http HttpClient WebSocket WebSocket$Listener]
       [java.nio ByteBuffer])))
 
+#?(:clj
+     (defn- with-port
+       "`authority` (a host, perhaps with a port) with its port: when it names
+      none, the default one of `scheme`."
+       {:examples {["https" "app.example"] "app.example:443"
+                   ["http" "app.example"] "app.example:80"
+                   ["https" "app.example:8443"] "app.example:8443"
+                   ["http" "[::1]"] "[::1]:80"}}
+       [scheme authority]
+       (if (re-find #":\d+$" authority)
+         authority
+         (str authority ({"http" ":80" "https" ":443"} scheme)))))
+
+#?(:clj
+     (defn- same-origin?
+       "Whether `origin`, an Origin header, names the host and port of `host`,
+      the Host header of the same request. The scheme only gives the default
+      port: behind a proxy that ends TLS, the server does not see the
+      browser's."
+       {:examples {["https://app.example" "app.example"] true
+                   ["https://app.example" "App.Example:443"] true
+                   ["http://localhost:3000" "localhost:3000"] true
+                   ["https://evil.example" "app.example"] false
+                   ["https://other.app.example" "app.example"] false
+                   ["https://app.example.org" "app.example"] false
+                   ["http://app.example:3000" "app.example:8080"] false
+                   ["https://app.example" "app.example:8443"] false
+                   ["null" "app.example"] false
+                   ["" "app.example"] false
+                   ["https://app.example" nil] false}}
+       [origin host]
+       (let [[_ scheme authority] (re-matches #"(https?)://([^/]+)" origin)]
+         (boolean (and authority
+                       host
+                       (.equalsIgnoreCase ^String (with-port scheme authority)
+                                          ^String (with-port scheme host)))))))
+
+#?(:clj
+     (defn- origin-allowed?
+       "Whether a request with `headers` may open a WebSocket: it has no Origin
+      header (it is not from a browser), its origin is the one it was made
+      to, or its origin is one of `allowed`."
+       {:examples
+          {[nil {"host" "app.example"}] true
+           [nil {"host" "app.example" "origin" "https://app.example"}] true
+           [nil {"host" "app.example" "origin" "https://evil.example"}] false
+           [nil {"host" "app.example" "origin" "null"}] false
+           [#{"https://a.example"}
+            {"host" "app.example" "origin" "https://a.example"}]
+             true
+           [#{"https://a.example"}
+            {"host" "app.example" "origin" "https://a.example.evil.test"}]
+             false}}
+       [allowed {:strs [origin host] :as _headers}]
+       (or (nil? origin)
+           (same-origin? origin host)
+           (boolean (some #(= origin %) allowed)))))
+
 (defn- counter
   "Frame ids for one socket: 1, 2, ..."
   []
@@ -116,45 +174,67 @@
             :on-error   (fn [socket _] (transport/closed! hub cid (channel socket)))})))))
 
 #?(:clj
-   (defn handler
-     "A Ring handler (sync and async arities) upgrading requests to sync
+     (defn handler
+       "A Ring handler (sync and async arities) upgrading requests to sync
       WebSockets served by `hub`, in a format negotiated from the
       subprotocols the client offers (see `negotiate`), among the hub's
       `transport/formats`. Answers 400 to a request that is not a WebSocket
-      upgrade, has no client id, or offers no format the hub has. Options
-      as for `listener`."
-     ([hub] (handler hub {}))
-     ([hub opts]
-      (letfn [(bad [msg] {:status 400 :headers {"Content-Type" "text/plain"} :body msg})
-              (respond [request]
-                (if-not (ws/upgrade-request? request)
-                  (bad "Expected a WebSocket upgrade")
-                  (if-let [fmt (negotiate (transport/formats hub) request)]
-                    (if-let [l (listener hub request fmt opts)]
-                      (cond-> {:ring.websocket/listener l}
-                        (seq (ws/request-protocols request))
-                        (assoc :ring.websocket/protocol (format/token fmt)))
-                      (bad "Expected a client id"))
-                    (bad "No subprotocol offered is a format this server has"))))]
-        (fn
-          ([request] (respond request))
-          ([request respond-fn _raise] (respond-fn (respond request))))))))
+      upgrade, has no client id, or offers no format the hub has.
+
+      Browsers send cookies with cross-site upgrades too, so the Origin
+      header is checked: an upgrade whose Origin is not the host and port of
+      its Host header is answered 403, and opens no WebSocket. One without
+      an Origin header (from a client that is not a browser) is not refused
+      for it. A proxy in front must pass on the Host the browser sent, or
+      the origin must be allowed.
+
+      Options as for `listener`, and:
+      - `:allowed-origins` — a collection of the other origins to accept,
+                             each a string exactly as browsers send it, e.g.
+                             `#{\"https://app.example.com\"}` (default
+                             none)"
+       ([hub] (handler hub {}))
+       ([hub opts]
+        (letfn
+          [(refuse [status msg]
+             {:status status :headers {"Content-Type" "text/plain"} :body msg})
+           (bad [msg] (refuse 400 msg))
+           (respond [request]
+             (cond
+               (not (ws/upgrade-request? request))
+                 (bad "Expected a WebSocket upgrade")
+               (not (origin-allowed? (:allowed-origins opts)
+                                     (:headers request)))
+                 (refuse 403 "Origin not allowed")
+               :else
+                 (if-let [fmt (negotiate (transport/formats hub) request)]
+                   (if-let [l (listener hub request fmt opts)]
+                     (cond-> {:ring.websocket/listener l}
+                       (seq (ws/request-protocols request))
+                         (assoc :ring.websocket/protocol (format/token fmt)))
+                     (bad "Expected a client id"))
+                   (bad
+                     "No subprotocol offered is a format this server has"))))]
+          (fn
+            ([request] (respond request))
+            ([request respond-fn _raise] (respond-fn (respond request))))))))
 
 #?(:clj
-   (defn wrap-sync
-     "Ring middleware serving `handler` at `:path` (default \"/sync\") and
-      delegating every other request. Other options as for `listener`."
-     ([next-handler hub]
-      (wrap-sync next-handler hub {}))
-     ([next-handler hub {:keys [path] :or {path "/sync"} :as opts}]
-      (let [h (handler hub opts)]
-        (fn
-          ([request]
-           (if (= path (:uri request)) (h request) (next-handler request)))
-          ([request respond raise]
-           (if (= path (:uri request))
-             (h request respond raise)
-             (next-handler request respond raise))))))))
+     (defn wrap-sync
+       "Ring middleware serving `handler` at `:path` (default \"/sync\") and
+      delegating every other request. Other options as for `handler`, which
+      refuses upgrades from other origins than its own and those in
+      `:allowed-origins`."
+       ([next-handler hub] (wrap-sync next-handler hub {}))
+       ([next-handler hub {:keys [path] :or {path "/sync"} :as opts}]
+        (let [h (handler hub opts)]
+          (fn
+            ([request]
+             (if (= path (:uri request)) (h request) (next-handler request)))
+            ([request respond raise]
+             (if (= path (:uri request))
+               (h request respond raise)
+               (next-handler request respond raise))))))))
 
 ^:rct/test
 (comment
@@ -237,6 +317,51 @@
   ((:on-message (listen-as "z")) s2 (second (chunk/frames framing 1 (apply str (repeat 40 "x")))))
   @(:sent s2) ;=> [::closed 1002]
   )
+
+^:rct/test
+(comment
+  (= (let [srv (remote-sync/start {:registry (sg.flybot.lasagna.sync/registry)
+                                   :data (constantly {})})
+           r ((handler srv)
+               {:headers {"connection" "Upgrade"
+                          "upgrade" "websocket"
+                          "host" "app.example"
+                          "origin" "https://evil.example"}
+                :query-string "client=x"})]
+       {:upgraded (contains? r :ring.websocket/listener)
+        :refused (boolean (some-> (:status r)
+                                  (quot 100)
+                                  (= 4)))})
+     {:upgraded false :refused true})
+  ;=> true
+  (= (let [srv (remote-sync/start {:registry (sg.flybot.lasagna.sync/registry)
+                                   :data (constantly {})})
+           r ((handler srv {:allowed-origins #{"https://a.example"}})
+               {:headers {"connection" "Upgrade"
+                          "upgrade" "websocket"
+                          "host" "app.example"
+                          "origin" "https://a.example.evil.test"}
+                :query-string "client=x"
+                :session/key "victim"})]
+       (contains? r :ring.websocket/listener))
+     false)
+  ;=> true
+  (= (let [srv (remote-sync/start {:registry (sg.flybot.lasagna.sync/registry)
+                                   :data (constantly {})})
+           r ((handler srv)
+               {:headers {"connection" "Upgrade"
+                          "upgrade" "websocket"
+                          "host" "app.example"
+                          "origin" "null"}
+                :query-string "client=x"
+                :session/key "victim"})]
+       {:upgraded (contains? r :ring.websocket/listener)
+        :refused (boolean (some-> (:status r)
+                                  (quot 100)
+                                  (= 4)))})
+     {:upgraded false :refused true})
+  ;=> true
+)
 
 ;;=============================================================================
 ;; Client (CLJ and CLJS)
