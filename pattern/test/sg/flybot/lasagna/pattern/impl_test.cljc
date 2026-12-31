@@ -1,6 +1,6 @@
 (ns sg.flybot.lasagna.pattern.impl-test
   (:require
-    [clojure.test :refer [deftest is]]
+    [clojure.test :as t :refer [deftest is]]
     [clojure.zip :as zip]
     #?(:cljs [sg.flybot.lasagna.pattern.impl :as impl :refer
               [->Unknown -bind -fapply apply-rules compile-failure
@@ -978,3 +978,14 @@
   (is (= 10 (let [vars 10] ((match-fn [?_ ?_] vars) [1 2]))))
   (is (= [10 1] (let [vars 10] ((match-fn {:a ?a} [vars ?a]) {:a 1}))))
   (is (= [3 2] ((match-fn [?x ?y] ((match-fn [?x] [?x ?y]) [3])) [1 2]))))
+
+#?(:clj (t/deftest mchain-kept-1
+          (t/is (= ((match-fn [(?_* :default 0)] $) [nil 1 nil]) [0 1 0]))))
+
+#?(:clj (t/deftest mchain-kept-2
+          (t/is (= ((match-fn [(?a* :default 0)] [$ ?a]) [1 nil 3])
+                   [[1 0 3] '(1 0 3)]))))
+
+#?(:clj (t/deftest mchain-kept-3
+          (t/is (= ((match-fn [?a* (? :regex #"k(.)")] $) [1 "kv"])
+                   [1 ["kv" "v"]]))))

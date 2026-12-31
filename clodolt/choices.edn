@@ -103,6 +103,26 @@
    :choice/ticket "2-74"
    :choice/why "The ruling left the type open. The mend sends every message to a client through one path, which answers any message that fails to encode in the same way, as the documentation says for messages in general."}
 
+  {:choice/id #uuid "48c3c585-9989-4ee3-9379-84975ad8ad63"
+   :choice/about [sg.flybot.lasagna.pattern.impl/mmap sg.flybot.lasagna.pattern.impl/mseq sg.flybot.lasagna.pattern.impl/note-kept]
+   :choice/choice "No. Only elements of a list are kept in their original form. When the matched value itself is a map, $ still shows nil for a key the pattern asked for and did not find, and a list pattern on the string \"kv\" still gives the characters (\\k \\v). The same map matched by the same pattern can therefore look different in $ depending on whether it stands alone or in a list."
+   :choice/number "choice-30"
+   :choice/others ["Keep the original in $ at every level, so that a value that was only read is always unchanged" "Show the converted form at every level, in lists too"]
+   :choice/question "Does a value that a pattern only reads also stay as it was in $ when it is the whole matched value, and not an element of a list?"
+   :choice/state :stands
+   :choice/ticket "1-13"
+   :choice/why "The ruling speaks of elements. The mend's note says that earlier drafts changed the answers at the top, and that these were put back to what they were."}
+
+  {:choice/id #uuid "50a3a6e7-8b0b-4d0b-8c09-7a72e9d81b78"
+   :choice/about [sg.flybot.lasagna.pattern.impl/into-or-vec sg.flybot.lasagna.pattern.impl/like sg.flybot.lasagna.pattern.impl/rebuild]
+   :choice/choice "$ is then a vector with the elements in the same order. No error is raised and nothing tells that the kind of collection changed, so code that goes on to use $ as a set or map may get wrong answers or fail later. A single replaced element in such a sorted collection used to throw and now gives a vector too."
+   :choice/number "choice-31"
+   :choice/others ["Give an unsorted set or map in place of a sorted one, so that lookups still work" "Let the error through, so that the caller learns that the collection cannot hold the new elements" "Make the match fail with a reason"]
+   :choice/question "What is $ when elements were replaced and the original collection cannot hold the new ones, for example a sorted set that cannot compare them, or a map whose entry became something other than a pair?"
+   :choice/state :stands
+   :choice/ticket "1-13"
+   :choice/why "The ruling says $ holds every transformation but not in what kind of collection. More matches now rebuild a collection from replaced elements, so ones that gave an answer before could otherwise begin to throw."}
+
   {:choice/id #uuid "58b625d1-7d50-46d8-b8c3-70c63f93a71c"
    :choice/about [sg.flybot.lasagna.sync.value/same-elements? sg.flybot.lasagna.sync.value/same-entries? sg.flybot.lasagna.sync.value/same-value? sg.flybot.lasagna.sync.value/same-walk? sg.flybot.lasagna.sync.value/unsorted sg.flybot.lasagna.sync.value/unsorted-keys]
    :choice/choice "No. Sorted sets and maps, at any depth, are compared by what they actually hold, as unsorted ones are, and their own ordering rule is never asked. A case-insensitive set holding \"a\" and one holding \"A\" are therefore different values, as are sorted sets holding 1 and 1.0, though they counted as the same before. Such a difference is now sent to subscribers as a change, and it makes a write there :forbidden when the subscriber's tree shows the other form."
@@ -132,6 +152,16 @@
    :choice/state :stands
    :choice/ticket "1-12"
    :choice/why "The ruling says that which of two such values is named is not promised. The mend carries the first failure along through the search and needs no comparison between them."}
+
+  {:choice/id #uuid "8793d5cd-7b91-4dbd-a26a-07164c7d9d05"
+   :choice/about [sg.flybot.lasagna.pattern.impl/kept-map sg.flybot.lasagna.pattern.impl/match-element sg.flybot.lasagna.pattern.impl/matched-value sg.flybot.lasagna.pattern.impl/mmap sg.flybot.lasagna.pattern.impl/mseq sg.flybot.lasagna.pattern.impl/note-kept sg.flybot.lasagna.pattern.impl/try-match-elements]
+   :choice/choice "No. In $ the element stays the original: the record stays a record, a string stays a string, and a key that was only looked for stays missing. A variable bound to the same element still holds the converted form, such as the plain map or {:id 2 :note nil}. The two can therefore differ for an element nobody transformed. This also changes $ for lists with no variable-length part, where it used to show the converted form."
+   :choice/number "choice-29"
+   :choice/others ["Bind variables to the original element too, so that both show the record or the map without the key" "Keep the original only in lists with a variable-length part, and leave $ of other lists as it was" "Show the converted form in $ as well, so that $ and the variables always agree"]
+   :choice/question "When a pattern only looks into an element of a list, and matching gives it in another form (a record as a plain map, or a map with nil for a key it lacks), do $ and a variable bound to that element show the same thing?"
+   :choice/state :stands
+   :choice/ticket "1-13"
+   :choice/why "The ruling wants untouched elements to stay as they were and also wants $ to agree with the variables, and here the two pull apart. The mend's note says the converted form is what variables and later steps have always got, but is no transformation of the element, so it keeps both side by side."}
 
   {:choice/id #uuid "8b1f67da-d495-48bd-bead-f6a86b86aecd"
    :choice/about [sg.flybot.lasagna.sync.lww/counter-cell sg.flybot.lasagna.sync.lww/merge-counters sg.flybot.lasagna.sync.lww/replica]

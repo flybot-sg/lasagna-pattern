@@ -177,11 +177,22 @@
   [opaque v]
   (if-let [e (first opaque)] (->Unknown (val e)) v))
 
+(defn- bind-with-meta
+  "`result` with `sym` bound to `v`, or a failure, as -bind gives it. Keeps the
+   metadata of `result`, as what `note-kept` noted."
+  {:examples {[(with-meta (vmr 1) {:m 1}) 'a 2] (comp (partial = {:m 1}) meta)
+              [(vmr 1) 'b 2] (vmr 1 '{b 2})
+              [(vmr 1 '{a 3}) 'a 2] (fail "binding conflict for 'a'" :bind 1)}}
+  [result sym v]
+  (let [bound (-bind result sym v)]
+    (if (failure? bound) bound (with-meta bound (meta result)))))
+
 (defn- bind-or-unknown
   "`result`, of a match run without its opaque values, with `sym` bound to
    `v`, or to an Unknown when the match met one, and `opaque` merged back in."
   [result opaque sym v]
-  (restore-opaque (-bind result sym (unknown-or (:opaque result) v)) opaque))
+  (restore-opaque (bind-with-meta result sym (unknown-or (:opaque result) v))
+                  opaque))
 
 ;;=============================================================================
 ;; SECTION 2: Matcher Primitives
@@ -359,12 +370,14 @@
   [kv-matchers sym]
   (let [ks (vec (take-nth 2 kv-matchers))
         ms (vec (take-nth 2 (rest kv-matchers)))]
-    (matcher :case
-             (fn [mr]
-               (let [[i result] (first-match ms mr)]
-                 (if i
-                   (restore-opaque (cond-> result sym (-bind sym (ks i))) (:opaque mr))
-                   (or result (fail "no matchers matched" :case (:val mr))))))
+    (matcher :case (fn [mr]
+                     (let [[i result] (first-match ms mr)]
+                       (if i
+                         (restore-opaque (cond-> result
+                                           sym (bind-with-meta sym (ks i)))
+                                         (:opaque mr))
+                         (or result
+                             (fail "no matchers matched" :case (:val mr))))))
              ::under ms
              ::binds sym)))
 
@@ -383,34 +396,93 @@
                  :else (fail "negation failed: child matcher succeeded" :not (:val mr)))))
            ::tests? true))
 
-;;## Map matcher
+(defn- note-kept
+  "`result`, what a matcher gave for the value `original`, with a note in its
+   metadata that `kept` stands for `original` in the $ of what holds it. `kept`
+   differs from the value of `result` where that has another kind or a key more,
+   though the pattern only read the value."
+  {:examples {[(vmr 1) "a" "b"]
+                (comp (partial = {::kept {:of "a" :as 1 :is "b"}}) meta)}}
+  [result original kept]
+  (vary-meta result assoc ::kept {:of original :as (:val result) :is kept}))
 
+(defn- matched-value
+  "What stands for `original` in what holds it, after it matched as `result`:
+   what `note-kept` noted, else the value of `result`. A note about another
+   original, or about another value than `result` has now, does not count."
+  {:examples {[(vmr 1) 2] 1
+              [(vmr nil) 2] nil
+              ;; only read
+              [(note-kept (vmr 1) "a" "a") "a"] "a"
+              ;; changed after it was read
+              [(assoc (note-kept (vmr 1) "a" "a") :val 3) "a"] 3
+              ;; the note is about another original
+              [(note-kept (vmr 1) "a" "a") "b"] 1}}
+  [result original]
+  (let [{:keys [of as is]} (::kept (meta result))]
+    (if (and (identical? of original) (identical? as (:val result)))
+      is
+      (:val result))))
+
+(defn- kept-map
+  "What stands for `m` after its values matched as `matched` tells, a seq of
+   [key value what-stands-for-it]: `m` itself when they were only read, a
+   missing key included, else `m` with the changed ones. For an ILookup that is
+   no map, a map of all the keys then."
+  {:examples {[{:a 1} []] {:a 1}
+              ;; a missing key that was only read
+              [{:a 1} [[:a 1 1] [:b nil nil]]] {:a 1}
+              ;; and one with a new value
+              [{:a 1} [[:a 1 1] [:b nil 0]]] {:a 1 :b 0}
+              ;; no map
+              ["ab" [[0 "a" "a"]]] "ab"
+              ["ab" [[0 "a" "a"] [1 "b" "c"]]] {0 "a" 1 "c"}}}
+  [m matched]
+  (let [changed (remove (fn [[_ v kept]] (identical? v kept)) matched)
+        put (fn [acc [k _ kept]] (assoc acc k kept))]
+    (cond (empty? changed) m
+          (map? m) (reduce put m changed)
+          :else (reduce put {} matched))))
+
+;;## Map matcher
 (defn mmap
   "A matcher that matches on `matcher-map`, a map of keys to matchers.
    Supports maps and ILookup implementations (for lazy data sources).
    For maps: preserves unmatched keys in :val (passthrough semantics).
-   For ILookup: returns only matched keys (can't enumerate all keys)."
+   For ILookup: returns only matched keys (can't enumerate all keys).
+   In the $ of a sequence around it, a map or ILookup that was only read stays
+   as it was, also without a key it does not have."
   [matcher-map]
-  (matcher :map
-           (fn [mr]
-             (let [m (:val mr)]
-               (if-not #?(:cljs (satisfies? ILookup m)
-                          :default (instance? clojure.lang.ILookup m))
-                 (fail (str "expected map, got " (pr-str (type m))) :map m)
-                 (reduce
-                  (fn [mr' [k mch]]
-                    (let [result (mch (vmr (get m k)))
-                          merged (if (failure? result)
-                                   result
-                                   (merge-vars (update mr' :val assoc k (:val result)) (nest-opaque result k)))]
-                      (if (failure? merged)
-                        (reduced (nest-failure merged k))
-                        merged)))
-                  ;; For maps: preserve unmatched keys (passthrough)
-                  ;; For ILookup: start with empty map (can't enumerate)
-                  (if (map? m) mr (assoc mr :val {}))
-                  matcher-map))))
-           ::under (vals matcher-map)))
+  (matcher
+    :map (fn [mr]
+           (let [m (:val mr)]
+             (if-not #?(:cljs (satisfies? ILookup m)
+                        :default (instance? clojure.lang.ILookup m))
+               (fail (str "expected map, got " (pr-str (type m))) :map m)
+               (let [[result matched]
+                       (reduce
+                         (fn [[mr' matched] [k mch]]
+                           (let [v (get m k)
+                                 result (mch (vmr v))
+                                 merged
+                                   (if (failure? result)
+                                     result
+                                     (merge-vars
+                                       (update mr' :val assoc k (:val result))
+                                       (nest-opaque result k)))]
+                             (if (failure? merged)
+                               (reduced [(nest-failure merged k)])
+                               [merged
+                                (conj matched
+                                      [k v (matched-value result v)])])))
+                         ;; For maps: preserve unmatched keys (passthrough)
+                         ;; For ILookup: start with empty map (can't enumerate)
+                         [(if (map? m) mr (assoc mr :val {})) []]
+                         matcher-map)]
+                 (if (failure? result)
+                   result
+                   (note-kept result m (kept-map m matched)))))))
+    ::under (vals matcher-map)))
 
 ;;## Sequence matchers
 ;;
@@ -461,36 +533,93 @@
 
 (defn- match-element
   "`zmr` after `child` matched `v`, the element at its zipper, with the zipper
-   `next-zip` returns for the value of `child`. A failure and an opaque value
-   hold the index of the element."
+   `next-zip` returns for what stands for `v` then, see `matched-value`. A
+   failure and an opaque value hold the index of the element."
   [zmr child v next-zip]
   (let [zip (:val zmr)
         result (child (assoc (without-opaque zmr) :val v))
         merged (if (failure? result)
                  result
                  (-> zmr
-                     (assoc :val (next-zip (:val result)))
-                     (merge-vars (cond-> result (:opaque result) (nest-opaque (index-of zip))))))]
+                     (assoc :val (next-zip (matched-value result v)))
+                     (merge-vars (cond-> result
+                                   (:opaque result) (nest-opaque (index-of
+                                                                   zip))))))]
     (cond-> merged (failure? merged) (nest-failure (index-of zip)))))
+
+(defn- same-items?
+  "Whether `a` and `b` are vectors that hold the very same items, as a map
+   entry and a vector made of it. Does not look into the items."
+  {:examples {[[:a nil] [:a nil]] true
+              [[] []] true
+              [[:a] [:b]] false
+              [[:a] [:a :b]] false
+              ;; equal items that are not the same
+              [[[5]] [(map inc [4])]] false
+              ;; no vectors
+              ['(:a) [:a]] false
+              [nil nil] false}}
+  [a b]
+  (and (vector? a)
+       (vector? b)
+       (= (count a) (count b))
+       (every? true? (map identical? a b))))
+
+(defn- like-entry
+  "`v`, which replaces `node`: as a map entry when `node` is one and `v` is a
+   pair, so that key and val still take it."
+  {:examples {[(first {:a 1}) [:b 2]] [:b 2]
+              ;; no pair
+              [(first {:a 1}) [3]] [3]
+              [(first {:a 1}) nil] nil
+              ;; no entry
+              [[:a 1] [:b 3]] [:b 3]}}
+  [node v]
+  (if (and (map-entry? node) (vector? v) (= 2 (count v)))
+    (first (array-map (nth v 0) (nth v 1)))
+    v))
+
+(defn- replace-element
+  "Zipper `zip` with `v` in place of its element, or as it is when `v` is that
+   element or a vector of the same items, so that a sequence with nothing
+   replaced stays the one it was. Goes by identity: to compare the two could
+   realize what is lazy in them."
+  {:examples {;; the element itself: the zipper as it is
+              [[1 nil] 1] [1 nil]
+              [[nil nil] nil] [nil nil]
+              [[[:a] nil] [:a]] [[:a] nil]
+              ;; another value, also in place of nil
+              [[1 nil] 2] [2 {:changed? true}]
+              [[nil nil] 0] [0 {:changed? true}]
+              [[0 nil] nil] [nil {:changed? true}]
+              [[(first {:a 1}) nil] [:a 2]] [[:a 2] {:changed? true}]
+              ;; an equal one is not compared
+              [[[5] nil] (map inc [4])] [[5] {:changed? true}]}}
+  [zip v]
+  (let [node (zip/node zip)]
+    (if (or (identical? node v) (same-items? node v))
+      zip
+      (zip/replace zip (like-entry node v)))))
 
 (defn mzone
   "A sub-matcher means a single value matches by the `child` matcher"
   [child]
-  (matcher :subseq
-           (fn [zmr]
-             (let [zip (:val zmr)]
-               (cond
-                 (not (zipper? zip))
-                 (fail "expected zipper context (use [pattern*] for sequence matching)" :subseq zip)
-
-                 (zip/end? zip)
-                 (fail "unexpected end of sequence" :subseq nil)
-
-                 :else
-                 (let [node (zip/node zip)]
-                   (match-element zmr child node
-                                  #(zip-advance (if (= node %) zip (zip/replace zip %))))))))
-           ::under [child]))
+  (matcher
+    :subseq
+      (fn [zmr]
+        (let [zip (:val zmr)]
+          (cond
+            (not (zipper? zip))
+              (fail
+                "expected zipper context (use [pattern*] for sequence matching)"
+                :subseq
+                zip)
+            (zip/end? zip) (fail "unexpected end of sequence" :subseq nil)
+            :else (match-element zmr
+                                 child
+                                 (zip/node zip)
+                                 #(zip-advance (replace-element zip %))))))
+    ::under [child]))
 
 (defn- then
   "The step that runs `m` on `mr` and goes on with `f` of its result. When `m`
@@ -615,17 +744,74 @@
     root
     (zip/root z)))
 
+(defn- open-seq?
+  "Whether `x` is a seq that does not know its length, such as a lazy one: to
+   copy it may realize what nobody asked for."
+  {:examples {[(map inc [1])] true
+              [(cons 0 (map inc [5]))] true
+              [(list 3 4)] false
+              [[7]] false
+              [{}] false
+              [nil] false}}
+  [x]
+  (and (seq? x) (not (counted? x))))
+
+(defn- into-or-vec
+  "`items` added to `coll`, or in a vector when `coll` does not take them, as a
+   sorted one that cannot compare them."
+  {:examples {[[] [1 nil]] [1 nil]
+              [#{} [1 1]] #{1}
+              [{} []] {}
+              [(sorted-set) ["b" "a"]] #{"a" "b"}
+              ;; not comparable with each other
+              [(sorted-set) [:none "b"]] [:none "b"]
+              [(sorted-map) [[:none 1] ["b" 2]]] [[:none 1] ["b" 2]]}}
+  [coll items]
+  ;; realized before the try, so that what lazy items throw passes
+  (let [v (vec items)]
+    (try (into coll v)
+         (catch #?(:cljs :default
+                   :default Exception)
+           _
+           v))))
+
 (defn- like
   "`items` in a collection of the kind of `coll`: a map for a record, a vector
-   for a map entry or another collection that has no empty one, and for a map
-   when an item is no entry any more."
+   for a map entry or another collection that has no empty one, for a map
+   when an item is no entry any more, and for a collection that does not take
+   the items, as a sorted one that cannot compare them. For a lazy seq, a seq
+   that leaves the rest of the items unrealized."
   [coll items]
   (let [e (if (record? coll) {} (or (empty coll) []))]
     (cond
+      ;; a list would realize the rest, which may be endless
+      (open-seq? coll) (with-meta (sequence items) (meta coll))
       ;; into would reverse a list
-      (list? e) (apply list items)
-      (and (map? e) (not-every? #(and (vector? %) (= 2 (count %))) items)) (vec items)
-      :else (into e items))))
+      (list? e) (with-meta (apply list items) (meta coll))
+      (and (map? e) (not-every? #(and (vector? %) (= 2 (count %))) items))
+        (vec items)
+      :else (into-or-vec e items))))
+
+(defn- rebuild
+  "The value of a match of `original`, a sequence with the seq `items`, whose
+   zipper ended with the root `matched`."
+  {:examples {;; no element replaced
+              [[] nil nil] []
+              [(vmr 1) nil nil] {}
+              ;; replaced ones, in the kind of the original
+              [[:a 1] nil '(:a 2)] [:a 2]
+              [(vmr 1) nil '([:val 2])] {:val 2}
+              ;; one element found instead of a sequence
+              [[:a 4] nil 4] 4
+              [["a"] nil "a"] "a"
+              ;; a seqable that is no collection gives a seq
+              ["a" nil '("a")] '("a")}}
+  [original items matched]
+  (cond (or (not (coll? original)) (not (seqable? matched)) (string? matched))
+          matched
+        ;; no element replaced: a copy would realize a lazy one
+        (and (seq? original) (identical? items matched)) original
+        :else (like original matched)))
 
 (defn mseq
   "a matcher matches a sequence by its `sub-matchers`"
@@ -655,18 +841,13 @@
                                 children)]
                    (if (failure? result)
                      result
-                     (vapply (assoc result :failures nil)
-                             (fn [z]
-                               (let [matched (zip-root* z)]
-                                 (cond (or (not (coll? original))
-                                           (not (seqable? matched))
-                                           (string? matched))
-                                         matched
-                                       ;; no element replaced: a copy would realize a lazy one
-                                       (and (seq? original)
-                                            (identical? items matched))
-                                         original
-                                       :else (like original matched))))))))))
+                     (let [matched (zip-root* (:val result))]
+                       (cond-> (vapply (assoc result :failures nil)
+                                       (fn [_]
+                                         (rebuild original items matched)))
+                         ;; no element replaced
+                         (identical? items matched) (note-kept original
+                                                               original))))))))
       ::under children)))
 
 (def mterm
@@ -694,6 +875,8 @@
    Returns [items positions opaques] where items are matched elements,
    positions the zippers at each and after the last, and opaques maps an
    item's index to the opaque values it met, by their path in the sequence.
+   Each position holds, in place of the elements before it, what stands for
+   them after the match, see `matched-value`.
    Its metadata holds, as ::opaque-failure, the failure of the element that
    ended the items when a test of it met an opaque value."
   [child zmr max-len]
@@ -708,7 +891,9 @@
         (with-meta [items positions opaques]
           {::opaque-failure (stopping-failure result (index-of z))})
         (recur (conj items (:val result))
-               (conj positions (zip-advance z))
+               (conj positions
+                     (zip-advance
+                       (replace-element z (matched-value result (zip/node z)))))
                (cond-> opaques
                  (:opaque result) (assoc (count items)
                                     (:opaque (nest-opaque result
@@ -762,6 +947,8 @@
 (defn- try-lengths
   "Try matching at different lengths in order, gives first success or failure:
    a step, which suspends when `nxt-matcher` may, as remember-failures does.
+   A success has the zipper the rest ended with, so its sequence holds every
+   element replaced in the items and in the rest.
    When no length matches, the failure is the first :opaque one, if any: that
    of the element that ended the items, or of a length.
    `lengths` is a seq of lengths to try (e.g., (range min max) or (range max min -1)).
@@ -781,7 +968,8 @@
            (fn [attempt]
              (let [result (if (failure? attempt)
                             attempt
-                            (take-length zmr found len attempt sym))
+                            (vapply (take-length zmr found len attempt sym)
+                                    (constantly (:val attempt))))
                    opaque-fail (or opaque-fail
                                    (when (= :opaque (:matcher-type result))
                                      result))]
@@ -924,18 +1112,35 @@
                         (-bind (assoc zmr :val z) sym items)
                         (fail "element doesn't match" :collect node))))))))))
 
+(defn- kept-after
+  "What stands for the value a chain started with after one more step, which
+   gave `result` for the value `v`: `kept`, what stood for it before, when the
+   step only read `v`."
+  {:examples {["a" 1 (vmr 1)] "a"
+              ["a" 1 (vmr 2)] 2
+              ;; read, in another kind
+              ["a" "b" (note-kept (vmr 3) "b" "b")] "a"
+              ["a" "b" (note-kept (vmr 4) "b" "c")] "c"}}
+  [kept v result]
+  (let [v' (matched-value result v)] (if (identical? v' v) kept v')))
+
 (defn mchain
   "Chain multiple matchers sequentially - output of one feeds into next"
   [children]
-  (matcher :chain
-           (fn [mr]
-             (reduce (fn [mr' child]
-                       (let [result (child mr')]
-                         (if (failure? result)
-                           (reduced result)
-                           result)))
-                     mr children))
-           ::under children))
+  (matcher
+    :chain (fn [mr]
+             (let [original (:val mr)
+                   [result kept]
+                     (reduce (fn [[mr' kept] child]
+                               (let [result (child mr')]
+                                 (if (failure? result)
+                                   (reduced [result])
+                                   [result
+                                    (kept-after kept (:val mr') result)])))
+                       [mr original]
+                       children)]
+               (if (failure? result) result (note-kept result original kept))))
+    ::under children))
 
 ;;=============================================================================
 ;; SECTION 3: Pattern DSL and Compilation
