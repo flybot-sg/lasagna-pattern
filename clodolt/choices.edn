@@ -33,6 +33,16 @@
    :choice/ticket "2-74"
    :choice/why "The ruling left the form open. The mend's note says that nil or a plain string could be the id of another subscription of the same client, which would then take the error for its own, while the printed text still lets the client see which id was meant."}
 
+  {:choice/id #uuid "1663b280-78db-4022-b377-19697c6fb457"
+   :choice/about [sg.flybot.lasagna.sync.replication/failed-now sg.flybot.lasagna.sync.replication/in-doubt sg.flybot.lasagna.sync.replication/read-paths sg.flybot.lasagna.sync.replication/read-with-doubted sg.flybot.lasagna.sync/registry]
+   :choice/choice "It tells them apart by trying. Each time a read fails, sync also reads every overlapping path that other replica subscriptions read, each on its own, before anything is pushed. Those that can be read go on, and those that fail become :unavailable. This is repeated at every retry for as long as a refused query stays subscribed, with no limit or delay. One client's refused query therefore causes extra reads of the source, possibly of the whole collection, on each of these occasions, and the refusal is reported each time."
+   :choice/number "choice-20"
+   :choice/others ["Mark only the path that failed, and find out about the others when they are next read for their own sake, so that they may get stale data in between" "Retry a path that keeps failing less and less often, or only after some time, and accept that a later outage may be noticed late" "Stop trying a refused query after some attempts and end its subscription with an error" "Tell a refused query from an outage by the kind of exception, or let the source say which it is, so that others need not be read again"]
+   :choice/question "When the source fails at one place, how does sync tell a query that is refused from an outage that also hits others reading overlapping data, and what does that cost?"
+   :choice/state :stands
+   :choice/ticket "1-49"
+   :choice/why "The documentation says sync cannot tell a failure that passes from one that does not. The mend's note says that without these reads, readers of overlapping paths were served stale data in an outage, and a later outage beside a refused query would go unseen. It names the extra reads and reports as the cost."}
+
   {:choice/id #uuid "1d4b7e31-2471-45cc-b153-26b4f387e9fd"
    :choice/about [sg.flybot.lasagna.pattern.impl/settles? sg.flybot.lasagna.pattern.impl/try-lengths]
    :choice/choice "Only if a test has already met a value that may not be looked into. Otherwise the search ends at once with the binding conflict, as before, even if another length would have matched or would have met such a value. The same pattern can therefore find a match in a list with an error value that it would not look for in a list without one."

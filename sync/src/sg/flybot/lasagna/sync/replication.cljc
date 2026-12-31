@@ -9,16 +9,18 @@
 
 (defn still-unread
   "Those of the paths `unread` that are to be read again: the ones at hand,
-   in the set `paths`, and the ones that `reads`, the paths subscriptions
-   read, still need. The others no subscription reads any more."
+   in the set `paths`, and the ones that are themselves among `reads`, the
+   paths subscriptions read (see `sync.subscription/unread-reads`). The
+   others no subscription reads any more: one that only overlaps what others
+   read, e.g. a query the source refuses in a collection they read, is not
+   kept for them."
   {:examples {[#{[:posts] [:users]} #{} #{[:posts]}] #{[:posts]}
               [#{[:posts] [:users]} #{[:users]} #{[:posts]}] #{[:posts]
                                                                [:users]}
               [nil #{[:posts]} #{[:posts]}] #{}}}
   [unread paths reads]
-  (into #{}
-        (filter #(or (contains? paths %)
-                     (sg.flybot.lasagna.sync.path/affected? reads [%])))
+  (into (sg.flybot.lasagna.sync.subscription/unread-reads unread reads)
+        (filter #(contains? paths %))
         unread))
 
 (defn new-subscription
@@ -51,12 +53,97 @@
     retry (assoc :retry? true)
     (:history opts) (assoc :history (:history opts))))
 
+(defn failed-now
+  "The paths a reading of the source at the set `paths` failed at, from what
+   was unread `before` and is unread `after` it (sets, or nil): those of
+   `paths` that are unread, and those that became unread around them. What was
+   unread before and not read now says nothing new."
+  {:examples {[nil #{[:posts]} #{[:posts]}] #{[:posts]}
+              [#{[:posts]} #{[:posts]} #{[:posts]}] #{[:posts]}
+              [#{[:users]} #{[:posts] [:users]} #{[:posts]}] #{[:posts]}
+              [nil #{[:blog]} #{[:posts]}] #{[:blog]}
+              [#{[:posts]} nil #{[:posts]}] #{}}}
+  [before after paths]
+  (into #{}
+        (filter #(or (contains? paths %) (not (contains? before %))))
+        after))
+
+(defn in-doubt
+  "Those of the paths `reads` that may fail as well, since the source could
+   not be read at the paths `failed`, a set: the ones that overlap one of
+   these and are not in the set `tried`. Only reading them tells a query that
+   is refused, where they can be read, from an outage, where they cannot."
+  {:examples {[#{[:posts {:slug "a"}]} #{[:posts] [:users] [:posts {:slug "a"}]}
+               #{[:posts {:slug "a"}]}]
+                #{[:posts]}
+              [#{[:posts]} #{[:posts] [:posts {:post/id 1}]} #{[:posts]}]
+                #{[:posts {:post/id 1}]}
+              [#{[:blog :name]} #{[:blog :posts]} #{}] #{}
+              [#{} #{[:posts]} #{}] #{}
+              [#{[:posts]} #{} #{}] #{}}}
+  [failed reads tried]
+  (into #{}
+        (filter #(and (not (contains? tried %))
+                      (sg.flybot.lasagna.sync.path/affected? #{%} failed)))
+        reads))
+
+(defn held-back
+  "Those of the set `paths` that are to be read after the others: the ones in
+   `unread` (a set, or nil) that are below another of `paths`. Read together
+   with that one they count as covered by it, and a query the source refuses
+   would pass for read: only its own read may say so."
+  {:examples {[#{[:posts] [:posts {:slug "a"}]} #{[:posts {:slug "a"}]}]
+                #{[:posts {:slug "a"}]}
+              [#{[:posts] [:posts {:slug "a"}]}
+               #{[:posts] [:posts {:slug "a"}]}]
+                #{[:posts {:slug "a"}]}
+              [#{[:posts] [:posts {:slug "a"}]} nil] #{}
+              [#{[:users] [:posts {:slug "a"}]} #{[:posts {:slug "a"}]}] #{}
+              [#{} nil] #{}}}
+  [paths unread]
+  (into #{}
+        (filter #(and (contains? unread %)
+                      (sg.flybot.lasagna.sync.path/below? paths %)))
+        paths))
+
+(defn- read-with-doubted
+  "Incorporate the source at `paths` and around what changed there, except at
+   the paths `later`, in rounds. What was unread below another path is read
+   in a round after it (see `held-back`). Where the source cannot be read,
+   the paths of other `:replica` subscriptions that this puts in doubt (see
+   `in-doubt`) are read next, until none is left: each is then unread only if
+   it cannot be read itself. Returns `[registry deltas]`, as
+   `sync.canonical/read-at` does."
+  [fns reg paths later]
+  (loop [reg reg
+         deltas {}
+         pending (set paths)
+         tried (into (set paths) later)]
+    (let [before (:sg.flybot.lasagna.sync/unread reg)
+          held (held-back pending before)
+          paths (reduce disj pending held)
+          [reg d] (sg.flybot.lasagna.sync.canonical/read-at fns reg paths)
+          [reg d] (sg.flybot.lasagna.sync.canonical/read-around fns reg d tried)
+          deltas (sg.flybot.lasagna.sync.canonical/join-deltas fns deltas d)
+          after (:sg.flybot.lasagna.sync/unread reg)
+          pending (into held
+                        (in-doubt
+                          (failed-now before after paths)
+                          (sg.flybot.lasagna.sync.subscription/replica-reads
+                            reg)
+                          (into tried after)))]
+      (if (empty? pending)
+        [reg deltas]
+        (recur reg deltas pending (into tried pending))))))
+
 (defn read-paths
   "Incorporate the source at `paths` (see `sync.canonical/read-at`), and
    around what changed there (see `sync.canonical/read-around`), except at
    the paths `later`, and push what changed, with `origin`, also to the
    subscriptions that satisfy `due?` (see `sync.delivery/push`; default
-   those that read at `paths`). Returns `[registry messages]`."
+   those that read at `paths`). Where the source cannot be read, the paths
+   others read that overlap it are read as well, to know whether they can go
+   on (see `in-doubt`). Returns `[registry messages]`."
   {:examples {[{} {:sg.flybot.lasagna.sync/subs {}} [] :c1]
                 [{:sg.flybot.lasagna.sync/subs {}} []]
               [{} {:sg.flybot.lasagna.sync/subs {}} nil nil nil #{[:posts]}]
@@ -71,12 +158,7 @@
   ([fns reg paths origin due? later]
    (if (empty? paths)
      [reg []]
-     (let [[reg d] (sg.flybot.lasagna.sync.canonical/read-at fns reg paths)
-           [reg d] (sg.flybot.lasagna.sync.canonical/read-around
-                     fns
-                     reg
-                     d
-                     (into (set paths) later))]
+     (let [[reg d] (read-with-doubted fns reg paths later)]
        (sg.flybot.lasagna.sync.delivery/push fns reg d origin due?)))))
 
 (defn- read-earlier
@@ -107,10 +189,12 @@
    changed, also to the subscriptions that satisfy `due?` (see
    `sync.delivery/push`; default none). Returns `[registry messages]`.
 
-   Each path is read on its own. One that cannot be read, e.g. its database
-   failed, is left as it is and unread, for the next time; until then a
-   subscription reading there gets `:unavailable` rather than a snapshot of
-   a stale or partial state."
+   One path that cannot be read, e.g. its database failed or its collection
+   refuses the query, is left as it is and unread, for the next time; until
+   then a subscription that reads that very path gets `:unavailable` rather
+   than a snapshot of a stale or partial state. The paths others read that
+   overlap it are then read as well (see `read-paths`): those whose own paths
+   can be read go on."
   {:examples {[{} {:sg.flybot.lasagna.sync/subs {}} [] nil]
                 [{:sg.flybot.lasagna.sync/subs {}} []]
               [{}

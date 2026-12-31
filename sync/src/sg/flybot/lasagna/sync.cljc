@@ -311,13 +311,19 @@
                   e.g. `{:posts posts}` for role trees `{:member {:posts
                   member-posts}}`. Sync reads it to learn about changes;
                   it never writes to it. A path it cannot be read at, e.g.
-                  because its database failed, is left as it is in the
-                  canonical state and read again at the next `notify`,
-                  `commit`, subscribe or resync, or `(notify reg {:changes
-                  []})` (see `unread?`). Until then the subscriptions
-                  reading there get `:unavailable` instead of snapshots,
-                  and their changes are answered `:unavailable`; others
-                  go on. A path no subscription reads any more is dropped.
+                  because its database failed or a collection refuses the
+                  query, is left as it is in the canonical state and read
+                  again at the next `notify`, `commit`, subscribe or
+                  resync, or `(notify reg {:changes []})` (see `unread?`).
+                  The paths other subscriptions read that overlap it are
+                  then read too, each on its own, to tell an outage from a
+                  query that is refused. Until it can be read, the
+                  subscriptions that read that very path, or need it for
+                  what they read, get `:unavailable` instead of snapshots,
+                  and their changes are answered `:unavailable`. Others go
+                  on: a query that is refused does not stop those that read
+                  the whole collection or another entity of it.
+                  A path no subscription reads any more is dropped.
                   Sync cannot tell a failure that passes from one that
                   does not: a path that always fails keeps its readers
                   unavailable, and is reported each time it is read
@@ -1192,15 +1198,143 @@
 (defn read-unread
   "Read the registry's `:source` again where it could not be read before
    (see `unread?`), and push what changed. Returns `[registry messages]`.
-   With `id`, only where subscription `id` reads, e.g. before a change of
-   its: a path that always fails is then not read again for everyone
-   else's changes."
+   With `id`, only at the paths that subscription `id` itself reads, e.g.
+   before a change of its: a path that always fails, such as a query of
+   another subscription that the source refuses, is then not read again for
+   everyone else's changes."
   ([reg] (notify reg {:changes []}))
   ([reg id]
-   (let [sub (get-in reg [::subs id])
-         paths (when sub
-                 (filterv #(path/affected? (:reads sub) [%]) (::unread reg)))]
+   (let [paths (subscription/unread-reads (::unread reg)
+                                          (get-in reg [::subs id :reads]))]
      (recorded (catch-up (read-paths reg paths nil))))))
+
+^:rct/test
+(comment
+  (= (let [rep (fn [a t]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a
+                    :collections {[:posts] :post/id}
+                    :now (constantly t)}))
+           coll (fn [ks xs]
+                  (let [look (fn [q]
+                               (cond (not (map? q)) nil
+                                     (every? ks (keys q))
+                                       (first
+                                         (filter (fn [x]
+                                                   (= q
+                                                      (select-keys x (keys q))))
+                                           xs))
+                                     :else (throw (ex-info "no index" {}))))]
+                    (reify
+                      clojure.lang.ILookup
+                        (valAt [_ q] (look q))
+                        (valAt [_ q nf] (let [v (look q)] (if (nil? v) nf v)))
+                      clojure.lang.Seqable
+                        (seq [_] (seq xs))
+                      clojure.lang.Counted
+                        (count [_] (count xs)))))
+           tree {:posts (coll #{:post/id} [{:post/id 1 :slug "a" :title "A"}])
+                 :users {:u1 "Ann"}}
+           [r _] (subscribe (registry {:replica (rep "server" 1000)
+                                       :source tree
+                                       :on-unavailable (fn [_ _] nil)})
+                            :both
+                            {:pattern '{:users ?u :posts {{:slug "a"} ?p}}
+                             :mode :replica
+                             :retry true
+                             :data tree})]
+       (unread? r :both))
+     true)
+  ;=> true
+  (= (let [rep (fn [a t]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a
+                    :collections {[:posts] :post/id}
+                    :now (constantly t)}))
+           coll (fn [ks xs]
+                  (let [look (fn [q]
+                               (cond (not (map? q)) nil
+                                     (every? ks (keys q))
+                                       (first
+                                         (filter (fn [x]
+                                                   (= q
+                                                      (select-keys x (keys q))))
+                                           xs))
+                                     :else (throw (ex-info "no index" {}))))]
+                    (reify
+                      clojure.lang.ILookup
+                        (valAt [_ q] (look q))
+                        (valAt [_ q nf] (let [v (look q)] (if (nil? v) nf v)))
+                      clojure.lang.Seqable
+                        (seq [_] (seq xs))
+                      clojure.lang.Counted
+                        (count [_] (count xs)))))
+           tree {:posts (coll #{:post/id} [{:post/id 1 :slug "a" :title "A"}])}
+           say (fn [ms]
+                 (vec (sort-by pr-str
+                               (map (juxt :sub :type (comp :type :error)) ms))))
+           sub (fn [reg id p]
+                 (subscribe reg
+                            id
+                            {:pattern p :mode :replica :retry true :data tree}))
+           [r1 _] (sub (registry {:replica (rep "server" 1000)
+                                  :source tree
+                                  :on-unavailable (fn [_ _] nil)})
+                       :good
+                       '{:posts ?all})
+           [r2 _] (sub r1 :other '{:posts {{:post/id 1} ?p}})
+           [r3 _] (sub r2 :evil '{:posts {{:slug "a"} ?p}})
+           [_ m4] (resync-where r3 (constantly true))]
+       (say m4))
+     [[:evil :error :unavailable] [:good :snapshot nil] [:other :snapshot nil]])
+  ;=> true
+  (= (let [rep (fn [a t]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a
+                    :collections {[:posts] :post/id}
+                    :now (constantly t)}))
+           coll (fn [ks xs]
+                  (let [look (fn [q]
+                               (cond (not (map? q)) nil
+                                     (every? ks (keys q))
+                                       (first
+                                         (filter (fn [x]
+                                                   (= q
+                                                      (select-keys x (keys q))))
+                                           xs))
+                                     :else (throw (ex-info "no index" {}))))]
+                    (reify
+                      clojure.lang.ILookup
+                        (valAt [_ q] (look q))
+                        (valAt [_ q nf] (let [v (look q)] (if (nil? v) nf v)))
+                      clojure.lang.Seqable
+                        (seq [_] (seq xs))
+                      clojure.lang.Counted
+                        (count [_] (count xs)))))
+           tree {:posts (coll #{:post/id} [{:post/id 1 :slug "a" :title "A"}])}
+           say (fn [ms] (mapv (juxt :sub :type (comp :type :error)) ms))
+           sub (fn [reg id p]
+                 (subscribe reg
+                            id
+                            {:pattern p :mode :replica :retry true :data tree}))
+           [r1 m1] (sub (registry {:replica (rep "server" 1000)
+                                   :source tree
+                                   :on-unavailable (fn [_ _] nil)})
+                        :good
+                        '{:posts ?all})
+           [r2 m2] (sub r1 :evil '{:posts {{:slug "a"} ?p}})
+           [r3 m3] (sub r2 :other '{:posts ?all})
+           [_ m4] (resync r3 :good)]
+       {:good-subscribes (say m1)
+        :refused-query-subscribes (say m2)
+        :other-subscribes (say m3)
+        :good-resyncs (say m4)})
+     {:good-subscribes [[:good :snapshot nil]]
+      :refused-query-subscribes [[:evil :error :unavailable]]
+      :other-subscribes [[:other :snapshot nil]]
+      :good-resyncs [[:good :snapshot nil]]})
+  ;=> true
+)
 
 (defn resync
   "Send subscription `id` a fresh snapshot, e.g. after the client reports a

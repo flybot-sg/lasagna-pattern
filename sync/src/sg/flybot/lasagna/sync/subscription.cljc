@@ -1,6 +1,5 @@
 (ns sg.flybot.lasagna.sync.subscription
-  "What a registry knows of its subscriptions, as plain data: which there are, how one is detached, expires or ends, what they read, where the canonical state of each is kept, and which of them read where the source could not be read. Pure: it is given a registry or a subscription, and answers a registry or what it holds. It never reads a source or a subscriber's tree, runs no pattern, and knows no `Replica`, `ViewDelta` or `History`. What is sent to a subscription, and how its state is brought up to date, is decided by its callers."
-  (:require [sg.flybot.lasagna.sync.path :as path]))
+  "What a registry knows of its subscriptions, as plain data: which there are, how one is detached, expires or ends, what they read, where the canonical state of each is kept, and which of them read where the source could not be read. Pure: it is given a registry or a subscription, and answers a registry or what it holds. It never reads a source or a subscriber's tree, runs no pattern, and knows no `Replica`, `ViewDelta` or `History`. What is sent to a subscription, and how its state is brought up to date, is decided by its callers.")
 
 (defn subscriptions
   "Ids of the registry's subscriptions."
@@ -18,20 +17,39 @@
     [:sg.flybot.lasagna.sync/apart (:reads sub)]
     [:sg.flybot.lasagna.sync/canonical]))
 
+(defn unread-reads
+  "Those of the paths `unread` (a set, or nil), where the source could not be
+   read, that are themselves among the paths `reads` (any collection, or
+   nil), as a set. By equality, not overlap: every read path is read on its
+   own, and is itself unread when it, or something it needs, cannot be read."
+  {:examples {[#{[:posts {:slug "a"}]} #{[:posts]}] #{}
+              [#{[:posts {:slug "a"}]} [[:posts {:post/id 1}]]] #{}
+              [#{[:posts]} #{[:posts {:post/id 1}]}] #{}
+              [#{[:posts {:slug "a"}]} [[:posts {:slug "a"}]]] #{[:posts
+                                                                  {:slug "a"}]}
+              [#{[:posts] [:name]} #{[:posts] [:users]}] #{[:posts]}
+              [nil #{[:posts]}] #{}
+              [#{[:posts]} nil] #{}
+              [nil nil] #{}}}
+  [unread reads]
+  (into #{} (filter (set reads)) unread))
+
 (defn ^:no-doc unread-at?
-  "Could the source not be read at read path `path`, or at a part of it? A
-   failure above `path` does not count: `path` is then read on its own (see
-   `read-at`)."
+  "Could the source not be read at read path `path` itself? A failure above
+   or below `path`, or at another query of the same collection, does not
+   count: `path` is read on its own (see `unread-reads`)."
   [reg path]
-  (boolean (some #(and (<= (count path) (count %)) (path/overlap? path %))
-                 (:sg.flybot.lasagna.sync/unread reg))))
+  (boolean (seq (unread-reads (:sg.flybot.lasagna.sync/unread reg) [path]))))
 
 (defn ^:no-doc behind?
-  "Did the source fail to be read (see `read-source`) where subscription
-   `sub` reads? The canonical state is behind there."
+  "Did the source fail to be read (see `read-source`) at a path that
+   subscription `sub` itself reads? The canonical state is behind there. A
+   query of others that the source refuses does not count, nor does a
+   failure above or below a path that can itself be read (see
+   `unread-reads`)."
   [reg sub]
-  (let [unread (:sg.flybot.lasagna.sync/unread reg)]
-    (boolean (and (seq unread) (path/affected? (:reads sub) unread)))))
+  (boolean (seq (unread-reads (:sg.flybot.lasagna.sync/unread reg)
+                              (:reads sub)))))
 
 (def ^:no-doc behind-message "Data unavailable: the source could not be read")
 
@@ -51,8 +69,9 @@
 
 (defn unread?
   "Is part of the registry's `:source` unread, because it could not be
-   read (see `registry`)? With `id`, where subscription `id` reads.
-   `read-unread` reads it again."
+   read (see `registry`)? With `id`, a path that subscription `id` itself
+   reads: a query of another subscription that the source refuses does not
+   count. `read-unread` reads it again."
   ([reg] (boolean (seq (:sg.flybot.lasagna.sync/unread reg))))
   ([reg id]
    (if-let [sub (get-in reg [:sg.flybot.lasagna.sync/subs id])]
