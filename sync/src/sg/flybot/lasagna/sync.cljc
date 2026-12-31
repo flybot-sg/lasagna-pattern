@@ -1265,13 +1265,36 @@
    - `:invalid-delta` (or e.g. `:clock-drift`) — a delta the `Replica`'s
      `validate` refuses: malformed cells, `?_` segments, cells at or above
      a collection, and the like
-   - `:forbidden` — a path not at or below the subscription's read-set, or
-     one whose current value the subscriber's tree does not show exactly:
+   - `:forbidden` — a path not at or below the subscription's read-set, one
+     that goes by index or element into a string, list or set the tree does
+     not show exactly (see below), or one whose current value the
+     subscriber's tree does not show exactly:
      a field its role hides or redacts, anything of an entity it does not
      see, a collection it filters. Deleting an entity it sees passes even
-     when its role hides some fields. A new entity or attribute under
-     something the tree shows passes; deciding about those, and anything
-     finer such as ownership, is for your accept function."
+     when its role hides some fields.
+     A path where the source has nothing is judged by the deepest part
+     above it that the source has, however far below that the path goes.
+     It is refused when the tree hides that part; when either of them has
+     a plain value there (nil, a string, a number, ..) and the other not
+     the same, e.g. a field that is masked or shown as nil; and when
+     either has a list or set there that the other does not show exactly,
+     unless the path goes on with a query. So a new attribute passes in a
+     map shown as a map, even if other fields in it are masked or left
+     out, and a new entity, e.g. `[:posts {:post/id 9}]`, in a collection
+     the tree shows, even a filtered or opaque one, declared as a
+     collection or not; nil counts as an empty collection there. Deciding
+     about those, and anything finer such as ownership, is for your accept
+     function.
+     In both cases, for a write as for a removal, a path that goes by index
+     or element into a string, list or set, at whatever depth above that
+     value or part, is refused unless the tree shows that whole string,
+     list or set exactly as the source has it, even when the addressed
+     character, item or element is itself shown: `[:items 0 :title]` is
+     refused when another item is masked or filtered out. Maps, other
+     objects that answer lookups, and lists entered by a query, e.g.
+     `[:items {:id 1} :title]`, are not judged this way: a shown field in
+     them may be written though its siblings are masked, left out or
+     unreadable, and those siblings are not read."
   [reg id {:keys [change-id delta]}]
   (let [{:keys [replica check]} (:sg.flybot.lasagna.sync/opts reg)
         sub (get-in reg [:sg.flybot.lasagna.sync/subs id])]
@@ -1380,6 +1403,94 @@
      {:only-item true
       :one {:board {:cards {0 {:id 1 :title :A}}}}
       :all {:board {:name :b :cards [{:id 1 :title :A} {:id 2 :title :B}]}}})
+  ;=> true
+)
+
+^:rct/test
+(comment
+  (= (let [lww (requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+           rep (fn [a t] (lww {:actor a :collections {} :now (constantly t)}))
+           src {:pin "1234"}
+           tree {:pin "***"}
+           [reg m] (subscribe (registry {:replica (rep "server" 1000)
+                                         :source src})
+                              :s
+                              {:pattern '{:pin ?p} :mode :replica :data tree})
+           c (reduce receive (client {:replica (rep "c" 2000)}) m)
+           [_ msg] (change c :s 1 (assoc (replica-data c :s) :pin {:x 1}))
+           r (propose reg :s msg)]
+       (or (:type (:error r)) :passes))
+     :forbidden)
+  ;=> true
+  (= (let [lww (requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+           rep (fn [a t]
+                 (lww {:actor a
+                       :collections {[:posts] :post/id}
+                       :now (constantly t)}))
+           src {:posts [{:post/id 1 :title "T"}]}
+           sub (fn [tree]
+                 (subscribe
+                   (registry {:replica (rep "server" 1000) :source src})
+                   :s
+                   {:pattern '{:posts ?all} :mode :replica :data tree}))
+           [_ m] (sub src)
+           c (reduce receive (client {:replica (rep "c" 2000)}) m)
+           [_ msg] (change c
+                           :s
+                           1
+                           (assoc-in (replica-data c :s)
+                             [:posts {:post/id 9}]
+                             {:post/id 9 :title "N"}))
+           [reg _] (sub {:posts "***"})
+           r (propose reg :s msg)]
+       (or (:type (:error r)) :passes))
+     :forbidden)
+  ;=> true
+  (= (let [lww (requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+           rep (fn [a t]
+                 (lww {:actor a
+                       :collections {[:posts] :post/id}
+                       :now (constantly t)}))
+           src {:posts [{:post/id 1 :title "T" :notes [{:id 1 :text "s"}]}]}
+           tree {:posts [{:post/id 1 :title "T" :notes [{:id 1 :text "***"}]}]}
+           [reg m] (subscribe
+                     (registry {:replica (rep "server" 1000) :source src})
+                     :s
+                     {:pattern '{:posts ?all} :mode :replica :data tree})
+           c (reduce receive (client {:replica (rep "c" 2000)}) m)
+           [_ msg] (change c
+                           :s
+                           1
+                           (assoc-in (replica-data c :s)
+                             [:posts {:post/id 1} :notes]
+                             {0 {:text {:x 1}}}))
+           r (propose reg :s msg)]
+       (or (:type (:error r)) :passes))
+     :forbidden)
+  ;=> true
+)
+
+^:rct/test
+(comment
+  (= (let [replica (requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+           server (replica {:actor "server" :now (fn [] 1000)})
+           mine (replica {:actor "c1" :now (fn [] 2000)})
+           [reg msgs] (subscribe
+                        (registry {:replica server
+                                   :source {:name "n" :tags ["a" "secret"]}})
+                        :s1
+                        {:pattern '{:name ?name :tags ?tags}
+                         :mode :replica
+                         :scope [:member]
+                         :data {:member {:name "n" :tags ["a" "***"]}}})
+           c (reduce receive (client {:replica mine}) msgs)
+           [_ msg]
+             (change c :s1 :c1 (assoc-in (replica-data c :s1) [:tags 0] "x"))
+           answer (propose reg :s1 msg)]
+       {:error (get-in answer [:error :type])
+        :paths (get-in answer [:proposal :paths])
+        :after (get-in answer [:proposal :after])})
+     {:error :forbidden :paths nil :after nil})
   ;=> true
 )
 

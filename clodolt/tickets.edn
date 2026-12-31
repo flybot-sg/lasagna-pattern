@@ -1214,6 +1214,21 @@ With an AssertionError from an encoding handler, subscribe and notify! both thre
 
 Found while another was mended."}
 
+  {:ticket/id #uuid "43680dde-baaf-4858-9e84-67d7a53e715c"
+   :ticket/about [sg.flybot.lasagna.sync.visibility/write-allowed?]
+   :ticket/number "found-15"
+   :ticket/repro "; in sg.flybot.lasagna.sync.visibility
+(let [tree (fn [v] {:tags (reify clojure.lang.IDeref (deref [_] v) clojure.lang.ILookup (valAt [_ k] (get v k)) (valAt [_ k nf] (get v k nf)))}) realize (fn [x] (if (instance? clojure.lang.IDeref x) (deref x) x))] (write-allowed? (shown-by (tree [\"a\" \"***\"]) realize) (shown-by (tree [\"a\" \"secret\"]) realize) {:tags {0 \"x\"}} [:tags 0]))
+; must be false"
+   :ticket/shown? false
+   :ticket/source "the pieces of 1-55"
+   :ticket/state :found
+   :ticket/title "write-allowed? permits a write below a partly hidden vector or set when the tree holds that collection behind a value that realize must open"
+   :ticket/why "write-allowed? permits a write below a partly hidden vector or set when the tree holds that collection behind a value that realize must open
+All three calls answered true where false is required: for a vector with a masked element, a set with a hidden element, and a path deeper inside a vector's item. This fits the finders' shared explanation, not itself proven by the answers, that with-lists checks the kind of the raw value instead of (realize v), so the list is never compared with what is shown; found-8 is about Java collections and does not name this cause.
+
+Found while another was mended."}
+
   {:ticket/id #uuid "44063b09-6be3-42ef-96dc-ebd3850cb5f4"
    :ticket/about [sg.flybot.lasagna.sync]
    :ticket/number "found-12"
@@ -2841,6 +2856,21 @@ The mend \"Count only a :counter change's own increment, so a refused one is rol
    :ticket/title "The resume digest of a character differs between a JVM server and a JS client"
    :ticket/why "canon has no case for characters, so the JVM writes ?java.lang.Character:a while a JS client, which reads a character as a string, writes s1:a; each resume becomes a full resync though the digest is documented to be the same."}
 
+  {:ticket/id #uuid "a7e29c75-bf14-4673-b71d-fbbaa97c345c"
+   :ticket/about [sg.flybot.lasagna.sync.visibility/write-allowed?]
+   :ticket/number "found-16"
+   :ticket/repro "; in sg.flybot.lasagna.sync
+(let [lww (requiring-resolve 'sg.flybot.lasagna.sync.lww/replica) rep (fn [a t] (lww {:actor a :collections {[:posts] :post/id} :now (constantly t)})) src {:posts [{:post/id 1 :title \"T\" :tags (java.util.ArrayList. [:a :b])}]} tree {:posts [{:post/id 1 :title \"T\" :tags (java.util.ArrayList.)}]} [reg m] (subscribe (registry {:replica (rep \"server\" 1000) :source src}) :s {:pattern '{:posts ?all} :mode :replica :data tree}) c (reduce receive (client {:replica (rep \"c\" 2000)}) m) [_ msg] (change c :s 1 (assoc-in (replica-data c :s) [:posts {:post/id 1} :tags] {5 :x})) r (propose reg :s msg)] (or (:type (:error r)) :passes))
+; must be :forbidden"
+   :ticket/shown? false
+   :ticket/source "the pieces of 1-55"
+   :ticket/state :found
+   :ticket/title "A redacted Java collection (java.util.List or Set) can still be written below its path: propose accepts the change instead of answering :forbidden"
+   :ticket/why "A redacted Java collection (java.util.List or Set) can still be written below its path: propose accepts the change instead of answering :forbidden
+In all six runs the subscriber's tree shows a value that differs from the source (emptied, masked, filtered or of another kind), with a Java collection on at least one side, and a change below that path passes. The finder puts it down to must-match? testing with sequential? and set?, which are false for Java collections, so the two values are never compared; the symptom is that of 1-55, but this is a distinct gap for Java collections.
+
+Found while another was mended."}
+
   {:ticket/id #uuid "a8bd4917-31e7-436f-bec7-d7b75d235f5d"
    :ticket/about [sg.flybot.lasagna.sync.proposal/permitted sg.flybot.lasagna.sync.visibility/write-allowed? sg.flybot.lasagna.sync/propose]
    :ticket/number "shape-26"
@@ -4075,6 +4105,21 @@ It was a fault: change orqomtnnswppttzqmzmrvxvvmmuwznml (Let a rule rewrite a no
    :ticket/state :open
    :ticket/title "JVM WebSocket client: an edit made while the socket closes or breaks is rolled back instead of kept pending"
    :ticket/why "send! joins a future that fails once the output is closed, and until onClose runs the connection still holds that channel; change! takes the exception for a value that cannot be sent. The SSE channel drops the message, as the docs of connect say."}
+
+  {:ticket/id #uuid "ea240356-56f3-4340-9aaa-e1966e0b9ab6"
+   :ticket/about [sg.flybot.lasagna.sync.visibility/write-allowed?]
+   :ticket/number "found-17"
+   :ticket/repro "; in sg.flybot.lasagna.sync
+(let [lww (requiring-resolve 'sg.flybot.lasagna.sync.lww/replica) rep (fn [a t] (lww {:actor a :collections {[:posts] :post/id} :now (constantly t)})) src {:posts [{:post/id 1 :title \"T\" :tags (sorted-set 1 2)}]} tree {:posts [{:post/id 1 :title \"T\" :tags #{\"***\" \"**\"}}]} [reg m] (subscribe (registry {:replica (rep \"server\" 1000) :source src}) :s {:pattern '{:posts ?all} :mode :replica :data tree}) c (reduce receive (client {:replica (rep \"c\" 2000)}) m) [_ msg] (change c :s 1 (assoc-in (replica-data c :s) [:posts {:post/id 1} :tags] {:z 1})) r (propose reg :s msg)] (or (:type (:error r)) :passes))
+; must be :forbidden"
+   :ticket/shown? false
+   :ticket/source "the pieces of 1-55"
+   :ticket/state :found
+   :ticket/title "propose throws a ClassCastException instead of answering :forbidden when a sorted set in the source is shown as a masked set with elements of another type"
+   :ticket/why "propose throws a ClassCastException instead of answering :forbidden when a sorted set in the source is shown as a masked set with elements of another type
+With #{1 2} as a sorted set in the source and a set of two strings in the subscriber's tree, a change below that path throws \"Long cannot be cast to String\" and gives no refusal. The finder's explanation is that same-value? compares the two sets, and the sorted set's comparator cannot compare a number with a string.
+
+Found while another was mended."}
 
   {:ticket/id #uuid "eaca4a97-3c48-4e6d-b3a2-d7648870685b"
    :ticket/about [sg.flybot.lasagna.remote.http/handle-schema]
