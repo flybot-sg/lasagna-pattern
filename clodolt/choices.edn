@@ -53,6 +53,16 @@
    :choice/ticket "2-74"
    :choice/why "The ruling left the type open. The mend sends every message to a client through one path, which answers any message that fails to encode in the same way, as the documentation says for messages in general."}
 
+  {:choice/id #uuid "58b625d1-7d50-46d8-b8c3-70c63f93a71c"
+   :choice/about [sg.flybot.lasagna.sync.value/same-elements? sg.flybot.lasagna.sync.value/same-entries? sg.flybot.lasagna.sync.value/same-value? sg.flybot.lasagna.sync.value/same-walk? sg.flybot.lasagna.sync.value/unsorted sg.flybot.lasagna.sync.value/unsorted-keys]
+   :choice/choice "No. Sorted sets and maps, at any depth, are compared by what they actually hold, as unsorted ones are, and their own ordering rule is never asked. A case-insensitive set holding \"a\" and one holding \"A\" are therefore different values, as are sorted sets holding 1 and 1.0, though they counted as the same before. Such a difference is now sent to subscribers as a change, and it makes a write there :forbidden when the subscriber's tree shows the other form."
+   :choice/number "choice-17"
+   :choice/others ["Compare only sets by content, and leave sorted maps to look up keys by their own rule" "Let the collection's own rule decide where it can compare the elements, and answer 'different' only where it would throw" "Let the rule decide only when both collections are sorted by the same one, and compare by content otherwise"]
+   :choice/question "When a sorted set or map has its own rule for which elements or keys count as the same, for example one that ignores upper and lower case, does that rule decide whether two such collections are the same value?"
+   :choice/state :stands
+   :choice/ticket "found-17"
+   :choice/why "The ruling wants sets whose elements differ to be different in either order, but speaks of the types of the elements and not of a set's own idea of sameness. The mend's note counts taking 1 and 1.0, or \"a\" and \"A\", for the same as part of the same fault, and treats sorted maps like sorted sets."}
+
   {:choice/id #uuid "7bf78a1c-4180-4b27-bcbe-d07d6ff739f6"
    :choice/about [sg.flybot.lasagna.sync.lww/avoiding-stamps sg.flybot.lasagna.sync.lww/edit-stamp sg.flybot.lasagna.sync.lww/stamp-used sg.flybot.lasagna.sync/change sg.flybot.lasagna.sync/edited-state]
    :choice/choice "Not always. If both edits are stamped with the same time, the one made later wins, because it gets a higher counter. But the time in a stamp still comes only from the clock and the subscription the edit is made through. If an earlier edit through another subscription was stamped with a later time, for example while the wall clock was ahead, that earlier edit wins over the newer one. The result is the same in whatever order the edits arrive."
