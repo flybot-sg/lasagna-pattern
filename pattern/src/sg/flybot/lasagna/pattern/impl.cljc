@@ -1841,35 +1841,64 @@
   [x]
   (and (seq? x) (= '? (first x)) (keyword? (second x))))
 
+(defn- mark-extended-var
+  "`x`, a list, marked in its metadata as written with a variable first, which
+   its first element no longer shows once it is rewritten."
+  {:examples {['(?x :when odd?)] '(?x :when odd?)
+              [(list '(? :any) :skip 1)] '((? :any) :skip 1)}}
+  [x]
+  (vary-meta x assoc ::extended-var true))
+
+(defn- extended-var?
+  "Whether `x` is a list whose first element is written as a variable symbol,
+   also after that element was rewritten, see `mark-extended-var`."
+  {:examples {['(?x :when odd?)] true
+              ['(?x)] true
+              ;; its first element was a variable before it was rewritten
+              [(mark-extended-var '((? :var x (? :any)) :when odd?))] true
+              ;; its first element is another pattern
+              ['((? :var y (? :any)) :when odd?)] false
+              ['((?x :when odd?) ?y)] false
+              ['(? :any)] false
+              ['()] false
+              ;; no list
+              ['[?y :when odd?]] false
+              ['?x] false}}
+  [x]
+  (and (seq? x)
+       (boolean (or (::extended-var (meta x))
+                    (and (not= '? (first x)) (variable? (first x)))))))
+
 ;;-----------------------------------------------------------------------------
 ;; Pattern Rewriting (Phase 1)
 ;;
 ;; Rewrite rules transform syntax sugar into core (? :type ...) patterns.
 ;; A rewrite rule is a function: pattern -> core-pattern | nil
 ;;-----------------------------------------------------------------------------
-
 (defn- walk-patterns
   "`x` with `f` applied to each pattern it holds. Data stays as written: a map
    key, an argument that is no :pattern-arg? of its form, the value of a
-   variable's option, and an fn form, which resolve-fn evaluates."
+   variable's option, and an fn form, which resolve-fn evaluates. A list
+   written with a variable first stays an `extended-var?`."
   [f x]
-  (cond
-    (fn-form? x) x
-
-    ;; not update-vals: MAGIC runs Clojure 1.10
-    (and (map? x) (not (record? x)))
-    (reduce-kv (fn [m k v] (assoc m k (f v))) (empty x) x)
-
-    (and (seq? x) (= '? (first x)))
-    (let [args     (drop 2 x)
-          pattern? (:pattern-arg? (get @matcher-specs* (second x)) (constantly true))]
-      (apply list (concat (take 2 x)
-                          (map-indexed (fn [i arg] (if (pattern? args i) (f arg) arg)) args))))
-
-    (and (seq? x) (variable? (first x)))
-    (cons (f (first x)) (rest x))
-
-    :else (walk/walk f identity x)))
+  (cond (fn-form? x) x
+        ;; not update-vals: MAGIC runs Clojure 1.10
+        (and (map? x) (not (record? x)))
+          (reduce-kv (fn [m k v] (assoc m k (f v))) (empty x) x)
+        (and (seq? x) (= '? (first x)))
+          (let [args (drop 2 x)
+                pattern? (:pattern-arg? (get @matcher-specs* (second x))
+                                        (constantly true))]
+            (apply list
+              (concat (take 2 x)
+                      (map-indexed (fn [i arg]
+                                     (if (pattern? args i) (f arg) arg))
+                                   args))))
+        (and (seq? x) (variable? (first x))) (mark-extended-var
+                                               (cons (f (first x)) (rest x)))
+        ;; its first element was rewritten in an earlier pass
+        (extended-var? x) (mark-extended-var (walk/walk f identity x))
+        :else (walk/walk f identity x)))
 
 ^:rct/test
 (comment
@@ -2363,28 +2392,41 @@
 
 (defn extended-var-rewrite
   "Rewrite extended var forms (?var :opt val ...) to patterns.
+   Only a list whose first element is itself written as a variable symbol is
+   one. A list that starts with any other pattern, an extended variable or a
+   core form included, is a sequence pattern, as the vector with the same
+   elements.
    Chain options (:when, :default) apply to the value, for ?x* and ?x+ to each
    element. With no element, ?x? starts at its :default. At most one structural
    option (:take, :skip) then repeats it.
    Throws on an unknown option or one with no value.
    Returns nil if not applicable."
   [form]
-  (when (seq? form)
+  (when (extended-var? form)
     (when-let [ctx (parse-var-context (first form))]
-      (let [{structural true chain false} (group-by (comp structural-option? first) (var-option-pairs (rest form)))
-            {:keys [var-sym inner optional? min-len max-len greedy?] :as ctx} (update ctx :inner apply-chain-options chain)
+      (let [{structural true chain false} (group-by
+                                            (comp structural-option? first)
+                                            (var-option-pairs (rest form)))
+            {:keys [var-sym inner optional? min-len max-len greedy?] :as ctx}
+              (update ctx :inner apply-chain-options chain)
             [[k v] & more] structural
-            bound     #(cond->> % var-sym (list '? :var var-sym))
+            bound #(cond->> % var-sym (list '? :var var-sym))
             defaulted (drop-while #(not= :default (first %)) chain)]
         (when more
-          (throw (ex-info (str "Options " (pr-str (map first structural)) " do not go together") {:options structural})))
-        (cond
-          k         ((get @structural-option-handlers* k) v ctx)
-          min-len   (repeat-pattern inner min-len max-len var-sym greedy?)
-          optional? (apply list '? :optional (bound inner)
-                           (when (seq defaulted)
-                             [(bound (apply-chain-options '(? :any) defaulted))]))
-          :else     (bound inner))))))
+          (throw (ex-info (str "Options "
+                               (pr-str (map first structural))
+                               " do not go together")
+                          {:options structural})))
+        (cond k ((get @structural-option-handlers* k) v ctx)
+              min-len (repeat-pattern inner min-len max-len var-sym greedy?)
+              optional? (apply list
+                          '?
+                          :optional
+                          (bound inner)
+                          (when (seq defaulted)
+                            [(bound (apply-chain-options '(? :any)
+                                                         defaulted))]))
+              :else (bound inner))))))
 
 ^:rct/test
 (comment
@@ -2410,6 +2452,23 @@
   ;; nil for what is not a var form
   (map extended-var-rewrite '[?x (foo bar)]) ;=> [nil nil]
   )
+
+^:rct/test
+(comment
+  (= ((rule ((?f :when symbol?) ?x) [?f ?x]) '(inc 1)) '[inc 1])
+  ;=> true
+  (= (rewrite-pattern '((?x :when odd?) ?y) default-rewrite-rules)
+     '(?
+       :seq
+       (? :one (? :var x (? :-> (? :any) (? :pred odd?))))
+       (? :one (? :var y (? :any)))
+       (? :term)))
+  ;=> true
+  (= (:vars ((compile-pattern '((?x :when odd?) :default 5))
+              (vmr '(3 :default 5))))
+     '{x 3})
+  ;=> true
+)
 
 ;;-----------------------------------------------------------------------------
 ;; Pattern Compilation (Phase 2)
