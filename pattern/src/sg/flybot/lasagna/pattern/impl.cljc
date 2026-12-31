@@ -2903,6 +2903,8 @@
                 see compile-pattern
 
    Special binding: $ is bound to the matched/transformed value.
+   Every symbol of the body other than $ and the variables of the pattern means
+   what it means where the form is written.
 
    Examples:
      ((match-fn {:a ?a :b ?b} (+ ?a ?b)) {:a 1 :b 2})  ;=> 3
@@ -2921,28 +2923,34 @@
    (let [;; Collect all variable bindings from pattern
          vars (atom #{})
          _ (walk/postwalk
-            (fn [x]
-              (when (variable? x)
-                (let [nm (name x)
-                      ;; Strip prefix ? and any suffix quantifiers
-                      base (if-let [[_ b] (re-matches #"\?([^\s\?\+\*\!]+)[\?\+\*]?\!?" nm)]
-                             b
-                             (subs nm 1))]
-                  (when (and (not= "_" base)
-                             (not (re-find forbidden-var-chars base)))
-                    (swap! vars conj (symbol base)))))
-              x)
-            pattern)
+             (fn [x]
+               (when (variable? x)
+                 (let [nm (name x)
+                       ;; Strip prefix ? and any suffix quantifiers
+                       base (if-let [[_ b] (re-matches
+                                             #"\?([^\s\?\+\*\!]+)[\?\+\*]?\!?"
+                                             nm)]
+                              b
+                              (subs nm 1))]
+                   (when (and (not= "_" base)
+                              (not (re-find forbidden-var-chars base)))
+                     (swap! vars conj (symbol base)))))
+               x)
+             pattern)
          var-syms @vars
+         ;; a generated name, which the body cannot mean
+         vars-sym (gensym "vars")
          ;; Create let bindings: ?x -> (get vars 'x)
-         bindings (vec (mapcat (fn [s] [(symbol (str "?" s)) `(get ~'vars '~s)]) var-syms))]
+         bindings (vec (mapcat (fn [s] [(symbol (str "?" s))
+                                        `(get ~vars-sym '~s)])
+                         var-syms))]
      `(let [matcher# (compile-pattern '~pattern ~opts)]
         (fn [data#]
           (let [result# (matcher# (vmr data#))]
             (if (failure? result#)
               result#
               (let [~'$ (:val result#)
-                    ~'vars (:vars result#)
+                    ~vars-sym (:vars result#)
                     ~@bindings]
                 ~body))))))))
 
@@ -2961,3 +2969,13 @@
   ;; a failure as is
   ((match-fn {:a ?a} ?a) "not a map") ;=>> failure?
   )
+
+^:rct/test
+(comment
+  (= (let [vars 10] ((match-fn [?_ ?_] vars) [1 2])) 10)
+  ;=> true
+  (= (let [vars 10] ((match-fn {:a ?a} [vars ?a]) {:a 1})) [10 1])
+  ;=> true
+  (= ((match-fn [?x ?y] ((match-fn [?x] [?x ?y]) [3])) [1 2]) [3 2])
+  ;=> true
+)
