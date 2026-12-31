@@ -13,7 +13,8 @@ It does not know `Replica`. What it needs of one is given as `fns`, a map of fun
   (:require sg.flybot.lasagna.sync.path
             sg.flybot.lasagna.sync.entity
             sg.flybot.lasagna.sync.evaluation
-            sg.flybot.lasagna.sync.subscription))
+            sg.flybot.lasagna.sync.subscription
+            sg.flybot.lasagna.sync.value))
 
 (defn joined
   "One delta holding what `deltas`, merged in order, come to."
@@ -126,23 +127,92 @@ It does not know `Replica`. What it needs of one is given as `fns`, a map of fun
     before
     entries))
 
+(defn- read-before?
+  "Was the source read at path `path` before, `known` being the set of paths
+   it was read at, as they are stored and as they were asked for? Reading a
+   path reads all that is below it.
+   With `before` and `after`, the data held and the data with what the source
+   has now: was what differs at `path` changed since an earlier read, and not
+   only found by a new one? So it is also
+   - in an entity that a known query finds now: had it found it when it was
+     read, the entity's own path would be known, and
+   - above a known path, also one through a query, whose value is not the same
+     in both."
+  {:examples
+     {[#{[:posts]} [:posts {:post/id 1} :title]] true
+      [#{[:posts]} [:posts]] true
+      [#{[]} [:posts]] true
+      ;; one post was read, the others were not
+      [#{[:settings] [:posts {:post/id 2}]} [:posts {:post/id 1} :title]] false
+      [#{[:posts {:post/id 2}]} [:posts]] false
+      ;; after a restart nothing was read yet
+      [#{} [:posts]] false
+      [#{} {} {:posts [1]} [:posts]] false
+      [#{[:posts]} {} {:posts [1]} [:posts 0]] true
+      ;; an item was read, then the whole list: the same, changed,
+      ;; with a new field
+      [#{[:posts 0]} {:posts {0 :a}} {:posts [:a :b]} [:posts]] false
+      [#{[:posts 0]} {:posts {0 :a}} {:posts [:c :b]} [:posts]] true
+      [#{[:posts 0]} {:posts {0 {:id 1}}} {:posts [{:id 1 :note :n}]} [:posts]]
+        true
+      [#{[:ui :theme]} {:ui {:theme :light}} {:ui :off} [:ui]] true
+      ;; a change of one item says nothing of another
+      [#{[:posts 0]} {:posts {0 :a}} {:posts {0 :c 1 :b}} [:posts 1]] false
+      ;; a query was read and did not find this post, which it finds now
+      [#{[:posts {:slug "x"}]} {:posts []} {:posts [{:post/id 1 :slug "x"}]}
+       [:posts {:post/id 1} :title]]
+        true
+      [#{[:posts {:slug "x"} :tags 0]} {:posts []}
+       {:posts [{:post/id 1 :slug "x" :tags [:a]}]} [:posts {:post/id 1} :tags]]
+        true
+      ;; another query, or another field, says nothing of it
+      [#{[:posts {:slug "y"}]} {:posts []} {:posts [{:post/id 1 :slug "x"}]}
+       [:posts {:post/id 1} :title]]
+        false
+      [#{[:posts {:slug "x"} :title]} {:posts []}
+       {:posts [{:post/id 1 :slug "x"}]} [:posts {:post/id 1} :body]]
+        false}}
+  ([known path]
+   (or (contains? known path) (sg.flybot.lasagna.sync.path/below? known path)))
+  ([known before after path]
+   (let [value-at #(sg.flybot.lasagna.sync.path/get-path
+                     %1
+                     %2
+                     :sg.flybot.lasagna.sync/absent)
+         ;; `overlap?` is cheap and rules out most
+         finds? #(and (sg.flybot.lasagna.sync.path/overlap? % path)
+                      (sg.flybot.lasagna.sync.path/covers? % path {} after))
+         changed-below? #(and (< (count path) (count %))
+                              (finds? (subvec % 0 (count path)))
+                              (not (sg.flybot.lasagna.sync.value/same-value?
+                                     (value-at before %)
+                                     (value-at after %))))]
+     (or (read-before? known path)
+         (boolean (some #(or (finds? %) (changed-below? %)) known))))))
+
 (defn- incorporate
   "Bring `state` up to date with the source at `paths`, each read on its own,
    entities under their id whatever query finds them (see `source-reads`).
    Where one path finds a value whole and another a part of it, it is stored
    whole; a part found alone takes the place of a whole value stored before.
-   Returns `[state delta failed]`: delta nil when nothing changed, `failed`
-   the paths the source could not be read at (see `evaluation/from-tree`),
-   left as they are."
-  [{:keys [merged edit data touched] :as fns} {:keys [source] :as opts} state
-   paths]
+   What the source has is not by itself an edit: the delta is that of `:read`
+   in `fns`, a fn of `[state after paths known?]`. `known?` answers whether
+   what is at a stored path changed since an earlier read, `known` being the
+   paths read before (see `read-before?`).
+   Returns `[state delta failed seen]`: delta nil when nothing changed,
+   `failed` the paths the source could not be read at (see
+   `evaluation/from-tree`), left as they are, `seen` the paths it was read
+   at, also where it had nothing: the stored ones, and those of `paths` with
+   the fields their queries look at."
+  [{:keys [merged read data touched] :as fns} {:keys [source] :as opts} state
+   known paths]
   (let [src (sg.flybot.lasagna.sync.evaluation/attempt
               opts
               {:source (set paths)}
               #(sg.flybot.lasagna.sync.evaluation/from-tree
                  (fn [] (sg.flybot.lasagna.sync.evaluation/data-of source))))]
     (if (sg.flybot.lasagna.sync.evaluation/unavailable? src)
-      [state nil (set paths)]
+      [state nil (set paths) []]
       (let [[found left failed] (read-each fns opts state src paths)
             outer (into #{} (map first) found)
             entries (into left
@@ -150,58 +220,160 @@ It does not know `Replica`. What it needs of one is given as `fns`, a map of fun
                                                                        (first
                                                                          %)))
                           found)
+            stored (mapv first entries)
+            seen (into stored
+                       (comp (remove failed)
+                             (mapcat
+                               sg.flybot.lasagna.sync.path/with-query-fields))
+                       paths)
             before (data state)
             after (with-entries before entries)
-            delta (edit state
+            delta (read state
                         after
                         (map #(sg.flybot.lasagna.sync.path/whole-around before
-                                                                        (first
-                                                                          %))
-                          entries))]
+                                                                        %)
+                          stored)
+                        (partial read-before? known before after))]
         (if (empty? (touched delta))
-          [state nil failed]
-          [(merged state delta) delta failed])))))
+          [state nil failed seen]
+          [(merged state delta) delta failed seen])))))
+
+(defn- with-known
+  "The registry after the source was read at the paths `paths` into the
+   canonical state at `at`: they are known there from now on, those things are
+   stored under and the queries that were asked (see `read-before?`). Only the
+   widest paths are kept; the same registry when all were known already."
+  {:examples
+     {[{} [:sg.flybot.lasagna.sync/canonical] [[:posts]]]
+        {:sg.flybot.lasagna.sync/known {[:sg.flybot.lasagna.sync/canonical]
+                                          #{[:posts]}}}
+      ;; a read that failed
+      [{} [:sg.flybot.lasagna.sync/canonical] []] {}
+      ;; a query, whatever it found
+      [{} [:sg.flybot.lasagna.sync/canonical] [[:posts {:slug "x"}]]]
+        {:sg.flybot.lasagna.sync/known {[:sg.flybot.lasagna.sync/canonical]
+                                          #{[:posts {:slug "x"}]}}}
+      ;; what is covered already is not added
+      [{:sg.flybot.lasagna.sync/known {[:sg.flybot.lasagna.sync/canonical]
+                                         #{[:posts]}}}
+       [:sg.flybot.lasagna.sync/canonical] [[:posts {:post/id 1}] [:settings]]]
+        {:sg.flybot.lasagna.sync/known {[:sg.flybot.lasagna.sync/canonical]
+                                          #{[:posts] [:settings]}}}
+      ;; a wider path takes the place of what it covers
+      [{:sg.flybot.lasagna.sync/known {[:sg.flybot.lasagna.sync/canonical]
+                                         #{[:posts {:post/id 1}] [:settings]}}}
+       [:sg.flybot.lasagna.sync/canonical] [[:posts] [:posts {:post/id 2}]]]
+        {:sg.flybot.lasagna.sync/known {[:sg.flybot.lasagna.sync/canonical]
+                                          #{[:posts] [:settings]}}}
+      ;; a state kept apart is read on its own
+      [{:sg.flybot.lasagna.sync/known {[:sg.flybot.lasagna.sync/canonical]
+                                         #{[:posts]}}}
+       [:sg.flybot.lasagna.sync/apart #{[:posts 0]}] [[:posts 0]]]
+        {:sg.flybot.lasagna.sync/known
+           {[:sg.flybot.lasagna.sync/canonical] #{[:posts]}
+            [:sg.flybot.lasagna.sync/apart #{[:posts 0]}] #{[:posts 0]}}}}}
+  [reg at paths]
+  (let [known (get-in reg [:sg.flybot.lasagna.sync/known at] #{})
+        new (remove #(read-before? known %) paths)]
+    (if (seq new)
+      (let [all (into known new)]
+        (assoc-in reg
+          [:sg.flybot.lasagna.sync/known at]
+          (into #{} (remove #(sg.flybot.lasagna.sync.path/below? all %)) all)))
+      reg)))
+
+(defn- forget-dropped
+  "The registry without what was known (see `with-known`) of canonical states
+   that it no longer has, e.g. one kept apart that was dropped: a new one for
+   the same read-set is read afresh."
+  {:examples {[{:sg.flybot.lasagna.sync/canonical {}
+                :sg.flybot.lasagna.sync/known
+                  {[:sg.flybot.lasagna.sync/canonical] #{[:a]}
+                   [:sg.flybot.lasagna.sync/apart #{[:a 0]}] #{[:a 0]}}}]
+                {:sg.flybot.lasagna.sync/canonical {}
+                 :sg.flybot.lasagna.sync/known
+                   {[:sg.flybot.lasagna.sync/canonical] #{[:a]}}}
+              [{:sg.flybot.lasagna.sync/known
+                  {[:sg.flybot.lasagna.sync/apart #{[:a 0]}] #{[:a 0]}}}]
+                {}
+              [{}] {}}}
+  [reg]
+  (let [known (into {}
+                    (filter (fn [[at _]] (some? (get-in reg at))))
+                    (:sg.flybot.lasagna.sync/known reg))]
+    (if (seq known)
+      (assoc reg :sg.flybot.lasagna.sync/known known)
+      (dissoc reg :sg.flybot.lasagna.sync/known))))
 
 (defn set-apart
   "Give read-set `reads` a canonical state of its own when one of its paths is
    inside a value the shared state stores whole, for another subscription
    (see `inside-value?`). It starts from `held`, what a client with that
-   read-set holds, or empty when nil, and is to be read from the source. No
-   path of a read-set is below another, so a state of its own never holds a
+   read-set holds, or empty when nil, and from what the shared state has at
+   `reads` and where their queries lead in it, each value as late as it is
+   there: `:narrowed` in `fns`, a fn of `[state paths]`, answers that as a
+   delta, or nil. Where the source was read into the shared state is known of
+   the new one too (see `with-known`). It is still to be read from the source.
+   `past`, by default `reg`, is the registry whose shared state is taken: the
+   one before a read that made a value whole still tells its parts apart.
+   No path of a read-set is below another, so a state of its own never holds a
    value whole above what it reads. Returns the registry, the same one when
    nothing is to be set apart."
   {:examples {[{} {:sg.flybot.lasagna.sync/apart {#{[:a]} {}}} #{[:a]} nil]
                 {:sg.flybot.lasagna.sync/apart {#{[:a]} {}}}
               [{} {} #{} nil] {}}}
-  [{:keys [initial] :as fns} reg reads held]
-  (if (or (contains? (:sg.flybot.lasagna.sync/apart reg) reads)
-          (not-any?
-            #(inside-value? fns (:sg.flybot.lasagna.sync/canonical reg) %)
-            reads))
-    reg
-    (assoc-in reg [:sg.flybot.lasagna.sync/apart reads] (or held (initial)))))
+  ([fns reg reads held] (set-apart fns reg reads held reg))
+  ([{:keys [initial merged narrowed data] :as fns} reg reads held past]
+   (if (or (contains? (:sg.flybot.lasagna.sync/apart reg) reads)
+           (not-any?
+             #(inside-value? fns (:sg.flybot.lasagna.sync/canonical reg) %)
+             reads))
+     reg
+     (let [at [:sg.flybot.lasagna.sync/apart reads]
+           shared (:sg.flybot.lasagna.sync/canonical past)
+           ;; an entity found by a query is stored under its id
+           found #(map first
+                    (:found (source-reads fns identity shared (data shared) %)))
+           own (into reads (mapcat found) reads)
+           state (or held (initial))
+           delta (narrowed shared own)
+           known (get-in past
+                         [:sg.flybot.lasagna.sync/known
+                          [:sg.flybot.lasagna.sync/canonical]]
+                         #{})]
+       (-> (forget-dropped reg)
+           (assoc-in at (if delta (merged state delta) state))
+           (with-known at
+                       (into (filterv #(read-before? known %) own)
+                             (filter #(sg.flybot.lasagna.sync.path/below? own
+                                                                          %))
+                             known)))))))
 
 (defn- read-state
   "Incorporate the source at `paths` into the canonical state at `at` (see
    `subscription/state-path`). A path below another of them is covered by it,
-   and read on its own only when that one cannot be read. Returns `[registry
-   delta failed]`: delta nil when nothing changed, `failed` the paths the
-   source could not be read at."
+   and read on its own only when that one cannot be read. Where it was read is
+   known from the next call on (see `with-known`). Returns `[registry delta
+   failed]`: delta nil when nothing changed, `failed` the paths the source
+   could not be read at."
   [fns reg at paths]
-  (let [opts (:sg.flybot.lasagna.sync/opts reg)]
+  (let [opts (:sg.flybot.lasagna.sync/opts reg)
+        known (get-in reg [:sg.flybot.lasagna.sync/known at] #{})]
     (loop [state (get-in reg at)
            delta nil
            unread #{}
+           stored []
            paths (set paths)]
       (if (empty? paths)
-        [(assoc-in reg at state) delta unread]
+        [(with-known (assoc-in reg at state) at stored) delta unread]
         (let [outer (into #{}
                           (remove #(sg.flybot.lasagna.sync.path/below? paths %))
                           paths)
-              [state d failed] (incorporate fns opts state outer)]
+              [state d failed more] (incorporate fns opts state known outer)]
           (recur state
                  (if (and delta d) (joined fns [delta d]) (or d delta))
                  (into unread failed)
+                 (into stored more)
                  (into #{}
                        (filter #(sg.flybot.lasagna.sync.path/below? failed %))
                        paths)))))))
@@ -225,17 +397,19 @@ It does not know `Replica`. What it needs of one is given as `fns`, a map of fun
   "Incorporate the source at `paths` into the shared canonical state, except
    inside a value it stores whole, and into the states kept apart that read
    there. A subscription whose reads turn out to be inside such a value is
-   set apart (see `set-apart`). The paths the source cannot be read at stay
-   unread, the others are read. Returns `[registry deltas]`, deltas being
-   `{state-path delta}` of the states that changed."
+   set apart, from what the shared state had before this read (see
+   `set-apart`). The paths the source cannot be read at stay unread, the
+   others are read. Returns `[registry deltas]`, deltas being `{state-path
+   delta}` of the states that changed."
   [fns reg paths]
-  (let [shared (:sg.flybot.lasagna.sync/canonical reg)
+  (let [past reg
+        shared (:sg.flybot.lasagna.sync/canonical reg)
         [reg d failed] (read-state fns
                                    reg
                                    [:sg.flybot.lasagna.sync/canonical]
                                    (remove #(inside-value? fns shared %) paths))
         before (:sg.flybot.lasagna.sync/apart reg)
-        reg (reduce #(set-apart fns %1 (:reads %2) (:held %2))
+        reg (reduce #(set-apart fns %1 (:reads %2) (:held %2) past)
               reg
               (filter sg.flybot.lasagna.sync.subscription/replica?
                 (vals (:sg.flybot.lasagna.sync/subs reg))))

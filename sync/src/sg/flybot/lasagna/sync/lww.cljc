@@ -371,12 +371,27 @@
     (map (fn [[_ {:keys [p n]}]] (- (or p 0) (or n 0)))
       (sort-by (comp entry-order key) entries))))
 
+(defn- present?
+  "Is an element with these `ops`, `{:add tags :rem tags}`, in its set? It is
+   while an add is not removed. An add of time 0 was only read from the source:
+   clients may have seen the element under another tag, from before a restart,
+   so any removal at all removes it."
+  {:examples {[{:add #{[[5 0] "a"]} :rem #{[[4 0] "b"]}}] true
+              [{:add #{[[5 0] "a"]} :rem #{[[5 0] "a"]}}] false
+              [{:add #{[[0 0] "s"]}}] true
+              [{:add #{[[0 0] "s"]} :rem #{[[5 0] "s"]}}] false
+              [{:add #{[[0 0] "s"] [[6 0] "c"]} :rem #{[[5 0] "s"]}}] true
+              [{:rem #{[[5 0] "s"]}}] false}}
+  [{:keys [add rem]}]
+  (boolean (some (fn [[[t] :as tag]]
+                   (if (zero? t) (empty? rem) (not (contains? rem tag))))
+                 add)))
+
 (defn- cell-value
   [cell]
   (cond (contains? cell :counter) (counter-total (:counter cell))
-        (contains? cell :set) (set (for [[e {:keys [add rem]}] (:set cell)
-                                         :when (seq (remove (or rem #{}) add))]
-                                     e))
+        (contains? cell :set)
+          (set (for [[e ops] (:set cell) :when (present? ops)] e))
         :else (:value cell)))
 
 (defn- cell-order
@@ -718,27 +733,33 @@
       {:total nil :after (cond-> known removed (conj removed))})))
 
 (defn- cells-for
-  "The delta of `changes`, `[[path value-or-::gone] ...]`, made by `actor` at
-   `ts` on `state`."
-  [types state ts actor changes]
+  "The delta of `changes`, `[[path value-or-::gone] ...]`, made by `actor` on
+   `state`. `stamp-of` is a fn of a path giving the stamp of its change."
+  {:examples {[{} {:cells {} :data {}} {[:a] [1 0] [:b] [2 0]} "a"
+               [[[:a] 1] [[:b] ::gone]]]
+                {[:a] {:value 1 :hlc [1 0] :actor "a"}
+                 [:b] {:deleted true :hlc [2 0] :actor "a"}}}}
+  [types state stamp-of actor changes]
   (into {}
         (keep
           (fn [[path v]]
-            (when-let [cell (cond (= ::gone v)
-                                    {:deleted true :hlc ts :actor actor}
-                                  :else (case (type-at types path)
-                                          :counter (counter-cell
-                                                     (counter-seen state path)
-                                                     actor
-                                                     ts
-                                                     v)
-                                          :set (set-cell
-                                                 (live-cell (:cells state) path)
-                                                 actor
-                                                 ts
-                                                 v)
-                                          {:value v :hlc ts :actor actor}))]
-              [path cell])))
+            (let [ts (stamp-of path)]
+              (when-let [cell (cond (= ::gone v)
+                                      {:deleted true :hlc ts :actor actor}
+                                    :else (case (type-at types path)
+                                            :counter (counter-cell
+                                                       (counter-seen state path)
+                                                       actor
+                                                       ts
+                                                       v)
+                                            :set (set-cell (live-cell (:cells
+                                                                        state)
+                                                                      path)
+                                                           actor
+                                                           ts
+                                                           v)
+                                            {:value v :hlc ts :actor actor}))]
+                [path cell]))))
         changes))
 
 ;;=============================================================================
@@ -1012,23 +1033,76 @@
 
 (defn- sliced
   "The delta of those of `cells`, a trie, that overlap `paths`, each as it
-   counts there (see `resolved`)."
-  {:examples {[{:a {::cell {:deleted true :hlc [4 0]}
-                    :n {::cell {:counter {[[1 0] "s"] {:p 9 :n 0}
-                                          [[5 0] "c"]
-                                            {:p 1 :n 0 :after #{[4 0]}}}}}}}
-               [[:a :n]]]
-                {[:a] {:deleted true :hlc [4 0]}
-                 [:a :n] {:counter {[[5 0] "c"] {:p 1 :n 0}} :since [4 0]}}
-              [{:a {::cell {:value 1}} :b {::cell {:value 2}}} [[:b]]]
-                {[:b] {:value 2}}}}
-  [cells paths]
-  (into {}
-        (comp (mapcat #(slice-path cells [] (vec %)))
-              (map (fn [[path cell]] [path
-                                      (resolved (removed-at cells path)
-                                                cell)])))
-        paths))
+   counts there (see `resolved`).
+   With `collections` and `types`, only what is at or below `paths`, for a
+   state that holds nothing else: of a value stored whole above a path, the
+   part there, stamped as the whole is. Where that has nothing, or what was
+   above is removed, a tombstone at the path says so, unless it was only read,
+   at time 0. Cells below count where they are later than what is above."
+  {:examples
+     {[{:a {::cell {:deleted true :hlc [4 0]}
+            :n {::cell {:counter {[[1 0] "s"] {:p 9 :n 0}
+                                  [[5 0] "c"] {:p 1 :n 0 :after #{[4 0]}}}}}}}
+       [[:a :n]]]
+        {[:a] {:deleted true :hlc [4 0]}
+         [:a :n] {:counter {[[5 0] "c"] {:p 1 :n 0}} :since [4 0]}}
+      [{:a {::cell {:value 1}} :b {::cell {:value 2}}} [[:b]]] {[:b] {:value 2}}
+      ;; parts of a list stored whole, the last not in it
+      [{} {} {:l {::cell {:value [1 {:t 2}] :hlc [3 0] :actor "s"}}}
+       [[:l 0] [:l 1] [:l 7]]]
+        {[:l 0] {:value 1 :hlc [3 0] :actor "s"}
+         [:l 1 :t] {:value 2 :hlc [3 0] :actor "s"}
+         [:l 7] {:deleted true :hlc [3 0] :actor "s"}}
+      [{} {} {:l {::cell {:value [1] :hlc [0 0] :actor "s"}}} [[:l 0] [:l 7]]]
+        {[:l 0] {:value 1 :hlc [0 0] :actor "s"}}
+      [{} {}
+       {:a {::cell {:deleted true :hlc [3 0] :actor "s"}
+            :b {::cell {:value 1 :hlc [2 0] :actor "s"}}}} [[:a :b]]]
+        {[:a :b] {:deleted true :hlc [3 0] :actor "s"}}}}
+  ([cells paths]
+   (into {}
+         (comp (mapcat #(slice-path cells [] (vec %)))
+               (map (fn [[path cell]] [path
+                                       (resolved (removed-at cells path)
+                                                 cell)])))
+         paths))
+  ([collections types cells paths]
+   (into {}
+         (mapcat
+           (fn [path]
+             (let [path (vec path)
+                   above (for [i (range (count path))
+                               :let [at (subvec path 0 i)
+                                     cell (get-in cells (conj at ::cell))]
+                               :when cell]
+                           [at cell])
+                   t (latest (map (comp :hlc second) above))
+                   newest (filter #(= t (:hlc (second %))) above)
+                   ;; parts gone because of a whole value have its stamp
+                   [at cell] (or (first (filter #(contains? (second %) :value)
+                                          newest))
+                                 (last newest))
+                   part (if (contains? cell :value)
+                          (path/get-path (:value cell)
+                                         (subvec path (count at))
+                                         ::absent)
+                          ::absent)]
+               (concat (cond (nil? cell) nil
+                             (not= ::absent part)
+                               (cells-for types
+                                          {:cells {} :data {}}
+                                          (constantly t)
+                                          (:actor cell)
+                                          (leaves-of collections path part))
+                             (not= hlc/zero t) {path {:deleted true
+                                                      :hlc t
+                                                      :actor (:actor cell)}})
+                       (for [[p c] (trie-cells (get-in cells path) path)
+                             :when (or (nil? cell)
+                                       (pos? (compare (:hlc c) t))
+                                       (and (= t (:hlc c)) (not (:deleted c))))]
+                         [p (resolved (removed-at cells p) c)])))))
+         paths)))
 
 (defn- may-receive?
   "May a subscriber receive `cell` at `path`? A value, when its tree shows an
@@ -1198,6 +1272,71 @@
         [t c] (hlc/later (hlc/tick (:clock state) now-ms) [floor 0])]
     [t (max c counter)]))
 
+(defn- whole-at
+  "The path of the change that the one at `path` is part of. `changes` is
+   `{path value-or-::gone}`: what is gone because a value above it is now
+   stored whole goes with that value; any other stands for itself."
+  {:examples {[{[:l] [1 2] [:l 0 :t] ::gone} [:l 0 :t]] [:l]
+              [{[:l] nil [:l 0] ::gone} [:l 0]] [:l]
+              [{[:l] ::gone [:l 0] 1} [:l 0]] [:l 0]
+              [{[:l 0] ::gone} [:l 0]] [:l 0]}}
+  [changes path]
+  (or (some (fn [i]
+              (let [above (subvec path 0 i)]
+                (when (not= ::gone (get changes above ::gone)) above)))
+            (range (count path)))
+      path))
+
+(defn- source-stamp
+  "The stamp of the change at `path`, one of `changes`, `{path
+   value-or-::gone}`, that the source shows against the trie `cells`. It is an
+   edit made `now` where what is there was changed since an earlier read
+   (`known?`), where a cell is held at or above it, or when what was held is
+   gone. Else it is only read, and as early as can be: `hlc/zero`, or just
+   after the latest cell below, over which a whole value must win."
+  {:examples
+     {[{} [3 0] #{} {[:a] 1} [:a]] [0 0]
+      [{} [3 0] #{[:a]} {[:a] 1} [:a]] [3 0]
+      [{:a {::cell {:deleted true :hlc [2 0]}}} [3 0] #{} {[:a :b] 1} [:a :b]]
+        [3 0]
+      [{:l {0 {::cell {:value 1 :hlc [2 0]}}}} [3 0] #{}
+       {[:l] [1 2] [:l 0] ::gone} [:l]]
+        [2 1]
+      [{:l {0 {::cell {:value 1 :hlc [2 0]}}}} [3 0] #{}
+       {[:l] [1 2] [:l 0] ::gone} [:l 0]]
+        [2 1]
+      [{:l {0 {::cell {:value 1 :hlc [0 0]}}}} [3 0] #{} {[:l] ::gone} [:l]]
+        [3 0]}}
+  [cells now known? changes path]
+  (let [at (whole-at changes path)]
+    (if (or (= ::gone (get changes at))
+            (known? at)
+            (contains? (get-in cells (top-with-cell cells at)) ::cell))
+      now
+      (if-let [below (latest (map (comp :hlc second)
+                               (trie-cells (get-in cells at) at)))]
+        ;; at wall time 0 the clock just counts on from it
+        (hlc/tick below 0)
+        hlc/zero))))
+
+(defn- source-cells
+  "The delta of `changes`, `[[path value-or-::gone] ...]`, that `actor` found
+   in the source at `now`, each stamped as `source-stamp` says."
+  {:examples {[{} {:cells {} :data {}} [3 0] "s" #{[:a]} [[[:a] 1] [[:b] 2]]]
+                {[:a] {:value 1 :hlc [3 0] :actor "s"}
+                 [:b] {:value 2 :hlc [0 0] :actor "s"}}
+              [{[:n] :counter [:t] :set} {:cells {} :data {}} [3 0] "s" #{}
+               [[[:n] 3] [[:t] #{:x}]]]
+                {[:n] {:counter {[[0 0] "s"] {:p 3 :n 0}} :hlc [0 0] :actor "s"}
+                 [:t] {:set {:x {:add #{[[0 0] "s"]}}} :hlc [0 0] :actor "s"}}}}
+  [types state now actor known? changes]
+  (let [changes (into {} changes)]
+    (cells-for types
+               state
+               #(source-stamp (:cells state) now known? changes %)
+               actor
+               changes)))
+
 (defn replica
   "An LWW `Replica` for one actor.
 
@@ -1217,6 +1356,12 @@
                       `hlc/now-ms`)
    - `:max-drift`   — ms a client's change may be stamped ahead of `:now`
                       (default 60000; nil to allow any)
+
+   It is a `sync/SourceReplica` too: what is only read from the source, e.g.
+   first after a restart, is stamped at time 0 and loses to any edit. A whole
+   value read where parts of it are held, all unchanged, is stamped just after
+   these. An element of a `:set` that was only read is removed by any removal
+   of it, also one that names a tag from before the restart.
 
    Two different edits by one actor never carry the same `[hlc actor]` stamp,
    also when they are made on several states of this replica, e.g. one for
@@ -1276,13 +1421,13 @@
       (local-delta [_ state after]
         (cells-for types
                    state
-                   (edit-stamp state (now))
+                   (constantly (edit-stamp state (now)))
                    actor
                    (diff-walk collections [] (:data state) after)))
       (local-delta [_ state after paths]
         (cells-for types
                    state
-                   (edit-stamp state (now))
+                   (constantly (edit-stamp state (now)))
                    actor
                    (diff-at collections (:data state) after paths)))
       (as-data [_ state] (wrap-collections collections sort (:data state)))
@@ -1291,6 +1436,15 @@
       (restrict [_ delta shown seen] (restricted collections delta shown seen))
       (validate [_ delta]
         (validate-delta collections types max-drift now delta))
+    sync/SourceReplica
+      (source-delta [_ state after paths known?]
+        (source-cells types
+                      state
+                      (edit-stamp state (now))
+                      actor
+                      known?
+                      (diff-at collections (:data state) after paths)))
+      (narrowed [_ state paths] (sliced collections types (:cells state) paths))
     sync/Clocked
       (used [_ known delta] (stamps-used actor known delta))
       (avoiding [_ state known] (avoiding-stamps state known))))

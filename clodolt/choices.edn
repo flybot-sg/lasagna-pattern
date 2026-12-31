@@ -43,6 +43,16 @@
    :choice/ticket "1-36"
    :choice/why "The ruling compares with Host and left a differing scheme open. The mend's note says that a server behind a proxy that ends TLS does not see the browser's scheme, so comparing it could refuse the site's own pages."}
 
+  {:choice/id #uuid "1264d0a7-e0ec-4aaa-a52d-98cf40a04887"
+   :choice/about [sg.flybot.lasagna.sync.canonical/incorporate sg.flybot.lasagna.sync.canonical/read-before? sg.flybot.lasagna.sync.canonical/with-known]
+   :choice/choice "They count as changed now, at the moment the server notices, though perhaps only the field searched by was changed. A client's older offline edit of another field of that entry therefore loses to a value nobody touched. The same edit would win if the server had met the entry by a first read."
+   :choice/number "choice-27"
+   :choice/others ["Count only the fields the search looks at as changed, and the rest as only read, so that older edits of them win, though the fields of a newly created entry would then lose as well" "Count the whole entry as only read, so that older offline edits win even when it was newly created or really changed" "Read the whole collection when a search is run, so that a new entry can be told from one that merely began to match"]
+   :choice/question "When an entry that existed all along starts to match a search the server had already run, do its other fields, which the server had never read, count as just changed or as only read?"
+   :choice/state :stands
+   :choice/ticket "1-47"
+   :choice/why "The server knows only that the earlier search did not find the entry, not whether the entry was created since or already existed. The mend treats both as changed, so that an entry really added later beats older edits, and names the other case as a limit."}
+
   {:choice/id #uuid "1663b280-78db-4022-b377-19697c6fb457"
    :choice/about [sg.flybot.lasagna.sync.replication/failed-now sg.flybot.lasagna.sync.replication/in-doubt sg.flybot.lasagna.sync.replication/read-paths sg.flybot.lasagna.sync.replication/read-with-doubted sg.flybot.lasagna.sync/registry]
    :choice/choice "It tells them apart by trying. Each time a read fails, sync also reads every overlapping path that other replica subscriptions read, each on its own, before anything is pushed. Those that can be read go on, and those that fail become :unavailable. This is repeated at every retry for as long as a refused query stays subscribed, with no limit or delay. One client's refused query therefore causes extra reads of the source, possibly of the whole collection, on each of these occasions, and the refusal is reported each time."
@@ -193,6 +203,16 @@
    :choice/ticket "1-65"
    :choice/why "Later changes used to contain the earlier increment and so hid the gap. Now that they do not, the accepted increment would vanish from view while the next one waits."}
 
+  {:choice/id #uuid "c54bd974-e8e7-4392-adfd-3df701563a7f"
+   :choice/about [sg.flybot.lasagna.sync.canonical/incorporate sg.flybot.lasagna.sync.lww/replica sg.flybot.lasagna.sync.lww/source-cells sg.flybot.lasagna.sync.lww/source-stamp]
+   :choice/choice "The client's offline edit wins, however old it is. After a start, everything the server finds in its source on the first read counts as older than any edit, because the server does not know when it was written. A newer value written directly to the database during the downtime, or by another user before the restart, is therefore overwritten if the accept function agrees. Neither sync nor the client reports that there was a conflict."
+   :choice/number "choice-25"
+   :choice/others ["Keep the canonical state or its stamps across restarts, so that a value changed meanwhile can be told from an unchanged one" "Let the application say how old a source value is, for example from an updated-at field" "Refuse or flag an offline edit whose starting value is no longer what the source has" "Store the time of each write with the source and compare it with the time of the edit, so that the later one wins"]
+   :choice/question "If a value was really changed while the server was down, or by someone else shortly before it stopped, and a client comes back with an older offline edit of the same value, which one wins after the restart?"
+   :choice/state :stands
+   :choice/ticket "1-47"
+   :choice/why "The ruling says that reading is not an edit and that a pending edit wins over unchanged values, but it leaves open what holds when the source did change while the server was down. The canonical state is only in memory, so on a first read a changed value looks the same as an unchanged one, and the mend stamps both at time 0."}
+
   {:choice/id #uuid "d9ed4313-509b-434b-a3c4-22d8b9e3f973"
    :choice/about [sg.flybot.lasagna.sync.connection/restore*! sg.flybot.lasagna.sync/held-deltas sg.flybot.lasagna.sync/remember sg.flybot.lasagna.sync/restore]
    :choice/choice "No. The record of used stamps is kept in memory only. After a restart it is rebuilt from the saved subscriptions: their data and their pending and accepted changes. An edit that left no trace there, such as one refused before the restart, is forgotten, and a new edit can carry its stamp if the clock has not moved on."
@@ -202,6 +222,16 @@
    :choice/state :stands
    :choice/ticket "2-94"
    :choice/why "The saved views already hold the stamps that still matter to the client, and the store keeps items by subscription, with no place for something of the whole client. The mend names the rest as a limit, which shows only if the clock has not moved on."}
+
+  {:choice/id #uuid "de6ce408-7c56-46ac-8c3c-2c8646beaa40"
+   :choice/about [sg.flybot.lasagna.sync.lww/cell-value sg.flybot.lasagna.sync.lww/present? sg.flybot.lasagna.sync.lww/replica]
+   :choice/choice "Yes, the removal always holds against an element the server has only read from its source since the restart. It does not matter which earlier add the person had seen. An element that others removed and added again before the restart is therefore removed too, though without a restart the newer add would have kept it. Only an add made after the restart keeps the element."
+   :choice/number "choice-26"
+   :choice/others ["Compare the time of the removal with a time the source gives for the element" "Let the element stay unless the removal names the add the server now holds, so that offline removals from before a restart have no effect" "Store the tags of adds with the source, so that a removal can be matched to the add it saw"]
+   :choice/question "When someone removed an element from a set while offline and the server restarted meanwhile, does the removal still hold, even if the element had been removed and added again by others in between?"
+   :choice/state :stands
+   :choice/ticket "1-47"
+   :choice/why "The source keeps only the plain elements, not the tags that tell one add from another. Without this rule an offline removal would name a tag the restarted server does not know, and would do nothing. The mend names the case of the element added again as a limit."}
 
   {:choice/id #uuid "e63f2bfc-7a74-40d0-8e2a-4002788dc034"
    :choice/about [sg.flybot.lasagna.sync.lww/counter-problem sg.flybot.lasagna.sync.lww/entry-order sg.flybot.lasagna.sync.lww/own-entry?]
@@ -251,4 +281,14 @@
    :choice/question "When a counter's entity is deleted and then added again with a number, does the counter start from that number or go on from the old count, and what if the delete is refused?"
    :choice/state :stands
    :choice/ticket "1-65"
-   :choice/why "The ruling wants each change to count only for itself and a refused one to leave nothing. The documentation already said that a concurrent edit keeps the count from before the delete."}]}
+   :choice/why "The ruling wants each change to count only for itself and a refused one to leave nothing. The documentation already said that a concurrent edit keeps the count from before the delete."}
+
+  {:choice/id #uuid "fdba2e98-a2db-444f-bd6e-4e57cba3089f"
+   :choice/about [sg.flybot.lasagna.sync/SourceReplica sg.flybot.lasagna.sync/replica-fns]
+   :choice/choice "It goes on working as before, without any warning. Telling the two apart is a separate, optional protocol, SourceReplica, which the default replica implements. With an implementation that lacks it, what the server reads is still handed over as a local edit, so offline edits can still lose to unchanged values after a restart."
+   :choice/number "choice-28"
+   :choice/others ["Accept such a replica but warn when the registry is made" "Make the new functions a required part of the Replica protocol, so that every implementation must provide them" "Refuse such a replica on the server"]
+   :choice/question "What happens with someone's own replica implementation that cannot tell a value the server only read from one that was edited?"
+   :choice/state :stands
+   :choice/ticket "1-47"
+   :choice/why "The mend's note says the protocol is kept apart from Replica so that other implementations stay valid and behave as before. How a value is stamped belongs to the implementation, so sync cannot do it in its place."}]}

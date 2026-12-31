@@ -349,19 +349,155 @@
      (cond-> {::opts opts ::subs {}}
        (:replica opts) (assoc ::canonical (empty-state (:replica opts)))))))
 
+(defprotocol SourceReplica
+  "What a `Replica` may also implement, to tell what the server only reads
+   from its source from an edit. The default `Replica` does; for one that
+   does not, what is read is a `local-delta`."
+  (source-delta [r state after paths known?]
+    "Delta for what the source has: it turned `(as-data r state)` into
+     `after`, which differs only at `paths`. `known?`, a fn of a path in
+     `as-data`, is true where the source was read before into `state`, also
+     by a query that found nothing or something else then, and above a part
+     that was read before and is another now. What differs there was changed
+     since, and is an edit made now, as for `local-delta`. A value found
+     anywhere else is only read, e.g. on the first read after a start: it
+     must lose to any edit a client made of it, whenever that was. Where
+     `state` itself shows that the source changed, e.g. it holds another
+     value there, that is an edit too.")
+  (narrowed [r state paths]
+    "A delta with what `state` has at or below `paths`, stored at or below
+     them: as `slice`, but of a value stored whole above a path only its
+     part there, under the stamp of the whole. So a state that holds only
+     `paths` can start from one that holds more: what was only read still
+     loses to any edit there, and what was changed is as late as it was."))
+
 (defn- replica-fns
   "What `sync.canonical` and `sync.delivery` need of `replica`, as the
-   functions they are given."
+   functions they are given. `:edit` is for what was changed, `:read` for
+   what the source has, `:narrowed` for what a state of its own starts from
+   (see `SourceReplica`; nil for a replica that is none)."
   [replica]
-  {:initial (fn [] (empty-state replica))
-   :merged (fn [state delta] (merge-delta replica state delta))
-   :edit (fn
-           ([state after] (local-delta replica state after))
-           ([state after paths] (local-delta replica state after paths)))
-   :data (fn [state] (as-data replica state))
-   :touched (fn [delta] (delta-paths replica delta))
-   :part (fn [state paths] (slice replica state paths))
-   :restricted (fn [delta shown seen] (restrict replica delta shown seen))})
+  (let [source? (satisfies? SourceReplica replica)]
+    {:initial (fn [] (empty-state replica))
+     :merged (fn [state delta] (merge-delta replica state delta))
+     :edit (fn
+             ([state after] (local-delta replica state after))
+             ([state after paths] (local-delta replica state after paths)))
+     :read (if source?
+             (fn [state after paths known?]
+               (source-delta replica state after paths known?))
+             (fn [state after paths _] (local-delta replica state after paths)))
+     :narrowed (if source?
+                 (fn [state paths] (narrowed replica state paths))
+                 (fn [_ _] nil))
+     :data (fn [state] (as-data replica state))
+     :touched (fn [delta] (delta-paths replica delta))
+     :part (fn [state paths] (slice replica state paths))
+     :restricted (fn [delta shown seen] (restrict replica delta shown seen))}))
+
+^:rct/test
+(comment
+  (= (let [t (atom 1000)
+           rep (fn [a]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a :collections {} :now (fn [] @t)}))
+           plain (fn [d] (evaluation/plain identity d))
+           src (fn [] {:settings {:ui {:theme :light :size 1} :lang :en}})
+           start (fn []
+                   (subscribe
+                     (registry {:replica (rep "server") :source src})
+                     :s
+                     {:pattern '{:settings ?s} :mode :replica :data src}))
+           [_ m1] (start)
+           c0 (reduce receive (client {:replica (rep "c")}) m1)
+           _ (reset! t 2000)
+           [c1 msg] (change
+                      c0
+                      :s
+                      :ch1
+                      (assoc-in (replica-data c0 :s) [:settings :ui] :off))
+           _ (reset! t 3000)
+           [r2 m2] (start)
+           c2 (reduce receive c1 m2)
+           {:keys [proposal error]} (propose r2 :s msg)]
+       {:client-shows (plain (replica-data c2 :s))
+        :alters-something (boolean (seq (:paths proposal)))
+        :server-would-hold (plain (:after proposal))
+        :error error})
+     {:client-shows {:settings {:ui :off :lang :en}}
+      :alters-something true
+      :server-would-hold {:settings {:ui :off :lang :en}}
+      :error nil})
+  ;=> true
+  (= (let [t (atom 1000)
+           rep (fn [a]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a :collections {[:posts] :post/id} :now (fn [] @t)}))
+           posts (fn [d] (vec (:posts (evaluation/plain identity d))))
+           db (atom [{:post/id 1 :title :old}])
+           src (fn [] {:posts @db})
+           [r1 m1] (subscribe
+                     (registry {:replica (rep "server") :source src})
+                     :s
+                     {:pattern '{:posts ?all} :mode :replica :data src})
+           c0 (reduce receive (client {:replica (rep "c")}) m1)
+           _ (reset! t 2000)
+           [c1 msg] (change c0
+                            :s
+                            :ch1
+                            (assoc-in (replica-data c0 :s)
+                              [:posts {:post/id 1} :note]
+                              :mine))
+           _ (reset! t 3000)
+           _ (reset! db [{:post/id 1 :title :old :note :theirs}])
+           [r2 m2] (notify r1)
+           c2 (reduce receive c1 m2)
+           {:keys [proposal]} (propose r2 :s msg)]
+       {:client-shows (posts (replica-data c2 :s))
+        :altered-paths (vec (:paths proposal))
+        :server-would-hold (posts (:after proposal))})
+     {:client-shows [{:post/id 1 :title :old :note :theirs}]
+      :altered-paths []
+      :server-would-hold [{:post/id 1 :title :old :note :theirs}]})
+  ;=> true
+  (= (let [t (atom 1000)
+           rep (fn [a]
+                 ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                   {:actor a
+                    :collections {[:posts] :post/id}
+                    :types '{[:posts ?_ :tags] :set}
+                    :now (fn [] @t)}))
+           posts (fn [d] (vec (:posts (evaluation/plain identity d))))
+           src (fn [] {:posts [{:post/id 1 :tags #{:a :b}}]})
+           start (fn []
+                   (subscribe
+                     (registry {:replica (rep "server") :source src})
+                     :s
+                     {:pattern '{:posts ?all} :mode :replica :data src}))
+           [_ m1] (start)
+           c0 (reduce receive (client {:replica (rep "c")}) m1)
+           _ (reset! t 2000)
+           [c1 msg] (change c0
+                            :s
+                            :ch1
+                            (update-in (replica-data c0 :s)
+                                       [:posts {:post/id 1} :tags]
+                                       disj
+                                       :a))
+           _ (reset! t 3000)
+           [r2 m2] (start)
+           c2 (reduce receive c1 m2)
+           {:keys [proposal error]} (propose r2 :s msg)]
+       {:client-shows (posts (replica-data c2 :s))
+        :altered-paths (vec (:paths proposal))
+        :server-would-hold (posts (:after proposal))
+        :error error})
+     {:client-shows [{:post/id 1 :tags #{:b}}]
+      :altered-paths [[:posts {:post/id 1} :tags]]
+      :server-would-hold [{:post/id 1 :tags #{:b}}]
+      :error nil})
+  ;=> true
+)
 
 (defn- replica-snapshot
   "`sync.delivery/snapshot` for the registry's replica."
