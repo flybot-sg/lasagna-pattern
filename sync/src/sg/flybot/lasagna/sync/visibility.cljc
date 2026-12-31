@@ -107,12 +107,36 @@
   (let [collection? #(not (or (leaf? %) (map? %)))]
     (or (and (nil? a) (collection? b)) (and (nil? b) (collection? a)))))
 
+(defn- list-or-set?
+  "Is `x` a list or a set, of Clojure or, on the JVM, a `java.util.List` or
+   `java.util.Set`? Only its kind is asked, so nothing in it is read."
+  {:examples {[[]] true
+              ['(1)] true
+              [#{:a}] true
+              [{}] false
+              ["s"] false
+              [nil] false
+              [#?(:clj (java.util.ArrayList. [:b])
+                  :cljs [:b])]
+                true
+              [#?(:clj (java.util.HashSet. [:b])
+                  :cljs #{:b})]
+                true
+              [#?(:clj (java.util.HashMap. {:k 1})
+                  :cljs {:k 1})]
+                false}}
+  [x]
+  (or (sequential? x)
+      (set? x)
+      #?(:clj (or (instance? java.util.List x) (instance? java.util.Set x))
+         :cljs false)))
+
 (defn- must-match?
   "Must the nodes `a` and `b`, what the source has and what the tree shows
    at one part, be the same value for something new at `segment` below it?
-   A leaf must. A list or set must when it is entered by index or element,
-   not when a query addresses an entity in it. Maps and opaque lookups need
-   not, whatever they hold."
+   A leaf must. A list or set (see `list-or-set?`) must when it is entered by
+   index or element, not when a query addresses an entity in it. Maps and
+   opaque lookups need not, whatever they hold."
   {:examples {[:x "s" "***"] true
               [:x {:a 1} nil] true
               [:x {:a 1} {}] false
@@ -125,7 +149,64 @@
   [segment a b]
   (if (map? segment)
     (and (or (leaf? a) (leaf? b)) (not (nil-beside-collection? a b)))
-    (boolean (some #(or (leaf? %) (sequential? %) (set? %)) [a b]))))
+    (boolean (some #(or (leaf? %) (list-or-set? %)) [a b]))))
+
+(defn- as-clojure
+  "The plain data `x` with every Java list, set and map in it, at any depth,
+   as the Clojure one with the same contents. In ClojureScript, `x` itself."
+  {:examples {[nil] nil
+              ["s"] "s"
+              [{:a [1 #{2}]}] {:a [1 #{2}]}
+              [#?(:clj (java.util.ArrayList.)
+                  :cljs [])]
+                []
+              [#{#?(:clj (java.util.ArrayList. [1])
+                    :cljs [1])}]
+                #{[1]}
+              [{:a #?(:clj (java.util.HashSet. [(java.util.HashMap. {:k 1})])
+                      :cljs #{{:k 1}})}]
+                {:a #{{:k 1}}}}}
+  [x]
+  #?(:clj (cond (record? x) x
+                (instance? java.util.Map x)
+                  (into {} (map (fn [[k v]] [(as-clojure k) (as-clojure v)])) x)
+                (instance? java.util.Set x) (into #{} (map as-clojure) x)
+                (instance? java.util.List x) (mapv as-clojure x)
+                :else x)
+     :cljs x))
+
+(defn- alike?
+  "Are the plain data `a` and `b`, of the source and of a tree, the same
+   value, where a Java collection equals a Clojure one with the same
+   contents, at any depth?"
+  {:examples {[[:a] [:a]] true
+              [[:a :b] []] false
+              [[:a] #{:a}] false
+              [nil []] false
+              [#?(:clj (java.util.ArrayList. [:b :c])
+                  :cljs [:b :c]) [:b :c]]
+                true
+              [#?(:clj (java.util.ArrayList. [:b :c])
+                  :cljs [:b :c])
+               #?(:clj (java.util.ArrayList.)
+                  :cljs [])]
+                false
+              [#?(:clj (java.util.ArrayList. [:b])
+                  :cljs [:b])
+               #?(:clj (java.util.HashSet. [:b])
+                  :cljs #{:b})]
+                false
+              [#?(:clj (java.util.HashSet. [(java.util.ArrayList. [1])])
+                  :cljs #{[1]}) #{[1]}]
+                true
+              [#?(:clj (java.util.ArrayList. [(byte-array [1])])
+                  :cljs [[2]])
+               #?(:clj (java.util.ArrayList. [(byte-array [1])])
+                  :cljs [[2]])]
+                true}}
+  [a b]
+  (or (value/same-value? a b)
+      (value/same-value? (as-clojure a) (as-clojure b))))
 
 (defn- takes-new?
   "May something new go in at `segment` below a part, of which the source
@@ -141,7 +222,7 @@
               [{:id 9} {:node [1 2] :plain [1 2]} {:node [1] :plain [1]}] true}}
   [segment has shows]
   (or (not (must-match? segment (:node has) (:node shows)))
-      (value/same-value? (:plain has) (:plain shows))))
+      (alike? (:plain has) (:plain shows))))
 
 (defn- new-allowed?
   "`write-allowed?`'s rule where the source has nothing at `path`, for
@@ -173,7 +254,7 @@
                 false}}
   [shown after path v]
   (let [s (shown path :sg.flybot.lasagna.sync/absent)]
-    (or (value/same-value? v s)
+    (or (alike? v s)
         ;; the delete exception. A path ending in a query is taken to
         ;; be an entity; sync does not know the replica's collections.
         ;; That is safe because the entity must be gone from `after`:
@@ -244,9 +325,9 @@
 
 (defn- list-entered?
   "Does `segment` go by index or element into `v`, a value of a tree: a
-   string, list or set, and no query? Maps, other objects that answer
-   lookups and lists entered by a query are not judged as a whole. Only the
-   kind of `v` is asked, so nothing in it is read."
+   string, list or set (see `list-or-set?`), and no query? Maps, other
+   objects that answer lookups and lists entered by a query are not judged as
+   a whole. Only the kind of `v` is asked, so nothing in it is read."
   {:examples {[0 ["a"]] true
               [0 "a"] true
               [0 '(1)] true
@@ -256,7 +337,7 @@
               [{:id 1} [{:id 1}]] false
               [0 nil] false}}
   [segment v]
-  (and (not (map? segment)) (or (string? v) (sequential? v) (set? v))))
+  (and (not (map? segment)) (or (string? v) (list-or-set? v))))
 
 (defn- parts-above
   "The paths of the parts strictly above the deepest part of `path` that the
@@ -315,8 +396,7 @@
               [(shown-by {}) []] true}}
   [shown lists]
   (every? (fn [{:keys [path plain]}]
-            (value/same-value? plain
-                               (shown path :sg.flybot.lasagna.sync/absent)))
+            (alike? plain (shown path :sg.flybot.lasagna.sync/absent)))
           lists))
 
 (defn ^:no-doc write-allowed?
@@ -358,7 +438,11 @@
    when the addressed character, item or element is itself shown. Maps,
    other objects that answer lookups, and lists entered by a query are not
    judged so: a shown field in them may be written though its siblings are
-   masked, left out or unreadable, and those siblings are not read."
+   masked, left out or unreadable, and those siblings are not read.
+
+   A `java.util.List` or `java.util.Set`, on either side, counts as a list
+   or set in all of this, and a Java collection equals a Clojure one with
+   the same contents."
   [shown source after path]
   (loop [n 1]
     (let [there (source-at source path)
@@ -400,5 +484,16 @@
                      {:tags {0 "x"}}
                      [:tags 0])
      false)
+  ;=> true
+)
+
+^:rct/test
+(comment
+  (= (list-entered? :a (java.util.HashSet. [:a])) true)
+  ;=> true
+  (= (list-entered? 0 (java.util.ArrayList. ["a"])) true)
+  ;=> true
+  (= (must-match? :x (java.util.ArrayList. [:a :b]) (java.util.ArrayList.))
+     true)
   ;=> true
 )

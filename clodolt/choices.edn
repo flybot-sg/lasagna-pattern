@@ -43,6 +43,16 @@
    :choice/ticket "1-12"
    :choice/why "The ruling wants any matching length to be taken over an :opaque failure, while the mend's note wants every answer without an opaque value to stay as it was."}
 
+  {:choice/id #uuid "28937b8b-30f0-4b15-b4cc-80a6e9770888"
+   :choice/about [sg.flybot.lasagna.sync.visibility/alike? sg.flybot.lasagna.sync.visibility/as-clojure sg.flybot.lasagna.sync.visibility/lists-shown? sg.flybot.lasagna.sync.visibility/takes-new? sg.flybot.lasagna.sync.visibility/value-allowed?]
+   :choice/choice "Only when deciding whether a write is allowed. There, Java lists, sets and maps at any depth equal Clojure ones with the same contents. The general comparison, used for detecting changes, for what subscribers are sent and for digests, stays as it was. In some nested cases, such as a Java list inside a set or byte arrays inside a Java list, it can still call such values different. A write can therefore be allowed on a value that the rest of sync treats as different from the one the subscriber is shown."
+   :choice/number "choice-18"
+   :choice/others ["Change the general comparison, so that Java and Clojure collections with the same contents are the same value for replicas, pushes and digests too" "Turn Java collections into Clojure ones when a tree or source is read, so that no later comparison meets them" "Use the general comparison unchanged for writes too, and refuse a write in the nested cases where it says the values differ"]
+   :choice/question "When the server's data and what a subscriber is shown hold the same contents, but one uses a Java collection where the other uses a Clojure one, are they the same value everywhere in sync or only when deciding whether a write is allowed?"
+   :choice/state :stands
+   :choice/ticket "found-16"
+   :choice/why "The ruling says that a Java collection equals a Clojure one with the same contents, but speaks only of judging write permission. The mend's note says the general comparison is left unchanged so that replicas and digests are not affected, and that without the wider comparison some equal contents would be refused."}
+
   {:choice/id #uuid "4684c5ab-523b-41f5-89ca-b9bf16a7bbd2"
    :choice/about [sg.flybot.lasagna.remote.sync/encode-errors sg.flybot.lasagna.remote.sync/start]
    :choice/choice "It gets the general :encode error with the message \"Internal server error\", in place of the original one. The client is not told that its own message was malformed. The server's error handler is told only of the encoding failure, not of the original reason."
