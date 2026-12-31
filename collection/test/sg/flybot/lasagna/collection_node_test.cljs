@@ -1,19 +1,17 @@
-(ns sg.flybot.lasagna.collection-test
-  "The CLJS branches of collection. The RCT blocks test the rest, on CLJ and
-   CLR."
-  (:require
-   [clojure.test :refer [deftest is testing]]
-   [sg.flybot.lasagna.collection :as coll]))
+(ns sg.flybot.lasagna.collection-node-test
+  "The CLJS branches of collection; `collection-test` tests the rest."
+  (:require [clojure.test :refer [deftest is testing]]
+            [sg.flybot.lasagna.collection :as coll]))
 
 (def alice {:id 1 :name "Alice"})
+
 (def bob {:id 2 :name "Bob"})
 
-(defn- users []
-  (coll/collection (coll/atom-source {:initial [alice bob]})))
+(defn- users [] (coll/collection (coll/atom-source {:initial [alice bob]})))
 
 (deftest collection-read-test
-  (doseq [[label c] {"collection"   (users)
-                     "read-only"    (coll/read-only (users))
+  (doseq [[label c] {"collection" (users)
+                     "read-only" (coll/read-only (users))
                      "wrap-mutable" (coll/wrap-mutable (users) coll/mutate!)}]
     (testing label
       (is (= alice (get c {:id 1})))
@@ -37,8 +35,10 @@
     (is (true? (coll/run-key c [{:id 2} nil])))
     (is (= [1 3] (map :id c))))
   (testing "a read-only collection refuses a write"
-    (is (coll/error? (coll/run-key (coll/read-only (users)) [nil {:name "Eve"}]))))
+    (is (coll/error? (coll/run-key (coll/read-only (users))
+                                   [nil {:name "Eve"}]))))
   (testing "a wrapper runs its own function"
     (doseq [c [(users) (coll/lookup {:id 1})]]
       (is (= [nil {:name "Eve"}]
-             (coll/run-key (coll/wrap-mutable c (fn [_ q v] [q v])) [nil {:name "Eve"}]))))))
+             (coll/run-key (coll/wrap-mutable c (fn [_ q v] [q v]))
+                           [nil {:name "Eve"}]))))))
