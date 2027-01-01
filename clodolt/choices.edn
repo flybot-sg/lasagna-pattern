@@ -63,6 +63,16 @@
    :choice/ticket "1-49"
    :choice/why "The documentation says sync cannot tell a failure that passes from one that does not. The mend's note says that without these reads, readers of overlapping paths were served stale data in an outage, and a later outage beside a refused query would go unseen. It names the extra reads and reports as the cost."}
 
+  {:choice/id #uuid "1b6ee7f6-c2ba-4456-9e08-a71a8d19b2db"
+   :choice/about [sg.flybot.lasagna.pattern.schema/check-pattern! sg.flybot.lasagna.pattern.schema/check-steps]
+   :choice/choice "No. The made value is no longer trimmed, but the steps after it are still checked against the schema of the original data. Under a text schema, a list pattern on the groups of a :regex is therefore still refused, and a map pattern on the result of a function may ask only for keys the source schema declares. The value can be bound whole and taken apart in the body instead."
+   :choice/number "choice-55"
+   :choice/others ["Check nothing against the schema after a step that makes a new value" "Let the pattern state a schema of its own for the made value, and check later steps against that"]
+   :choice/question "Once a step of a pattern has made a new value, such as the groups of a regular expression, may the next steps take that value apart freely although a schema is given?"
+   :choice/state :stands
+   :choice/ticket "1-21"
+   :choice/why "The ruling speaks only of what an accepted pattern makes, and does not say which later steps are to be accepted. The mend passes the same schema on to every step of a chain and checks each for refusal, whether or not the value was made before it."}
+
   {:choice/id #uuid "1d4b7e31-2471-45cc-b153-26b4f387e9fd"
    :choice/about [sg.flybot.lasagna.pattern.impl/settles? sg.flybot.lasagna.pattern.impl/try-lengths]
    :choice/choice "Only if a test has already met a value that may not be looked into. Otherwise the search ends at once with the binding conflict, as before, even if another length would have matched or would have met such a value. The same pattern can therefore find a match in a list with an error value that it would not look for in a list without one."
@@ -144,6 +154,16 @@
    :choice/ticket "1-13"
    :choice/why "The ruling says $ holds every transformation but not in what kind of collection. More matches now rebuild a collection from replaced elements, so ones that gave an answer before could otherwise begin to throw."}
 
+  {:choice/id #uuid "5800465d-ee64-4ff7-82ba-39960a1f467c"
+   :choice/about [sg.flybot.lasagna.pattern.schema/makes? sg.flybot.lasagna.pattern.schema/mark-made sg.flybot.lasagna.pattern/match-fn]
+   :choice/choice "No. A default counts as something the pattern made, like the result of a function. It is kept whole in the variable and in $, even if its shape or keys do not fit what the schema declares at that place. Nothing warns of a default that does not fit. The documentation of match-fn now promises this, so users may come to rely on it."
+   :choice/number "choice-53"
+   :choice/others ["Keep only the results of :regex and :sub whole, and leave defaults out of the promise" "Refuse a pattern whose default does not fit the schema when it is compiled" "Trim a default to the schema, as if it had stood in the source data"]
+   :choice/question "When a schema is given and a pattern fills in a default for a missing value, is the default also limited to what the schema declares?"
+   :choice/state :stands
+   :choice/ticket "1-21"
+   :choice/why "The ruling speaks of transformations \"such as :regex or :sub\" that make a new value from declared data, and does not name defaults. The mend's documentation lists the :default of a variable among the transformations."}
+
   {:choice/id #uuid "58b625d1-7d50-46d8-b8c3-70c63f93a71c"
    :choice/about [sg.flybot.lasagna.sync.value/same-elements? sg.flybot.lasagna.sync.value/same-entries? sg.flybot.lasagna.sync.value/same-value? sg.flybot.lasagna.sync.value/same-walk? sg.flybot.lasagna.sync.value/unsorted sg.flybot.lasagna.sync.value/unsorted-keys]
    :choice/choice "No. Sorted sets and maps, at any depth, are compared by what they actually hold, as unsorted ones are, and their own ordering rule is never asked. A case-insensitive set holding \"a\" and one holding \"A\" are therefore different values, as are sorted sets holding 1 and 1.0, though they counted as the same before. Such a difference is now sent to subscribers as a change, and it makes a write there :forbidden when the subscriber's tree shows the other form."
@@ -153,6 +173,16 @@
    :choice/state :stands
    :choice/ticket "found-17"
    :choice/why "The ruling wants sets whose elements differ to be different in either order, but speaks of the types of the elements and not of a set's own idea of sameness. The mend's note counts taking 1 and 1.0, or \"a\" and \"A\", for the same as part of the same fault, and treats sorted maps like sorted sets."}
+
+  {:choice/id #uuid "5e4d55e8-c122-4278-9cbf-2a86caa4f339"
+   :choice/about [sg.flybot.lasagna.pattern.schema/check-steps sg.flybot.lasagna.pattern.schema/filtered-result sg.flybot.lasagna.pattern.schema/mark-made sg.flybot.lasagna.pattern.schema/restore-step sg.flybot.lasagna.pattern.schema/stand-in]
+   :choice/choice "Not in every case. Made values are recognised by a note in their metadata. One that cannot hold metadata can still be trimmed in $, without a failure, in two cases: when the whole pattern is a chain that goes on after it with a step that makes nothing new, or when only some alternatives of an :or make it and another step follows. This is named as a limit in the mend's note, but not in the documentation of match-fn, which promises that made values are kept whole."
+   :choice/number "choice-56"
+   :choice/others ["Carry what was made beside the value in the match result, so that its kind does not matter" "Refuse such patterns, or make the match fail, instead of trimming without a word" "State the limit in the public documentation" "Turn such values into Clojure collections, which can hold the note"]
+   :choice/question "Is a value made by a pattern kept whole in every case, also when it is of a kind that cannot carry a hidden note, such as a Java array?"
+   :choice/state :stands
+   :choice/ticket "1-21"
+   :choice/why "A note on the value also works where only the match decides whether something was made, as in an :or or a repeat. For values without metadata the mend uses a stand-in collection, which is taken away before the next step of a chain, so the note can be lost there."}
 
   {:choice/id #uuid "69db5a3f-f08c-4596-8755-bedacc2f8f73"
    :choice/about [sg.flybot.lasagna.pattern.schema/seal-source sg.flybot.lasagna.pattern.schema/source-trim]
@@ -235,6 +265,16 @@
    :choice/state :stands
    :choice/ticket "1-13"
    :choice/why "The ruling wants untouched elements to stay as they were and also wants $ to agree with the variables, and here the two pull apart. The mend's note says the converted form is what variables and later steps have always got, but is no transformation of the element, so it keeps both side by side."}
+
+  {:choice/id #uuid "892a18de-a943-486b-933c-57c6921d342e"
+   :choice/about [sg.flybot.lasagna.pattern.schema/function-input sg.flybot.lasagna.pattern.schema/needs-trim? sg.flybot.lasagna.pattern.schema/trim-kind sg.flybot.lasagna.pattern.schema/trim-step]
+   :choice/choice "No, not when a schema is given. What a :sub function gets is trimmed inside flagged values too, so fields the schema does not declare are missing, and a flagged value of a kind the schema does not declare there can become nil. A flagged data source is handed over as a limited view. A function that used to recognise or read such a value by its undeclared fields no longer can. The trim made for a predicate still leaves flagged values as they are."
+   :choice/number "choice-54"
+   :choice/others ["Hand flagged values over whole, and trim them in the function's result instead" "Make the match fail when a function would meet a flagged value with undeclared content" "Replace a flagged value by a marker that says only that something is there"]
+   :choice/question "When a pattern calls a function on data that holds a value flagged as not to be looked into (such as an error value), does the function see that value whole?"
+   :choice/state :stands
+   :choice/ticket "1-21"
+   :choice/why "The result of a function is no longer trimmed, and the ruling says that undeclared source data never comes out. The mend therefore removes everything undeclared before the function runs."}
 
   {:choice/id #uuid "8b1f67da-d495-48bd-bead-f6a86b86aecd"
    :choice/about [sg.flybot.lasagna.sync.lww/counter-cell sg.flybot.lasagna.sync.lww/merge-counters sg.flybot.lasagna.sync.lww/replica]
@@ -377,6 +417,17 @@
    :choice/state :stands
    :choice/ticket "1-47"
    :choice/why "The ruling says that reading is not an edit and that a pending edit wins over unchanged values, but it leaves open what holds when the source did change while the server was down. The canonical state is only in memory, so on a first read a changed value looks the same as an unchanged one, and the mend stamps both at time 0."}
+
+  {:choice/id #uuid "c6001ddd-e277-4af7-bbcc-ae86254e1ea4"
+   :choice/about [sg.flybot.lasagna.pattern.impl-test/match-fn-test]
+   :choice/choice "No. It said: (is (= {:a 0}
+It says now: (is (= {:a 0 :b 0}"
+   :choice/number "choice-57"
+   :choice/others ["It stays as it was, and a mend that goes against it is not kept."]
+   :choice/question "Does what the test or example at sg.flybot.lasagna.pattern.impl-test/match-fn-test said before still hold?"
+   :choice/state :stands
+   :choice/ticket "1-21"
+   :choice/why "All judges of the appeal found that it shows nothing but the fault that was ruled on, and that what it is changed to follows from the ruling. The assertion shows only that a map which :default puts in place of a declared nil loses its :b to the source's schema. That is the trimming of a transformation's new value that is ruled a fault. By the ruling the variable holds such a value \"whole, as they would without a schema\", which is {:a 0 :b 0}. Case v10 treats :default as such a transformation, and v6 keeps undeclared keys of a made map. The :b comes from the pattern and not from source data, and the changed assertion still tries a default that replaces a map under a schema. | The assertion shows only that a value the pattern itself makes, the :default put in place of a declared nil, is trimmed by the schema of the source value, which is the behaviour ruled a fault. By the ruling the variable holds such a value whole, as it would without a schema, and case v10 applies this to :default and v6 to a made map with an undeclared key. So ?m must be {:a 0 :b 0}; its :b is written in the pattern and is no source data, and the changed test still tries a default that replaces a map under a schema. | The assertion shows only that a value the pattern itself made, the :default {:a 0 :b 0} put in place of nil, is trimmed by the schema of the source value, which is the behaviour ruled a fault. The ruling says the variable holds such a new value \"whole, as they would without a schema\", and case v10 applies this to :default and v6 to a map with an undeclared key. So ?m must be {:a 0 :b 0}; the :b is written in the pattern and is no undeclared source data, and the changed test still tries a default that replaces a map under a schema."}
 
   {:choice/id #uuid "cd636974-1a5f-457b-b50a-82d76b7e7e5e"
    :choice/about [sg.flybot.lasagna.remote.client/read-response]

@@ -689,6 +689,47 @@
              (mark-looked-up {})
              (found-items m info (keys m) trim-child)))
 
+(defn- trim-collection
+  "Collection or lookup `value` of `kind`, see `value-kind`, trimmed to what
+   `schema` declares, each key as `(trim-key k schema)` gives it and each value or
+   element as `(trim-child v schema k)` does. Nil when `schema` declares none of
+   its kind. `lookup?` tells that its declared keys are read into a map, or those
+   that `:named` has. With `:read?`, a lookup whose keys `schema` cannot list
+   throws."
+  {:examples {[{:a 1 :z 0} {:a :number} :map false nil nil (fn [v _ _] v)] {:a
+                                                                              1}
+              [[1 2] (seq-of :number) :seq false nil nil (fn [v _ i] [i v])]
+                [[0 1] [1 2]]
+              [[1] :string :seq false nil nil nil] nil
+              [[1] :any :seq false nil nil nil] [1]}}
+  [value schema kind lookup? {:keys [named read?]} trim-key trim-child]
+  (let [data (clojure-data value)
+        resolved (info-of schema data)
+        {:keys [type valid-keys key-error child-schema] :as info}
+          (narrow resolved kind)
+        ks (if named (keys named) valid-keys)
+        listed (when (and lookup? (= :map type) ks) (read-keys value ks))
+        value (or listed value)
+        data (or listed data)]
+    (cond
+      (and read? (lookup-only? value) (= :map type) (or key-error child-schema))
+        (throw (ex-info "The schema does not list the keys of this lookup"
+                        {::unlisted true}))
+      (or (= type :any)
+          (and (lookup-only? value)
+               (if read? (= :map type) (#{:map :seq} type))))
+        value
+      (and (map? data) (= type :map))
+        (cond-> (if (declares? info)
+                  (trim-entries data info trim-key trim-child)
+                  value)
+          (and (map? value) (seq (:branches resolved)))
+            (vary-meta assoc ::branches (:branches resolved)))
+      (and (= :seq kind) (= type :seq))
+        (if child-schema
+          (trim-elements data child-schema trim-child read?)
+          value))))
+
 (defn ^:no-doc filter-by-schema
   "Trim `value` to what `schema` declares: a map to its declared keys, each key
    and value under its own schema, a seq or set element by element. A
@@ -709,7 +750,9 @@
    `:read?` all, at any depth: a source that lists its items becomes a vector,
    and an ILookup whose keys `schema` cannot list throws.
    `:source` (fn [source schema]) -> what stands for a source that lists its
-   items and is not read, at any depth, see `seal-source`."
+   items and is not read, at any depth, see `seal-source`.
+   `:whole` (fn [v]) -> [what stands for v] for a value, at any depth, that is no
+   source data but was made by the pattern, and so is not trimmed, else nil."
   {:examples {;; a map keeps its declared keys, each trimmed under its own schema
               [{:a {:b 1 :z 0} "s" 1} {:a {:b :number}}] (partial = {:a {:b 1}})
               ;; before a match, it keeps an opaque value and reads the keys of an ILookup
@@ -717,8 +760,9 @@
                 (partial = {:a :e :b {:c 1}})}}
   ([value schema] (filter-by-schema value schema nil))
   ([value schema opaque] (filter-by-schema value schema opaque nil))
-  ([value schema opaque {:keys [named read? source view] :as opts}]
-   (let [kept? (boolean (and opaque (opaque value)))
+  ([value schema opaque {:keys [named read? source view whole] :as opts}]
+   (let [made (when whole (whole value))
+         kept? (boolean (and opaque (opaque value)))
          looked-up (when-not kept? (looked-up-list value schema))
          everywhere (when (or read? source) opts)
          trim-key #(filter-by-schema %1 %2 opaque everywhere)
@@ -726,58 +770,104 @@
                       (filter-by-schema v
                                         s
                                         opaque
-                                        (or everywhere
-                                            (cond-> (get named k)
-                                              view (assoc :view view)))))
+                                        (cond-> (or everywhere
+                                                    (cond-> (get named k)
+                                                      view (assoc :view view)))
+                                          whole (assoc :whole whole))))
          value
            (if (and read? (source? value) (not kept?)) (vec (seq value)) value)
          lookup? (and opaque
                       (or (lookup-only? value) (and named (source? value))))
          kind (if lookup? :map (value-kind value))]
      (cond
+       made (first made)
        looked-up (trim-looked-up value looked-up trim-key trim-child)
        (or (nil? kind) kept?)
          (if (and source (source? value)) (source value schema) value)
        (and view named (source? value) (list-info? (get-schema-info schema)))
          (view value schema)
-       :else
-         (let [data (clojure-data value)
-               resolved (info-of schema data)
-               {:keys [type valid-keys key-error child-schema] :as info}
-                 (narrow resolved kind)
-               ks (if named (keys named) valid-keys)
-               listed (when (and lookup? (= :map type) ks) (read-keys value ks))
-               value (or listed value)
-               data (or listed data)]
-           (cond (and read?
-                      (lookup-only? value)
-                      (= :map type)
-                      (or key-error child-schema))
-                   (throw (ex-info
-                            "The schema does not list the keys of this lookup"
-                            {::unlisted true}))
-                 (or (= type :any)
-                     (and (lookup-only? value)
-                          (if read? (= :map type) (#{:map :seq} type))))
-                   value
-                 (and (map? data) (= type :map))
-                   (cond-> (if (declares? info)
-                             (trim-entries data info trim-key trim-child)
-                             value)
-                     (and (map? value) (seq (:branches resolved)))
-                       (vary-meta assoc ::branches (:branches resolved)))
-                 (and (= :seq kind) (= type :seq))
-                   (if child-schema
-                     (trim-elements data child-schema trim-child read?)
-                     value)))))))
+       :else (trim-collection value
+                              schema
+                              kind
+                              lookup?
+                              opts
+                              trim-key
+                              trim-child)))))
+
+(defn- made?
+  "Whether `v` is noted as made in the match of `token`, see `mark-made`. A note of
+   another match, which source data may bring along, does not count."
+  {:examples {[:t (with-meta [1] {::made :t})] true
+              [:t (with-meta [2] {::made :other})] false
+              [:t [3]] false
+              [:t "a"] false
+              [nil [3]] false}}
+  [token v]
+  (and (some? token) (= token (::made (meta v)))))
+
+(defn- stand-in
+  "A Clojure collection that can hold metadata, with the items of `v`, a collection
+   that cannot, or with `v` itself when that is no collection."
+  {:examples {[(first {:a 1})] #(and (= [:a 1] %)
+                                     (= {:k 1} (meta (with-meta % {:k 1}))))
+              [(to-array [1 2])] [1 2]
+              [(delay 1)] #(= 1 (count %))}}
+  [v]
+  (case (value-kind v)
+    (:map :seq) (if (coll? v) (into [] v) (clojure-data v))
+    [v]))
+
+(defn- mark-made
+  "`v`, a value that a :sub or :regex made in the match of `token`, with a note of
+   that in its metadata, which the trim of a result keeps whole and takes off, see
+   `unmark-made`. For a value that holds no metadata but that a trim could drop,
+   such as a host array, a `stand-in` with the note and the value itself. Any
+   other value is as it is."
+  {:examples
+     {[:t ["a@b" "a"]] #(and (= ["a@b" "a"] %) (made? :t %))
+      [:t (with-meta [1] {:k 1})] #(= {:k 1 ::made :t} (meta %))
+      ;; a note of an earlier match
+      [:t (with-meta [2] {::made :u ::stands-for 5})] #(= {::made :t} (meta %))
+      [:t (first {:a 1})] #(and (made? :t %) (= [:a 1] (::stands-for (meta %))))
+      [:t "a"] "a"
+      [:t nil] nil
+      [nil [3]] [3]}}
+  [token v]
+  (cond (or (nil? token) (made? token v)) v
+        (and (coll? v)
+             #?(:cljs (satisfies? IWithMeta v)
+                :default (instance? clojure.lang.IObj v)))
+          (vary-meta v #(assoc (dissoc % ::stands-for) ::made token))
+        (or (value-kind v) (and (source? v) (not (string? v))))
+          (with-meta (stand-in v) {::made token ::stands-for v})
+        :else v))
+
+(defn- still-made
+  "The `:whole` of `filter-by-schema` for a trim during the match of `token`: [v]
+   for a value noted as made, with its note, else nil."
+  {:examples {[:t (mark-made :t [1])] #(and (= [[1]] %) (made? :t (first %)))
+              [:t (mark-made :u [2])] nil
+              [:t [3]] nil
+              [:t nil] nil}}
+  [token v]
+  (when (made? token v) [v]))
+
+(def ^:private ^:dynamic *match*
+  "What the notes of the match that runs are told by, see `mark-made`, or nil."
+  nil)
 
 (defn- read-declared
   "`value` as a pattern may see it: what `schema` declares, with the data sources
-   read as `opts` of `filter-by-schema` say. A reduced reason when one cannot be
-   read."
+   read as `opts` of `filter-by-schema` say, and what a step before made whole. A
+   reduced reason when a source cannot be read."
   [value schema opaque opts]
-  (try (filter-by-schema value schema opaque opts)
-       (catch #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) e
+  (try (filter-by-schema value
+                         schema
+                         opaque
+                         (assoc opts :whole (partial still-made *match*)))
+       (catch #?(:cljs ExceptionInfo
+                 :default clojure.lang.ExceptionInfo)
+         e
          (if (::unlisted (ex-data e)) (reduced (ex-message e)) (throw e)))))
 
 (defn ^:no-doc filter-vars-by-schema
@@ -801,33 +891,168 @@
 
 (defn ^:no-doc same-declared?
   "Whether two bindings [sym value], each `sym` marked by `check-pattern!`,
-   hold the same value under the schemas of both."
+   hold the same value under the schemas of both. What a pattern made counts
+   whole."
   [[sym-a a] [sym-b b]]
   (let [schemas (keep (comp ::schema meta) [sym-a sym-b])
-        trim    #(reduce filter-by-schema % schemas)]
+        opts {:whole (partial still-made *match*)}
+        trim (fn [v] (reduce #(filter-by-schema %1 %2 nil opts) v schemas))]
     (boolean (and (seq schemas) (= (trim a) (trim b))))))
+
+(defn- filtered-failure
+  "`failure` without its :value, the data where the match failed, unless it is an
+   :opaque failure: then that is the value :opaque flagged."
+  {:examples {[{:reason "r" :value {:z 0}}] #(= {:reason "r" :value nil} %)
+              [{:matcher-type :opaque :value :e}]
+                #(= {:matcher-type :opaque :value :e} %)}}
+  [failure]
+  (cond-> failure (not= :opaque (:matcher-type failure)) (assoc :value nil)))
+
+(def ^:private made-schema
+  "The schema of a value that a :sub or :regex made: it hides nothing. Known by
+   identity, so that it is told from an :any that the source data is under."
+  (info {:type :any}))
+
+(defn- restore-made
+  "`v`, or the value that it stands for in the match of `token`, see `mark-made`."
+  {:examples {[:t (with-meta [1] {::made :t ::stands-for 5})] 5
+              [:t (with-meta [2] {::made :u ::stands-for 5})] [2]
+              [:t (mark-made :t [3])] #(and (= [3] %) (made? :t %))
+              [:t nil] nil}}
+  [token v]
+  (if (made? token v) (get (meta v) ::stands-for v) v))
+
+(defn- unmark-made
+  "`v` as the pattern made it in the match of `token`, without the note of
+   `mark-made`."
+  {:examples {[:t (mark-made :t [1])] #(and (= [1] %) (nil? (meta %)))
+              [:t (mark-made :t (with-meta [2] {:k 1}))] #(= {:k 1} (meta %))
+              [:t (with-meta [3] {::made :t ::stands-for 5})] 5
+              [:t 5] 5
+              [:t nil] nil}}
+  [token v]
+  (let [restored (restore-made token v)]
+    (if (made? token restored)
+      (with-meta restored (not-empty (dissoc (meta restored) ::made)))
+      restored)))
+
+(defn- whole-in
+  "The `:whole` of `filter-by-schema` for a value that leaves the match of `token`,
+   in its result or for a function: [v] without its note, see `unmark-made`, when
+   it is noted as made, else nil."
+  {:examples {[:t (mark-made :t [1])] #(and (= [[1]] %) (nil? (meta (first %))))
+              [:t (with-meta [2] {::made :t ::stands-for 5})] [5]
+              ;; noted by an earlier match
+              [:t (mark-made :u [3])] nil
+              [:t []] nil
+              [:t nil] nil}}
+  [token v]
+  (when (made? token v) [(unmark-made token v)]))
+
+(defn- refined-schema
+  "`schema` for a later trim of `value`, as when it is realized and its metadata
+   is lost: what `whole`, see `whole-in`, keeps in it is not trimmed then either.
+   Looks into `value` only where that trim does."
+  {:examples
+     {[["a@b"] :string vector] #(identical? made-schema %)
+      [{:email [1] :n 2} {:email :string :n :number} #(when (= [1] %) [%])]
+        #(= [:any :number] (map (comp form (:child-schema %)) [:email :n]))
+      [[[1] [2]] (seq-of :string) #(when (= [1] %) [%])]
+        #(= [:any :string] (map (comp form (:child-schema %)) [0 1]))
+      ["a" :string (constantly nil)] :string
+      [nil :string (constantly nil)] :string}}
+  [value schema whole]
+  (let [kind (value-kind value)
+        own
+          (when (and (coll? value) (not (set? value)) (not (looked-up? value)))
+            (narrow (info-of schema value) kind))
+        {:keys [type child-schema]} own
+        item #(if (= :map kind) (get value %) (nth value % nil))]
+    (cond (whole value) made-schema
+          (and child-schema (= kind type))
+            (info (assoc (dissoc own :resolve :by-value? :choices)
+                    :child-schema (fn [k]
+                                    (when-let [s (child-schema k)]
+                                      (refined-schema (item k) s whole)))))
+          :else schema)))
+
+(defn- refined-schemas
+  "`schemas` of the variables `vars`, each as `refined-schema` gives it where the
+   symbol is marked as one that may hold something made, see `mark-bound`."
+  {:examples {['{x {:a 1}} '{x {:a :number}} (constantly nil)]
+                (partial = '{x {:a :number}})
+              [{'x [1]} {(with-meta 'x {::refine? true}) :string} vector]
+                #(identical? made-schema (get % 'x))}}
+  [vars schemas whole]
+  (into {}
+        (map (fn [[sym s]] [sym
+                            (if (::refine? (meta sym))
+                              (refined-schema (get vars sym) s whole)
+                              s)]))
+        schemas))
+
+(defn- made-values
+  "The value in `vars` of the variable that is the whole pattern and binds a made
+   value, see `mark-bound`, in a vector: it is the value of the match too. Empty
+   when there is no such variable."
+  {:examples {[{(with-meta 'm {::result? true}) [1] 'n [2]}] [[1]]
+              [{'m [1]}] []
+              [{}] []}}
+  [vars]
+  (into [] (keep (fn [[sym v]] (when (::result? (meta sym)) v))) vars))
+
+(defn- filtered-result
+  "`result`, what the match of `token` gave, with its :val trimmed to `schema` and
+   each var to the schema its symbol is marked with, with `opts` of
+   `filter-by-schema`. What is noted as made in that match, and the value of a
+   var that is the whole pattern and binds a made one, stays whole without its
+   note. The schemas for a later trim of the vars are in the metadata, as
+   ::var-schemas."
+  {:examples {[{:val {:a [1] :b [2]} :vars {}} :t {:a :string :b :string} nil]
+                #(= {:val {:a nil :b nil} :vars {}} %)
+              [{:val {:a (mark-made :t [1]) :b (mark-made :u [3])} :vars {}} :t
+               {:a :string :b :string} nil]
+                #(= [{:val {:a [1] :b nil} :vars {}} nil]
+                    [% (meta (:a (:val %)))])
+              ;; the whole pattern is a variable
+              [{:val [1]
+                :vars {(with-meta 'm {::schema made-schema ::result? true})
+                         [1]}} :t :string nil]
+                #(= [{:val [1] :vars {'m [1]}} {'m made-schema}]
+                    [% (::var-schemas (meta %))])}}
+  [result token schema opts]
+  (let [vars (:vars result)
+        schemas (var-schemas (keys vars))
+        whole (partial whole-in token)
+        opts (assoc opts :whole whole)
+        made (made-values vars)]
+    (-> result
+        (update :val
+                #(if (seq made)
+                   (unmark-made token (first made))
+                   (filter-by-schema % schema nil opts)))
+        (update :vars filter-vars-by-schema schemas opts)
+        (vary-meta assoc ::var-schemas (refined-schemas vars schemas whole)))))
 
 (defn ^:no-doc wrap-with-schema-filter
   "Wrap matcher to filter :val by schema, and each var by the schema
-   `check-pattern!` marked its symbol with. Records those schemas as
-   ::var-schemas on the result's metadata. A failure loses its :value, the
-   data where the match failed, unless it is an :opaque failure: then its
-   :value is the value :opaque flagged. failure? checks for MatchFailure.
+   `check-pattern!` marked its symbol with. What a :sub or :regex made of the
+   data in this match stays whole in both, as the schema describes only the
+   data. Records the schemas of the vars as ::var-schemas on the result's
+   metadata, for a later trim that leaves made values whole too, see
+   `filtered-result`. A failure loses its :value, unless it is an :opaque
+   failure, see `filtered-failure`. failure? checks for MatchFailure.
    `opts` are options of `filter-by-schema`: without a `:source`, a data source
    in the result stays as it is, for a caller that realizes it and trims then."
   ([matcher schema failure?]
    (wrap-with-schema-filter matcher schema failure? nil))
   ([matcher schema failure? opts]
    (fn [mr]
-     (let [result (matcher mr)]
+     (let [token (volatile! nil) ; equal to no other
+           result (binding [*match* token] (matcher mr))]
        (if (failure? result)
-         (cond-> result
-           (not= :opaque (:matcher-type result)) (assoc :value nil))
-         (let [schemas (var-schemas (keys (:vars result)))]
-           (-> result
-               (update :val #(filter-by-schema % schema nil opts))
-               (update :vars filter-vars-by-schema schemas opts)
-               (vary-meta assoc ::var-schemas schemas))))))))
+         (filtered-failure result)
+         (filtered-result result token schema opts))))))
 
 ;;=============================================================================
 ;; Schema Validation
@@ -881,10 +1106,11 @@
 (defn- trim-other-kind
   "`value`, or what `schema` declares of it when it is a collection of another
    kind than `ptn-type`, :map or :seq: a :seq pattern reads the entries of a
-   map, and a :map pattern the items of a vector."
+   map, and a :map pattern the items of a vector. What a step before made stays
+   whole."
   [value ptn-type schema opaque]
   (if (= (value-kind value) ({:map :seq :seq :map} ptn-type))
-    (filter-by-schema value schema opaque)
+    (filter-by-schema value schema opaque {:whole (partial still-made *match*)})
     value))
 
 (defn- passes-trimmed?
@@ -1040,19 +1266,92 @@
                   [k (check child (when child-schema (child-schema k)) false)]))
         (partition 2 args)))
 
+(defn- may-make?
+  "Whether a :sub or :regex stands anywhere in core pattern `ptn`."
+  {:examples {['(? :map :a (? :or (? :regex r) (? :any))) seq?] true
+              ['(? :sub f) seq?] true
+              ['(? :map :a (? :any)) seq?] false
+              [:a seq?] false}}
+  [ptn core-pattern?]
+  (boolean (when (core-pattern? ptn)
+             (or (#{:sub :regex} (second ptn))
+                 (some #(may-make? % core-pattern?) (drop 2 ptn))))))
+
+(defn- vary-marked
+  "Checked pattern `ptn` with the metadata of the symbol that `mark-var` marked in
+   it, if any, as `(f metadata & args)` gives it."
+  {:examples {[(list '? :var (with-meta 'x {::schema :any})) assoc :k 1]
+                #(= [nil {::schema :any :k 1}] (map meta [(first %) (last %)]))
+              ['(? :map x y) assoc :k 1] #(= [nil nil] (map meta (drop 2 %)))}}
+  [ptn f & args]
+  (with-meta (apply list
+               (map #(if (and (symbol? %) (::schema (meta %)))
+                       (with-meta % (apply f (meta %) args))
+                       %)
+                 ptn))
+    (meta ptn)))
+
+(defn- makes?
+  "Whether what core pattern `ptn` passes on is always a value that a :sub or
+   :regex made, and no source data."
+  {:examples {['(? :regex r) seq?] true
+              ['(? :var x (? :-> (? :any) (? :sub f))) seq?] true
+              ;; trimmed, but not made
+              ['(? :pred f) seq?] false
+              ;; only one alternative, or a part, is made
+              ['(? :or (? :regex r) (? :any)) seq?] false
+              ['(? :map :a (? :regex r)) seq?] false
+              ['x seq?] false}}
+  [ptn core-pattern?]
+  (let [[_ ptn-type & args] (when (core-pattern? ptn) ptn)]
+    (case ptn-type
+      (:sub :regex) true
+      (:var :->) (boolean (some #(makes? % core-pattern?) args))
+      false)))
+
+(defn- trimmed-after
+  "What is known of the value of a chain after step `ptn`, when `trimmed?` was
+   known before it: :within in a made value, :made when a step made it, true when
+   it is trimmed, else false."
+  {:examples {[false '(? :any) seq?] false
+              [false '(? :pred f) seq?] true
+              [true '(? :any) seq?] true
+              [false '(? :regex r) seq?] :made
+              [true '(? :sub f) seq?] :made
+              [:made '(? :any) seq?] :made
+              [:within '(? :sub f) seq?] :within}}
+  [trimmed? ptn core-pattern?]
+  (cond (#{:made :within} trimmed?) trimmed?
+        (makes? ptn core-pattern?) :made
+        :else (or trimmed? (passes-trimmed? ptn core-pattern?))))
+
+(def ^:private restore-step
+  "The step of a chain that gives the next one a made value itself, and not what
+   stands for it, see `restore-made`."
+  (list '? :update #(restore-made *match* %)))
+
 (defn- check-steps
   "The steps `ptns` of a chain, each checked by `(check pattern schema trimmed?)`.
    A step is trimmed when the chain is, or when `passes-trimmed?` says so of one
-   before it."
+   before it. It is :made from the first step on that makes a new value, see
+   `trimmed-after`. Once a step may have made one, `restore-step` comes before
+   each other, and a variable that is a step is marked with ::refine?, see
+   `mark-bound`: its value may be made, though not by its own pattern."
   {:examples {[['(? :pred) '(? :any)] :number seq? false vector]
                 [['(? :pred) :number false] ['(? :any) :number true]]
               [['(? :any) '(? :any)] :number seq? false vector]
                 [['(? :any) :number false] ['(? :any) :number false]]}}
   [ptns schema core-pattern? trimmed? check]
-  (first (reduce (fn [[checked trimmed?] x]
-                   [(conj checked (check x schema trimmed?))
-                    (or trimmed? (passes-trimmed? x core-pattern?))])
-           [[] trimmed?]
+  (first (reduce (fn [[checked trimmed? maybe-made?] x]
+                   (let [step (check x schema trimmed?)]
+                     [(if maybe-made?
+                        (conj checked
+                              restore-step
+                              (vary-marked step assoc ::refine? true))
+                        (conj checked step))
+                      (trimmed-after trimmed? x core-pattern?)
+                      (or maybe-made? (may-make? x core-pattern?))]))
+           [[] trimmed? false]
            ptns)))
 
 (defn- kind-refusal
@@ -1157,9 +1456,9 @@
   [[_ ptn-type :as ptn] {:keys [type resolve] :as info} items? var-len]
   (let [collection? (#{:map :seq} ptn-type)
         typed? (not= :any type)]
-    (cond (and typed?
-               (or (#{:pred :sub} ptn-type)
-                   (not= ptn-type (whole-value-type ptn))))
+    (cond (and typed? (= :sub ptn-type)) :function-input
+          (and typed?
+               (or (= :pred ptn-type) (not= ptn-type (whole-value-type ptn))))
             :read-all
           (and items? (or resolve (:positional? (narrow info :seq)))) :seal
           (or var-len (and resolve collection?)) :read-named
@@ -1444,9 +1743,32 @@
   [value schema opaque]
   (filter-by-schema value schema opaque {:source #(seal-source %1 %2 opaque)}))
 
+(defn- function-input
+  "`value` as the function of a :sub may see it: its result is not trimmed, so
+   nothing that `schema` does not declare may be in it, also not within a value
+   that `opaque` flags. Data sources are read, but for a flagged one, which is
+   sealed. What a step before made is whole and without its note. A reduced
+   reason when a source cannot be read."
+  {:examples {[{:a 1 :z 0} {:a :number} (constantly false)] #(= {:a 1} %)
+              ;; within a flagged value
+              [{:a {:op true :b 1}} {:a {:b :number}} #(and (map? %) (:op %))]
+                #(= {:a {:b 1}} %)
+              [[1] :string (constantly false)] nil
+              [nil :string (constantly false)] nil}}
+  [value schema opaque]
+  (let [read (read-declared value schema opaque {:read? true})]
+    (if (reduced? read)
+      read
+      (filter-by-schema read
+                        schema
+                        nil
+                        {:source #(seal-source %1 %2)
+                         :whole (partial whole-in *match*)}))))
+
 (defn- trim-step
   "The pattern that trims a value to `schema` before core pattern `ptn` meets it,
    or nil without a `kind`, as `trim-kind` gives it:
+   `:function-input` leaves nothing undeclared for a :sub, see `function-input`.
    `:read-all` reads the data sources in it too.
    `:seal` gives the sealed view of a source, see `seal-list`.
    `:read-named` reads a source as far as `ptn` does. With `views?`, one that
@@ -1462,6 +1784,7 @@
                 #(= [{:a 1}] ((nth % 2) [{:a 1 :b 2}]))}}
   [kind ptn schema opaque core-pattern? views?]
   (let [trim (case kind
+               :function-input #(function-input % schema opaque)
                :read-all #(read-declared % schema opaque {:read? true})
                :seal #(seal-list % schema opaque)
                :read-named
@@ -1474,11 +1797,155 @@
                nil)]
     (when trim (list '? :update trim))))
 
+(defn- mark-bound
+  "`checked`, core pattern `ptn` with its parts checked, with the symbol it binds
+   marked, see `mark-var`: with `made-schema` when the value it meets is `made?` or
+   it makes one, else with `schema`, and with ::refine? when only the match tells
+   what in the value is made. ::result? tells that the variable gives the made
+   value it binds as the value of the match: `with-made-step` takes it off a
+   variable within another pattern."
+  {:examples
+     {['(? :var x (? :regex r)) '(? :var x (? :regex r)) :string seq? false]
+        #(= [true true]
+            ((juxt (comp (partial identical? made-schema) ::schema) ::result?)
+              (meta (nth % 2))))
+      ['(? :var x (? :any)) '(? :var x (? :any)) :string seq? true]
+        #(= {::schema made-schema} (meta (nth % 2)))
+      ['(? :var x (? :any)) '(? :var x (? :any)) :string seq? false]
+        #(= {::schema :string} (meta (nth % 2)))
+      ['(? :var x (? :or (? :regex r) (? :any)))
+       '(? :var x (? :or (? :regex r) (? :any))) :string seq? false]
+        #(= {::schema :string ::refine? true} (meta (nth % 2)))}}
+  [checked ptn schema core-pattern? made?]
+  (cond (makes? ptn core-pattern?)
+          (vary-marked (mark-var checked made-schema) assoc ::result? true)
+        made? (mark-var checked made-schema)
+        (may-make? ptn core-pattern?)
+          (vary-marked (mark-var checked schema) assoc ::refine? true)
+        :else (mark-var checked schema)))
+
+(def ^:private made-step
+  "The step of a chain that notes its value as made, see `mark-made`."
+  (list '? :update #(mark-made *match* %)))
+
+(defn- with-made-step
+  "`checked`, the checked form of `ptn`, a part of another pattern. With `noted?`,
+   followed by `made-step` when `ptn` is a variable or chain that gives a made
+   value: a variable does not note its value itself, see `without-made-step`, and
+   a chain may have lost the note."
+  {:examples {['(? :var x (? :regex r)) '(? :var x (? :regex r)) seq? true]
+                #(= (list '? :-> '(? :var x (? :regex r)) made-step) %)
+              ['(? :var x (? :regex r)) '(? :var x (? :regex r)) seq? false]
+                '(? :var x (? :regex r))
+              ;; no longer the variable that gives the value of the match
+              [(list '?
+                     :var
+                     (with-meta 'y {::schema :any ::result? true})
+                     '(? :regex r)) '(? :var y (? :regex r)) seq? false]
+                #(= {::schema :any} (meta (nth % 2)))
+              ['(? :var x (? :any)) '(? :var x (? :any)) seq? true]
+                '(? :var x (? :any))
+              [:a :a seq? true] :a}}
+  [checked ptn core-pattern? noted?]
+  (let [ptn-type (when (makes? ptn core-pattern?) (second ptn))
+        inner
+          (if (= :var ptn-type) (vary-marked checked dissoc ::result?) checked)]
+    (if (and noted? (#{:var :->} ptn-type))
+      (list '? :-> inner made-step)
+      inner)))
+
+(defn- needs-trim?
+  "Whether a pattern of `ptn-type` trims its value itself, when `trimmed?` is
+   known of it, see `trimmed-after`. A :sub does unless the value is made: the
+   trim for a :pred leaves flagged values as they are."
+  {:examples {[:pred false] true
+              [:pred true] false
+              [:pred :made] false
+              [:sub true] true
+              [:sub :made] false
+              [:sub :within] false}}
+  [ptn-type trimmed?]
+  (or (not trimmed?) (and (= :sub ptn-type) (true? trimmed?))))
+
+(defn- with-steps
+  "Checked pattern `checked` of `ptn-type` after step `trim`, if any, and, with
+   `noted?`, before `made-step` when it makes a value."
+  {:examples {['(? :any) :any nil true] '(? :any)
+              ['(? :pred f) :pred '(? :update t) true]
+                '(? :-> (? :update t) (? :pred f))
+              ['(? :regex r) :regex nil true]
+                #(= (list '? :-> '(? :regex r) made-step) %)
+              ['(? :regex r) :regex nil false] '(? :regex r)
+              ['(? :sub f) :sub '(? :update t) true]
+                #(= (list '? :-> '(? :update t) '(? :sub f) made-step) %)}}
+  [checked ptn-type trim noted?]
+  (let [steps (cond-> (if trim [trim checked] [checked])
+                (and noted? (#{:sub :regex} ptn-type)) (conj made-step))]
+    (if (next steps) (apply list '? :-> steps) checked)))
+
+(defn- without-made-step
+  "Checked pattern `ptn` without a `made-step` at its end: the symbol of the
+   variable that binds its value tells that it is made."
+  {:examples {[(list '? :-> '(? :regex r) made-step)] '(? :regex r)
+              [(list '? :-> '(? :any) '(? :sub f) made-step)]
+                '(? :-> (? :any) (? :sub f))
+              ['(? :any)] '(? :any)
+              ['x] 'x}}
+  [ptn]
+  (if (and (seq? ptn) (identical? made-step (last ptn)))
+    (let [steps (butlast (drop 2 ptn))]
+      (if (next steps) (apply list '? :-> steps) (first steps)))
+    ptn))
+
+(defn- check-parts
+  "The arguments of core pattern `ptn`, each that is a pattern checked by
+   `(check pattern schema trimmed?)` under what it meets: in a map or seq pattern
+   what `declared`, the info of the map or list, has for it, else `schema`, that
+   of the value of `ptn`. For `var-len` see `element-schemas`, for `trimmed?`
+   `trimmed-after`."
+  {:examples {['(? :var x (? :any)) :string nil nil seq? false (fn [p _ _] p)]
+                '[x (? :any)]
+              ['(? :-> (? :pred f) (? :any)) :string nil nil seq? false vector]
+                '[[(? :pred f) :string false] [(? :any) :string true]]
+              ['(? :map :a (? :any)) {:a :number}
+               {:valid-keys #{:a} :child-schema {:a :number}} nil seq? false
+               vector]
+                '[:a [(? :any) :number false]]
+              ;; data to compare
+              ['(? :val 1) :number nil nil seq? false nil] [1]}}
+  [[_ ptn-type & args] schema declared var-len core-pattern? trimmed? check]
+  (case ptn-type
+    :map (check-entries! args declared check)
+    :seq (check-elements! args declared var-len schema core-pattern? check)
+    :val args
+    :-> (check-steps args schema core-pattern? trimmed? check)
+    :var (mapv #(without-made-step (check % schema trimmed?)) args)
+    ;; Other pattern types meet the same value
+    (mapv #(check % schema trimmed?) args)))
+
+(defn- part-trimmed
+  "What is known, see `trimmed-after`, of the value that a part of a pattern of
+   `ptn-type` meets, when `trimmed?` is known of the value of the pattern, and
+   `part-trimmed?` of the part alone: what is in a made value is :within it."
+  {:examples {[:map false false] false
+              [:-> false :made] :made
+              [:map :made false] :within
+              [:seq :within false] :within
+              [:or :made :made] :made
+              [:or :within :within] :within
+              [:map true false] false}}
+  [ptn-type trimmed? part-trimmed?]
+  (cond (not (#{:made :within} trimmed?)) part-trimmed?
+        (#{:map :seq} ptn-type) :within
+        :else trimmed?))
+
 (defn ^:no-doc check-pattern!
   "Validate pattern against schema. Throws on violation.
    Returns the pattern, the symbol of each variable marked with the schema of
-   the value it binds (see `mark-var`). In it, these patterns trim their value
-   before matching, so they see only what the schema declares:
+   the value it binds (see `mark-bound`), and a value that a :sub or :regex makes
+   noted as made (see `mark-made`): the schema limits the data that it is made
+   from, not the value. In it, these patterns trim their value before matching,
+   so they see only what the schema declares:
    - a seq pattern with a variable-length element against a positional
      schema. From that element on, each element meets the union of the
      positions it may hold.
@@ -1488,9 +1955,12 @@
      variable is marked with what all alternatives declare.
    - one that compares a collection or calls a function on its value. It reads
      the data sources too. In a chain, it does not trim again what
-     `passes-trimmed?` says a step before trimmed or made.
+     `passes-trimmed?` says a step before trimmed or made, but for a :sub, see
+     `needs-trim?`.
    core-pattern? checks if x is a (? :type ...) pattern, and opaque flags the
-   values that trim keeps. trimmed? tells that the value is trimmed already.
+   values that trim keeps. trimmed? tells that the value is trimmed already. It
+   is :made for one that a step before made, of which no part is trimmed, and
+   :within for what is in such a value, which needs no note of its own.
    views? tells that the caller shows data sources as views, see `seal-source`.
    Only then may a map pattern look up items where the schema declares a list,
    by position or by a map of fields that the items declare, see
@@ -1517,30 +1987,26 @@
            declared (if items? (items-info info) (narrow info ptn-type))
            var-len (when (and (:positional? declared) (= :seq ptn-type))
                      (first-var-length ptn core-pattern?))
-           check #(check-pattern! %1 %2 core-pattern? opaque %3 views?)
-           checked (case ptn-type
-                     :map (check-entries! args declared check)
-                     :seq (check-elements! args
-                                           declared
-                                           var-len
-                                           schema
-                                           core-pattern?
-                                           check)
-                     :val args
-                     :-> (check-steps args schema core-pattern? trimmed? check)
-                     ;; Other pattern types meet the same value
-                     (mapv #(check % schema trimmed?) args))
-           checked-ptn
-             (cond-> (mark-var (with-meta (apply list '? ptn-type checked)
-                                 (meta ptn))
-                               schema)
-               items? (lookup-pattern opaque
-                                      (kind-refusal ptn-type (:type info))))
-           trim (when-not trimmed?
-                  (trim-step (trim-kind ptn info items? var-len)
-                             ptn
-                             schema
-                             opaque
-                             core-pattern?
-                             views?))]
-       (if trim (list '? :-> trim checked-ptn) checked-ptn)))))
+           made? (boolean (#{:made :within} trimmed?))
+           check (fn [part s known]
+                   (let [known (part-trimmed ptn-type trimmed? known)
+                         noted? (and s (not= :within known))]
+                     (-> part
+                         (check-pattern! s core-pattern? opaque known views?)
+                         (with-made-step part core-pattern? noted?))))
+           parts (check-parts ptn
+                              schema
+                              declared
+                              var-len
+                              core-pattern?
+                              trimmed?
+                              check)
+           checked (with-meta (apply list '? ptn-type parts) (meta ptn))
+           refusal (when items? (kind-refusal ptn-type (:type info)))
+           kind (when (needs-trim? ptn-type trimmed?)
+                  (trim-kind ptn info items? var-len))
+           trim (trim-step kind ptn schema opaque core-pattern? views?)]
+       (-> checked
+           (mark-bound ptn schema core-pattern? made?)
+           (cond-> items? (lookup-pattern opaque refusal))
+           (with-steps ptn-type trim (not= :within trimmed?)))))))

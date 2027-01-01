@@ -259,3 +259,25 @@
                                 {:schema {:user {:name :string}}})
                        {:user user}))
                    ["alice" nil]))))
+
+#?(:clj (t/deftest match-fn-kept-4
+          (t/is (= ((match-fn (? :var ?m (? :regex #"(.+)@(.+)"))
+                              {:variable ?m :whole $}
+                              {:schema :string})
+                     "a@b")
+                   {:variable ["a@b" "a" "b"] :whole ["a@b" "a" "b"]}))))
+
+#?(:clj (t/deftest match-fn-kept-5
+          (t/is (= ((match-fn {:email (? :var ?m (? :regex #"(.+)@(.+)"))}
+                              ?m
+                              {:schema {:email :string}})
+                     {:email "a@b"})
+                   ["a@b" "a" "b"]))))
+
+#?(:clj (t/deftest match-fn-kept-6
+          (t/is (= ((match-fn {:email (?m :default [])}
+                              {:variable ?m :whole $}
+                              {:schema {:email :string}})
+                     {:email nil})
+                   ((match-fn {:email (?m :default [])} {:variable ?m :whole $})
+                     {:email nil})))))

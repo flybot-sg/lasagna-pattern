@@ -77,7 +77,11 @@
      :schema  - what the data may contain: (pm/schema <Malli schema>), where pm
                 is sg.flybot.lasagna.pattern.malli, or a plain map such as
                 {:name :string}. A pattern that asks for anything else is
-                refused, and the result keeps only what the schema declares.
+                refused, and of the source data the result keeps only what the
+                schema declares. A value that a transformation such as :regex,
+                :sub or the :default of a variable makes from it is kept whole
+                in the variables and in $, as without a schema. The functions
+                of a :sub and a :when get only what the schema declares.
                 An object that lists its items and is no Clojure collection
                 comes out as a view that lists and looks up only that; one
                 that can only be looked up in stays as it is.
@@ -105,6 +109,11 @@
      ;; With a schema
      ((match-fn {:user ?u} ?u {:schema (pm/schema [:map [:user [:map [:name :string]]]])})
       {:user {:name \"alice\" :age 30}}) ;=> {:name \"alice\"}
+
+     ;; The schema describes the source data, not what a pattern makes of it
+     ((match-fn {:email (? :var ?m (? :regex #\"(.+)@(.+)\"))} ?m
+                {:schema {:email :string}})
+      {:email \"a@b\"}) ;=> [\"a@b\" \"a\" \"b\"]
 
    Failure handling:
      (let [result ((match-fn {:x ?x} ?x) \"bad\")]

@@ -964,7 +964,7 @@
        (is (= {:a 1}
               ((match-fn (?x :when #(= {:a 1} %)) ?x {:schema {:a :number}})
                 {:a 1 :b 2})))
-       (is (= {:a 0}
+       (is (= {:a 0 :b 0}
               ((match-fn {:m (?m :default {:a 0 :b 0})}
                          ?m
                          {:schema {:m {:a :number}}})
