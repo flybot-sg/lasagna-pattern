@@ -2602,28 +2602,38 @@
                    [false :forbidden "Log in first"]))))
 
 #?(:clj (t/deftest subscribe-kept-1
-          (t/is (= (let [q {:pattern '{:n ?n}}
-                         [reg m1]
-                           (subscribe (registry) :s (assoc q :data {:n 1}))
-                         c (reduce receive (client) m1)
-                         held (:version (view c :s))
-                         [reg _lost] (subscribe reg :s (assoc q :data {:n 2}))
-                         [_ m] (subscribe reg
-                                          :s
-                                          (assoc q
-                                            :data {:n 2}
-                                            :version held))
-                         c (reduce receive c m)]
-                     {:answer (mapv :type m) :result (:result (view c :s))})
-                   '{:answer [:snapshot] :result {n 2}}))))
+          (t/is
+            (= (let [q {:pattern '{:n ?n}}
+                     [reg m1] (subscribe (registry)
+                                         :s
+                                         (assoc q
+                                           :data {:n 1}
+                                           :start 7))
+                     c (reduce receive (client) m1)
+                     held (:version (view c :s))
+                     [reg _lost] (subscribe reg
+                                            :s
+                                            (assoc q
+                                              :data {:n 2}
+                                              :start 20))
+                     [_ m] (subscribe reg
+                                      :s
+                                      (assoc q
+                                        :data {:n 2}
+                                        :version held
+                                        :start 40))
+                     c (reduce receive c m)]
+                 {:answer (mapv :type m) :result (:result (view c :s))})
+               '{:answer [:snapshot] :result {n 2}}))))
 
 #?(:clj (t/deftest subscribe-kept-2
           (t/is (= (let [db (atom {:n 1})
                          q {:pattern '{:n ?n} :data (fn [] @db)}
-                         [_ m1] (subscribe (registry) :s q)
+                         [_ m1] (subscribe (registry) :s (assoc q :start 7))
                          c (reduce receive (client) m1)
                          _ (reset! db {:n 2})
-                         [reg _lost] (subscribe (registry) :s q)
+                         [reg _lost]
+                           (subscribe (registry) :s (assoc q :start 20))
                          _ (reset! db {:n 3})
                          [_ m] (notify reg)
                          c (reduce receive c m)]
@@ -2632,19 +2642,52 @@
                       :stale? (boolean (:stale? (view c :s)))})
                    '{:sent [:push] :result {n 1} :stale? true}))))
 
-#?(:clj (t/deftest subscribe-kept-3
-          (t/is (= (let [db (atom {:n 1 :m 5})
-                         data (fn [] @db)
-                         [reg m1] (subscribe (registry)
-                                             :s
-                                             {:pattern '{:n ?n} :data data})
-                         c (reduce receive (client) m1)
-                         [reg _lost]
-                           (subscribe reg :s {:pattern '{:m ?m} :data data})
-                         _ (swap! db assoc :m 6)
-                         [_ m] (notify reg)
-                         c (reduce receive c m)]
-                     {:sent (mapv :type m)
-                      :result (:result (view c :s))
-                      :stale? (boolean (:stale? (view c :s)))})
-                   '{:sent [:push] :result {n 1} :stale? true}))))
+#?(:clj
+     (t/deftest subscribe-kept-3
+       (t/is
+         (= (let [db (atom {:n 1 :m 5})
+                  data (fn [] @db)
+                  [reg m1] (subscribe (registry)
+                                      :s
+                                      {:pattern '{:n ?n} :data data :start 7})
+                  c (reduce receive (client) m1)
+                  [reg _lost]
+                    (subscribe reg :s {:pattern '{:m ?m} :data data :start 20})
+                  _ (swap! db assoc :m 6)
+                  [_ m] (notify reg)
+                  c (reduce receive c m)]
+              {:sent (mapv :type m)
+               :result (:result (view c :s))
+               :stale? (boolean (:stale? (view c :s)))})
+            '{:sent [:push] :result {n 1} :stale? true}))))
+
+#?(:clj (t/deftest handle-kept-1
+          (t/is (= (let [v (fn [s]
+                             (-> (subscribe
+                                   (registry)
+                                   :s
+                                   {:pattern '{:a ?a} :data {:a 1} :start s})
+                                 second
+                                 first
+                                 :version))]
+                     (= (v 7) (v 7)))
+                   true))))
+
+#?(:clj (t/deftest handle-kept-2
+          (t/is
+            (= (let [[reg _] (subscribe
+                               (registry)
+                               :s
+                               {:pattern '{:a ?a} :data {:a 1} :start 7})]
+                 (= 7 (get-in reg [:sg.flybot.lasagna.sync/subs :s :version])))
+               true))))
+
+#?(:clj (t/deftest handle-kept-3
+          (t/is
+            (= (let [[_ [m]]
+                       (subscribe
+                         (registry {:history (memory-history)})
+                         :s
+                         {:pattern '{:a ?a} :data {:a 1} :version 50 :start 7})]
+                 [(:type m) (:version m)])
+               [:snapshot 7]))))

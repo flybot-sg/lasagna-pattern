@@ -56,7 +56,8 @@
 
    ;; server
    (let [[reg msgs] (subscribe (registry) :s1 {:pattern '{:posts ?posts}
-                                               :data    #(deref db)})]
+                                               :data    #(deref db)
+                                               :start   (rand-int 1000000000)})]
      ;; send msgs to the client, keep reg
      )
 
@@ -68,7 +69,10 @@
    (reduce receive (client) msgs)
    ```
 
-   Versions are opaque: each new subscription starts at a random number.
+   Versions are opaque to a client. Those of a new subscription start at the
+   number the caller of `subscribe` gives; nothing here is drawn at random, so
+   the same calls give the same registry and messages.
+   `sg.flybot.lasagna.sync.server` gives a random one.
 
    Messages are data, and sending them is the caller's job."
   (:require [sg.flybot.lasagna.sync.evaluation :as evaluation]
@@ -632,22 +636,19 @@
                                                   sub-opts
                                                   msgs))
 
-(defn- start-at
-  "The integer that the versions of a new subscription are counted from, for
-   `r`, a number from 0 up to but not including 1: from 0 up to but not
-   including 2^52, so that the versions counted from it stay exact in
-   ClojureScript too."
-  {:examples
-     {[0.0] 0 [0.5] 2251799813685248 [0.9999999999999999] 4503599627370495}}
-  [r]
-  (long (* r 4503599627370496)))
-
-(defn- new-start
-  "A random `start-at`, drawn for each new subscription: a registry cannot know
-   which versions another gave, e.g. before a restart, so the numbers
-   themselves have to differ."
-  []
-  (start-at (rand)))
+(defn- counted-from
+  "`sub-opts` with the `:start` that `sync.result` and `sync.replication`
+   count from, whose first version is the one after it, for the `:start` that
+   `subscribe` is given, which is the first version itself. Nothing is drawn
+   where it is missing: the first version is then always 1."
+  {:examples {[{:data {:a 1} :start 7}] {:data {:a 1} :start 6}
+              [{:start 1}] {:start 0}
+              [{:start 0}] {:start -1}
+              [{:start 4503599627370495}] {:start 4503599627370494}
+              [{:start nil}] {:start 0}
+              [{}] {:start 0}}}
+  [sub-opts]
+  (update sub-opts :start (fnil dec 1)))
 
 (defn subscribe
   "Add subscription `id` and evaluate it once. Returns `[registry messages]`,
@@ -659,6 +660,9 @@
    - `:data`    — the subscriber's own data tree, or a no-arg function
                   returning it (e.g. rebuilding a role tree from a session).
                   Structural authorization applies exactly as for a pull.
+   - `:start`   — required: an integer, the first version of a new
+                  subscription, exactly as given. Not used when the
+                  subscription is resumed, which keeps the version held.
    - `:mode`    — `:view` (default) or `:replica`
    - `:scope`   — `:replica` only: the path in `:data` the subscription
                   works in, e.g. `[:member]`. The pattern and all replica
@@ -676,12 +680,19 @@
                   built is otherwise told nothing, and caught up with a
                   snapshot once it can be (see #51).
 
-   A version is an opaque number that the server gives. Do not rely on it to
+   A version is an opaque number to the client. It must not rely on it to
    start at 1 or to count 1, 2, 3, only on a push naming as its `:base` the
-   version it follows. Each new subscription starts at a random number, so
-   that a version held from an earlier one under the same id, e.g. from before
-   a restart, an unsubscribe or a replacement, is not taken for one of its
-   own: a client that asks with it gets a snapshot.
+   version it follows.
+
+   Nothing is drawn at random here: the same call on the same registry, with
+   the same data, gives the same registry and messages, so tests and replays
+   can repeat the numbers. A registry cannot know which versions another gave,
+   so it is for the caller to give a fresh `:start`, e.g. a random one, where
+   a version held from an earlier subscription under the same id, e.g. from
+   before a restart, an unsubscribe or a replacement, must not be taken for
+   one of the new: a client that asks with it then gets a snapshot. A
+   `:start` left out is not refused and not made up for: the first version is
+   then always 1, with nothing to tell it from an earlier one.
 
    A `:view` subscription is sent results and `ViewDelta`s. A `:replica`
    subscription is sent the canonical replica state under its read-set,
@@ -707,7 +718,7 @@
                       {}
                       (assoc opts :sg.flybot.lasagna.sync/context {:sub id})))
           reg (update reg :sg.flybot.lasagna.sync/subs dissoc id)
-          sub-opts (assoc sub-opts :start (new-start))]
+          sub-opts (counted-from sub-opts)]
       (cond
         (not matcher)
           [reg
@@ -975,7 +986,9 @@
 
    Client messages:
    - `{:type :subscribe :sub id :pattern p :mode m? :scope s? :version v? :retry r?}` — needs
-     `:data`, the subscriber's own data tree (or a no-arg fn returning it)
+     `:data`, the subscriber's own data tree (or a no-arg fn returning it),
+     and beside it `:start`, the first version of a new subscription: the
+     caller's to give, not the client's (see `subscribe`)
    - `{:type :unsubscribe :sub id}`
    - `{:type :resync :sub id}`
 
@@ -986,7 +999,7 @@
    A `:change` needs an accept step: use `propose` / `commit` / `reject`, or
    `sg.flybot.lasagna.sync.server`, which does that for you."
   ([reg msg] (handle reg msg {}))
-  ([reg msg {:keys [data]}]
+  ([reg msg {:keys [data start]}]
    (if-let [answer (message/refusal msg :error)]
      [reg [answer]]
      (let [{:keys [type sub pattern mode scope version retry]} msg]
@@ -995,6 +1008,7 @@
                                sub
                                {:pattern pattern
                                 :data data
+                                :start start
                                 :mode mode
                                 :scope scope
                                 :version version

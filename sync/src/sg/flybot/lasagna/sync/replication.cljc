@@ -265,8 +265,24 @@
                    (read-source fns parted reads nil))]
     [reg (into m0 m1)]))
 
+(defn- not-yet-sent
+  "The subscription `sub`, just added, whose first snapshot could not be
+   sent: as if it missed a push, and holding the number before its first
+   version, since it has given none yet. Whatever sends the snapshot later
+   counts on by one, so the first version its client gets is still the first
+   one of the subscription."
+  {:examples {[{:version 7}] {:version 6 :missed? true}
+              [{:version 0}] {:version -1 :missed? true}
+              [{:mode :replica :version 1 :retry? true}]
+                {:mode :replica :version 0 :retry? true :missed? true}}}
+  [sub]
+  (-> sub
+      (update :version dec)
+      (assoc :missed? true)))
+
 (defn- first-snapshot
-  "The snapshot for subscription `id`, just added. Returns
+  "The snapshot for subscription `id`, just added. Where it cannot be made
+   yet, the subscription stays without one (see `not-yet-sent`). Returns
    `[registry messages]`."
   [fns reg id]
   (let [r (sg.flybot.lasagna.sync.evaluation/attempt
@@ -277,7 +293,7 @@
       ;; subscribed, with no snapshot sent: as if it missed a push. The
       ;; changes its client resends are answered :unavailable, not
       ;; refused as unknown, and its next subscribe gets a snapshot
-      [(assoc-in reg [:sg.flybot.lasagna.sync/subs id :missed?] true)
+      [(update-in reg [:sg.flybot.lasagna.sync/subs id] not-yet-sent)
        (sg.flybot.lasagna.sync.message/unavailable-msgs
          (get-in reg [:sg.flybot.lasagna.sync/subs id])
          id

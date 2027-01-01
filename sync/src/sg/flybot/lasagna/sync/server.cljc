@@ -32,11 +32,18 @@
    can change it."
   (registry [srv]
     "The current registry, a value.")
-  (receive! [srv msg] [srv msg opts]
-    "Handle a client message. `opts` is `{:data tree}`, the subscriber's
-     own data tree, needed for `:subscribe`. A malformed message is
-     answered with a `:bad-message` error (see `sync/message-problem`).")
-  (resync! [srv pred] [srv pred opts]
+  (receive! [srv msg]
+            [srv msg opts]
+    "Handle a client message. `opts` is `{:data tree :start n?}`. `:data` is
+     the subscriber's own data tree, needed for `:subscribe`. `:start` is the
+     first version of a new subscription, an integer, e.g. to repeat the
+     numbers in a test or a replay; a random one is used when it is left out
+     or nil, so that a version held from an earlier subscription is not taken
+     for one of the new. It is not used when a subscription is resumed, which
+     keeps the version held. A malformed message is answered with a
+     `:bad-message` error (see `sync/message-problem`).")
+  (resync! [srv pred]
+           [srv pred opts]
     "Send fresh snapshots to the subscriptions whose id satisfies `pred`,
      e.g. those of a session whose role changed; see `sync/resync-where`.
      `opts`: `{:data tree-or-fn-of-id}` for subscriptions whose data is not
@@ -47,7 +54,8 @@
   (expire! [srv ttl]
     "Remove subscriptions detached more than `ttl` ms ago. Call it
      periodically.")
-  (notify! [srv] [srv opts]
+  (notify! [srv]
+           [srv opts]
     "Tell sync that data changed outside it; see `sync/notify`."))
 
 (defn- apply!
@@ -186,6 +194,32 @@
                            (read-first! (:sub msg))
                            (run-change! state send accept msg claim))))))
 
+(defn- start-at
+  "The first version of a new subscription for `r`, a number from 0 up to but
+   not including 1: an integer from 0 up to but not including 2^52, which
+   leaves room to count on exactly, in ClojureScript too."
+  {:examples
+     {[0.0] 0 [0.5] 2251799813685248 [0.9999999999999999] 4503599627370495}}
+  [r]
+  (long (* r 4503599627370496)))
+
+(defn- new-start
+  "A random first version for a new subscription, see `start-at`."
+  []
+  (start-at (rand)))
+
+(defn- with-start
+  "The `opts` of `receive!` with the `:start` to use: the caller's own, or
+   `drawn` where there is none."
+  {:examples {[{:data {:a 1}} 5] {:data {:a 1} :start 5}
+              [{:data {:a 1} :start 7} 5] {:data {:a 1} :start 7}
+              [{:start 0} 5] {:start 0}
+              [{:start nil} 5] {:start 5}
+              [{} 5] {:start 5}
+              [nil 5] {:start 5}}}
+  [opts drawn]
+  (update opts :start (fnil identity drawn)))
+
 (defn start
   "A `Server`. Options:
    - `:registry` — a `sync/registry` (required)
@@ -223,7 +257,9 @@
                                 (read-first! (:sub refusal)))
                               (send refusal))
                   (not= :change (:type msg))
-                    (apply! #(sg.flybot.lasagna.sync/handle % msg opts))
+                    ;; drawn once, out here: the swap may be retried
+                    (let [opts (with-start opts (new-start))]
+                      (apply! #(sg.flybot.lasagna.sync/handle % msg opts)))
                   ;; the accept step; a change is checked against the canonical
                   ;; state
                   :else (receive-change! state send accept read-first! msg))))

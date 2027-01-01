@@ -103,8 +103,18 @@
    :choice/ticket "found-16"
    :choice/why "The ruling says that a Java collection equals a Clojure one with the same contents, but speaks only of judging write permission. The mend's note says the general comparison is left unchanged so that replicas and digests are not affected, and that without the wider comparison some equal contents would be refused."}
 
+  {:choice/id #uuid "2dde4af9-6194-499c-802a-e944b479ed50"
+   :choice/about [sg.flybot.lasagna.sync/handle]
+   :choice/choice "No. A start in the client's message is not used, and the client is not told so. Only the program on the server side can give it, beside the data tree. A replay of recorded client messages therefore cannot carry the numbers in the messages themselves: the program has to pass each start separately."
+   :choice/number "choice-77"
+   :choice/others ["Refuse such a message as malformed, with a :bad-message error" "Use the client's start when the program gives none"]
+   :choice/question "Can a client choose the first version of its subscription by putting a start in its own subscribe message?"
+   :choice/state :stands
+   :choice/ticket "bug-6"
+   :choice/why "The ruling left this open, and noted that the listed subscribe message has no start and that a version is a number the server gives. The mend reads the start only from the options and documents it as \"the caller's to give, not the client's\"."}
+
   {:choice/id #uuid "32fa3e0d-49d8-4e19-af06-2f4ca4e589e1"
-   :choice/about [sg.flybot.lasagna.sync.replication/new-subscription sg.flybot.lasagna.sync.result/subscribed sg.flybot.lasagna.sync/new-start sg.flybot.lasagna.sync/start-at sg.flybot.lasagna.sync/subscribe]
+   :choice/about [sg.flybot.lasagna.sync.replication/new-subscription sg.flybot.lasagna.sync.result/subscribed sg.flybot.lasagna.sync/subscribe]
    :choice/choice "By chance. Each new subscription starts counting at a random whole number below 2^52 and goes up by one from there. Nothing is remembered or compared, so a repeat is very unlikely but not ruled out, and it would not be noticed: a client holding such a number could still be told it is up to date and keep old data. Versions stay single whole numbers, so messages keep their form."
    :choice/number "choice-73"
    :choice/others ["Add a separate random mark for each subscription to the messages, which the client sends back with its version" "Also remember the numbers given since the server started, and draw again when one would repeat" "Start from the clock, so that later subscriptions get higher numbers as long as the clock does not go back" "Store the last version given, or a count of restarts, so that no number can ever come again"]
@@ -243,6 +253,16 @@
    :choice/state :stands
    :choice/ticket "1-20"
    :choice/why "Where nothing can be hidden, there is nothing to trim. The trim likewise keeps other values whole under such a schema."}
+
+  {:choice/id #uuid "6c27b0c9-b52b-41f0-adf9-9b4658b68a9f"
+   :choice/about [sg.flybot.lasagna.sync/counted-from sg.flybot.lasagna.sync/handle sg.flybot.lasagna.sync/subscribe]
+   :choice/choice "It is not refused and nothing warns of it. The first version is then always 1, also when the start is given as nil, both through `subscribe` and through `handle`. A program that forgets the start, or was written before it was required, goes on working. But after a restart or a replacement its versions repeat, so a client that holds an old number can be taken to be up to date and keep old data. The documentation now states this, so callers may come to rely on it."
+   :choice/number "choice-75"
+   :choice/others ["Answer with an :error message and do not add the subscription" "Start at 1 but warn on the server" "Throw an error that says the start is missing"]
+   :choice/question "What happens when a program adds a subscription without giving the required first version number?"
+   :choice/state :stands
+   :choice/ticket "bug-6"
+   :choice/why "The ruling makes the start required and forbids `subscribe` to draw one, but leaves open how a missing one is refused. The mend fills in a fixed number, so that the same call still gives the same result, and leaves it to the docstring to warn of the danger."}
 
   {:choice/id #uuid "72f6c732-51ef-4906-a043-44ed298944d3"
    :choice/about [sg.flybot.lasagna.pattern.impl/fail sg.flybot.lasagna.pattern.schema/check-pattern! sg.flybot.lasagna.pattern.schema/item-key-schemas sg.flybot.lasagna.pattern.schema/items-info sg.flybot.lasagna.pattern.schema/looks-up-items? sg.flybot.lasagna.pattern.schema/lookup-data sg.flybot.lasagna.pattern.schema/lookup-pattern]
@@ -620,6 +640,17 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/ticket "1-26"
    :choice/why "The mend keeps what was done before, on the ground that the answer to the subscription is still to come and will bring the data. The ruling speaks of every push that does not apply and does not mention this exception."}
 
+  {:choice/id #uuid "e5e317ee-c2d1-4ca0-99bc-170068d633df"
+   :choice/about [sg.flybot.lasagna.sync.server/Server sg.flybot.lasagna.sync.server/new-start sg.flybot.lasagna.sync.server/start sg.flybot.lasagna.sync.server/start-at sg.flybot.lasagna.sync.server/with-start]
+   :choice/choice "Yes. The server wrapper draws a random start below 2^52 for each subscribe message, unless the program passes :start beside :data to `receive!`. There the start is optional, while in `subscribe` it is required. Programs that use the server stay protected from old versions without any change, but a test or replay through it gets different numbers each time unless it gives a start with every subscribe. A start left out is not reported."
+   :choice/number "choice-76"
+   :choice/on [{:choice/id #uuid "32fa3e0d-49d8-4e19-af06-2f4ca4e589e1"}]
+   :choice/others ["Draw nothing in the server either, and let versions start at 1 when none is given" "Let the server take a function that gives the starts when it is made, random by default" "Require the start in `receive!` too, so that every program that runs a server has to choose it"]
+   :choice/question "Does a running server still give new subscriptions a random first version by itself, now that the function beneath it no longer does?"
+   :choice/state :stands
+   :choice/ticket "bug-6"
+   :choice/why "The ruling says that whoever calls must give a fresh start where old versions must not be mistaken for new ones, and the server is such a caller. The mend's note says that clients of a server thereby stay protected after a restart or a replacement, while tests and replays can still repeat the numbers through it."}
+
   {:choice/id #uuid "e63f2bfc-7a74-40d0-8e2a-4002788dc034"
    :choice/about [sg.flybot.lasagna.sync.lww/counter-problem sg.flybot.lasagna.sync.lww/entry-order sg.flybot.lasagna.sync.lww/own-entry?]
    :choice/choice "They are still accepted and counted as they are, as a running total for the actor. Such a change can therefore still carry a refused increment, or count stored ones again after a server restart."
@@ -631,13 +662,13 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/why "The mend lets an actor send an entry under its bare id so that changes saved before there were tags are not lost."}
 
   {:choice/id #uuid "ed2a1d43-b9e6-4f28-8ccc-f38d1f851f4a"
-   :choice/about [sg.flybot.lasagna.sync/new-start sg.flybot.lasagna.sync/subscribe]
+   :choice/about [sg.flybot.lasagna.sync/subscribe]
    :choice/choice "No. Subscribing draws the random start itself, and there is no option to set the number or the source of randomness; a start given by the caller is overwritten. The same call on the same registry therefore gives a different registry and different messages each time, although the documentation calls these functions pure. Tests and replays have to read the number from the server's answer."
    :choice/contested-by "bug-6"
    :choice/number "choice-74"
    :choice/others ["Draw one random number when the registry is made and derive every start from it, so that later calls are repeatable" "Let the caller give the start with each subscription, and draw one only when it is missing" "Let the registry take an option for the function that gives the start, random by default"]
    :choice/question "Can a program that uses the server's subscription functions decide or repeat the version numbers, for example in a test or when replaying recorded events?"
-   :choice/state :stands
+   :choice/state :overruled
    :choice/ticket "1-52"
    :choice/why "The owner was told that tests are to take the number the server gave, so a fixed one is not needed for them. The mend keeps the draw in a private function inside subscribe and passes the start only to the inner parts."}
 

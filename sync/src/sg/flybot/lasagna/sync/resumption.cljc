@@ -28,10 +28,26 @@
      reg
      msgs) msgs])
 
+(defn- gave-version?
+  "Whether subscription `sub` has given its client a version. A `:view` one
+   whose pattern has answered only errors so far has not: it holds an `:error`
+   and no `:result`, and its `:version` is only the number that its first one
+   will follow. A `:replica` one holds neither; where it was sent nothing,
+   `:missed?` says so."
+  {:examples {[{:version 6 :error {:type :match-failure}}] false
+              [{:version 7 :result {'b 3}}] true
+              [{:version 7 :result {'b 3} :error {:type :match-failure}}] true
+              [{:version 7 :result nil :error {:type :match-failure}}] true
+              [{:mode :replica :version 7}] true}}
+  [sub]
+  (or (contains? sub :result) (not (contains? sub :error))))
+
 (defn resumable?
   "Whether existing subscription `sub`, nil when there is none, is the one the
    client asks to take up again: it names a version, asks for the same
-   pattern, mode and scope, and no message to it was left out."
+   pattern, mode and scope, and no message to it was left out. Never one that
+   has given no version yet (see `gave-version?`): the version the client
+   names is then from an earlier subscription."
   {:examples
      {[{:pattern '{:a ?a} :version 2} {:pattern '{:a ?a} :version 1}] true
       [{:pattern '{:a ?a} :version 2}
@@ -47,6 +63,7 @@
   (boolean (and sub
                 (some? version)
                 (not (:missed? sub))
+                (gave-version? sub)
                 (= pattern (:pattern sub))
                 (= (or mode :view) (or (:mode sub) :view))
                 (= (vec scope) (vec (:scope sub))))))
