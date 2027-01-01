@@ -7,7 +7,7 @@
             [sg.flybot.lasagna.remote.format :as format]
             [sg.flybot.lasagna.remote.format.cbor :as cbor]
             [sg.flybot.lasagna.remote.sync :as remote-sync :refer
-             [close! clients start disconnect!]]
+             [close! clients start disconnect! connect]]
             [sg.flybot.lasagna.remote.sync.sse :as sse]
             [sg.flybot.lasagna.remote.sync.ws :as ws]
             [sg.flybot.lasagna.sync :as sync]
@@ -394,3 +394,33 @@
           :subscriptions-after-expiry (set (subscription/subscriptions
                                              (server/registry @srv)))})
        {:connected #{} :subscriptions-after-expiry #{}})))
+
+(t/deftest linked-connection-kept-1
+  (t/is
+    (= (let [ifs (into-array
+                   Class
+                   (distinct (map (fn [v] (:on-interface @(:protocol (meta v))))
+                               [#'transport/send! #'transport/close!
+                                #'transport/wire-format])))
+             ch (java.lang.reflect.Proxy/newProxyInstance
+                  (.getClassLoader ^Class (first ifs))
+                  ifs
+                  (reify
+                    java.lang.reflect.InvocationHandler
+                      (invoke [_ _ m args]
+                        (case (keyword (.getName m))
+                          :wire_format (first (format/formats {:handlers nil}))
+                          :equals false
+                          nil))))
+             opens (atom 0)
+             t (reify
+                 transport/Transport
+                   (open! [_ _ _ hs]
+                     (swap! opens inc)
+                     ((:on-open hs) ch)
+                     ((:on-close hs))))
+             c (connect t {:retry-ms [20 60000]})]
+         (Thread/sleep 2000)
+         (close! c)
+         {:more-than-15-opens-in-2-seconds? (> @opens 15)})
+       {:more-than-15-opens-in-2-seconds? false})))

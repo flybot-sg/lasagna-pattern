@@ -642,6 +642,154 @@
   (close! [c]
     "Close the connection for good: no more reconnecting."))
 
+(defn- new-link
+  "The state of a client's connection before it first opens, its link:
+   `:channel`, the channel while open; `:last-format`, the format the last
+   channel used; `:stopped?`, whether it was closed for good; `:retry-ms`,
+   `[first max]` reconnect delays; `:delay-ms`, the next one."
+  {:examples {[[20 60000]] {:channel nil
+                            :last-format nil
+                            :stopped? false
+                            :retry-ms [20 60000]
+                            :delay-ms 20}}}
+  [retry-ms]
+  {:channel nil
+   :last-format nil
+   :stopped? false
+   :retry-ms retry-ms
+   :delay-ms (first retry-ms)})
+
+(defn- formats-to-check
+  "The formats that a message sent while `link` is closed must be encodable
+   in: the one last used or, before any, each of `formats`, those the
+   transport may take."
+  {:examples {[{:last-format :edn} [:transit :edn]] [:edn]
+              [{:last-format nil} [:transit :edn]] [:transit :edn]}}
+  [link formats]
+  (if-let [f (:last-format link)]
+    [f]
+    formats))
+
+(defn- send-on-link!
+  "Send `msg` on the channel of `link`, an atom. While closed it is dropped,
+   but encoded all the same, so that a value with no handler always throws."
+  [link formats msg]
+  (let [now @link]
+    (if-let [ch (:channel now)]
+      (transport/send! ch msg)
+      (run! #(format/encode % msg) (formats-to-check now formats)))))
+
+(defn- link-opened
+  "`link` once channel `ch`, of wire format `fmt`, has opened. The reconnect
+   delay stays: a channel that opens may still be ended at once. `link`
+   itself when it was stopped: the channel is then not to be used."
+  {:examples
+     {[{:channel nil :last-format nil :stopped? false :delay-ms 80} :ch :edn]
+        {:channel :ch :last-format :edn :stopped? false :delay-ms 80}
+      [{:channel nil :last-format nil :stopped? true :delay-ms 80} :ch :edn]
+        {:channel nil :last-format nil :stopped? true :delay-ms 80}}}
+  [link ch fmt]
+  (if (:stopped? link)
+    link
+    (assoc link
+      :channel ch
+      :last-format fmt)))
+
+(defn- on-link-open!
+  "Channel `ch` has opened: use it, or close it when the link was stopped."
+  [{:keys [link c on-status]} ch]
+  (if (:stopped? (swap! link link-opened ch (transport/wire-format ch)))
+    (transport/close! ch "Closed by the client")
+    (do (on-status :open) (conn/resubscribe! c (fn [_])))))
+
+(defn- link-received
+  "`link` once a message from the server has been received: the connection
+   works, so the reconnect delay is the first again."
+  {:examples {[{:retry-ms [20 60000] :delay-ms 320}] {:retry-ms [20 60000]
+                                                      :delay-ms 20}
+              [{:retry-ms [20 60000] :delay-ms 20}] {:retry-ms [20 60000]
+                                                     :delay-ms 20}}}
+  [link]
+  (assoc link :delay-ms (first (:retry-ms link))))
+
+(defn- on-link-message!
+  "`msg` has been received from the server."
+  [{:keys [link c]} msg]
+  (swap! link link-received)
+  (conn/receive! c msg))
+
+(defn- retry-wait
+  "The milliseconds to wait before `link`, now closed, is opened again; nil
+   when it was stopped and is not to be."
+  {:examples {[{:stopped? false :delay-ms 40}] 40
+              [{:stopped? true :delay-ms 40}] nil}}
+  [link]
+  (when-not (:stopped? link) (:delay-ms link)))
+
+(defn- link-retried
+  "`link` once a reconnect after its `retry-wait` is settled: the next delay
+   is twice as long, up to the max. `link` itself when it was stopped."
+  {:examples {[{:stopped? false :retry-ms [20 60000] :delay-ms 20}]
+                {:stopped? false :retry-ms [20 60000] :delay-ms 40}
+              [{:stopped? false :retry-ms [500 30000] :delay-ms 16000}]
+                {:stopped? false :retry-ms [500 30000] :delay-ms 30000}
+              [{:stopped? false :retry-ms [500 30000] :delay-ms 30000}]
+                {:stopped? false :retry-ms [500 30000] :delay-ms 30000}
+              [{:stopped? true :retry-ms [20 60000] :delay-ms 20}]
+                {:stopped? true :retry-ms [20 60000] :delay-ms 20}}}
+  [{[_ max-ms] :retry-ms :as link}]
+  (if (:stopped? link) link (update link :delay-ms #(min max-ms (* 2 %)))))
+
+(defn- on-link-close!
+  "The channel has closed, or failed to open: call `open!` after the
+   reconnect delay, unless the link was stopped, also by `on-status`."
+  [{:keys [link on-status]} open!]
+  (let [[before _] (swap-vals! link assoc :channel nil)]
+    (when (:channel before) (on-status :closed)))
+  (let [[before _] (swap-vals! link link-retried)]
+    (when-let [ms (retry-wait before)] (after-ms ms open!))))
+
+(defn- open-link!
+  "Open a channel for the connection `ctx`, and again whenever it closes."
+  [{:keys [transport client-id formats] :as ctx}]
+  (transport/open! transport
+                   client-id
+                   formats
+                   {:on-open (fn [ch] (on-link-open! ctx ch))
+                    :on-message (fn [msg] (on-link-message! ctx msg))
+                    :on-close
+                      (fn [] (on-link-close! ctx (fn [] (open-link! ctx))))}))
+
+(defn- close-link!
+  "Close the channel of `link`, an atom, when it is open."
+  [link]
+  (some-> (:channel @link)
+          (transport/close! "Closed by the client")))
+
+(defn- linked-connection
+  "The `conn/Connection` `c` that is also the `Client` of `link`, an atom."
+  [{:keys [link c client-id]}]
+  (reify
+    conn/Connection
+      (view [_ id] (conn/view c id))
+      (data [_ id] (conn/data c id))
+      (subscribe! [_ id pattern listener cb]
+        (conn/subscribe! c id pattern listener cb))
+      (subscribe! [_ id pattern opts listener cb]
+        (conn/subscribe! c id pattern opts listener cb))
+      (listen! [_ id listener] (conn/listen! c id listener))
+      (restore! [_ cb] (conn/restore! c cb))
+      (unsubscribe! [_ id cb] (conn/unsubscribe! c id cb))
+      (change! [_ id f cb] (conn/change! c id f cb))
+      (change! [_ id f opts cb] (conn/change! c id f opts cb))
+      (resubscribe! [_ cb] (conn/resubscribe! c cb))
+      (receive! [_ msg] (conn/receive! c msg))
+    Client
+      (open? [_] (some? (:channel @link)))
+      (client-id [_] client-id)
+      (reconnect! [_] (close-link! link))
+      (close! [_] (swap! link assoc :stopped? true) (close-link! link))))
+
 (defn connect
   "A `sync.connection` over `transport`, a `transport/Transport`, e.g.
    `(remote.sync.ws/transport url)`. Options: those of `conn/connect` except
@@ -649,8 +797,11 @@
    and:
    - `:client-id`  — this client's id (default a random UUID); keep it
                      across restarts, with the store, to resume after one
-   - `:retry-ms`   — `[first max]` reconnect delays, doubling (default
-                     `[500 30000]`)
+   - `:retry-ms`   — `[first max]` reconnect delays (default
+                     `[500 30000]`), doubling with each further reconnect,
+                     whether the attempt failed to open or opened and was
+                     then ended; back to the first only once a message from
+                     the server has been received on the connection
    - `:on-status`  — fn called with `:open` or `:closed`
    - `:on-restore` — with a `:store`, called with `restore!`'s result
                      before the channel opens: attach listeners here
@@ -668,69 +819,26 @@
 
    Returns a `conn/Connection` and a `Client`. Use `close!` to stop it,
    `reconnect!` after the session changed."
-  [transport {:keys [client-id retry-ms on-status on-restore handlers formats]
-              :or   {retry-ms [500 30000] on-status (fn [_]) on-restore (fn [_])}
-              :as   opts}]
-  (let [formats        (formats-of "connect" formats handlers)
-        client-id      (or client-id (str (random-uuid)))
-        [first-ms max-ms] retry-ms
+  [transport
+   {:keys [client-id retry-ms on-status on-restore handlers formats]
+    :or {retry-ms [500 30000] on-status (fn [_]) on-restore (fn [_])}
+    :as opts}]
+  (let [formats (formats-of "connect" formats handlers)
         ;; the connection's state, held here only
-        channel        (atom nil)   ; the channel while open
-        last-format    (atom nil)   ; the format the last channel used
-        stopped        (atom false)
-        delay-ms       (atom first-ms)
-        c              (conn/connect
-                        (assoc (select-keys opts [:replica :delta :store :on-store-error :handlers :resolve])
-                               :send (fn [msg]
-                                       (if-let [ch @channel]
-                                         (transport/send! ch msg)
-                                         ;; encoded even when closed, so that a
-                                         ;; value with no handler always throws:
-                                         ;; in the format last used, or before
-                                         ;; any, in each the transport may take
-                                         (run! #(format/encode % msg)
-                                               (if-let [f @last-format] [f] formats))))))
-        close-channel! #(some-> @channel (transport/close! "Closed by the client"))]
-    (letfn [(open! []
-              (transport/open! transport client-id formats
-                               {:on-open  (fn [ch]
-                                            (if @stopped
-                                              (transport/close! ch "Closed by the client")
-                                              (do (reset! channel ch)
-                                                  (reset! last-format (transport/wire-format ch))
-                                                  (reset! delay-ms first-ms)
-                                                  (on-status :open)
-                                                  (conn/resubscribe! c (fn [_])))))
-                                :on-message (fn [msg] (conn/receive! c msg))
-                                :on-close (fn []
-                                            (let [was-open (some? @channel)]
-                                              (reset! channel nil)
-                                              (when was-open (on-status :closed)))
-                                            (when-not @stopped
-                                              (let [ms @delay-ms]
-                                                (swap! delay-ms #(min max-ms (* 2 %)))
-                                                (after-ms ms open!))))}))]
-      (if (:store opts)
-        (conn/restore! c (fn [r] (on-restore r) (open!)))
-        (open!)))
-    (reify
-      conn/Connection
-      (view [_ id] (conn/view c id))
-      (data [_ id] (conn/data c id))
-      (subscribe! [_ id pattern listener cb] (conn/subscribe! c id pattern listener cb))
-      (subscribe! [_ id pattern opts listener cb] (conn/subscribe! c id pattern opts listener cb))
-      (listen! [_ id listener] (conn/listen! c id listener))
-      (restore! [_ cb] (conn/restore! c cb))
-      (unsubscribe! [_ id cb] (conn/unsubscribe! c id cb))
-      (change! [_ id f cb] (conn/change! c id f cb))
-      (change! [_ id f opts cb] (conn/change! c id f opts cb))
-      (resubscribe! [_ cb] (conn/resubscribe! c cb))
-      (receive! [_ msg] (conn/receive! c msg))
-
-      Client
-      (open? [_] (some? @channel))
-      (client-id [_] client-id)
-      (reconnect! [_] (close-channel!))
-      (close! [_]
-        (reset! stopped true)
-        (close-channel!)))))
+        link (atom (new-link retry-ms))
+        c (conn/connect (assoc (select-keys opts
+                                            [:replica :delta :store
+                                             :on-store-error :handlers
+                                             :resolve])
+                          :send (fn [msg] (send-on-link! link formats msg))))
+        ;; what the functions that the handlers pass on to work with
+        ctx {:transport transport
+             :client-id (or client-id (str (random-uuid)))
+             :formats formats
+             :link link
+             :c c
+             :on-status on-status}]
+    (if (:store opts)
+      (conn/restore! c (fn [r] (on-restore r) (open-link! ctx)))
+      (open-link! ctx))
+    (linked-connection ctx)))
