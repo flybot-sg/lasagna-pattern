@@ -82,13 +82,18 @@
 (defn subscribed
   "Add `:view` subscription `id`, whose pattern is compiled to `matcher`, and
    run it once. Returns `[registry messages]`. A pattern that turns out to be
-   invalid when it runs is not added."
-  [difference reg id {:keys [pattern data]} matcher]
+   invalid when it runs is not added.
+
+   `:start` is the integer that the versions of this subscription are counted
+   from, 0 when it is missing: its first snapshot has the one after it. The
+   caller chooses it so that the versions differ from those of other
+   subscriptions, e.g. of an earlier one under the same id."
+  [difference reg id {:keys [pattern data start] :or {start 0}} matcher]
   (let [opts (:sg.flybot.lasagna.sync/opts reg)
         sub (cond-> {:pattern pattern
                      :data data
                      :matcher matcher
-                     :version 0
+                     :version start
                      :reads (sg.flybot.lasagna.sync.path/reads pattern opts)}
               (:history opts) (assoc :history (:history opts)))
         [added msg] (followed

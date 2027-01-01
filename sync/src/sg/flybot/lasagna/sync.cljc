@@ -8,20 +8,46 @@
 
    ## Pieces
 
-   - `run`                      — run a pattern, result as plain data
    - `ViewDelta`                — diff/patch/combine results; `replace-delta`
                                   is the default, editscript is in
                                   `sg.flybot.lasagna.sync.editscript`
-   - `reads` / `affected?`      — what a pattern depends on, and whether a
-                                  change can affect it
-   - `registry` and friends     — server side of `:view` subscriptions; pure,
-                                  every call returns `[registry messages]`;
-                                  `handle` applies a client message
+   - `registry` and friends     — server side of `:view` and `:replica`
+                                  subscriptions, as a value: `subscribe`,
+                                  `notify`, `resync` and the like return
+                                  `[registry messages]`; `handle` applies a
+                                  client message, except a `:change`
+   - `propose` / `commit` / `reject` — server side of a `:replica` client's
+                                  change; accepting and persisting it is the
+                                  caller's job, in between.
+                                  `sg.flybot.lasagna.sync.server` does the
+                                  whole step
    - `Replica`                  — mergeable entity state; LWW default in
                                   `sg.flybot.lasagna.sync.lww`
-   - `client` / `receive`       — client side of `:view` subscriptions; pure.
+   - `History`                  — recent pushes, so that a reconnecting client
+                                  can resume; `memory-history` keeps them in
+                                  memory
+   - `client` / `receive`       — client side of `:view` and `:replica`
+                                  subscriptions; pure. `change` makes a local
+                                  edit of a `:replica` one, `replica-data`
+                                  shows it, `restore` puts back a saved view.
                                   `sg.flybot.lasagna.sync.connection` wraps it
                                   in an async, callback API
+   - `Store`                    — protocol for saving a client's subscriptions;
+                                  implementations are in
+                                  `sg.flybot.lasagna.sync.store`
+
+   Callable here, but answered for elsewhere, under `sg.flybot.lasagna.sync`:
+
+   - `run` (`.evaluation`)      — run a pattern, result as plain data
+   - `reads` / `affected?` / `overlap?` / `get-path` (`.path`)
+                                — what a pattern depends on, and whether a
+                                  change can affect it
+   - `same-value?` / `digest` (`.value`)
+   - `shown-by` (`.visibility`)
+   - `message-problem` / `refusal` (`.message`)
+   - `subscriptions` / `unread?` / `unsubscribe` / `detach` / `expire`
+     (`.subscription`)
+   - `view` / `forget` / `stale` (`.client-view`)
 
    ## Example
 
@@ -36,11 +62,13 @@
 
    ;; the user changes the data, then tells sync
    (swap! db update :posts conj {:id 2 :title \"World\"})
-   (notify reg)   ;=> [reg' [{:type :push :sub :s1 :base 1 :version 2 :delta ...}]]
+   (notify reg)   ;=> [reg' [{:type :push :sub :s1 :base v :version v' :delta ...}]]
 
    ;; client
    (reduce receive (client) msgs)
    ```
+
+   Versions are opaque: each new subscription starts at a random number.
 
    Messages are data, and sending them is the caller's job."
   (:require [sg.flybot.lasagna.sync.evaluation :as evaluation]
@@ -604,6 +632,23 @@
                                                   sub-opts
                                                   msgs))
 
+(defn- start-at
+  "The integer that the versions of a new subscription are counted from, for
+   `r`, a number from 0 up to but not including 1: from 0 up to but not
+   including 2^52, so that the versions counted from it stay exact in
+   ClojureScript too."
+  {:examples
+     {[0.0] 0 [0.5] 2251799813685248 [0.9999999999999999] 4503599627370495}}
+  [r]
+  (long (* r 4503599627370496)))
+
+(defn- new-start
+  "A random `start-at`, drawn for each new subscription: a registry cannot know
+   which versions another gave, e.g. before a restart, so the numbers
+   themselves have to differ."
+  []
+  (start-at (rand)))
+
 (defn subscribe
   "Add subscription `id` and evaluate it once. Returns `[registry messages]`,
    normally one `:snapshot`, or an `:error` when the pattern is invalid (the
@@ -621,15 +666,22 @@
                   canonical layout of the registry's `:source`.
 
    - `:version` — the version the client already holds, when it is
-                  reconnecting. If the subscription still exists with the
-                  same pattern, mode and scope, and its history reaches
-                  back, the client gets the pushes it missed and a
-                  `:resumed` message instead of a snapshot.
+                  reconnecting. If the subscription that gave it still
+                  exists with the same pattern, mode and scope, and its
+                  history reaches back, the client gets the pushes it missed
+                  and a `:resumed` message instead of a snapshot.
    - `:retry`   — true when the client sends again a subscription or
                   change answered `:unavailable`, as `sync.connection`
                   does. A `:replica` subscription whose tree cannot be
                   built is otherwise told nothing, and caught up with a
                   snapshot once it can be (see #51).
+
+   A version is an opaque number that the server gives. Do not rely on it to
+   start at 1 or to count 1, 2, 3, only on a push naming as its `:base` the
+   version it follows. Each new subscription starts at a random number, so
+   that a version held from an earlier one under the same id, e.g. from before
+   a restart, an unsubscribe or a replacement, is not taken for one of its
+   own: a client that asks with it gets a snapshot.
 
    A `:view` subscription is sent results and `ViewDelta`s. A `:replica`
    subscription is sent the canonical replica state under its read-set,
@@ -654,7 +706,8 @@
                       matcher
                       {}
                       (assoc opts :sg.flybot.lasagna.sync/context {:sub id})))
-          reg (update reg :sg.flybot.lasagna.sync/subs dissoc id)]
+          reg (update reg :sg.flybot.lasagna.sync/subs dissoc id)
+          sub-opts (assoc sub-opts :start (new-start))]
       (cond
         (not matcher)
           [reg

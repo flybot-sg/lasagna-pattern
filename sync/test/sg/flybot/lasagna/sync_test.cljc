@@ -95,7 +95,6 @@
 ;;=============================================================================
 ;; :view mode
 ;;=============================================================================
-
 (deftest view-mode-test
   (doseq [delta [sync/replace-delta (es/delta)]]
     (testing (str "with "
@@ -122,10 +121,12 @@
         (testing "reconnecting with a version resumes from history"
           (swap! db update :posts conj {:id 3})
           (let [[reg _] (sync/notify reg)
-                [_ msgs] (sync/subscribe
-                           reg
-                           :s
-                           {:pattern '{:posts ?p} :data data :version 2})
+                [_ msgs] (sync/subscribe reg
+                                         :s
+                                         {:pattern '{:posts ?p}
+                                          :data data
+                                          :version (:version
+                                                     (client-view/view c :s))})
                 c (reduce sync/receive c msgs)]
             (is (= [:push :resumed] (map :type msgs)))
             (is (= '{p [{:id 1} {:id 2} {:id 3}]}
@@ -521,7 +522,8 @@
         _ (swap! db dissoc 3)
         [reg _] (sync/notify reg {:changes [['?_ :posts]]})]
     (testing "nothing revoked: the client resumes, without a snapshot"
-      (let [[_ ms] (sync/subscribe reg :s (assoc sub :version 1))
+      (let [[_ ms]
+              (sync/subscribe reg :s (assoc sub :version (:version (last ms))))
             c (reduce sync/receive c ms)]
         (is (= [:push :resumed] (map :type ms)))
         (is (= #{} (client-view/stale c)))
@@ -530,7 +532,8 @@
       "the tree no longer shows post 2: resuming leaves the client stale,
               and the resync drops the post"
       (reset! hidden #{2})
-      (let [[reg ms] (sync/subscribe reg :s (assoc sub :version 1))
+      (let [[reg ms]
+              (sync/subscribe reg :s (assoc sub :version (:version (last ms))))
             c (reduce sync/receive c ms)
             _ (is (= #{:s} (client-view/stale c)))
             [_ ms] (sync/resync reg :s)
@@ -551,10 +554,14 @@
         reg (subscription/detach reg :s 0)]
     (testing "resuming re-runs the pattern against the subscriber's tree now"
       (reset! hidden #{2})
-      (let [[_ ms] (sync/subscribe reg :s (assoc sub :version 1))
+      (let [[_ ms] (sync/subscribe
+                     reg
+                     :s
+                     (assoc sub :version (:version (client-view/view c :s))))
             c (reduce sync/receive c ms)]
         (is (= [:push :resumed] (map :type ms)))
-        (is (= {:version 2 :result '{p [{:id 1}]}} (client-view/view c :s)))))))
+        (is (= {:version (:version (last ms)) :result '{p [{:id 1}]}}
+               (client-view/view c :s)))))))
 
 (deftest named-predicate-test
   ;; the server names a predicate, with a regex it controls; patterns from
@@ -1382,7 +1389,7 @@
                (subscribe (registry) :s1 {:pattern pattern :data #(deref db)})]
          (is (= [{:type :snapshot
                   :sub :s1
-                  :version 1
+                  :version (:version (first (second step1)))
                   :result '{posts [{:id 1 :title "Hello"}]}}]
                 (second step1)))
          ;; nothing changed -> no messages
@@ -1390,7 +1397,10 @@
          ;; the user changes the data, then notifies
          (swap! db update :posts conj {:id 2 :title "World"})
          (let [step2 (notify (first step1) {:origin :c1})]
-           (is (= {:type :push :base 1 :version 2 :origin :c1}
+           (is (= {:type :push
+                   :base (:version (first (second step1)))
+                   :version (:version (first (second step2)))
+                   :origin :c1}
                   (-> step2
                       second
                       first
@@ -1399,7 +1409,7 @@
            (let [c (reduce receive
                      (client)
                      (concat (second step1) (second step2)))]
-             (is (= {:version 2
+             (is (= {:version (:version (first (second step2)))
                      :result '{posts [{:id 1 :title "Hello"}
                                       {:id 2 :title "World"}]}}
                     (client-view/view c :s1)))
@@ -1415,7 +1425,8 @@
                       (:result (client-view/view c2 :s1))))
                ;; resync sends a fresh snapshot that clears it
                (let [step3 (resync (first step2) :s1)]
-                 (is (= {:type :snapshot :version 3}
+                 (is (= {:type :snapshot
+                         :version (:version (first (second step3)))}
                         (-> step3
                             second
                             first
@@ -1448,7 +1459,10 @@
                                 ((juxt :type (comp :type :error))))))
                      (is (= [] (second (notify (first e2)))))
                      (reset! flag {:a {:b 2}})
-                     (is (= {:type :push :base 1 :version 2}
+                     (is (= {:type :push
+                             :base (:version (first (second e1)))
+                             :version (:version (first (second (notify
+                                                                 (first e2)))))}
                             (-> (notify (first e2))
                                 second
                                 first
@@ -1506,29 +1520,40 @@
                                           (swap! feed assoc :n i)
                                           (first (notify reg)))
                                   h0
-                                  [1 2 3])]
+                                  [1 2 3])
+                             ;; [base version] of each push, as the server gave them
+                             pushed
+                               (mapv (juxt :base :version)
+                                 (get-in h1 [::sync/subs :f :history :pushes]))]
                          (is (= [:push :push :resumed]
                                 (map :type
                                   (second (subscribe h1
                                                      :f
                                                      {:pattern '{:n ?n}
                                                       :data #(deref feed)
-                                                      :version 2})))))
-                         (is (= [[2 3] [3 4]]
+                                                      :version
+                                                        (second (first
+                                                                  pushed))})))))
+                         (is (= (rest pushed)
                                 (map (juxt :base :version)
-                                  (butlast (second (subscribe h1
-                                                              :f
-                                                              {:pattern '{:n ?n}
-                                                               :data #(deref
-                                                                        feed)
-                                                               :version 2}))))))
+                                  (butlast (second (subscribe
+                                                     h1
+                                                     :f
+                                                     {:pattern '{:n ?n}
+                                                      :data #(deref feed)
+                                                      :version
+                                                        (second
+                                                          (first pushed))}))))))
                          ;; already up to date
-                         (is (= [{:type :resumed :sub :f :version 4}]
-                                (second (subscribe h1
-                                                   :f
-                                                   {:pattern '{:n ?n}
-                                                    :data #(deref feed)
-                                                    :version 4}))))
+                         (is (= [{:type :resumed
+                                  :sub :f
+                                  :version (second (peek pushed))}]
+                                (second (subscribe
+                                          h1
+                                          :f
+                                          {:pattern '{:n ?n}
+                                           :data #(deref feed)
+                                           :version (second (peek pushed))}))))
                          ;; an unknown version, or a different pattern, gets a snapshot
                          (is (= [:snapshot]
                                 (map :type
@@ -1543,7 +1568,9 @@
                                                      :f
                                                      {:pattern '{:n ?m}
                                                       :data #(deref feed)
-                                                      :version 4})))))
+                                                      :version
+                                                        (second (peek
+                                                                  pushed))})))))
                          ;; without a history, only an up-to-date client resumes
                          (let [nh (reduce (fn [reg i]
                                             (swap! feed assoc :n i)
@@ -1575,7 +1602,9 @@
                                                           :f
                                                           {:pattern '{:n ?n}
                                                            :data #(deref feed)
-                                                           :version 4}))
+                                                           :version
+                                                             (second
+                                                               (peek pushed))}))
                                                  [::sync/subs :f]))))
                              (is
                                (=
@@ -2571,3 +2600,51 @@
                      [(contains? v :result) (get-in v [:error :type])
                       (get-in v [:error :message])])
                    [false :forbidden "Log in first"]))))
+
+#?(:clj (t/deftest subscribe-kept-1
+          (t/is (= (let [q {:pattern '{:n ?n}}
+                         [reg m1]
+                           (subscribe (registry) :s (assoc q :data {:n 1}))
+                         c (reduce receive (client) m1)
+                         held (:version (view c :s))
+                         [reg _lost] (subscribe reg :s (assoc q :data {:n 2}))
+                         [_ m] (subscribe reg
+                                          :s
+                                          (assoc q
+                                            :data {:n 2}
+                                            :version held))
+                         c (reduce receive c m)]
+                     {:answer (mapv :type m) :result (:result (view c :s))})
+                   '{:answer [:snapshot] :result {n 2}}))))
+
+#?(:clj (t/deftest subscribe-kept-2
+          (t/is (= (let [db (atom {:n 1})
+                         q {:pattern '{:n ?n} :data (fn [] @db)}
+                         [_ m1] (subscribe (registry) :s q)
+                         c (reduce receive (client) m1)
+                         _ (reset! db {:n 2})
+                         [reg _lost] (subscribe (registry) :s q)
+                         _ (reset! db {:n 3})
+                         [_ m] (notify reg)
+                         c (reduce receive c m)]
+                     {:sent (mapv :type m)
+                      :result (:result (view c :s))
+                      :stale? (boolean (:stale? (view c :s)))})
+                   '{:sent [:push] :result {n 1} :stale? true}))))
+
+#?(:clj (t/deftest subscribe-kept-3
+          (t/is (= (let [db (atom {:n 1 :m 5})
+                         data (fn [] @db)
+                         [reg m1] (subscribe (registry)
+                                             :s
+                                             {:pattern '{:n ?n} :data data})
+                         c (reduce receive (client) m1)
+                         [reg _lost]
+                           (subscribe reg :s {:pattern '{:m ?m} :data data})
+                         _ (swap! db assoc :m 6)
+                         [_ m] (notify reg)
+                         c (reduce receive c m)]
+                     {:sent (mapv :type m)
+                      :result (:result (view c :s))
+                      :stale? (boolean (:stale? (view c :s)))})
+                   '{:sent [:push] :result {n 1} :stale? true}))))

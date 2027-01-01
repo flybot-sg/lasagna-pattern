@@ -25,7 +25,10 @@
 
 (defn new-subscription
   "A `:replica` subscription as the registry holds it at first, from the
-   registry's options, what was asked for, and the paths its pattern reads."
+   registry's options, what was asked for, and the paths its pattern reads.
+   Its versions are counted from `:start` of what was asked for, an integer
+   (default 0): the first is the one after it. The caller chooses it so that
+   they differ from those of other subscriptions."
   {:examples {[{} {:pattern '{:a ?a} :data {:a 1}} [[:a]]] {:mode :replica
                                                             :pattern '{:a ?a}
                                                             :data {:a 1}
@@ -43,13 +46,13 @@
                  :version 1
                  :retry? true
                  :history :h}}}
-  [opts {:keys [pattern data scope retry]} reads]
+  [opts {:keys [pattern data scope retry start] :or {start 0}} reads]
   (cond-> {:mode :replica
            :pattern pattern
            :data data
            :scope (vec scope)
            :reads reads
-           :version 1}
+           :version (inc start)}
     retry (assoc :retry? true)
     (:history opts) (assoc :history (:history opts))))
 
@@ -283,9 +286,12 @@
 
 (defn subscribed
   "Add the `:replica` subscription `id`, with what was asked for:
-   `{:pattern :data :scope :retry}`. Returns `[registry messages]`: what
-   reading the source for it brings to others, then its snapshot, or an
-   error when the registry has no replica or source."
+   `{:pattern :data :scope :retry :start}`, where `:start` is the integer its
+   versions are counted from, chosen by the caller so that they differ from
+   those of other subscriptions (see `new-subscription`). Returns
+   `[registry messages]`: what reading the source for it brings to others,
+   then its snapshot, or an error when the registry has no replica or
+   source."
   {:examples
      {[{} {:sg.flybot.lasagna.sync/opts {} :sg.flybot.lasagna.sync/subs {}} :s
        {:pattern '{:a ?a} :data {:a 1}}]

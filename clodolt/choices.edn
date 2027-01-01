@@ -103,6 +103,16 @@
    :choice/ticket "found-16"
    :choice/why "The ruling says that a Java collection equals a Clojure one with the same contents, but speaks only of judging write permission. The mend's note says the general comparison is left unchanged so that replicas and digests are not affected, and that without the wider comparison some equal contents would be refused."}
 
+  {:choice/id #uuid "32fa3e0d-49d8-4e19-af06-2f4ca4e589e1"
+   :choice/about [sg.flybot.lasagna.sync.replication/new-subscription sg.flybot.lasagna.sync.result/subscribed sg.flybot.lasagna.sync/new-start sg.flybot.lasagna.sync/start-at sg.flybot.lasagna.sync/subscribe]
+   :choice/choice "By chance. Each new subscription starts counting at a random whole number below 2^52 and goes up by one from there. Nothing is remembered or compared, so a repeat is very unlikely but not ruled out, and it would not be noticed: a client holding such a number could still be told it is up to date and keep old data. Versions stay single whole numbers, so messages keep their form."
+   :choice/number "choice-73"
+   :choice/others ["Add a separate random mark for each subscription to the messages, which the client sends back with its version" "Also remember the numbers given since the server started, and draw again when one would repeat" "Start from the clock, so that later subscriptions get higher numbers as long as the clock does not go back" "Store the last version given, or a count of restarts, so that no number can ever come again"]
+   :choice/question "How does the server make sure that a new subscription never gives a version number that an earlier one under the same id gave, for example before a restart?"
+   :choice/state :stands
+   :choice/ticket "1-52"
+   :choice/why "The mend's note says that one registry cannot know which versions another gave before a restart, so the version itself has to differ, and that with 2^52 possible starts a meeting is too unlikely to matter. The limit keeps the numbers exact in ClojureScript."}
+
   {:choice/id #uuid "36ffd20f-3c15-49ec-bad8-1f22af785482"
    :choice/about [sg.flybot.lasagna.pattern.schema/declared-child sg.flybot.lasagna.pattern.schema/look-up-declared]
    :choice/choice "No, not when the schema hides something in the items. The view then lists and counts the trimmed items, but every lookup gives nil or the default, without an error, even if the object itself could answer it. Lookup works only where the schema declares a map."
@@ -619,6 +629,16 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/state :stands
    :choice/ticket "1-65"
    :choice/why "The mend lets an actor send an entry under its bare id so that changes saved before there were tags are not lost."}
+
+  {:choice/id #uuid "ed2a1d43-b9e6-4f28-8ccc-f38d1f851f4a"
+   :choice/about [sg.flybot.lasagna.sync/new-start sg.flybot.lasagna.sync/subscribe]
+   :choice/choice "No. Subscribing draws the random start itself, and there is no option to set the number or the source of randomness; a start given by the caller is overwritten. The same call on the same registry therefore gives a different registry and different messages each time, although the documentation calls these functions pure. Tests and replays have to read the number from the server's answer."
+   :choice/number "choice-74"
+   :choice/others ["Draw one random number when the registry is made and derive every start from it, so that later calls are repeatable" "Let the caller give the start with each subscription, and draw one only when it is missing" "Let the registry take an option for the function that gives the start, random by default"]
+   :choice/question "Can a program that uses the server's subscription functions decide or repeat the version numbers, for example in a test or when replaying recorded events?"
+   :choice/state :stands
+   :choice/ticket "1-52"
+   :choice/why "The owner was told that tests are to take the number the server gave, so a fixed one is not needed for them. The mend keeps the draw in a private function inside subscribe and passes the start only to the inner parts."}
 
   {:choice/id #uuid "edeca3c3-8431-4f69-a581-7f73001bc016"
    :choice/about [sg.flybot.lasagna.sync.lww/replica sg.flybot.lasagna.sync/Clocked sg.flybot.lasagna.sync/edited-state sg.flybot.lasagna.sync/remember]

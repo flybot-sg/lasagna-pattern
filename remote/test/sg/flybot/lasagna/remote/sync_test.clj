@@ -475,13 +475,17 @@
                         (close! [_ _] nil)
                         (wire-format [_] (format/edn))))
              sent (atom [])
-             a (chan (atom []))
+             first-sent (atom [])
+             a (chan first-sent)
              b (chan sent)
              sub {:type :subscribe :sub :s :pattern '{:n ?n}}
              again (delay (future (transport/opened! srv "u" {} b)
-                                  (transport/received! srv
-                                                       "u"
-                                                       (assoc sub :version 1))))
+                                  (transport/received!
+                                    srv
+                                    "u"
+                                    (assoc sub
+                                      :version (:version (first
+                                                           @first-sent))))))
              cid (reify
                    Object
                      (hashCode [_] 1)
@@ -516,13 +520,17 @@
                         (close! [_ _] nil)
                         (wire-format [_] (format/edn))))
              sent (atom [])
-             a (chan (atom []))
+             first-sent (atom [])
+             a (chan first-sent)
              b (chan sent)
              sub {:type :subscribe :sub :s :pattern '{:n ?n}}
              again (delay (future (transport/opened! srv "u" {} b)
-                                  (transport/received! srv
-                                                       "u"
-                                                       (assoc sub :version 1))))
+                                  (transport/received!
+                                    srv
+                                    "u"
+                                    (assoc sub
+                                      :version (:version (first
+                                                           @first-sent))))))
              cid (reify
                    Object
                      (hashCode [_] 1)

@@ -265,18 +265,25 @@
                                                (run! #(receive! @c-ref %) ms)))
                                          :store disk
                                          :persist-ms 100})
-                                    _ (reset! c-ref c)]
-                                (subscribe! c :n '{:n ?n} (fn [_]) (fn [_]))
-                                (is (= 1 (saved-version disk :n)))
+                                    _ (reset! c-ref c)
+                                    _ (subscribe! c
+                                                  :n
+                                                  '{:n ?n}
+                                                  (fn [_])
+                                                  (fn [_]))
+                                    held (:version (view c :n))]
+                                (is (some? held))
+                                (is (= held (saved-version disk :n)))
                                 (dotimes [_ 5]
                                   (swap! n inc)
                                   (let [[r ms] (sync/notify @reg)]
                                     (reset! reg r)
                                     (run! #(receive! c %) ms)))
-                                (is (= 6 (:version (view c :n))))
-                                (is (= 1 (saved-version disk :n)))
+                                (is (not= held (:version (view c :n))))
+                                (is (= '{n 5} (:result (view c :n))))
+                                (is (= held (saved-version disk :n)))
                                 (Thread/sleep 300)
-                                (is (= 6
+                                (is (= (:version (view c :n))
                                        (saved-version disk :n)))))))))))))))))))
 
 (t/deftest receive-answer!-kept-1
