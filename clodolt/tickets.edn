@@ -4613,7 +4613,7 @@ Found while another was mended."}
 
   {:ticket/id #uuid "defd51b2-c373-4e2a-8884-1cdff6f711ba"
    :ticket/about [sg.flybot.lasagna.sync/new-start sg.flybot.lasagna.sync/subscribe]
-   :ticket/learnt "{:owner \"sg.flybot.lasagna.sync\"}"
+   :ticket/learnt "{:owner \"sg.flybot.lasagna.sync\", :said [\"contest choice-74, let the caller pass the start in\" \"The start is required; `subscribe` draws nothing itself.\"]}"
    :ticket/number "bug-6"
    :ticket/repro "; in sg.flybot.lasagna.sync
 (let [v (fn [s] (-> (subscribe (registry) :s {:pattern '{:a ?a} :data {:a 1} :start s}) second first :version))] (= (v 7) (v 7)))
@@ -4625,7 +4625,9 @@ Found while another was mended."}
    :ticket/title "subscribe always draws a random start for a new subscription's versions, even when the caller passes :start in"
    :ticket/why "The person who owns the system says: \"contest choice-74, let the caller pass the start in\"
 
-This overrules choice-74, which was made for ticket 1-52. It was open: Can a program that uses the server's subscription functions decide or repeat the version numbers, for example in a test or when replaying recorded events? Chosen was: No. Subscribing draws the random start itself, and there is no option to set the number or the source of randomness; a start given by the caller is overwritten. The same call on the same registry therefore gives a different registry and different messages each time, although the documentation calls these functions pure. Tests and replays have to read the number from the server's answer. Wanted is: Let the caller give the start with each subscription, used as the first version number as given, and draw a random one only when it is missing, so that tests and replays can repeat the same numbers"}
+This overrules choice-74, which was made for ticket 1-52. It was open: Can a program that uses the server's subscription functions decide or repeat the version numbers, for example in a test or when replaying recorded events? Chosen was: No. Subscribing draws the random start itself, and there is no option to set the number or the source of randomness; a start given by the caller is overwritten. The same call on the same registry therefore gives a different registry and different messages each time, although the documentation calls these functions pure. Tests and replays have to read the number from the server's answer. Wanted is: Let the caller give the start with each subscription, used as the first version number as given, and draw a random one only when it is missing, so that tests and replays can repeat the same numbers
+
+Asked whether the start may be left out, the person agreed to this: \"The start is required; `subscribe` draws nothing itself.\" Where that is otherwise than what is said above to be wanted, as of a random start where none is given, this goes before it."}
 
   {:ticket/id #uuid "e0e8aa55-b226-4f3c-a269-ad8b20ab4d91"
    :ticket/about [sg.flybot.flybot-site.server.system.db.post]
