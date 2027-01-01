@@ -668,6 +668,24 @@
                                                         sub-opts
                                                         matcher)))))
 
+(defn- untold
+  "Registry `reg` in which the client of subscription `id` counts as not told
+   of any error yet, so that the next answer is sent though it is the same
+   error again."
+  {:examples {[{:sg.flybot.lasagna.sync/subs
+                  {:s {:version 1 :result 1 :error {:type :forbidden}}}} :s]
+                {:sg.flybot.lasagna.sync/subs {:s {:version 1 :result 1}}}
+              [{:sg.flybot.lasagna.sync/subs {:s {:version 1 :result 1}}} :s]
+                {:sg.flybot.lasagna.sync/subs {:s {:version 1 :result 1}}}
+              [{:sg.flybot.lasagna.sync/subs
+                  {:s {:version 0 :error {:type :forbidden}}
+                   :t {:version 0 :error {:type :forbidden}}}} :s]
+                {:sg.flybot.lasagna.sync/subs
+                   {:s {:version 0}
+                    :t {:version 0 :error {:type :forbidden}}}}}}
+  [reg id]
+  (update-in reg [:sg.flybot.lasagna.sync/subs id] dissoc :error))
+
 (defn- resync*
   [reg id opts]
   (let [reg (if (contains? opts :data)
@@ -704,7 +722,7 @@
                               :missed?) [snap]])))
           :else (let [[reg msg] (sg.flybot.lasagna.sync.result/followed
                                   (partial difference reg)
-                                  reg
+                                  (untold reg id)
                                   id
                                   {:snapshot? true})]
                   [reg [msg]]))))
@@ -783,19 +801,19 @@
 
 (defn resync
   "Send subscription `id` a fresh snapshot, e.g. after the client reports a
-   version mismatch. Returns `[registry messages]`.
+   version mismatch. Returns `[registry messages]`. Where a `:view`
+   subscription's pattern answers an error, e.g. because it reads an error
+   value in the data tree, the client gets that `:error` instead, also when
+   it was told the same before.
 
    Options:
    - `:data` — a new data tree for the subscriber, e.g. after its role
                changed (not needed when `:data` is a function)"
-  ([reg id]
-   (resync reg id {}))
+  ([reg id] (resync reg id {}))
   ([reg id opts]
-   (recorded
-    (catch-up
-     (let [[reg m0] (read-source reg nil nil)
-           [reg m1] (resync* reg id opts)]
-       [reg (into m0 m1)])))))
+   (recorded (catch-up (let [[reg m0] (read-source reg nil nil)
+                             [reg m1] (resync* reg id opts)]
+                         [reg (into m0 m1)])))))
 
 (defn resync-where
   "`resync` every subscription whose id satisfies `pred`, e.g. those of a

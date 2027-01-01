@@ -4,7 +4,7 @@
   (:require #?(:clj [sg.flybot.lasagna.testing :refer [like?]]
                :cljr [sg.flybot.lasagna.testing :refer [like?]])
             [sg.flybot.lasagna.sync.message :as message]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :as t :refer [deftest is testing]]
             [sg.flybot.lasagna.pattern.sandbox :as sandbox]
             #?(:clj [sg.flybot.lasagna.sync :as sync :refer
                      [change client combine commit delta-paths diff forget
@@ -2551,3 +2551,23 @@
   (is (= "a message is a map" (message/message-problem '())))
   (is (= "a message is a map" (message/message-problem '(1 2 3))))
   (is (= "a message is a map" (message/message-problem (range 101)))))
+
+#?(:clj (t/deftest resync-kept-1
+          (t/is (= (run '{:job {:error ?error}}
+                        {:job {:error {:code 5 :retries 2}}})
+                   {:result {'error {:code 5 :retries 2}}}))))
+
+#?(:clj (t/deftest resync-kept-2
+          (t/is (= (let [v (run '{:admin {:error ?e}}
+                                {:admin {:error {:type :forbidden
+                                                 :message "Admin only"}}})]
+                     [(contains? v :result) (get-in v [:error :type])])
+                   [false :forbidden]))))
+
+#?(:clj (t/deftest resync-kept-3
+          (t/is (= (let [v (run '{:posts ?all}
+                                {:error {:type :forbidden
+                                         :message "Log in first"}})]
+                     [(contains? v :result) (get-in v [:error :type])
+                      (get-in v [:error :message])])
+                   [false :forbidden "Log in first"]))))

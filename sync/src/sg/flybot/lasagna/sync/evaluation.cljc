@@ -7,7 +7,8 @@
   (:require [sg.flybot.lasagna.pattern.schema :as schema]
             [sg.flybot.lasagna.pattern.sandbox :as sandbox]
             [sg.flybot.lasagna.pattern.impl :as impl]
-            [clojure.walk :as walk]))
+            [clojure.walk :as walk]
+            sg.flybot.lasagna.sync.path))
 
 ;;=============================================================================
 ;; Errors
@@ -119,12 +120,52 @@
          e
          (error :invalid-schema (ex-message* e)))))
 
+(defn- refusal
+  "The `{:type :message}` of `v` when it is an error value, else nil: what
+   `collection/error` makes, known by its key as sync does not depend on that
+   namespace, or a map of nothing but an `:error` with a keyword `:type` and a
+   string `:message`. Any other map with an `:error` is data."
+  {:examples {[{:error {:type :forbidden :message "No"}}] {:type :forbidden
+                                                           :message "No"}
+              [{:sg.flybot.lasagna.collection/error {:type :forbidden
+                                                     :message "No"}}]
+                {:type :forbidden :message "No"}
+              [{:sg.flybot.lasagna.collection/error nil}]
+                {:type :unknown :message "Unknown error"}
+              ;; ordinary data in an :error field
+              [{:error "disk full"}] nil
+              [{:error {:type :io}}] nil
+              [{:name "import" :error {:type :io :message "disk full"}}] nil
+              [{}] nil
+              [nil] nil}}
+  [v]
+  ;; a sorted map compares its keys, and may throw on a keyword
+  (when (and (map? v) (not (sorted? v)))
+    (if (contains? v :sg.flybot.lasagna.collection/error)
+      (let [e (:sg.flybot.lasagna.collection/error v)]
+        {:type (or (:type e) :unknown)
+         :message (or (:message e) "Unknown error")})
+      (when (and (contains? v :error) (= 1 (count v)))
+        (let [e (:error v)]
+          (when (and (map? e) (keyword? (:type e)) (string? (:message e)))
+            (select-keys e [:type :message])))))))
+
+(defn- error-value?
+  "True when `v` is an error value, see `refusal`."
+  {:examples {[{:error {:type :forbidden :message "No"}}] true
+              [{:error "disk full"}] false
+              [nil] false}}
+  [v]
+  (some? (refusal v)))
+
 (defn- compile-opts
   "The pattern compiler's options from `opts`, over the sandbox's. A `:resolve`
    or `:eval-fn` that is nil or false counts as not given, so the sandbox's own
-   stays in force for it."
+   stays in force for it. Error values in the data are opaque, so that no match
+   looks into one."
   [opts]
   (merge sandbox/opts
+         {:opaque error-value?}
          (cond-> (select-keys opts compile-opt-keys)
            (not (:resolve opts)) (dissoc :resolve)
            (not (:eval-fn opts)) (dissoc :eval-fn))))
@@ -134,19 +175,25 @@
    `:eval-fn` (nil or false is not giving one). Returns `{:matcher f}`, an
    `:invalid-schema` error map when the `:schema` of `opts` is no schema or
    cannot be checked, or an `:invalid-pattern` one, however compiling fails
-   (see `guard-failures`)."
+   (see `guard-failures`). The metadata of the matcher has `::reads`, a no-arg
+   fn answering the paths the pattern reads."
   [pattern opts]
   (or (schema-error (:schema opts))
       ;; a client's pattern is untrusted input: however it fails to compile, it
       ;; is that subscription's :invalid-pattern, refused without harm
-      (try (guard-failures "Pattern"
-                           (fn []
-                             (sandbox/check-depth! pattern)
-                             (let [m (impl/compile-pattern pattern
-                                                           (compile-opts opts))]
-                               (if-let [f (impl/compile-failure m)]
-                                 (error :invalid-pattern (:reason f))
-                                 {:matcher m}))))
+      (try (guard-failures
+             "Pattern"
+             (fn []
+               (sandbox/check-depth! pattern)
+               (let [m (impl/compile-pattern pattern (compile-opts opts))]
+                 (if-let [f (impl/compile-failure m)]
+                   (error :invalid-pattern (:reason f))
+                   {:matcher (vary-meta m
+                                        assoc
+                                        ::reads
+                                        #(sg.flybot.lasagna.sync.path/reads
+                                           pattern
+                                           opts))}))))
            (catch #?(:clj Exception
                      :cljs :default)
              e
@@ -171,15 +218,101 @@
   [realize x]
   (walk/prewalk (comp plain-node realize) x))
 
+(defn- first-refusal
+  "The error map of one of `met`, error values by their paths, or nil when
+   there are none: the same one in whatever order they were met."
+  {:examples {[{[:b] {:error {:type :forbidden :message "B"}}
+                [:a] {:error {:type :not-found :message "A"}}}]
+                {:error {:type :not-found :message "A" :path [:a]}}
+              [{}] nil
+              [nil] nil}}
+  [met]
+  (when-let [[path v] (first (sort-by (comp pr-str key) met))]
+    (let [{:keys [type message]} (refusal v)] (error type message path))))
+
+(defn- met-in-match
+  "The error values, by their paths, that the match with result or failure `r`
+   came upon."
+  {:examples {[{:opaque {[:a] {:error {:type :t :message "m"}}}}]
+                {[:a] {:error {:type :t :message "m"}}}
+              [{:vars {}}] nil}}
+  [r]
+  (if (impl/failure? r)
+    (when (= :opaque (:matcher-type r)) {(vec (:path r)) (:value r)})
+    (:opaque r)))
+
+(defn- when-readable
+  "`(f)`, or nil when it fails."
+  {:examples {[(fn [] 1)] 1 [(fn [] (throw (ex-info "no" {})))] nil}}
+  [f]
+  (try (guard-failures "Data" f)
+       (catch #?(:clj Exception
+                 :cljs :default)
+         _
+         nil)))
+
+(defn- refusal-on
+  "`[path value]` of the first error value on the way down `path` in `tree`,
+   the value at `path` included, or nil."
+  {:examples {[{:admin {:error {:type :forbidden :message "No"}}}
+               [:admin :posts :drafts]]
+                [[:admin] {:error {:type :forbidden :message "No"}}]
+              [{:error {:type :forbidden :message "No"}} []]
+                [[] {:error {:type :forbidden :message "No"}}]
+              ;; one that is not on the path
+              [{:admin {:error {:type :forbidden :message "No"}}} [:member]] nil
+              [{:a 1} [:a :b]] nil}}
+  [tree path]
+  (loop [v tree
+         at []
+         left (seq path)]
+    (cond (error-value? v) [at v]
+          (nil? left) nil
+          :else (let [k (first left)]
+                  (recur (get v k) (conj at k) (next left))))))
+
+(defn ^:no-doc refused
+  "The error map, `{:error {:type :message :path}}`, of an error value at or
+   above one of `paths` in `tree`, or nil when there is none. A path that
+   cannot be read has none."
+  {:examples {[{:admin {:error {:type :forbidden :message "No"}}}
+               #{[:member :posts] [:admin :posts]}]
+                {:error {:type :forbidden :message "No" :path [:admin]}}
+              [{:admin {:error {:type :forbidden :message "No"}}}
+               #{[:member :posts]}]
+                nil
+              [{:a 1} #{}] nil}}
+  [tree paths]
+  (first-refusal
+    (into {} (keep (fn [p] (when-readable #(refusal-on tree p)))) paths)))
+
+(defn- refused-beside
+  "The error map of an error value in `d` where the pattern of `matcher` reads,
+   or nil. For a match that failed: it stops at the first failure, which may
+   come before the error value."
+  {:examples {[(with-meta (fn [_] nil) {::reads (fn [] #{[:b] [:a :c]})})
+               {:b 1 :a {:error {:type :forbidden :message "No"}}}]
+                {:error {:type :forbidden :message "No" :path [:a]}}
+              [(fn [_] nil) {:error {:type :forbidden :message "No"}}] nil}}
+  [matcher d]
+  (when-let [reads (::reads (meta matcher))] (refused d (when-readable reads))))
+
 (defn- evaluate*
+  "Run `matcher` on the data tree `d`. Returns `{:result vars}`, the error of
+   an error value that the pattern reads at or below, or the error of what
+   failed."
   [matcher d {:keys [realize] :or {realize identity} :as opts}]
-  (try (guard-failures
-         "Pattern"
-         (fn []
-           (let [r (matcher (impl/vmr d))]
-             (if (impl/failure? r)
-               (error :match-failure (:reason r) (:path r))
-               {:result (impl/restrict-vars (plain realize (:vars r)) r)}))))
+  (try (guard-failures "Pattern"
+                       (fn []
+                         (let [r (matcher (impl/vmr d))
+                               failed? (impl/failure? r)]
+                           (or (when failed? (refused-beside matcher d))
+                               (first-refusal (met-in-match r))
+                               (if failed?
+                                 (error :match-failure (:reason r) (:path r))
+                                 {:result (impl/restrict-vars (plain realize
+                                                                     (:vars r))
+                                                              r)})))))
        (catch #?(:clj Exception
                  :cljs :default)
          e
@@ -207,6 +340,14 @@
 (defn run
   "Run `pattern` against `data` and return its variable bindings as plain
    data: `{:result {'x ...}}`, or `{:error {:type :message :path?}}`.
+
+   Where the pattern reads at or below a place in `data` that holds an error
+   value, the answer is that error, with the `:path` of the place, as a pull
+   through `remote` refuses it: never nil, the raw error map or a match
+   failure. An error value is what `collection/error` makes, or a map of
+   nothing but `:error {:type keyword :message string}`. One that the pattern
+   does not reach changes nothing, one inside a larger value that a variable
+   binds stays in it, and any other `:error` field is data.
 
    A failure of compiling the pattern, with its `:schema`, or of matching it is
    always such an error, never thrown, whatever failed: e.g. an assertion in a

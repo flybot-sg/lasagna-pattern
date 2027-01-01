@@ -83,6 +83,16 @@
    :choice/ticket "1-12"
    :choice/why "The ruling wants any matching length to be taken over an :opaque failure, while the mend's note wants every answer without an opaque value to stay as it was."}
 
+  {:choice/id #uuid "2001c7c1-0878-43b8-ad59-32922a252085"
+   :choice/about [sg.flybot.lasagna.sync.evaluation/evaluate* sg.flybot.lasagna.sync.evaluation/first-refusal sg.flybot.lasagna.sync.evaluation/refused]
+   :choice/choice "Only one, with its path. Among those a completed match came upon, or those found beside a failed one, it is the one whose path comes first when the paths are sorted as printed text. Nothing says that there are more, so a client that stops asking for the first refused part may then meet the next."
+   :choice/number "choice-60"
+   :choice/others ["Report all of them, each with its path" "Report one, but say how many others there are" "Report the first one in the order the pattern is written"]
+   :choice/question "If a pattern meets several error values at once, which of them is the client told of?"
+   :choice/state :stands
+   :choice/ticket "1-41"
+   :choice/why "The error form holds a single type, message and path. The mend sorts by path so that the same error is named in whatever order they were met, which also keeps a subscriber from being told of a seemingly new error when nothing changed."}
+
   {:choice/id #uuid "28937b8b-30f0-4b15-b4cc-80a6e9770888"
    :choice/about [sg.flybot.lasagna.sync.visibility/alike? sg.flybot.lasagna.sync.visibility/as-clojure sg.flybot.lasagna.sync.visibility/lists-shown? sg.flybot.lasagna.sync.visibility/takes-new? sg.flybot.lasagna.sync.visibility/value-allowed?]
    :choice/choice "Only when deciding whether a write is allowed. There, Java lists, sets and maps at any depth equal Clojure ones with the same contents. The general comparison, used for detecting changes, for what subscribers are sent and for digests, stays as it was. In some nested cases, such as a Java list inside a set or byte arrays inside a Java list, it can still call such values different. A write can therefore be allowed on a value that the rest of sync treats as different from the one the subscriber is shown."
@@ -224,6 +234,16 @@
    :choice/state :stands
    :choice/ticket "2-94"
    :choice/why "The ruling asked only that both orders of arrival agree, and left open which edit wins. The mend's note says the time is not moved ahead so that a change refused because the clock was far ahead does not hold up those made once it is right."}
+
+  {:choice/id #uuid "7c369719-0182-4cb0-a436-29ba1e672b41"
+   :choice/about [sg.flybot.lasagna.sync.evaluation/evaluate* sg.flybot.lasagna.sync.evaluation/met-in-match sg.flybot.lasagna.sync.evaluation/run]
+   :choice/choice "No. The larger value is sent as it is, with the raw error map inside it, and no error is reported. A client that asks for a whole branch can thus get a refusal as plain data, while one that asks for the refused part by name gets an error. This is now documented, so users may come to rely on it."
+   :choice/number "choice-62"
+   :choice/others ["Leave the error value out of the larger value, or put a marker in its place" "Refuse the whole answer when an error value is anywhere in what a variable takes" "Send the larger value and report the errors inside it beside it"]
+   :choice/question "If a variable takes a larger piece of data that has an error value somewhere inside it, is the answer refused?"
+   :choice/state :stands
+   :choice/ticket "1-41"
+   :choice/why "The ruling speaks of a pattern that reads at or below an error value, and says that one the pattern does not reach changes nothing. The mend takes a value bound from above as not reaching the error inside it."}
 
   {:choice/id #uuid "7c5aad20-d182-4ba9-9015-a2751d0ea1c1"
    :choice/about [sg.flybot.lasagna.remote.http/respond sg.flybot.lasagna.remote/make-handler]
@@ -459,6 +479,16 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/ticket "1-23"
    :choice/why "The ruling speaks of a non-success status without saying where success ends. The mend's note says that a redirect was decoded as if it were the answer."}
 
+  {:choice/id #uuid "d87c0770-829f-4915-a942-a3fe87e2cd5e"
+   :choice/about [sg.flybot.lasagna.sync.evaluation/compile-opts sg.flybot.lasagna.sync.evaluation/error-value? sg.flybot.lasagna.sync.evaluation/refusal]
+   :choice/choice "A refusal is what collection/error makes, or a map with :error as its only key, whose value is a map with a keyword :type and a string :message. A map with any other key beside :error, or whose error lacks a message or has a type that is no keyword, is sent as data. A sorted map is never a refusal. Ordinary data that happens to have exactly this form is refused. Only the type and message reach the client; other fields of the error are dropped without a word. Applications cannot set a rule of their own."
+   :choice/number "choice-61"
+   :choice/others ["Count every map whose :error holds a map with a :type, also when it has other keys or no message" "Count only what collection/error makes, by its own mark, and treat every plain map as data" "Let the application say what an error value is, by an option" "Pass the other fields of the error on to the client too"]
+   :choice/question "Which values in the data count as a refusal, and which as ordinary data that has an :error field?"
+   :choice/state :stands
+   :choice/ticket "1-41"
+   :choice/why "The ruling gives the form with :type and :message and says that an :error field with ordinary data is data, but it does not draw the exact line. The mend asks for the full form and nothing beside it, so that records with an error field of their own stay data."}
+
   {:choice/id #uuid "d9ed4313-509b-434b-a3c4-22d8b9e3f973"
    :choice/about [sg.flybot.lasagna.sync.connection/restore*! sg.flybot.lasagna.sync/held-deltas sg.flybot.lasagna.sync/remember sg.flybot.lasagna.sync/restore]
    :choice/choice "No. The record of used stamps is kept in memory only. After a restart it is rebuilt from the saved subscriptions: their data and their pending and accepted changes. An edit that left no trace there, such as one refused before the restart, is forgotten, and a new edit can carry its stamp if the clock has not moved on."
@@ -539,6 +569,16 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/ticket "1-70"
    :choice/why "The ruling wants the change stored once and one answer to serve both, by likeness to a change resent after it was stored, which also counts once. It left open how often the answer is repeated. The answer goes out by subscription, so the mend takes one message to be enough."}
 
+  {:choice/id #uuid "f5ffe3b9-8c79-4f6d-abe5-e8ca1b9d0f5f"
+   :choice/about [sg.flybot.lasagna.sync.evaluation/evaluate* sg.flybot.lasagna.sync.evaluation/refused-beside sg.flybot.lasagna.sync.evaluation/run]
+   :choice/choice "No. The whole answer is the error, and nothing of what the other variables found is sent or mentioned. A :view subscription that asks for one refused part beside readable ones therefore gets no snapshots or pushes for the readable ones until the refusal is gone or the client asks for less. The refusal also takes the place of a match failure elsewhere in the pattern."
+   :choice/number "choice-59"
+   :choice/others ["Let the application choose between a partial answer and none" "Send the readable variables and leave the refused ones out, with a sign that they are missing" "Send the readable variables together with the error, so that the client gets a partial result"]
+   :choice/question "When a pattern reads several things and only one of them is refused by an error value in the data, does the client still get the parts it may read?"
+   :choice/state :stands
+   :choice/ticket "1-41"
+   :choice/why "The ruling asks only that the refusal is reported and leaves open whether the readable part comes with it. An answer of `run` and a message to a :view subscriber hold either a result or an error, and the mend keeps that form."}
+
   {:choice/id #uuid "f8d8caf7-50c8-4d6c-af2b-4d9070da0372"
    :choice/about [sg.flybot.lasagna.pattern.schema/filter-by-schema sg.flybot.lasagna.pattern/match-fn]
    :choice/choice "No. It reaches the body of match-fn as it is, in a variable, in $ or nested, so the body can look up keys in it that the schema does not declare. Only objects that can list their items are limited. The docstring of the public match-fn now states this exception."
@@ -597,4 +637,14 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/question "When the application's own error, made for an answer that could not be written, itself holds something that cannot be written, what does the client get?"
    :choice/state :stands
    :choice/ticket "1-24"
-   :choice/why "The ruling wants a readable :encode-error in the negotiated format but does not say what its reason is in this case. The fixed text is the one the default error conversion already uses, and can always be written."}]}
+   :choice/why "The ruling wants a readable :encode-error in the negotiated format but does not say what its reason is in this case. The fixed text is the one the default error conversion already uses, and can always be written."}
+
+  {:choice/id #uuid "ffdda38b-073b-4508-8f68-a8d356f9405e"
+   :choice/about [sg.flybot.lasagna.sync.evaluation/evaluate* sg.flybot.lasagna.sync/resync*]
+   :choice/choice "No, only :view subscriptions and direct runs do. For a :replica subscription nothing changes: what it is sent is still decided by comparing the data with what its own tree shows, and the server sends no :error message for an error value there. The same role tree can therefore give a clear refusal in one mode and none in the other."
+   :choice/number "choice-63"
+   :choice/others ["Check the paths a :replica subscription reads for error values, and send an :error message instead of a snapshot or push" "Document that role trees for :replica subscriptions should not hold error values" "Refuse a :replica subscription at the start when its tree holds an error value where it reads"]
+   :choice/question "Do clients that hold their own copy of the data (:replica subscriptions) also get a refusal in their data tree as an error?"
+   :choice/state :stands
+   :choice/ticket "1-41"
+   :choice/why "The ruling says that subscribers get the error as a message, without naming a mode. The mend's note says that the server does not run the pattern of a :replica subscription, and the mend looks for error values only where patterns are run."}]}
