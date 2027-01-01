@@ -3776,7 +3776,11 @@ Found while another was mended."}
    :ticket/shown? true
    :ticket/state :open
    :ticket/title "Versions restart at 1 for each new subscription, so a :view client can resume a different one and keep old data"
-   :ticket/why "resume compares only the number, and a :view has no digest: a client that missed the snapshot after a restart holds the same number from before and gets :resumed."}
+   :ticket/why "resume compares only the number, and a :view has no digest: a client that missed the snapshot after a restart holds the same number from before and gets :resumed.
+
+The person who owns the system says: \"versions are opaque numbers\"
+
+That is their answer to a question put to them after two attempts had failed: is a version a number that the server gives and that nobody may rely on to count 1, 2, 3, or does counting from 1 stay promised? They were told that with the first, tests that write such a number, and the example in the contract of sg.flybot.lasagna.sync (:base 1 :version 2), are to take the number that the server gave instead, and they chose it. That a push follows the version before it, and that a rightful client is resumed, stays as it is. No choice that was written down is behind it."}
 
   {:ticket/id #uuid "b3d0729d-8201-4855-880f-a525eb37e6c9"
    :ticket/about [sg.flybot.lasagna.sync.lww/cell-problem]
