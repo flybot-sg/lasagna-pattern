@@ -26,6 +26,7 @@
   {:choice/id #uuid "06d5ca30-8189-4c63-be9c-7a05571ac15c"
    :choice/about [sg.flybot.lasagna.sync/counted-from sg.flybot.lasagna.sync/missing-start]
    :choice/choice "It is not checked. Only a start that is absent or nil gets the :missing-start error. A fraction such as 1.5 is accepted and counted from, and a text makes the call fail with the platform's own arithmetic error on the JVM, not with a message that says what is wrong with the start."
+   :choice/contested-by "bug-8"
    :choice/number "choice-80"
    :choice/others ["Answer with an error message that says the start must be an integer, and add no subscription" "Treat anything that is not an integer as a missing start"]
    :choice/question "What happens when a first version number is given but is not an integer, such as a text or a fraction?"

@@ -104,6 +104,34 @@ It explains: 2-73, A :reject that does not encode reaches the client as an :erro
    :ticket/title "Empty chunks get past :max-size, so a client can make the server buffer without bound"
    :ticket/why "add-part limits the sum of the piece sizes, not the number of parts, and takes empty pieces and any count; :parts grows for ever while :size stays 0. The doc says :max-size bounds what a client can make the server buffer."}
 
+  {:ticket/id #uuid "075bd138-3bd7-4ba1-8a8d-b872f7396080"
+   :ticket/about [sg.flybot.lasagna.sync/counted-from sg.flybot.lasagna.sync/missing-start]
+   :ticket/learnt "{:owner \"sg.flybot.lasagna.sync\", :said [\"choice-80: a start that is not a whole number is an error\"]}"
+   :ticket/number "bug-8"
+   :ticket/repro "; in sg.flybot.lasagna.sync
+(mapv :type (second (subscribe (registry) :s {:pattern '{:a ?a} :data {:a 1} :start 1.5})))
+; must be [:error]
+
+; in sg.flybot.lasagna.sync
+(mapv :type (second (subscribe (registry) :s {:pattern '{:a ?a} :data {:a 1} :start 3/2})))
+; must be [:error]
+
+; in sg.flybot.lasagna.sync
+(mapv :type (second (subscribe (registry) :s {:pattern '{:a ?a} :data {:a 1} :start \"7\"})))
+; must be [:error]
+
+; in sg.flybot.lasagna.sync
+(mapv :type (second (handle (registry) {:type :subscribe :sub :s :pattern '{:a ?a}} {:data {:a 1} :start 1.5})))
+; must be [:error]"
+   :ticket/severity :low
+   :ticket/shown? true
+   :ticket/source "a person, who contests it"
+   :ticket/state :open
+   :ticket/title "A subscription given a :start that is not a whole number is added and answered with a snapshot, or throws, instead of being answered with an error"
+   :ticket/why "The person who owns the system says: \"choice-80: a start that is not a whole number is an error\"
+
+This overrules choice-80, which was made for ticket bug-7. It was open: What happens when a first version number is given but is not an integer, such as a text or a fraction? Chosen was: It is not checked. Only a start that is absent or nil gets the :missing-start error. A fraction such as 1.5 is accepted and counted from, and a text makes the call fail with the platform's own arithmetic error on the JVM, not with a message that says what is wrong with the start. Wanted is: A start that is given but is not an integer (a fraction, a text) is answered with an error that says the start must be an integer, and no subscription is added"}
+
   {:ticket/id #uuid "09bf308a-fa32-40b8-a45b-af815766ec0e"
    :ticket/about [sg.flybot.lasagna.sync/propose]
    :ticket/fixed-by "zxkqzyutwloomxrkpvmustkptvmxtpqt"
