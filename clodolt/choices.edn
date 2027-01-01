@@ -144,6 +144,16 @@
    :choice/ticket "2-74"
    :choice/why "The ruling left the type open. The mend sends every message to a client through one path, which answers any message that fails to encode in the same way, as the documentation says for messages in general."}
 
+  {:choice/id #uuid "476c40bf-9e12-4d9b-8496-dad56c3da681"
+   :choice/about [sg.flybot.lasagna.sync.lww/diff-at sg.flybot.lasagna.sync.lww/paths-by-id]
+   :choice/choice "The whole collection as the new data has it, each entity under its id, even if the query matches only one of them or none. Once the replica holds the collection, even an empty one, only the entities the query stands for are taken in."
+   :choice/number "choice-67"
+   :choice/others ["Take in nothing when the query finds nothing, whether or not the collection is held" "Take in only the entities the query finds, also when the collection is new"]
+   :choice/question "If an edit or read names one entity by a query, but the replica does not hold that collection at all yet, is only that entity taken in or the whole collection?"
+   :choice/state :stands
+   :choice/ticket "1-45"
+   :choice/why "The mend leaves the path as it is when the state has no such collection, on the ground that \"all of that collection is new\". The comparison then starts at the collection itself, as it does wherever the state has nothing yet."}
+
   {:choice/id #uuid "48982eb4-fca5-4c80-8421-b9b8a65f1905"
    :choice/about [sg.flybot.lasagna.remote.format/edn sg.flybot.lasagna.remote.format/made-up-tag? sg.flybot.lasagna.remote.format/printed-tag? sg.flybot.lasagna.remote.http/default-formats]
    :choice/choice "It is refused: encoding throws and the whole answer becomes an :encode-error. With the default settings the same record is still sent as a plain map in Transit. The same query can therefore succeed for a Transit client and fail for an EDN client, until the application gives a handler for the record or turns it into a map."
@@ -173,6 +183,16 @@
    :choice/state :stands
    :choice/ticket "1-13"
    :choice/why "The ruling says $ holds every transformation but not in what kind of collection. More matches now rebuild a collection from replaced elements, so ones that gave an answer before could otherwise begin to throw."}
+
+  {:choice/id #uuid "51289a05-4130-4cbe-8c0b-ea88bd75a15e"
+   :choice/about [sg.flybot.lasagna.sync.lww/id-query-of sg.flybot.lasagna.sync.lww/ids-matching sg.flybot.lasagna.sync.lww/replica]
+   :choice/choice "Working out the delta throws, so nothing from that edit or read is taken in, including what its other paths would have brought. This is now stated in the public documentation of the replica."
+   :choice/number "choice-66"
+   :choice/others ["Skip it and report it to the application" "Skip the entity without an id and go on with the rest" "Store it under the query it was found by"]
+   :choice/question "What happens when a query finds an entity that has no id, in a collection whose entities are stored by id?"
+   :choice/state :stands
+   :choice/ticket "1-45"
+   :choice/why "An entity can be stored only under its id, and the code that puts entities into a collection already throws when there is none. The mend uses that same code and documents the entity as \"refused, as anywhere\"."}
 
   {:choice/id #uuid "5800465d-ee64-4ff7-82ba-39960a1f467c"
    :choice/about [sg.flybot.lasagna.pattern.schema/makes? sg.flybot.lasagna.pattern.schema/mark-made sg.flybot.lasagna.pattern/match-fn]
@@ -224,6 +244,16 @@
    :choice/state :stands
    :choice/ticket "bug-4"
    :choice/why "The ruling speaks only of lookups in the view. The mend's note says the refusal of such patterns had the same cause as the empty lookups, and that keys with hidden fields are refused so that hidden values cannot be guessed."}
+
+  {:choice/id #uuid "794e9c47-1bd6-44d7-96c4-7d28e542f01e"
+   :choice/about [sg.flybot.lasagna.sync.lww/ids-matching sg.flybot.lasagna.sync.lww/paths-by-id]
+   :choice/choice "Only if the data after the edit has the collection as a plain list or vector. The position then means the entity that stands there after the edit. In the replica's own form of the collection, and in the state before the edit, a position finds nothing. An entity removed from that position, or an edit made by position on the replica's own collection, is therefore left out of the delta without an error."
+   :choice/number "choice-68"
+   :choice/others ["Count positions in the collection's sort order, before and after the edit" "Ignore positions everywhere in such collections" "Refuse positions in such collections with an error"]
+   :choice/question "Can an edit name an entity of a collection stored by id by its position, such as \"the first one\"?"
+   :choice/state :stands
+   :choice/ticket "1-45"
+   :choice/why "Entities are kept by id and the source's order is not kept, so the stored data has no positions of its own, while a plain vector can be looked up by one. The ruling speaks only of queries."}
 
   {:choice/id #uuid "7bf78a1c-4180-4b27-bcbe-d07d6ff739f6"
    :choice/about [sg.flybot.lasagna.sync.lww/avoiding-stamps sg.flybot.lasagna.sync.lww/edit-stamp sg.flybot.lasagna.sync.lww/stamp-used sg.flybot.lasagna.sync/change sg.flybot.lasagna.sync/edited-state]
@@ -356,6 +386,16 @@
    :choice/state :stands
    :choice/ticket "1-36"
    :choice/why "The ruling left an empty Origin open. The mend lets through only a missing Origin, as the sign of a client that is not a browser, and counts as the same origin only an http or https one that matches Host."}
+
+  {:choice/id #uuid "aa2f3cb4-342c-4f04-ae76-a6530cc4834b"
+   :choice/about [sg.flybot.lasagna.sync.lww/ids-matching sg.flybot.lasagna.sync.lww/ids-named sg.flybot.lasagna.sync.lww/paths-by-id]
+   :choice/choice "Only the first match after the edit, the first match before it, and every entity that matched before and no longer does. \"First\" follows the collection's sort order, or the order of the given data if that is a plain list. Any other entity that still matches, or newly matches, is not compared. If such an entity was changed too, its change is left out of the delta without an error or warning, unless another path names it."
+   :choice/number "choice-65"
+   :choice/others ["Compare every entity that matches before or after the edit" "Compare only the one entity a lookup finds first, and ignore others that stopped matching" "Refuse a query that matches more than one entity, or warn about it"]
+   :choice/question "When an edit says it changed \"the entity matching this query\" and several entities match, which of them are checked for changes?"
+   :choice/state :stands
+   :choice/ticket "1-45"
+   :choice/why "The ruling speaks of \"the entity the query finds\", and a lookup in such a collection returns the first match. The mend adds those no longer found so that a removal, or an edit of the field the query asks for, is not missed."}
 
   {:choice/id #uuid "aa7f2595-59c0-4567-ba83-35edcb3a93fe"
    :choice/about [sg.flybot.lasagna.pattern.impl/compile-pattern sg.flybot.lasagna.pattern.schema/check-pattern!]

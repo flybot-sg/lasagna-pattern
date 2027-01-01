@@ -289,12 +289,201 @@
                                   :when (not (contains? new p))]
                               [p ::gone])))))))
 
+(defn- keyed-by-id
+  "The value at `path` in `tree`, what a user or source has, or `::absent`,
+   where every declared collection on the way, and at the end, is read by id:
+   a set, or a map with an entity under another query, becomes `{id-query
+   entity}`. In others an entity is found by its id as they are."
+  {:examples
+     {[{[:posts] :id} {:posts {{:by "bob"} {:id 1 :by "bob"}}} [:posts]]
+        {{:id 1} {:id 1 :by "bob"}}
+      [{[:posts] :id} {:posts #{{:id 1 :by "bob"}}} [:posts {:id 1} :by]] "bob"
+      [{[:posts] :id} {:posts [{:id 1 :by "bob"}]} [:posts]] [{:id 1 :by "bob"}]
+      [{[:posts] :id} {:posts {{:id 1} {:n 1}}} [:posts {:id 1}]] {:n 1}
+      ;; a collection inside an entity of another
+      [{[:posts] :id [:posts {:id 1} :notes] :id}
+       {:posts [{:id 1 :notes #{{:id 7 :n 1}}}]}
+       [:posts {:id 1} :notes {:id 7}]]
+        {:id 7 :n 1}
+      [{[:posts] :id} {:posts #{}} [:posts {:id 1}]] ::absent
+      [{[:posts] :id} {} [:posts]] ::absent
+      [{} {:tags #{:x}} [:tags]] #{:x}}}
+  [collections tree path]
+  (loop [i 0
+         v tree]
+    (let [id-key (get collections (subvec path 0 i))
+          other-keys? (and id-key
+                           (or (set? v)
+                               (and (map? v)
+                                    (not (every? #(id-query? id-key %)
+                                                 (keys v))))))
+          v (if other-keys? (entities-map id-key v) v)]
+      (if (= i (count path))
+        v
+        (recur (inc i) (path/get-path v [(nth path i)] ::absent))))))
+
+(defn- queried-at
+  "Where in `path` an entity of a declared collection is named by something
+   else than its id alone, e.g. 1 for `[:posts {:author \"bob\"}]`; nil when
+   nowhere."
+  {:examples {[{[:posts] :id} [:posts {:author "bob"} :title]] 1
+              [{[:posts] :id} [:posts {:id 1 :author "bob"}]] 1
+              [{[:shop :items] :id} [:shop :items {:sku "a"}]] 2
+              [{[:posts] :id} [:posts {:id 1} :title]] nil
+              [{[:posts] :id} [:posts]] nil
+              [{[:posts] :id} [:tags {:author "bob"}]] nil
+              [{[:posts] :id} []] nil}}
+  [collections path]
+  (first (filter (fn [i]
+                   (when-let [id-key (get collections (subvec path 0 i))]
+                     (not (id-query? id-key (nth path i)))))
+           (range (count path)))))
+
+(defn- id-query-of
+  "The id query that `entity` is stored under. Throws when it has no id, as
+   `put` does."
+  {:examples {[:id {:id 1 :author "bob"}] {:id 1}}}
+  [id-key entity]
+  (ffirst (put id-key {} nil entity)))
+
+(defn- ids-matching
+  "The id queries of the entities of `coll` that `q` matches, the one a lookup
+   finds first. `coll` is `{id-query entity}`, looked up in `sort-fn` order, an
+   `EntityColl`, which has its own, or what a user or source has there, e.g. a
+   vector, in which `q` may be a position too."
+  {:examples
+     {[:id :id {{:id 2} {:id 2 :by "bob"} {:id 1} {:id 1 :by "bob"}}
+       {:by "bob"}]
+        [{:id 1} {:id 2}]
+      [:id :n {{:id 2} {:id 2 :by "bob" :n 1} {:id 1} {:id 1 :by "bob" :n 2}}
+       {:by "bob"}]
+        [{:id 2} {:id 1}]
+      [:id :id [{:id 2 :by "bob"} {:id 3 :by "ann"} {:id 1 :by "bob"}]
+       {:by "bob"}]
+        [{:id 2} {:id 1}]
+      [:id :id (conj (entity-coll :id) {:id 1 :by "bob"}) {:by "bob"}] [{:id 1}]
+      [:id :id [{:id 1 :by "bob"}] {:by "nobody"}] []
+      [:id :id [{:id 1 :by "bob"}] 0] [{:id 1}]
+      [:id :id {{:id 1} {:id 1 :by "bob"}} 0] nil
+      ;; a copy stored under another query is not an entity's place
+      [:id :id {{:by "bob"} {:id 1 :by "bob"}} {:by "bob"}] []
+      [:id :id nil {:by "bob"}] []}}
+  [id-key sort-fn coll q]
+  (let [[order entities] (cond (instance? EntityColl coll)
+                                 [(.-sort-fn ^EntityColl coll)
+                                  (.-entities ^EntityColl coll)]
+                               (map? coll) [sort-fn coll])]
+    (cond entities (when (map? q)
+                     (->> entities
+                          (filter (fn [[k e]]
+                                    (and (id-query? id-key k) (matches? q e))))
+                          (sort-by (comp order val))
+                          (mapv key)))
+          (map? q) (mapv #(id-query-of id-key %) (path/query-matches coll [] q))
+          :else (when-some [e (path/get-path coll [q] nil)]
+                  [(id-query-of id-key e)]))))
+
+(defn- ids-named
+  "The entities that a query stands for in an edit, when it matched those of
+   `held` before and matches those of `found` after, each with the one a lookup
+   finds first: the one it finds now, the one it found before, and those it no
+   longer finds, which were removed or changed in what it asks for."
+  {:examples {[[{:id 1}] [{:id 1}]] [{:id 1}]
+              [[{:id 1}] []] [{:id 1}]
+              [[] [{:id 1}]] [{:id 1}]
+              ;; the same two, in another order
+              [[{:id 1} {:id 2}] [{:id 2} {:id 1}]] [{:id 2} {:id 1}]
+              [[{:id 1} {:id 2}] [{:id 1} {:id 2}]] [{:id 1}]
+              [[{:id 1} {:id 2}] [{:id 1}]] [{:id 1} {:id 2}]
+              [[{:id 1} {:id 2}] []] [{:id 1} {:id 2}]
+              [nil nil] []}}
+  [held found]
+  (distinct (concat (take 1 found) (take 1 held) (remove (set found) held))))
+
+(defn- paths-by-id
+  "The paths that `path` comes to in stored data: an entity of a declared
+   collection that it names by another query is addressed by its id (see
+   `ids-named`), and there is none when that finds nothing. So too for each
+   collection further down the path. `before` is stored data, `after` what it
+   became, read as `keyed-by-id` says; `sort-fns` are those of the collections
+   that are not in the order of their id. A path into a collection that
+   `before` does not have stays: all of that collection is new."
+  {:examples
+     {[{[:posts] :id} nil {:posts {{:id 1} {:id 1 :by "bob"}}}
+       {:posts [{:id 1 :by "bob"}]} [:posts {:by "bob"} :title]]
+        [[:posts {:id 1} :title]]
+      [{[:posts] :id} nil {:posts {{:id 1} {:id 1 :by "bob"}}}
+       {:posts [{:id 1 :by "carl"}]} [:posts {:by "bob"}]]
+        [[:posts {:id 1}]]
+      [{[:posts] :id} nil {:posts {{:id 1} {:id 1 :by "bob"}}}
+       {:posts [{:id 1 :by "carl"}]} [:posts {:by "carl"}]]
+        [[:posts {:id 1}]]
+      [{[:posts] :id} nil {:posts {{:id 1} {:id 1 :by "bob"}}} {:posts []}
+       [:posts {:by "bob"}]]
+        [[:posts {:id 1}]]
+      [{[:posts] :id} nil {:posts {}} {:posts []} [:posts {:by "bob"}]] []
+      [{[:posts] :id} nil {} {:posts [{:id 1 :by "bob"}]} [:posts {:by "bob"}]]
+        [[:posts {:by "bob"}]]
+      [{[:posts] :id} nil {:posts {}} {:posts []} [:posts {:id 1}]] [[:posts
+                                                                      {:id 1}]]
+      ;; what was found first before is so in the order of the sort
+      [{[:posts] :id} {[:posts] :n}
+       {:posts {{:id 1} {:id 1 :by "bob" :n 2} {:id 2} {:id 2 :by "bob" :n 1}}}
+       {:posts [{:id 1 :by "bob" :n 2} {:id 2 :by "bob" :n 1}]}
+       [:posts {:by "bob"}]]
+        [[:posts {:id 1}] [:posts {:id 2}]]
+      ;; found only now, in a set inside an entity found by a query
+      [{[:posts] :id [:posts {:id 1} :notes] :id} nil
+       {:posts {{:id 1} {:id 1 :by "bob" :notes {}}}}
+       {:posts [{:id 1 :by "bob" :notes #{{:id 7 :by "ann"}}}]}
+       [:posts {:by "bob"} :notes {:by "ann"}]]
+        [[:posts {:id 1} :notes {:id 7}]]}}
+  [collections sort-fns before after path]
+  (let [i (queried-at collections path)
+        at (when i (subvec path 0 i))
+        held (when i (path/get-path before at nil))]
+    (if-not (map? held)
+      [path]
+      (let [id-key (get collections at)
+            sort-fn (get sort-fns at id-key)
+            q (nth path i)]
+        (mapcat
+          #(paths-by-id collections sort-fns before after (assoc path i %))
+          (ids-named (ids-matching id-key sort-fn held q)
+                     (ids-matching id-key
+                                   sort-fn
+                                   (keyed-by-id collections after at)
+                                   q)))))))
+
 (defn- diff-at
   "`diff-walk` limited to the subtrees at `paths`, for an `after` that is
    known to differ from `before` only there. Each walk starts at the
    highest point on its path where `before` is not a map, since `after` may
-   have replaced a value there with a map."
-  [collections before after paths]
+   have replaced a value there with a map.
+
+   An entity of a declared collection is compared where it is stored, under
+   its id, by whatever query a path names it (see `paths-by-id`), and in
+   whatever form `after` has the collection (see `keyed-by-id`): no path
+   makes a second copy of it, and what did not change is not in the answer."
+  {:examples {[{[:posts] :id} nil {:posts {{:id 1} {:id 1 :by "bob" :n 1}}}
+               {:posts [{:id 1 :by "bob" :n 1}]} [[:posts {:by "bob"}]]]
+                []
+              [{[:posts] :id} nil {:posts {{:id 1} {:id 1 :by "bob" :n 1}}}
+               {:posts [{:id 1 :by "bob" :n 2}]}
+               [[:posts {:by "bob"}] [:posts {:id 1}]]]
+                [[[:posts {:id 1} :n] 2]]
+              [{[:posts] :id} nil {:posts {{:id 1} {:id 1 :by "bob" :n 1}}}
+               {:posts []} [[:posts {:by "bob"}]]]
+                [[[:posts {:id 1}] ::gone]]
+              ;; a set inside an entity that is found by a query
+              [{[:posts] :id [:posts {:id 1} :notes] :id} nil
+               {:posts {{:id 1}
+                          {:id 1 :by "bob" :notes {{:id 7} {:id 7 :n 1}}}}}
+               {:posts [{:id 1 :by "bob" :notes #{{:id 7 :n 1}}}]}
+               [[:posts {:by "bob"} :notes {:n 1}]]]
+                []
+              [{} nil {:a 1 :b 1} {:a 2 :b 2} [[:a]]] [[[:a] 2]]}}
+  [collections sort-fns before after paths]
   (mapcat (fn [path]
             (let [start (loop [i 0]
                           (let [p (subvec path 0 i)]
@@ -308,8 +497,9 @@
               (diff-walk collections
                          start
                          (path/get-path before start ::absent)
-                         (path/get-path after start ::absent))))
-    (distinct (map vec paths))))
+                         (keyed-by-id collections after start))))
+    (distinct (mapcat #(paths-by-id collections sort-fns before after %)
+                (map vec paths)))))
 
 (defn- wrap-collections
   "Present the declared collections as `EntityColl`s, innermost first. A
@@ -1314,6 +1504,14 @@
    - `:max-drift`   — ms a client's change may be stamped ahead of `:now`
                       (default 60000; nil to allow any)
 
+   In a declared collection an entity is stored, compared and addressed by
+   its id alone. The paths given to `local-delta` and `source-delta` may name
+   it by another query, e.g. `[:posts {:author \"bob\"}]`: the delta is that
+   of the entity the query finds, in the state or in `after`, under
+   `[:posts {:post/id 1}]`, and holds only the leaves that differ. So no path
+   makes a second copy of an entity, and a delta for data that did not change
+   is empty. An entity found there without an id is refused, as anywhere.
+
    It is a `sync/SourceReplica` too: what is only read from the source, e.g.
    first after a restart, is stamped at time 0 and loses to any edit. A whole
    value read where parts of it are held, all unchanged, is stamped just after
@@ -1386,7 +1584,7 @@
                    state
                    (constantly (edit-stamp state (now)))
                    actor
-                   (diff-at collections (:data state) after paths)))
+                   (diff-at collections sort (:data state) after paths)))
       (as-data [_ state] (wrap-collections collections sort (:data state)))
       (delta-paths [_ delta] (set (keys delta)))
       (slice [_ state paths] (sliced (:cells state) paths))
@@ -1400,7 +1598,7 @@
                       (edit-stamp state (now))
                       actor
                       known?
-                      (diff-at collections (:data state) after paths)))
+                      (diff-at collections sort (:data state) after paths)))
       (narrowed [_ state paths] (sliced collections types (:cells state) paths))
     sync/Clocked
       (used [_ known delta] (stamps-used actor known delta))
