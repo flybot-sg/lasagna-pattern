@@ -1,5 +1,5 @@
 (ns sg.flybot.lasagna.sync.connection-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :as t :refer [deftest is]]
             [sg.flybot.lasagna.sync :as sync]
             [sg.flybot.lasagna.sync.connection :refer
              [change! connect listen! receive! restore! resubscribe! subscribe!
@@ -278,3 +278,69 @@
                                 (Thread/sleep 300)
                                 (is (= 6
                                        (saved-version disk :n)))))))))))))))))))
+
+(t/deftest receive-answer!-kept-1
+  (t/is
+    (= (let [sent (atom [])
+             v {'all [{:post/id 1 :title :old}]}
+             push (fn [n]
+                    {:type :push
+                     :sub :s
+                     :from n
+                     :to (inc n)
+                     :version (inc n)
+                     :delta nil})
+             c (connect {:send (fn [m] (swap! sent conj (:type m)))})]
+         (subscribe! c :s '{:posts ?all} (fn [_]) (fn [_]))
+         (receive!
+           c
+           {:type :snapshot :sub :s :version 1 :data v :value v :result v})
+         (doseq [n [7 8 9 10]] (receive! c (push n)))
+         @sent)
+       [:subscribe :resync :resync :resync :resync])))
+
+(t/deftest receive-answer!-kept-2
+  (t/is
+    (= (let [sent (atom [])
+             v {'all [{:post/id 1 :title :old}]}
+             push (fn [n]
+                    {:type :push
+                     :sub :s
+                     :from n
+                     :to (inc n)
+                     :version (inc n)
+                     :delta nil})
+             c (connect {:send (fn [m] (swap! sent conj (:type m)))})]
+         (subscribe! c :s '{:posts ?all} (fn [_]) (fn [_]))
+         (receive!
+           c
+           {:type :snapshot :sub :s :version 1 :data v :value v :result v})
+         (receive! c (push 7))
+         (receive! c {:type :error :sub :s :error {:type :unavailable}})
+         (receive! c (push 8))
+         @sent)
+       [:subscribe :resync :resync])))
+
+(t/deftest receive-answer!-kept-3
+  (t/is
+    (= (let [sent (atom [])
+             v {'all [{:post/id 1 :title :old}]}
+             push (fn [n]
+                    {:type :push
+                     :sub :s
+                     :from n
+                     :to (inc n)
+                     :version (inc n)
+                     :delta nil})
+             err {:type :error :sub :s :error {:type :encode}}
+             c (connect {:send (fn [m] (swap! sent conj (:type m)))})]
+         (subscribe! c :s '{:posts ?all} (fn [_]) (fn [_]))
+         (receive!
+           c
+           {:type :snapshot :sub :s :version 1 :data v :value v :result v})
+         (doseq [n [7 8 9]]
+           (receive! c (push n))
+           (receive! c err))
+         (receive! c (push 10))
+         @sent)
+       [:subscribe :resync :resync :resync :resync])))

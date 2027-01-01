@@ -186,6 +186,16 @@
    :choice/ticket "bug-4"
    :choice/why "The map matcher already gave a map of the matched keys for an object that is no map. The mend marks that map, so that the trim to a list schema keeps it instead of dropping it."}
 
+  {:choice/id #uuid "7fca5268-b64e-43b8-b59d-c45074f5256d"
+   :choice/about [sg.flybot.lasagna.sync.connection/receive-answer! sg.flybot.lasagna.sync.connection/resync?]
+   :choice/choice "No. It asks again only when the next update that does not fit arrives, or when it reconnects. An error is passed to the subscription's listener, but it starts no new request, and there is no time limit after which a missing answer counts as lost. On data that seldom changes, the client can therefore go on showing old data for a long time."
+   :choice/number "choice-46"
+   :choice/others ["Also ask again when no answer has come within a set time" "Ask again after an error, with growing delays, as is done for an :unavailable answer" "Offer the application a call to ask for a fresh copy, or a sign that the data shown is stale, and leave it to decide"]
+   :choice/question "If the client's request for a fresh copy of the data fails or gets no answer, and no further update arrives, does the client ask again by itself?"
+   :choice/state :stands
+   :choice/ticket "1-26"
+   :choice/why "The ruling requires a new request only at the next update that does not apply, and says that it is not settled whether an error alone should cause one. Asking again with delays is promised only for :unavailable. The mend ties the request to arriving updates and adds no timer."}
+
   {:choice/id #uuid "878f8c2e-f8a3-4939-b155-b884c442abd3"
    :choice/about [sg.flybot.lasagna.pattern.impl/mzrepeat sg.flybot.lasagna.pattern.impl/try-lengths]
    :choice/choice "The first one met in the search. The element that stopped the variable-length part from growing comes first, then the failures of the lengths in the order they are tried, shortest first for a lazy part and longest first for a greedy one. Only that one is reported, so a remote caller sees one error with its path, and which one can depend on whether the part is lazy or greedy."
@@ -377,6 +387,16 @@
    :choice/state :stands
    :choice/ticket "1-47"
    :choice/why "The source keeps only the plain elements, not the tags that tell one add from another. Without this rule an offline removal would name a tag the restarted server does not know, and would do nothing. The mend names the case of the element added again as a limit."}
+
+  {:choice/id #uuid "e59a062a-9c53-418a-a986-2850b539c146"
+   :choice/about [sg.flybot.lasagna.sync.connection/receive-answer! sg.flybot.lasagna.sync.connection/resync?]
+   :choice/choice "No. Until the first answer has been delivered, such updates ask for nothing. This also holds when the server has resumed the subscription but the client found its data stale and asked for a fresh copy: if that request gets no answer, later updates do not repeat it, and the subscriber's callback stays uncalled until a reconnect."
+   :choice/number "choice-47"
+   :choice/others ["Ask on every update that does not fit, also while the first answer is awaited, at the cost of requests that the coming answer makes needless" "Ask while waiting only once a set time has passed without an answer" "Hold back only until the server has answered the subscription in some way, and ask on every such update after that"]
+   :choice/question "Does an update that does not fit also make the client ask for a fresh copy while a new subscription is still waiting for its first answer?"
+   :choice/state :stands
+   :choice/ticket "1-26"
+   :choice/why "The mend keeps what was done before, on the ground that the answer to the subscription is still to come and will bring the data. The ruling speaks of every push that does not apply and does not mention this exception."}
 
   {:choice/id #uuid "e63f2bfc-7a74-40d0-8e2a-4002788dc034"
    :choice/about [sg.flybot.lasagna.sync.lww/counter-problem sg.flybot.lasagna.sync.lww/entry-order sg.flybot.lasagna.sync.lww/own-entry?]

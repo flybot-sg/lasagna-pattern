@@ -354,6 +354,27 @@
       (retry-later! conn [:sub sub] #(resend-subscribe! conn sub)))
     (receive-answer! conn msg)))
 
+(defn- resync?
+  "Whether a server message of `type` is to be followed by a `:resync`, given
+   whether `subscribe!` still waits for its first answer and whether the
+   subscription is stale once the message is applied. Every push that does
+   not apply asks, also when the subscription was stale before it: an earlier
+   `:resync` may have been answered with an error or not at all. While
+   `subscribe!` waits, a push asks for nothing, as the answer is still to
+   come; a `:resumed` that leaves the subscription stale always asks."
+  {:examples {[:push false true] true
+              [:push false false] false
+              [:push false nil] false
+              [:push true true] false
+              [:resumed true true] true
+              [:resumed false true] true
+              [:resumed true false] false
+              [:error false true] false
+              [:snapshot false false] false}}
+  [type waiting? stale?]
+  (boolean (and stale?
+                (or (= :resumed type) (and (= :push type) (not waiting?))))))
+
 (defn- receive-answer!
   [conn {:keys [type sub change-id] :as msg}]
   (case type
@@ -366,7 +387,6 @@
                                   (update state :client sync/receive msg)
                                   state)))
         waiting (get-in old [:waiting sub])
-        before (client-view/view (:client old) sub)
         after (client-view/view (:client new) sub)]
     ;; the end of a change
     (when-let [cb (and (#{:ack :reject} type)
@@ -377,10 +397,10 @@
       ;; a push changes only the confirmed state: save it soon, not now
       (if (#{:push :resumed} type) (persist-soon! conn sub) (persist! conn sub))
       (cond
-        ;; resumed, but not to what a snapshot would give: get one, and
-        ;; answer subscribe! with it
-        (and (= :resumed type) (:stale? after)) (send! conn
-                                                       {:type :resync :sub sub})
+        ;; a push that did not apply, or resumed, but not to what a snapshot
+        ;; would give: get one, and answer a waiting subscribe! with it
+        (resync? type (some? waiting) (:stale? after))
+          (send! conn {:type :resync :sub sub})
         ;; first answer to subscribe!: a snapshot, :resumed, or an error;
         ;; catch-up pushes before :resumed are applied quietly
         (and waiting (#{:snapshot :resumed :error} type))
@@ -393,8 +413,6 @@
                   (swap! (::state conn) assoc-in [:delivered sub] result)
                   (waiting result))))
         waiting nil
-        (and (= :push type) (:stale? after) (not (:stale? before)))
-          (send! conn {:type :resync :sub sub})
         (= :error type) (when-let [listener (get-in new [:subs sub :listener])]
                           (listener {:error (:error msg)}))
         :else (deliver-changed! conn sub)))))
