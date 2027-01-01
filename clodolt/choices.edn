@@ -83,6 +83,16 @@
    :choice/ticket "found-16"
    :choice/why "The ruling says that a Java collection equals a Clojure one with the same contents, but speaks only of judging write permission. The mend's note says the general comparison is left unchanged so that replicas and digests are not affected, and that without the wider comparison some equal contents would be refused."}
 
+  {:choice/id #uuid "36ffd20f-3c15-49ec-bad8-1f22af785482"
+   :choice/about [sg.flybot.lasagna.pattern.schema/declared-child sg.flybot.lasagna.pattern.schema/look-up-declared]
+   :choice/choice "No, not when the schema hides something in the items. The view then lists and counts the trimmed items, but every lookup gives nil or the default, without an error, even if the object itself could answer it. Lookup works only where the schema declares a map."
+   :choice/number "choice-35"
+   :choice/others ["Allow lookup by position, as in a vector, and trim the item found" "Pass any lookup on to the object and trim what it gives by the schema of the items" "Throw on such a lookup, so that the caller sees that it is not supported"]
+   :choice/question "If the schema declares an object as a list of items, can an item still be looked up in it, by position or by a key such as an id?"
+   :choice/state :stands
+   :choice/ticket "1-20"
+   :choice/why "The mend lets a lookup through only for a key that a map schema declares, and a list schema declares no keys."}
+
   {:choice/id #uuid "4422bc91-1e20-42ef-b5bd-e189ebb1d5d1"
    :choice/about [sg.flybot.lasagna.remote.sync.ws/handler sg.flybot.lasagna.remote.sync.ws/origin-allowed? sg.flybot.lasagna.remote.sync.ws/wrap-sync]
    :choice/choice "No. By default, an upgrade whose Origin header differs from the host and port of its Host header is answered 403 with the text \"Origin not allowed\", and no WebSocket is opened. Applications that serve their pages from another host or port than the sync server, or that sit behind a proxy which changes the Host header, stop working until they list their origins. Requests without an Origin header are let through as before."
@@ -132,6 +142,16 @@
    :choice/state :stands
    :choice/ticket "found-17"
    :choice/why "The ruling wants sets whose elements differ to be different in either order, but speaks of the types of the elements and not of a set's own idea of sameness. The mend's note counts taking 1 and 1.0, or \"a\" and \"A\", for the same as part of the same fault, and treats sorted maps like sorted sets."}
+
+  {:choice/id #uuid "69db5a3f-f08c-4596-8755-bedacc2f8f73"
+   :choice/about [sg.flybot.lasagna.pattern.schema/seal-source sg.flybot.lasagna.pattern.schema/source-trim]
+   :choice/choice "Only when the schema hides nothing in it, for example when it is declared as :any or as a map with no keys named. Otherwise the body gets the view, which has none of the object's other methods or protocols. Making a schema stricter can therefore break a body that used the object for more than listing, counting and lookup."
+   :choice/number "choice-34"
+   :choice/others ["Always give the view when there is a schema, so that the form does not depend on what the schema says" "Give a view that passes on the object's other abilities"]
+   :choice/question "Does the body of a match still get the original object, with its own type and methods, when a schema is given?"
+   :choice/state :stands
+   :choice/ticket "1-20"
+   :choice/why "Where nothing can be hidden, there is nothing to trim. The trim likewise keeps other values whole under such a schema."}
 
   {:choice/id #uuid "7bf78a1c-4180-4b27-bcbe-d07d6ff739f6"
    :choice/about [sg.flybot.lasagna.sync.lww/avoiding-stamps sg.flybot.lasagna.sync.lww/edit-stamp sg.flybot.lasagna.sync.lww/stamp-used sg.flybot.lasagna.sync/change sg.flybot.lasagna.sync/edited-state]
@@ -183,6 +203,16 @@
    :choice/ticket "1-12"
    :choice/why "The ruling asks for the path of the opaque element, which is known when it is among the items. For the other case it names no place, and the mend uses the position where the comparison was made."}
 
+  {:choice/id #uuid "9f401658-5ebb-4f80-b241-f696176894fa"
+   :choice/about [sg.flybot.lasagna.pattern.impl/compile-pattern sg.flybot.lasagna.pattern.impl/match-fn sg.flybot.lasagna.pattern.schema/wrap-with-schema-filter]
+   :choice/choice "Not by default. compile-pattern still leaves the object untrimmed in the result, and the caller must realize it and then call restrict-vars, or pass the new option :source, a function that says what stands for the object. Nothing warns a caller who does neither. The option is documented, so others may come to rely on it, while the function match-fn passes for it is marked as not part of the documentation."
+   :choice/number "choice-36"
+   :choice/others ["Keep the option internal, so that it can be changed later" "Trim always, and change the remote and sync callers to work with the view" "Trim in compile-pattern by default, and let callers that realize the object themselves opt out"]
+   :choice/question "Are such objects also trimmed for code that compiles a pattern itself with a schema, and does not use match-fn?"
+   :choice/state :stands
+   :choice/ticket "1-20"
+   :choice/why "The mend's note says that the remote and sync code realizes such objects after the match and then trims them, so it needs the object itself. match-fn does neither."}
+
   {:choice/id #uuid "a0717b85-800d-4480-8a10-35d917df2dc6"
    :choice/about [sg.flybot.lasagna.remote.sync.ws/origin-allowed? sg.flybot.lasagna.remote.sync.ws/same-origin?]
    :choice/choice "It is refused with 403 like a foreign site, and so is any request that has an Origin but no Host header. Such a client can connect only if the application lists that exact string, for example \"null\", among the allowed origins, which then lets in every page that sends it."
@@ -212,6 +242,16 @@
    :choice/state :stands
    :choice/ticket "found-15"
    :choice/why "The ruling speaks of the kind of the opened value and does not say what holds when there is none. A lookup may still answer below a holder that cannot be opened, and such writes were allowed before. The mend's note says that a first version, which caught only ordinary exceptions, made some of them fail, so the catch was widened to keep them as they were."}
+
+  {:choice/id #uuid "b809ec3f-7d0f-4a14-85cd-1f1df73332c9"
+   :choice/about [sg.flybot.lasagna.pattern.impl/match-fn sg.flybot.lasagna.pattern.schema/DeclaredSource sg.flybot.lasagna.pattern.schema/seal-source]
+   :choice/choice "As a read-only view that can be listed, counted and looked up in, and nothing more. It is not a Clojure map or vector, so map? is false, assoc does not work on it, and it does not equal a map with the same content. It reads the object only when it is read itself, and again each time. Later changes of the object therefore show, slow reads are repeated, and errors of the source appear in the body and not in the match."
+   :choice/number "choice-33"
+   :choice/others ["Give a view that also behaves as a full Clojure map or list" "Give a view that reads the object once and keeps what it found" "Read the object at once into an ordinary trimmed map or vector, as is done for a Java map"]
+   :choice/question "In what form does an object that lists its items come out of a match when the schema hides part of it: as an ordinary map or list, or as something else?"
+   :choice/state :stands
+   :choice/ticket "1-20"
+   :choice/why "The ruling fixes what may be seen, not the form. The mend keeps the object unread until the body needs it, so that a large or lazy data source is not listed merely because it was matched."}
 
   {:choice/id #uuid "b85f0445-565a-4c78-88ce-9224f9888e9f"
    :choice/about [sg.flybot.lasagna.sync.server/claim-change sg.flybot.lasagna.sync.server/receive-change! sg.flybot.lasagna.sync.server/release-change sg.flybot.lasagna.sync.server/start]
@@ -302,6 +342,16 @@
    :choice/state :stands
    :choice/ticket "1-70"
    :choice/why "The ruling wants the change stored once and one answer to serve both, by likeness to a change resent after it was stored, which also counts once. It left open how often the answer is repeated. The answer goes out by subscription, so the mend takes one message to be enough."}
+
+  {:choice/id #uuid "f8d8caf7-50c8-4d6c-af2b-4d9070da0372"
+   :choice/about [sg.flybot.lasagna.pattern.schema/filter-by-schema sg.flybot.lasagna.pattern/match-fn]
+   :choice/choice "No. It reaches the body of match-fn as it is, in a variable, in $ or nested, so the body can look up keys in it that the schema does not declare. Only objects that can list their items are limited. The docstring of the public match-fn now states this exception."
+   :choice/number "choice-32"
+   :choice/others ["Drop it from the result, or make the match fail, when the schema would hide something in it" "Read its declared keys into an ordinary map, as is done before a match" "Wrap such an object too, so that only declared keys can be looked up in it"]
+   :choice/question "When a result holds an object that can only be looked up in, and cannot list what it has, is it also limited to what the schema declares?"
+   :choice/state :stands
+   :choice/ticket "1-20"
+   :choice/why "The ruling names objects that can be both looked up in and listed. The mend's note takes that as its limit and leaves the others as they were."}
 
   {:choice/id #uuid "fc12ad09-6605-45d5-816a-f5fa89375090"
    :choice/about [sg.flybot.lasagna.sync.lww/counter-cell sg.flybot.lasagna.sync.lww/counter-seen sg.flybot.lasagna.sync.lww/ends-known sg.flybot.lasagna.sync.lww/resolved]

@@ -2040,6 +2040,11 @@
      :rules   - additional rewrite rules run BEFORE defaults (separate pass)
      :only    - use only these rules, ignoring defaults
      :schema  - what the data may contain, see sg.flybot.lasagna.pattern/match-fn
+     :source  - (fn [source schema]) -> what stands in the result for a data
+                source, an object that lists its items and is no Clojure
+                collection, under the :schema. Without it the object itself
+                stays there untrimmed, for a caller that realizes it and then
+                calls `restrict-vars`.
      :resolve - custom symbol resolver (fn [sym] -> var-or-value)
      :eval-fn - custom form evaluator (fn [form] -> value)
      :opaque  - (fn [v]) flags the values a match does not look into.
@@ -2065,7 +2070,7 @@
      (compile-pattern '(? :pred odd?)
                       {:resolve sci/resolve :eval-fn sci/eval})"
   ([ptn] (compile-pattern ptn nil))
-  ([ptn {:keys [rules only schema resolve eval-fn opaque max-steps]}]
+  ([ptn {:keys [rules only schema source resolve eval-fn opaque max-steps]}]
    (let [schema (within-stack "The schema"
                               #(some-> schema
                                        schema/get-schema-info))]
@@ -2091,7 +2096,9 @@
                    (throw (ex-info (str "Not a pattern: " (pr-str ptn))
                                    {:pattern ptn})))
                  (cond-> m
-                   schema (schema/wrap-with-schema-filter schema failure?)
+                   schema (schema/wrap-with-schema-filter schema
+                                                          failure?
+                                                          {:source source})
                    max-steps (limit-steps max-steps)))))))
        (catch #?(:cljs ExceptionInfo
                  :default clojure.lang.ExceptionInfo)
@@ -2254,7 +2261,8 @@
          bindings (vec (mapcat (fn [s] [(symbol (str "?" s))
                                         `(get ~vars-sym '~s)])
                          var-syms))]
-     `(let [matcher# (compile-pattern '~pattern ~opts)]
+     `(let [matcher# (compile-pattern '~pattern
+                                      (assoc ~opts :source schema/seal-source))]
         (fn [data#]
           (let [result# (matcher# (vmr data#))]
             (if (failure? result#)

@@ -1,25 +1,23 @@
 (ns sg.flybot.lasagna.pattern-test
   "clojure.test suite, runs on CLJ, CLJS and CLR."
-  #?(:clj
-     (:require
-      [clojure.test :refer [deftest is testing]]
-      [sg.flybot.lasagna.pattern :as p :refer [match-fn rule apply-rules failure?]]
-      [sg.flybot.lasagna.pattern.malli :as pm]
-      [sg.flybot.lasagna.pattern.schema :as schema :refer [seq-of]]
-      [malli.core :as m])
-     :cljr
-     (:require
-      [clojure.test :refer [deftest is testing]]
-      [sg.flybot.lasagna.pattern :as p :refer [match-fn rule apply-rules failure?]]
-      [sg.flybot.lasagna.pattern.schema :as schema :refer [seq-of]])
-     :cljs
-     (:require
-      [clojure.test :refer [deftest is testing]]
-      [sg.flybot.lasagna.pattern :as p :refer [apply-rules failure?]]
-      [sg.flybot.lasagna.pattern.malli :as pm]
-      [sg.flybot.lasagna.pattern.schema :as schema :refer [seq-of]]
-      [malli.core :as m]))
-  #?(:cljs (:require-macros [sg.flybot.lasagna.pattern :refer [match-fn rule]])))
+  (:require
+    #?@(:clj [[clojure.test :as t :refer [deftest is testing]]
+              [sg.flybot.lasagna.pattern :as p :refer
+               [match-fn rule apply-rules failure?]]
+              [sg.flybot.lasagna.pattern.malli :as pm]
+              [sg.flybot.lasagna.pattern.schema :as schema :refer [seq-of]]
+              [malli.core :as m]]
+        :cljr [[clojure.test :refer [deftest is testing]]
+               [sg.flybot.lasagna.pattern :as p :refer
+                [match-fn rule apply-rules failure?]]
+               [sg.flybot.lasagna.pattern.schema :as schema :refer [seq-of]]]
+        :cljs [[clojure.test :refer [deftest is testing]]
+               [sg.flybot.lasagna.pattern :as p :refer [apply-rules failure?]]
+               [sg.flybot.lasagna.pattern.malli :as pm]
+               [sg.flybot.lasagna.pattern.schema :as schema :refer [seq-of]]
+               [malli.core :as m]]))
+  #?(:cljs (:require-macros [sg.flybot.lasagna.pattern :refer
+                             [match-fn rule]])))
 
 ;;=============================================================================
 ;; Basic Pattern Matching
@@ -219,3 +217,45 @@
                   #?@(:cljr [] :default [(m/schema [:map [:name :string]]) {:guest (m/schema :map)}])]]
     (is (thrown-with-msg? #?(:cljs ExceptionInfo :default clojure.lang.ExceptionInfo) #"pm/schema"
                           (match-fn {} :ran {:schema schema})))))
+
+#?(:clj (t/deftest match-fn-kept-1
+          (t/is (= (let [m {:name "alice" :password "x"}
+                         user (reify
+                                clojure.lang.ILookup
+                                  (valAt [_ k] (get m k))
+                                  (valAt [_ k d] (get m k d))
+                                clojure.lang.Seqable
+                                  (seq [_] (seq m)))]
+                     ((match-fn {:user ?u}
+                                (into {} ?u)
+                                {:schema {:user {:name :string}}})
+                       {:user user}))
+                   {:name "alice"}))))
+
+#?(:clj (t/deftest match-fn-kept-2
+          (t/is (= (let [m {:name "alice" :password "x"}
+                         user (reify
+                                clojure.lang.ILookup
+                                  (valAt [_ k] (get m k))
+                                  (valAt [_ k d] (get m k d))
+                                clojure.lang.Seqable
+                                  (seq [_] (seq m)))
+                         f (match-fn {:user ?u}
+                                     (into {} ?u)
+                                     {:schema {:user {:name :string}}})]
+                     (= (f {:user m}) (f {:user user})))
+                   true))))
+
+#?(:clj (t/deftest match-fn-kept-3
+          (t/is (= (let [m {:name "alice" :password "x"}
+                         user (reify
+                                clojure.lang.ILookup
+                                  (valAt [_ k] (get m k))
+                                  (valAt [_ k d] (get m k d))
+                                clojure.lang.Seqable
+                                  (seq [_] (seq m)))]
+                     ((match-fn {:user ?u}
+                                [(get ?u :name) (get ?u :password)]
+                                {:schema {:user {:name :string}}})
+                       {:user user}))
+                   ["alice" nil]))))

@@ -376,7 +376,9 @@
    read of a data source, which it otherwise leaves as it is:
    `:named` {key options}, only these keys, each with its own options.
    `:read?` all, at any depth: a source that lists its items becomes a vector,
-   and an ILookup whose keys `schema` cannot list throws."
+   and an ILookup whose keys `schema` cannot list throws.
+   `:source` (fn [source schema]) -> what stands for a source that lists its
+   items and is not read, at any depth, see `seal-source`."
   {:examples {;; a map keeps its declared keys, each trimmed under its own schema
               [{:a {:b 1 :z 0} "s" 1} {:a {:b :number}}] (partial = {:a {:b 1}})
               ;; before a match, it keeps an opaque value and reads the keys of an ILookup
@@ -384,16 +386,17 @@
                 (partial = {:a :e :b {:c 1}})}}
   ([value schema] (filter-by-schema value schema nil))
   ([value schema opaque] (filter-by-schema value schema opaque nil))
-  ([value schema opaque {:keys [named read?] :as opts}]
+  ([value schema opaque {:keys [named read? source] :as opts}]
    (let [value (if (and read? (source? value) (not (opaque value)))
                  (vec (seq value))
                  value)
-         below #(if read? opts (get named %))
+         everywhere (when (or read? source) opts)
+         below #(or everywhere (get named %))
          lookup? (and opaque
                       (or (lookup-only? value) (and named (source? value))))
          kind (if lookup? :map (value-kind value))]
      (if (or (nil? kind) (and opaque (opaque value)))
-       value
+       (if (and source (source? value)) (source value schema) value)
        (let [data (clojure-data value)
              resolved (info-of schema data)
              {:keys [type valid-keys key-error key-schema child-schema]
@@ -408,9 +411,8 @@
              value (or listed value)
              data (or listed data)
              trim-key #(cond-> %
-                         key-schema (filter-by-schema (key-schema %)
-                                                      opaque
-                                                      (when read? opts)))]
+                         key-schema
+                           (filter-by-schema (key-schema %) opaque everywhere))]
          (cond (and read?
                     (lookup-only? value)
                     (= :map type)
@@ -462,14 +464,18 @@
          (if (::unlisted (ex-data e)) (reduced (ex-message e)) (throw e)))))
 
 (defn ^:no-doc filter-vars-by-schema
-  "Filter each var in vars by its schema in var-schemas."
+  "Filter each var in vars by its schema in var-schemas, with the options of
+   `filter-by-schema`, if any."
   {:examples {['{a {:x 1 :z 0}} '{a {:x :number} b :string}]
                 (partial = '{a {:x 1}})}}
-  [vars var-schemas]
-  (reduce-kv (fn [vs sym s]
-               (cond-> vs (contains? vs sym) (update sym filter-by-schema s)))
-             vars
-             var-schemas))
+  ([vars var-schemas] (filter-vars-by-schema vars var-schemas nil))
+  ([vars var-schemas opts]
+   (reduce-kv (fn [vs sym s]
+                (cond-> vs
+                  (contains? vs sym) (update sym
+                                             #(filter-by-schema % s nil opts))))
+              vars
+              var-schemas)))
 
 (defn- var-schemas
   "{sym schema} for the symbols in `syms` that `check-pattern!` marked."
@@ -489,17 +495,22 @@
    `check-pattern!` marked its symbol with. Records those schemas as
    ::var-schemas on the result's metadata. A failure loses its :value, the
    data where the match failed, unless it is an :opaque failure: then its
-   :value is the value :opaque flagged. failure? checks for MatchFailure."
-  [matcher schema failure?]
-  (fn [mr]
-    (let [result (matcher mr)]
-      (if (failure? result)
-        (cond-> result (not= :opaque (:matcher-type result)) (assoc :value nil))
-        (let [schemas (var-schemas (keys (:vars result)))]
-          (-> result
-              (update :val filter-by-schema schema)
-              (update :vars filter-vars-by-schema schemas)
-              (vary-meta assoc ::var-schemas schemas)))))))
+   :value is the value :opaque flagged. failure? checks for MatchFailure.
+   `opts` are options of `filter-by-schema`: without a `:source`, a data source
+   in the result stays as it is, for a caller that realizes it and trims then."
+  ([matcher schema failure?]
+   (wrap-with-schema-filter matcher schema failure? nil))
+  ([matcher schema failure? opts]
+   (fn [mr]
+     (let [result (matcher mr)]
+       (if (failure? result)
+         (cond-> result
+           (not= :opaque (:matcher-type result)) (assoc :value nil))
+         (let [schemas (var-schemas (keys (:vars result)))]
+           (-> result
+               (update :val #(filter-by-schema % schema nil opts))
+               (update :vars filter-vars-by-schema schemas opts)
+               (vary-meta assoc ::var-schemas schemas))))))))
 
 ;;=============================================================================
 ;; Schema Validation
@@ -767,3 +778,108 @@
                                      (meta ptn))
                                    schema)]
          (if trim (list '? :-> trim checked-ptn) checked-ptn))))))
+
+(deftype ^:no-doc DeclaredSource [listed lookup]
+  #?@(:cljs [ILookup (-lookup [_ k] (lookup k nil))
+             (-lookup [_ k not-found] (lookup k not-found)) ISeqable
+             (-seq [_] (seq (listed))) ICounted (-count [_] (count (listed)))]
+      :default [clojure.lang.ILookup (valAt [_ k] (lookup k nil))
+                (valAt [_ k not-found] (lookup k not-found))
+                clojure.lang.Seqable (seq [_] (seq (listed)))
+                clojure.lang.Counted (count [_] (count (listed)))]))
+
+(defn- source-data
+  "The Clojure collection of the `items` a source lists: a map when each is a
+   map entry, or there is none, else the items as they are."
+  {:examples {[(seq {:a 1})] {:a 1} [[{:a 1}]] [{:a 1}] [nil] {}}}
+  [items]
+  (if (every? map-entry? items) (into {} items) items))
+
+(defn- source-trim
+  "What a trim to `schema` does with a source: :drop it when no map or seq is
+   declared, keep it :whole when nothing can be hidden, else show what is
+   :declared."
+  {:examples {[:any] :whole
+              [:map] :whole
+              [:string] :drop
+              [{:a :number}] :declared
+              [(seq-of {:a :number})] :declared
+              [(union-of [:string {:a :number}])] :declared}}
+  [schema]
+  (let [{:keys [type parts resolve]} (get-schema-info schema)
+        types (if (= :union type) (keys parts) [type])]
+    (cond (not-any? #{:any :map :seq} types) :drop
+          (or resolve (hides? schema)) :declared
+          :else :whole)))
+
+(defn- declared-child
+  "The schema of what a lookup of key `k` gives in a value `info` describes, or
+   nil when `info` declares no such key."
+  {:examples
+     {[{:type :map :valid-keys #{:a} :child-schema {:a :number}} :a] :number
+      [{:type :map :valid-keys #{:a} :child-schema {:a :number}} :pw] nil
+      [{:type :map} :a] :any
+      [{:type :any} :a] :any
+      [{:type :seq} 0] nil}}
+  [info k]
+  (let [{:keys [type child-schema] :or {child-schema (constantly :any)} :as own}
+          (narrow info :map)]
+    (case type
+      :any :any
+      :map (when-not (or (key-problem own k)
+                         (guess-problem (assoc own :child-schema child-schema)
+                                        k))
+             (child-schema k))
+      nil)))
+
+(defn- look-up-declared
+  "The value of key `k` in `source`, trimmed by `(trim value schema)`, or
+   `not-found` when `source` has none or `schema` does not declare `k`.
+   `(data)`, the content of `source`, is called only when the schema of `k`
+   depends on it."
+  {:examples
+     {[{:a 1 :pw 2} {:a :number} (constantly {}) filter-by-schema :a :none] 1
+      [{:a 1 :pw 2} {:a :number} (constantly {}) filter-by-schema :pw :none]
+        :none
+      [{} {:a :number} (constantly {}) filter-by-schema :a :none] :none
+      [{:a {:b 1 :pw 2}} {:a {:b :number}} (constantly {}) filter-by-schema :a
+       nil]
+        {:b 1}}}
+  [source schema data trim k not-found]
+  (let [info (get-schema-info schema)
+        child (declared-child (if (by-value? info k) (info-of info (data)) info)
+                              k)
+        v (if child (get source k ::none) ::none)]
+    (if (= ::none v) not-found (trim v child))))
+
+(defn ^:no-doc seal-source
+  "What stands for `source`, an object that lists its items and is no Clojure
+   collection, in a result under `schema`, as the `:source` of
+   `filter-by-schema`: a view that lists and looks up only what `schema`
+   declares, at any depth, as the trim of a map or seq of the same content
+   would. It reads `source` when it is read itself. Nil when `schema` declares
+   no map or seq, and `source` itself when `schema` hides nothing."
+  {:examples
+     {;; what is not declared is not listed
+      [(->DeclaredSource (constantly {:name "a" :pw "x"}) (constantly "x"))
+       {:name :string}]
+        #(= {:name "a"} (into {} %))
+      ;; nor looked up
+      [(->DeclaredSource (constantly {:pw "x"}) (constantly "x"))
+       {:name :string}]
+        #(= ["x" :none] [(get % :name) (get % :pw :none)])
+      ;; each row of a list is trimmed
+      [(->DeclaredSource (constantly [{:id 1 :pw "x"}]) (constantly nil))
+       (seq-of {:id :number})]
+        #(= [{:id 1}] (vec (seq %)))
+      [(->DeclaredSource (constantly {:pw "x"}) (constantly nil)) :string] nil}}
+  [source schema]
+  (case (source-trim schema)
+    :whole source
+    :drop nil
+    :declared (let [data #(source-data (seq source))
+                    trim #(filter-by-schema %1 %2 nil {:source seal-source})]
+                (->DeclaredSource
+                  #(trim (data) schema)
+                  (fn [k not-found]
+                    (look-up-declared source schema data trim k not-found))))))

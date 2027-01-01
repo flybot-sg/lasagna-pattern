@@ -78,6 +78,9 @@
                 is sg.flybot.lasagna.pattern.malli, or a plain map such as
                 {:name :string}. A pattern that asks for anything else is
                 refused, and the result keeps only what the schema declares.
+                An object that lists its items and is no Clojure collection
+                comes out as a view that lists and looks up only that; one
+                that can only be looked up in stays as it is.
                 A Malli schema without pm/schema throws.
      :resolve - custom symbol resolver (fn [sym] -> value)
      :eval-fn - custom form evaluator (fn [form] -> value)
