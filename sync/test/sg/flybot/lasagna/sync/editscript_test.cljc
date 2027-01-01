@@ -31,9 +31,10 @@
                       (sync/combine d (sync/diff d a b) (sync/diff d b c)))))))
     ;; end to end through the registry and client
     (let [db (atom {:posts [{:id 1}]})
-          s1 (sync/subscribe (sync/registry {:delta d})
-                             :s
-                             {:pattern '{:posts ?posts} :data #(deref db)})]
+          s1 (sync/subscribe
+               (sync/registry {:delta d})
+               :s
+               {:pattern '{:posts ?posts} :data #(deref db) :start 1})]
       (swap! db update :posts conj {:id 2})
       (let [s2 (sync/notify (first s1))]
         (is (= [[['posts 1] :+ {:id 2}]] (:delta (first (second s2)))))

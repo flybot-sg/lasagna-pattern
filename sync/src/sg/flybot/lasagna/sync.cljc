@@ -639,8 +639,9 @@
 (defn- counted-from
   "`sub-opts` with the `:start` that `sync.result` and `sync.replication`
    count from, whose first version is the one after it, for the `:start` that
-   `subscribe` is given, which is the first version itself. Nothing is drawn
-   where it is missing: the first version is then always 1."
+   `subscribe` is given, which is the first version itself. It does not judge
+   a missing one: `subscribe` refuses that (see `missing-start`), and adds
+   nothing with what is answered here for it."
   {:examples {[{:data {:a 1} :start 7}] {:data {:a 1} :start 6}
               [{:start 1}] {:start 0}
               [{:start 0}] {:start -1}
@@ -650,10 +651,62 @@
   [sub-opts]
   (update sub-opts :start (fnil dec 1)))
 
+(defn- missing-start
+  "The error for a subscription to be added with `sub-opts` that have no
+   `:start`, or nil; nil where it is given."
+  {:examples
+     {[{:data {:a 1} :start 7}] nil
+      [{:start 0}] nil
+      [{:start -1}] nil
+      [{:data {:a 1}}]
+        {:type :missing-start
+         :message
+           "The :start is missing: a new subscription needs its first version, an integer"}
+      [{:start nil :version 7}]
+        {:type :missing-start
+         :message
+           "The :start is missing: a new subscription needs its first version, an integer"}}}
+  [sub-opts]
+  (when (nil? (:start sub-opts))
+    (:error
+      (sg.flybot.lasagna.sync.evaluation/error
+        :missing-start
+        "The :start is missing: a new subscription needs its first version, an integer"))))
+
+(defn- not-added
+  "The error for which a new subscription is refused, or nil where it is to be
+   added. `compiled` is its pattern as `sync.evaluation/compile*` answers it,
+   `checked` what a first run of a `:replica` one on no data gave, else nil.
+   An invalid pattern is told before a missing `:start`. Any other error of
+   `checked` refuses nothing: it may be for want of data."
+  {:examples
+     {[{:matcher :m} nil {:start 7}] nil
+      [{:matcher :m} nil {:start 0}] nil
+      [{:matcher :m} {:error {:type :no-match}} {:start 7}] nil
+      [{:error {:type :invalid-pattern :message "no"}} nil {:start 7}]
+        {:type :invalid-pattern :message "no"}
+      [{:error {:type :invalid-pattern :message "no"}} nil {}]
+        {:type :invalid-pattern :message "no"}
+      [{:matcher :m} {:error {:type :invalid-pattern :message "no"}} {}]
+        {:type :invalid-pattern :message "no"}
+      [{:matcher :m} nil {:start nil}]
+        {:type :missing-start
+         :message
+           "The :start is missing: a new subscription needs its first version, an integer"}
+      [{:matcher :m} {:error {:type :no-match}} {:data {:a 1}}]
+        {:type :missing-start
+         :message
+           "The :start is missing: a new subscription needs its first version, an integer"}}}
+  [compiled checked sub-opts]
+  (cond (not (:matcher compiled)) (:error compiled)
+        (= :invalid-pattern (:type (:error checked))) (:error checked)
+        :else (missing-start sub-opts)))
+
 (defn subscribe
   "Add subscription `id` and evaluate it once. Returns `[registry messages]`,
-   normally one `:snapshot`, or an `:error` when the pattern is invalid (the
-   subscription is then not added) or does not match yet.
+   normally one `:snapshot`, or an `:error` when the pattern is invalid or the
+   `:start` is missing (the subscription is then not added) or the pattern
+   does not match yet.
 
    Subscription:
    - `:pattern` — the pattern
@@ -661,7 +714,9 @@
                   returning it (e.g. rebuilding a role tree from a session).
                   Structural authorization applies exactly as for a pull.
    - `:start`   — required: an integer, the first version of a new
-                  subscription, exactly as given. Not used when the
+                  subscription, exactly as given. Left out or nil, it is a
+                  `:missing-start` error, also when the subscription would
+                  replace another. Not needed, and not used, when the
                   subscription is resumed, which keeps the version held.
    - `:mode`    — `:view` (default) or `:replica`
    - `:scope`   — `:replica` only: the path in `:data` the subscription
@@ -673,7 +728,8 @@
                   reconnecting. If the subscription that gave it still
                   exists with the same pattern, mode and scope, and its
                   history reaches back, the client gets the pushes it missed
-                  and a `:resumed` message instead of a snapshot.
+                  and a `:resumed` message instead of a snapshot. Otherwise
+                  it is a new subscription, which needs a `:start`.
    - `:retry`   — true when the client sends again a subscription or
                   change answered `:unavailable`, as `sync.connection`
                   does. A `:replica` subscription whose tree cannot be
@@ -691,8 +747,7 @@
    a version held from an earlier subscription under the same id, e.g. from
    before a restart, an unsubscribe or a replacement, must not be taken for
    one of the new: a client that asks with it then gets a snapshot. A
-   `:start` left out is not refused and not made up for: the first version is
-   then always 1, with nothing to tell it from an earlier one.
+   `:start` left out is never made up for.
 
    A `:view` subscription is sent results and `ViewDelta`s. A `:replica`
    subscription is sent the canonical replica state under its read-set,
@@ -703,7 +758,9 @@
    gets that item's data alone, and one that asks for the whole list gets
    all of it, as one value when the list has no declared identity.
 
-   An existing subscription with the same id is otherwise replaced."
+   An existing subscription with the same id is otherwise replaced; where the
+   new one is not added, for an invalid pattern or a missing `:start`, the
+   old one is removed all the same."
   [reg id {:keys [pattern mode] :as sub-opts}]
   (if-let [resumed (resume reg id sub-opts)]
     (resubscribed reg id sub-opts resumed)
@@ -718,19 +775,17 @@
                       {}
                       (assoc opts :sg.flybot.lasagna.sync/context {:sub id})))
           reg (update reg :sg.flybot.lasagna.sync/subs dissoc id)
+          refused (not-added compiled checked sub-opts)
           sub-opts (counted-from sub-opts)]
-      (cond
-        (not matcher)
-          [reg
-           [(sg.flybot.lasagna.sync.message/error-msg id (:error compiled))]]
-        (= :invalid-pattern (:type (:error checked)))
-          [reg [(sg.flybot.lasagna.sync.message/error-msg id (:error checked))]]
-        (= :replica mode) (recorded (subscribe-replica reg id sub-opts))
-        :else (sg.flybot.lasagna.sync.result/subscribed (partial difference reg)
-                                                        reg
-                                                        id
-                                                        sub-opts
-                                                        matcher)))))
+      (cond refused [reg
+                     [(sg.flybot.lasagna.sync.message/error-msg id refused)]]
+            (= :replica mode) (recorded (subscribe-replica reg id sub-opts))
+            :else (sg.flybot.lasagna.sync.result/subscribed (partial difference
+                                                                     reg)
+                                                            reg
+                                                            id
+                                                            sub-opts
+                                                            matcher)))))
 
 (defn- untold
   "Registry `reg` in which the client of subscription `id` counts as not told
@@ -988,7 +1043,9 @@
    - `{:type :subscribe :sub id :pattern p :mode m? :scope s? :version v? :retry r?}` — needs
      `:data`, the subscriber's own data tree (or a no-arg fn returning it),
      and beside it `:start`, the first version of a new subscription: the
-     caller's to give, not the client's (see `subscribe`)
+     caller's to give, not the client's. Where it is missing or nil, and no
+     existing subscription is resumed, the answer is a `:missing-start` error
+     and no subscription is added (see `subscribe`)
    - `{:type :unsubscribe :sub id}`
    - `{:type :resync :sub id}`
 

@@ -23,6 +23,16 @@
    :choice/ticket "1-65"
    :choice/why "The counter is rebuilt from a plain number in the source, which does not say which changes are in it, and sync leaves storage to the application."}
 
+  {:choice/id #uuid "06d5ca30-8189-4c63-be9c-7a05571ac15c"
+   :choice/about [sg.flybot.lasagna.sync/counted-from sg.flybot.lasagna.sync/missing-start]
+   :choice/choice "It is not checked. Only a start that is absent or nil gets the :missing-start error. A fraction such as 1.5 is accepted and counted from, and a text makes the call fail with the platform's own arithmetic error on the JVM, not with a message that says what is wrong with the start."
+   :choice/number "choice-80"
+   :choice/others ["Answer with an error message that says the start must be an integer, and add no subscription" "Treat anything that is not an integer as a missing start"]
+   :choice/question "What happens when a first version number is given but is not an integer, such as a text or a fraction?"
+   :choice/state :stands
+   :choice/ticket "bug-7"
+   :choice/why "The documentation says the start is an integer, but the ruling asks for an error only where it is missing or nil. The mend tests only for nil and passes any other value on to the counting as before."}
+
   {:choice/id #uuid "07b10ad0-28bf-42f5-bbad-769d205bc4e5"
    :choice/about [sg.flybot.lasagna.remote.sync/encode-errors sg.flybot.lasagna.remote.sync/start]
    :choice/choice "The error's subscription field holds a small marked map with the id as printed text, {:sg.flybot.lasagna.remote.sync/unencodable \"<the printed id>\"}, in place of the id. An id the format can carry is still sent as it is. The error therefore does not match the client's own subscription id: a client must know this form and compare the printed text to tie the error to its subscription. The form is now documented, so clients may come to rely on it."
@@ -261,7 +271,7 @@
    :choice/number "choice-75"
    :choice/others ["Answer with an :error message and do not add the subscription" "Start at 1 but warn on the server" "Throw an error that says the start is missing"]
    :choice/question "What happens when a program adds a subscription without giving the required first version number?"
-   :choice/state :stands
+   :choice/state :overruled
    :choice/ticket "bug-6"
    :choice/why "The ruling makes the start required and forbids `subscribe` to draw one, but leaves open how a missing one is refused. The mend fills in a fixed number, so that the same call still gives the same result, and leaves it to the docstring to warn of the danger."}
 
@@ -285,6 +295,16 @@
    :choice/state :stands
    :choice/ticket "1-45"
    :choice/why "Entities are kept by id and the source's order is not kept, so the stored data has no positions of its own, while a plain vector can be looked up by one. The ruling speaks only of queries."}
+
+  {:choice/id #uuid "795b7fec-a509-4851-a4b1-ebaf43d254e1"
+   :choice/about [sg.flybot.lasagna.sync/subscribe]
+   :choice/choice "No. The old subscription is removed all the same, so the client is left with none under that id and gets no more updates until it subscribes again with a start. The error's message does not say that the old one is gone. This is now documented, so callers may come to rely on it."
+   :choice/number "choice-79"
+   :choice/others ["Keep the old subscription detached, so that the client can still resume it" "Keep the old subscription unchanged and only answer with the error" "Remove it, but say so in the error"]
+   :choice/question "If a new subscription that was to replace an existing one is refused because its first version number is missing, does the existing one go on?"
+   :choice/state :stands
+   :choice/ticket "bug-7"
+   :choice/why "The ruling says only that no subscription is added. The mend does as was already done for an invalid pattern, and its note says that otherwise pushes of the old subscription could be taken for those of the new one."}
 
   {:choice/id #uuid "7bf78a1c-4180-4b27-bcbe-d07d6ff739f6"
    :choice/about [sg.flybot.lasagna.sync.lww/avoiding-stamps sg.flybot.lasagna.sync.lww/edit-stamp sg.flybot.lasagna.sync.lww/stamp-used sg.flybot.lasagna.sync/change sg.flybot.lasagna.sync/edited-state]
@@ -417,6 +437,16 @@
    :choice/state :stands
    :choice/ticket "1-36"
    :choice/why "The ruling left an empty Origin open. The mend lets through only a missing Origin, as the sign of a client that is not a browser, and counts as the same origin only an http or https one that matches Host."}
+
+  {:choice/id #uuid "a7f979b2-c533-42dc-b542-5691aa866e56"
+   :choice/about [sg.flybot.lasagna.sync/handle sg.flybot.lasagna.sync/missing-start sg.flybot.lasagna.sync/not-added sg.flybot.lasagna.sync/subscribe]
+   :choice/choice "By a message. Nothing is thrown: `subscribe` and `handle` return normally, with an :error message of the new type :missing-start among the messages to be sent to the client. The program's own mistake therefore goes to the client, which cannot mend it, and the program notices only if it looks at the messages it sends. The type is now documented, so callers and clients may come to rely on it."
+   :choice/number "choice-78"
+   :choice/others ["Return the error to the program apart from the messages meant for the client" "Send the client a general error and report the missing start on the server" "Throw an error at the program that left the start out"]
+   :choice/question "When a program adds a subscription without the required first version number, how is it told: by an error thrown at it, or by a message?"
+   :choice/state :stands
+   :choice/ticket "bug-7"
+   :choice/why "The ruling left open whether the error is thrown or answered as a message. The mend treats it like an invalid pattern, which `subscribe` already answers with an :error message without adding the subscription."}
 
   {:choice/id #uuid "aa2f3cb4-342c-4f04-ae76-a6530cc4834b"
    :choice/about [sg.flybot.lasagna.sync.lww/ids-matching sg.flybot.lasagna.sync.lww/ids-named sg.flybot.lasagna.sync.lww/paths-by-id]

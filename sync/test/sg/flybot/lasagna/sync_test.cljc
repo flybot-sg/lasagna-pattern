@@ -102,11 +102,11 @@
                   " deltas")
       (let [db (atom {:posts [{:id 1}]})
             data #(deref db)
-            [reg msgs] (sync/subscribe (sync/registry {:delta delta
-                                                       :history
-                                                         (sync/memory-history)})
-                                       :s
-                                       {:pattern '{:posts ?p} :data data})
+            [reg msgs] (sync/subscribe
+                         (sync/registry {:delta delta
+                                         :history (sync/memory-history)})
+                         :s
+                         {:pattern '{:posts ?p} :data data :start 1})
             c (reduce sync/receive (sync/client {:delta delta}) msgs)
             _ (swap! db update :posts conj {:id 2})
             [reg msgs] (sync/notify reg {:changes [[:posts]]})
@@ -503,7 +503,11 @@
         all (lookup-coll #(sort-by :post/id (vals @db)))
         tree {:member {:posts (lookup-coll #(remove (comp @hidden :post/id)
                                               (sort-by :post/id (vals @db))))}}
-        sub {:pattern '{:posts ?all} :mode :replica :scope [:member] :data tree}
+        sub {:pattern '{:posts ?all}
+             :mode :replica
+             :scope [:member]
+             :data tree
+             :start 1}
         [reg ms] (sync/subscribe (sync/registry {:replica (replica "server")
                                                  :source {:posts all}
                                                  :history
@@ -545,7 +549,7 @@
   (let [hidden (atom #{})
         data (fn []
                {:posts (vec (remove (comp @hidden :id) [{:id 1} {:id 2}]))})
-        sub {:pattern '{:posts ?p} :data data}
+        sub {:pattern '{:posts ?p} :data data :start 1}
         [reg ms] (sync/subscribe (sync/registry {:history
                                                    (sync/memory-history)})
                                  :s
@@ -603,23 +607,38 @@
 ;;=============================================================================
 ;; Security: what a replica client may send and receive (PR #42 review)
 ;;=============================================================================
-
 (defn- secured
   "A registry over posts 1 (public) and 42 (private, hidden from members),
    whose `:secret` members never see; `:m` subscribes to every post a
    member sees, `:one` to post 1 only."
   ([] (secured {}))
   ([opts]
-   (let [db      (atom {1  {:post/id 1 :title "one" :secret "s1"}
-                        42 {:post/id 42 :title "private" :secret "s42" :private? true}})
-         all     (lookup-coll #(sort-by :post/id (vals @db)))
-         member  (lookup-coll #(->> (vals @db) (remove :private?) (map (fn [p] (dissoc p :secret)))
-                                    (sort-by :post/id)))
-         tree    {:member {:posts member}}
-         [reg _] (sync/subscribe (sync/registry (merge {:replica (replica "server") :source {:posts all}} opts))
-                                 :m {:pattern '{:posts ?all} :mode :replica :scope [:member] :data tree})
-         [reg _] (sync/subscribe reg :one {:pattern '{:posts {{:post/id 1} ?p}} :mode :replica
-                                           :scope [:member] :data tree})]
+   (let [db (atom
+              {1 {:post/id 1 :title "one" :secret "s1"}
+               42 {:post/id 42 :title "private" :secret "s42" :private? true}})
+         all (lookup-coll #(sort-by :post/id (vals @db)))
+         member (lookup-coll #(->> (vals @db)
+                                   (remove :private?)
+                                   (map (fn [p] (dissoc p :secret)))
+                                   (sort-by :post/id)))
+         tree {:member {:posts member}}
+         [reg _] (sync/subscribe (sync/registry (merge {:replica (replica
+                                                                   "server")
+                                                        :source {:posts all}}
+                                                       opts))
+                                 :m
+                                 {:pattern '{:posts ?all}
+                                  :start 1
+                                  :mode :replica
+                                  :scope [:member]
+                                  :data tree})
+         [reg _] (sync/subscribe reg
+                                 :one
+                                 {:pattern '{:posts {{:post/id 1} ?p}}
+                                  :start 1
+                                  :mode :replica
+                                  :scope [:member]
+                                  :data tree})]
      {:db db :reg reg})))
 
 (defn- cell
@@ -632,52 +651,109 @@
 (deftest write-authorization-test
   (let [{:keys [reg]} (secured)]
     (testing "a field the subscriber's tree hides cannot be written"
-      (is (= :forbidden (proposal-error reg :m {[:posts {:post/id 1} :secret] (cell "pwned")}))))
+      (is (= :forbidden
+             (proposal-error reg
+                             :m
+                             {[:posts {:post/id 1} :secret] (cell "pwned")}))))
     (testing "nor can anything of an entity it does not see"
-      (is (= :forbidden (proposal-error reg :m {[:posts {:post/id 42} :title] (cell "pwned")})))
-      (is (= :forbidden (proposal-error reg :m {[:posts {:post/id 42} :new-field] (cell "x")})))
-      (is (= :forbidden (proposal-error reg :m {[:posts {:post/id 42}] {:deleted true :hlc [(hlc/now-ms) 0] :actor "m"}}))))
-    (testing "what it sees can be written; the accept function learns who and with which tree"
-      (let [{p :proposal} (sync/propose reg :m {:change-id :c :delta {[:posts {:post/id 1} :title] (cell "ONE")}})]
+      (is (= :forbidden
+             (proposal-error reg
+                             :m
+                             {[:posts {:post/id 42} :title] (cell "pwned")})))
+      (is (= :forbidden
+             (proposal-error reg
+                             :m
+                             {[:posts {:post/id 42} :new-field] (cell "x")})))
+      (is (= :forbidden
+             (proposal-error reg
+                             :m
+                             {[:posts {:post/id 42}] {:deleted true
+                                                      :hlc [(hlc/now-ms) 0]
+                                                      :actor "m"}}))))
+    (testing
+      "what it sees can be written; the accept function learns who and with which tree"
+      (let [{p :proposal} (sync/propose reg
+                                        :m
+                                        {:change-id :c
+                                         :delta {[:posts {:post/id 1} :title]
+                                                   (cell "ONE")}})]
         (is (= [[:posts {:post/id 1} :title]] (:paths p)))
         (is (= "m" (:actor p)))
         (is (= "one" (:title (get (:posts (:tree p)) {:post/id 1}))))))
     (testing "a new entity goes to the accept function"
-      (is (nil? (proposal-error reg :m {[:posts {:post/id 7} :title] (cell "new")})))))
+      (is (nil? (proposal-error reg
+                                :m
+                                {[:posts {:post/id 7} :title] (cell "new")})))))
   ;; second review of PR #42: writes follow the read rule, so a write may
   ;; replace only what the tree shows exactly as it is
   (let [{:keys [reg]} (secured)]
     (testing "A, B: a whole-entity cell carrying a hidden field"
       (is (#{:forbidden :invalid-delta}
-           (proposal-error reg :m {[:posts {:post/id 1}] (cell {:post/id 1 :title "one" :secret "pwned"})})))
+           (proposal-error reg
+                           :m
+                           {[:posts {:post/id 1}] (cell {:post/id 1
+                                                         :title "one"
+                                                         :secret "pwned"})})))
       (is (#{:forbidden :invalid-delta}
-           (proposal-error reg :one {[:posts {:post/id 1}] (cell {:post/id 1 :title "one" :secret "pwned"})})))))
-  (testing "F: a tree that redacts by value does not let the real value be written"
-    (let [[reg _] (sync/subscribe (sync/registry {:replica (replica "server")
-                                                  :source  {:posts [{:post/id 1 :title "one" :secret "s1"}]}})
-                                  :m {:pattern '{:posts ?all} :mode :replica :scope [:member]
-                                      :data {:member {:posts [{:post/id 1 :title "one" :secret "***"}]}}})]
-      (is (= :forbidden (proposal-error reg :m {[:posts {:post/id 1} :secret] (cell "pwned")})))
-      (is (nil? (proposal-error reg :m {[:posts {:post/id 1} :title] (cell "ONE")})))))
-  (testing "G: without declared collections, a filtered collection cannot be replaced"
-    (let [[reg _] (sync/subscribe (sync/registry {:replica (lww/replica {:actor "server"})
-                                                  :source  {:posts [{:id 1} {:id 2 :private true}]}})
-                                  :m {:pattern '{:posts ?all} :mode :replica :scope [:member]
-                                      :data {:member {:posts [{:id 1}]}}})]
-      (is (#{:forbidden :invalid-delta} (proposal-error reg :m {[:posts] (cell [])}))))))
+           (proposal-error reg
+                           :one
+                           {[:posts {:post/id 1}] (cell {:post/id 1
+                                                         :title "one"
+                                                         :secret "pwned"})})))))
+  (testing
+    "F: a tree that redacts by value does not let the real value be written"
+    (let [[reg _]
+            (sync/subscribe
+              (sync/registry
+                {:replica (replica "server")
+                 :source {:posts [{:post/id 1 :title "one" :secret "s1"}]}})
+              :m
+              {:pattern '{:posts ?all}
+               :mode :replica
+               :scope [:member]
+               :data {:member {:posts
+                                 [{:post/id 1 :title "one" :secret "***"}]}}
+               :start 1})]
+      (is (= :forbidden
+             (proposal-error reg
+                             :m
+                             {[:posts {:post/id 1} :secret] (cell "pwned")})))
+      (is (nil? (proposal-error reg
+                                :m
+                                {[:posts {:post/id 1} :title] (cell "ONE")})))))
+  (testing
+    "G: without declared collections, a filtered collection cannot be replaced"
+    (let [[reg _] (sync/subscribe (sync/registry
+                                    {:replica (lww/replica {:actor "server"})
+                                     :source {:posts [{:id 1}
+                                                      {:id 2 :private true}]}})
+                                  :m
+                                  {:pattern '{:posts ?all}
+                                   :mode :replica
+                                   :scope [:member]
+                                   :data {:member {:posts [{:id 1}]}}
+                                   :start 1})]
+      (is (#{:forbidden :invalid-delta}
+           (proposal-error reg :m {[:posts] (cell [])}))))))
 
 (deftest write-check-concurrent-change-test
   ;; issue #62: the check reads the source, then the tree; a change stored
   ;; in between must not make it refuse
-  (let [db        (atom {1 {:post/id 1 :title "one" :secret "s"}})
-        meanwhile (atom nil)    ; run before the tree is read: a concurrent change
-        source    (lookup-coll #(sort-by :post/id (vals @db)))
-        tree      (lookup-coll #(do (when-let [f @meanwhile] (f))
-                                    (map (fn [p] (dissoc p :secret)) (sort-by :post/id (vals @db)))))
-        [reg _]   (sync/subscribe (sync/registry {:replica (replica "server") :source {:posts source}})
-                                  :m {:pattern '{:posts ?all} :mode :replica :scope [:member]
-                                      :data {:member {:posts tree}}})
-        write     {[:posts {:post/id 1} :title] (cell "ONE")}]
+  (let [db (atom {1 {:post/id 1 :title "one" :secret "s"}})
+        meanwhile (atom nil) ; run before the tree is read: a concurrent change
+        source (lookup-coll #(sort-by :post/id (vals @db)))
+        tree (lookup-coll #(do (when-let [f @meanwhile] (f))
+                               (map (fn [p] (dissoc p :secret))
+                                 (sort-by :post/id (vals @db)))))
+        [reg _] (sync/subscribe (sync/registry {:replica (replica "server")
+                                                :source {:posts source}})
+                                :m
+                                {:pattern '{:posts ?all}
+                                 :mode :replica
+                                 :scope [:member]
+                                 :data {:member {:posts tree}}
+                                 :start 1})
+        write {[:posts {:post/id 1} :title] (cell "ONE")}]
     (testing "a change stored between the two reads: checked again, allowed"
       (let [once (atom true)]
         (reset! meanwhile #(when (compare-and-set! once true false)
@@ -685,10 +761,16 @@
         (is (nil? (proposal-error reg :m write)))))
     (testing "what the tree hides is still refused"
       (reset! meanwhile nil)
-      (is (= :forbidden (proposal-error reg :m {[:posts {:post/id 1} :secret] (cell "pwned")}))))
-    (testing "a source that never settles is refused, after a bounded number of checks"
+      (is (= :forbidden
+             (proposal-error reg
+                             :m
+                             {[:posts {:post/id 1} :secret] (cell "pwned")}))))
+    (testing
+      "a source that never settles is refused, after a bounded number of checks"
       (let [n (atom 0)]
-        (reset! meanwhile #(swap! db assoc-in [1 :title] (str "t" (swap! n inc))))
+        (reset! meanwhile #(swap! db assoc-in
+                             [1 :title]
+                             (str "t" (swap! n inc))))
         (is (= :forbidden (proposal-error reg :m write)))
         (is (= 5 @n) "five checks")))))
 
@@ -702,6 +784,7 @@
           (fn []
             (if @down? (throw (ex-info "db down" {})) {:member {:posts all}}))
         sub {:pattern '{:posts ?all}
+             :start 1
              :mode :replica
              :scope [:member]
              :data tree
@@ -860,18 +943,25 @@
              (types (second (sync/subscribe reg0
                                             :v
                                             {:pattern '{:member {:posts ?all}}
+                                             :start 1
                                              :data tree}))))))))
 
 (deftest exception-in-match-test
-  (testing "the hook gets what a match throws, with the subscription, and the client a fixed text"
+  (testing
+    "the hook gets what a match throws, with the subscription, and the client a fixed text"
     (let [reports (atom [])
-          boom    (fn [_] (throw (ex-info "boom" {})))
-          reg     (sync/registry {:replica        (replica "server")
-                                  :resolve        (constantly boom)
-                                  :on-unavailable (fn [e ctx] (swap! reports conj [(ex-message e) ctx]))})
-          sub     {:pattern '{:a (?a :when bad?)} :data {:a 1}}]
+          boom (fn [_] (throw (ex-info "boom" {})))
+          reg (sync/registry {:replica (replica "server")
+                              :resolve (constantly boom)
+                              :on-unavailable (fn [e ctx]
+                                                (swap! reports conj
+                                                  [(ex-message e) ctx]))})
+          sub {:pattern '{:a (?a :when bad?)} :data {:a 1} :start 1}]
       (is (= {:type :exception :message "Internal server error"}
-             (-> (sync/subscribe reg :v sub) second first :error)))
+             (-> (sync/subscribe reg :v sub)
+                 second
+                 first
+                 :error)))
       (sync/subscribe reg :r (assoc sub :mode :replica))
       (is (= [["boom" {:sub :v}] ["boom" {:sub :r}]] @reports)))))
 
@@ -887,6 +977,7 @@
         tree {:member {:posts (lookup-coll #(sort-by :post/id (vals @db)))}}
         reports (atom [])
         sub {:pattern '{:posts ?all}
+             :start 1
              :mode :replica
              :scope [:member]
              :data tree
@@ -969,6 +1060,7 @@
         broken (lookup-coll #(throw (ex-info "no index" {})))
         sub (fn [k]
               {:pattern {k '?all}
+               :start 1
                :mode :replica
                :scope [:member]
                :retry true
@@ -1005,22 +1097,36 @@
 
 (deftest unread-origin-test
   ;; #54 review: what a commit reads from an earlier failure is not its own
-  (let [notes    (atom {1 {:note/id 1 :text "a"}})
-        down?    (atom false)
-        posts    (lookup-coll #(list {:post/id 1 :title "one"}))
-        note-c   (lookup-coll #(if @down? (throw (ex-info "down" {})) (vals @notes)))
-        tree     {:member {:posts posts :notes note-c}}
-        sub      (fn [k] {:pattern {k '?all} :mode :replica :scope [:member] :data tree :retry true})
-        [reg _]  (sync/subscribe (sync/registry {:replica (replica "server") :source {:posts posts :notes note-c}
-                                                 :on-unavailable (fn [_ _])})
-                                 :p (sub :posts))
-        [reg _]  (sync/subscribe reg :n (sub :notes))
-        _        (reset! down? true)
-        _        (swap! notes assoc-in [1 :text] "b")
-        [reg _]  (sync/notify reg {:changes [['?_ :notes]]})
-        _        (reset! down? false)
-        p        (:proposal (sync/propose reg :p {:change-id :c :delta {[:posts {:post/id 1} :title] (cell "uno")}}))
-        [_ ms]   (sync/commit reg p)
+  (let [notes (atom {1 {:note/id 1 :text "a"}})
+        down? (atom false)
+        posts (lookup-coll #(list {:post/id 1 :title "one"}))
+        note-c (lookup-coll
+                 #(if @down? (throw (ex-info "down" {})) (vals @notes)))
+        tree {:member {:posts posts :notes note-c}}
+        sub (fn [k]
+              {:pattern {k '?all}
+               :start 1
+               :mode :replica
+               :scope [:member]
+               :data tree
+               :retry true})
+        [reg _] (sync/subscribe (sync/registry {:replica (replica "server")
+                                                :source {:posts posts
+                                                         :notes note-c}
+                                                :on-unavailable (fn [_ _])})
+                                :p
+                                (sub :posts))
+        [reg _] (sync/subscribe reg :n (sub :notes))
+        _ (reset! down? true)
+        _ (swap! notes assoc-in [1 :text] "b")
+        [reg _] (sync/notify reg {:changes [['?_ :notes]]})
+        _ (reset! down? false)
+        p (:proposal (sync/propose reg
+                                   :p
+                                   {:change-id :c
+                                    :delta {[:posts {:post/id 1} :title]
+                                              (cell "uno")}}))
+        [_ ms] (sync/commit reg p)
         note-push (first (filter #(= :n (:sub %)) ms))]
     (is (some? note-push))
     (is (nil? (:origin note-push)))))
@@ -1032,48 +1138,81 @@
   ;; third review of PR #42: deleting an entity whose role hides a field
   (let [{:keys [reg]} (secured)]
     (testing "H: a member deletes a post it sees, though its role hides :secret"
-      (let [{p :proposal e :error} (sync/propose reg :m {:change-id :c :delta {[:posts {:post/id 1}] (tomb)}})]
+      (let [{p :proposal e :error} (sync/propose reg
+                                                 :m
+                                                 {:change-id :c
+                                                  :delta {[:posts {:post/id 1}]
+                                                            (tomb)}})]
         (is (nil? e))
         (is (= ::gone (get (:posts (:after p)) {:post/id 1} ::gone)))
         (is (= [[:posts {:post/id 1}]] (:removed p)))))
     (testing "but not one it does not see"
-      (is (= :forbidden (proposal-error reg :m {[:posts {:post/id 42}] (tomb)}))))
+      (is (= :forbidden
+             (proposal-error reg :m {[:posts {:post/id 42}] (tomb)}))))
     (testing "and a field it does not see stays out of reach"
-      (is (= :forbidden (proposal-error reg :m {[:posts {:post/id 1} :secret] (tomb)})))))
+      (is (= :forbidden
+             (proposal-error reg :m {[:posts {:post/id 1} :secret] (tomb)})))))
   (testing "a client's delete is one entity tombstone, and leaves no ghost"
     (let [{:keys [reg]} (secured)
           [reg msgs] (sync/resync reg :m)
-          c     (replica "m")
-          base  (sync/merge-delta c (sync/empty-state c) (:delta (first msgs)))
-          delta (sync/local-delta c base (update (sync/as-data c base) :posts assoc {:post/id 1} nil))
-          p     (:proposal (sync/propose reg :m {:change-id :d :delta delta}))]
+          c (replica "m")
+          base (sync/merge-delta c (sync/empty-state c) (:delta (first msgs)))
+          delta (sync/local-delta
+                  c
+                  base
+                  (update (sync/as-data c base) :posts assoc {:post/id 1} nil))
+          p (:proposal (sync/propose reg :m {:change-id :d :delta delta}))]
       (is (= [[:posts {:post/id 1}]] (keys delta)))
       (is (= ::gone (get (:posts (:after p)) {:post/id 1} ::gone)))))
-  (testing "K: an entity tombstone removes the entity when nothing is hidden too"
-    (let [db      (atom {1 {:post/id 1 :title "one"}})
-          all     (lookup-coll #(vals @db))
-          [reg _] (sync/subscribe (sync/registry {:replica (replica "server") :source {:posts all}})
-                                  :m {:pattern '{:posts ?all} :mode :replica :scope [:member]
-                                      :data {:member {:posts all}}})
-          p       (:proposal (sync/propose reg :m {:change-id :c :delta {[:posts {:post/id 1}] (tomb)}}))]
+  (testing
+    "K: an entity tombstone removes the entity when nothing is hidden too"
+    (let [db (atom {1 {:post/id 1 :title "one"}})
+          all (lookup-coll #(vals @db))
+          [reg _] (sync/subscribe (sync/registry {:replica (replica "server")
+                                                  :source {:posts all}})
+                                  :m
+                                  {:pattern '{:posts ?all}
+                                   :mode :replica
+                                   :scope [:member]
+                                   :data {:member {:posts all}}
+                                   :start 1})
+          p (:proposal (sync/propose reg
+                                     :m
+                                     {:change-id :c
+                                      :delta {[:posts {:post/id 1}] (tomb)}}))]
       (is (= [[:posts {:post/id 1}]] (:paths p) (:removed p)))))
   (testing "an entity takes attribute cells or a tombstone, not a value"
     (let [{:keys [reg]} (secured)]
-      (is (= :invalid-delta (proposal-error reg :m {[:posts {:post/id 1}] (cell "x")}))))))
+      (is (= :invalid-delta
+             (proposal-error reg :m {[:posts {:post/id 1}] (cell "x")}))))))
 
 (deftest query-read-write-test
   ;; a read by query covers an existing entity only if it matched before
   ;; the change: a client cannot pull another entity into its read-set
-  (let [db      {1 {:post/id 1 :author "bob"} 2 {:post/id 2 :author "ann"}}
-        posts   (lookup-coll #(sort-by :post/id (vals db)))
-        [reg _] (sync/subscribe (sync/registry {:replica (replica "server") :source {:posts posts}})
-                                :b {:pattern '{:posts {{:author "bob"} ?p}} :mode :replica :scope [:member]
-                                    :data {:member {:posts posts}}})
+  (let [db {1 {:post/id 1 :author "bob"} 2 {:post/id 2 :author "ann"}}
+        posts (lookup-coll #(sort-by :post/id (vals db)))
+        [reg _] (sync/subscribe (sync/registry {:replica (replica "server")
+                                                :source {:posts posts}})
+                                :b
+                                {:pattern '{:posts {{:author "bob"} ?p}}
+                                 :start 1
+                                 :mode :replica
+                                 :scope [:member]
+                                 :data {:member {:posts posts}}})
         ;; another subscriber reads every post, so the canonical state has post 2
-        [reg _] (sync/subscribe reg :all {:pattern '{:posts ?all} :mode :replica :scope [:member]
-                                          :data {:member {:posts posts}}})]
-    (is (nil? (proposal-error reg :b {[:posts {:post/id 1} :title] (cell "mine")})))
-    (is (= :forbidden (proposal-error reg :b {[:posts {:post/id 2} :author] (cell "bob")})))))
+        [reg _] (sync/subscribe reg
+                                :all
+                                {:pattern '{:posts ?all}
+                                 :start 1
+                                 :mode :replica
+                                 :scope [:member]
+                                 :data {:member {:posts posts}}})]
+    (is (nil?
+          (proposal-error reg :b {[:posts {:post/id 1} :title] (cell "mine")})))
+    (is (= :forbidden
+           (proposal-error reg
+                           :b
+                           {[:posts {:post/id 2} :author] (cell "bob")})))))
 
 (deftest write-paths-test
   (let [{:keys [reg]} (secured)]
@@ -1106,15 +1245,22 @@
                                                   {:value "x" :hlc [(+ now 3600000) 0] :actor "m"}}))))))
 
 (deftest realize-test
-  (let [u        #uuid "00000000-0000-0000-0000-000000000001"
-        posts    (lookup-coll (constantly [{:post/id 1 :at u}]))
-        [_ ms]   (sync/subscribe (sync/registry {:replica (replica "server") :source {:posts posts}
-                                                 :realize #(if (uuid? %) (str %) %)})
-                                 :s {:pattern '{:posts ?all} :mode :replica :scope [:member]
-                                     :data {:member {:posts posts}}})
-        c        (reduce sync/receive (sync/client {:replica (replica "c")}) ms)]
+  (let [u #uuid "00000000-0000-0000-0000-000000000001"
+        posts (lookup-coll (constantly [{:post/id 1 :at u}]))
+        [_ ms] (sync/subscribe (sync/registry {:replica (replica "server")
+                                               :source {:posts posts}
+                                               :realize
+                                                 #(if (uuid? %) (str %) %)})
+                               :s
+                               {:pattern '{:posts ?all}
+                                :start 1
+                                :mode :replica
+                                :scope [:member]
+                                :data {:member {:posts posts}}})
+        c (reduce sync/receive (sync/client {:replica (replica "c")}) ms)]
     (testing "a value changed by :realize reaches the replica"
-      (is (= (str u) (get-in (sync/replica-data c :s) [:posts {:post/id 1} :at]))))))
+      (is (= (str u)
+             (get-in (sync/replica-data c :s) [:posts {:post/id 1} :at]))))))
 
 (deftest vector-trees-test
   (let [posts [{:post/id 1 :title "one"} {:post/id 2 :title "two"}]
@@ -1122,6 +1268,7 @@
                                                :source {:posts posts}})
                                :s
                                {:pattern '{:posts ?all}
+                                :start 1
                                 :mode :replica
                                 :scope [:member]
                                 :data {:member {:posts posts}}})
@@ -1169,14 +1316,27 @@
 (deftest bad-message-test
   ;; malformed fields are refused as data, not thrown on
   (let [reg (sync/registry {:source {:a 1}})
-        err (fn [msg] (-> (sync/handle reg msg {:data {:a 1}}) second first :error :type))]
-    (is (= :bad-message (err {:type :subscribe :sub :s :pattern '{:a ?a} :scope 5})))
-    (is (= :bad-message (err {:type :subscribe :sub :s :pattern '{:a ?a} :mode :other})))
-    (is (= :bad-message (err {:type :subscribe :sub :s :pattern '{:a ?a} :version "1"})))
+        err (fn [msg]
+              (-> (sync/handle reg msg {:data {:a 1}})
+                  second
+                  first
+                  :error
+                  :type))]
+    (is (= :bad-message
+           (err {:type :subscribe :sub :s :pattern '{:a ?a} :scope 5})))
+    (is (= :bad-message
+           (err {:type :subscribe :sub :s :pattern '{:a ?a} :mode :other})))
+    (is (= :bad-message
+           (err {:type :subscribe :sub :s :pattern '{:a ?a} :version "1"})))
     (is (= :bad-message (err {:type :subscribe :sub :s})))
     (is (= :unknown-message (err {:type :what :sub :s})))
-    (is (= :snapshot (-> (sync/handle reg {:type :subscribe :sub :s :pattern '{:a ?a}} {:data {:a 1}})
-                         second first :type)))))
+    (is (= :snapshot
+           (-> (sync/handle reg
+                            {:type :subscribe :sub :s :pattern '{:a ?a}}
+                            {:data {:a 1} :start 1})
+               second
+               first
+               :type)))))
 
 (deftest memory-store-test
   (let [s (store/memory-store)]
@@ -1288,10 +1448,13 @@
                  plain (fn [d] (evaluation/plain identity d))
                  src (fn [] {:settings {:ui {:theme :light :size 1} :lang :en}})
                  start (fn []
-                         (subscribe
-                           (registry {:replica (rep "server") :source src})
-                           :s
-                           {:pattern '{:settings ?s} :mode :replica :data src}))
+                         (subscribe (registry {:replica (rep "server")
+                                               :source src})
+                                    :s
+                                    {:pattern '{:settings ?s}
+                                     :mode :replica
+                                     :data src
+                                     :start 1}))
                  [_ m1] (start)
                  c0 (reduce receive (client {:replica (rep "c")}) m1)
                  _ (reset! t 2000)
@@ -1321,10 +1484,13 @@
                   posts (fn [d] (vec (:posts (evaluation/plain identity d))))
                   db (atom [{:post/id 1 :title :old}])
                   src (fn [] {:posts @db})
-                  [r1 m1] (subscribe
-                            (registry {:replica (rep "server") :source src})
-                            :s
-                            {:pattern '{:posts ?all} :mode :replica :data src})
+                  [r1 m1] (subscribe (registry {:replica (rep "server")
+                                                :source src})
+                                     :s
+                                     {:pattern '{:posts ?all}
+                                      :mode :replica
+                                      :data src
+                                      :start 1})
                   c0 (reduce receive (client {:replica (rep "c")}) m1)
                   _ (reset! t 2000)
                   [c1 msg] (change c0
@@ -1356,10 +1522,13 @@
                   posts (fn [d] (vec (:posts (evaluation/plain identity d))))
                   src (fn [] {:posts [{:post/id 1 :tags #{:a :b}}]})
                   start (fn []
-                          (subscribe
-                            (registry {:replica (rep "server") :source src})
-                            :s
-                            {:pattern '{:posts ?all} :mode :replica :data src}))
+                          (subscribe (registry {:replica (rep "server")
+                                                :source src})
+                                     :s
+                                     {:pattern '{:posts ?all}
+                                      :mode :replica
+                                      :data src
+                                      :start 1}))
                   [_ m1] (start)
                   c0 (reduce receive (client {:replica (rep "c")}) m1)
                   _ (reset! t 2000)
@@ -1385,8 +1554,9 @@
        (let [db (atom {:posts [{:id 1 :title "Hello"}]})
              pattern '{:posts ?posts}
              ;; subscribe -> snapshot
-             step1
-               (subscribe (registry) :s1 {:pattern pattern :data #(deref db)})]
+             step1 (subscribe (registry)
+                              :s1
+                              {:pattern pattern :data #(deref db) :start 1})]
          (is (= [{:type :snapshot
                   :sub :s1
                   :version (:version (first (second step1)))
@@ -1449,7 +1619,8 @@
                        e1 (subscribe (registry)
                                      :s2
                                      {:pattern '{:a {:b ?b}}
-                                      :data #(deref flag)})]
+                                      :data #(deref flag)
+                                      :start 1})]
                    (reset! flag {:a 1})
                    (let [e2 (notify (first e1))]
                      (is (= [:error :match-failure]
@@ -1480,7 +1651,7 @@
                                                      {:type :subscribe
                                                       :sub :h
                                                       :pattern '{:a ?a}}
-                                                     {:data {:a 1}})]
+                                                     {:data {:a 1} :start 1})]
                               [(map :type msgs)
                                (subscription/subscriptions
                                  (first (handle reg
@@ -1497,10 +1668,12 @@
                            r0 (-> (registry)
                                   (subscribe :p1
                                              {:pattern '{:posts {1 ?p}}
+                                              :start 1
                                               :data data})
                                   first
                                   (subscribe :p2
                                              {:pattern '{:posts {2 ?p}}
+                                              :start 1
                                               :data data})
                                   first)]
                        (reset! runs 0)
@@ -1515,7 +1688,8 @@
                                                     {:history (memory-history)})
                                                   :f
                                                   {:pattern '{:n ?n}
-                                                   :data #(deref feed)}))
+                                                   :data #(deref feed)
+                                                   :start 1}))
                              h1 (reduce (fn [reg i]
                                           (swap! feed assoc :n i)
                                           (first (notify reg)))
@@ -1561,12 +1735,14 @@
                                                      :f
                                                      {:pattern '{:n ?n}
                                                       :data #(deref feed)
-                                                      :version 99})))))
+                                                      :version 99
+                                                      :start 1})))))
                          (is (= [:snapshot]
                                 (map :type
                                   (second (subscribe h1
                                                      :f
                                                      {:pattern '{:n ?m}
+                                                      :start 1
                                                       :data #(deref feed)
                                                       :version
                                                         (second (peek
@@ -1578,7 +1754,8 @@
                                     (first (subscribe (registry)
                                                       :f
                                                       {:pattern '{:n ?n}
-                                                       :data #(deref feed)}))
+                                                       :data #(deref feed)
+                                                       :start 1}))
                                     [4 5])]
                            (is (= [:snapshot]
                                   (map :type
@@ -1586,7 +1763,8 @@
                                                        :f
                                                        {:pattern '{:n ?n}
                                                         :data #(deref feed)
-                                                        :version 2})))))
+                                                        :version 2
+                                                        :start 1})))))
                            ;; detached subscriptions live until they expire
                            (let [d0 (subscription/detach h1 :f 1000)]
                              (is (= #{:f}
@@ -1633,7 +1811,8 @@
                                                 :s
                                                 {:pattern '{:posts ?all}
                                                  :mode :replica
-                                                 :data t})))
+                                                 :data t
+                                                 :start 1})))
                                     [_ ms] (start 0)
                                     c (reduce receive
                                         (client {:replica (rep "c")})
@@ -1695,7 +1874,8 @@
                                                 :s
                                                 {:pattern '{:posts ?all}
                                                  :mode :replica
-                                                 :data data})
+                                                 :data data
+                                                 :start 1})
                                      c (reduce receive
                                          (client {:replica (rep "c")})
                                          ms)
@@ -1757,7 +1937,8 @@
                                                         :s
                                                         {:pattern '{:posts ?all}
                                                          :mode :replica
-                                                         :data data})
+                                                         :data data
+                                                         :start 1})
                                     c (reduce receive
                                         (client {:replica (rep "c")})
                                         ms)
@@ -1822,7 +2003,8 @@
                                                 :data (fn []
                                                         {:posts (filterv
                                                                   :published
-                                                                  @db)})})
+                                                                  @db)})
+                                                :start 1})
                                      _ (swap! db assoc-in [0 :published] true)
                                      [_ m1] (notify reg)]
                                     (mapv (fn [m] [(:type m)
@@ -1858,7 +2040,8 @@
                                                 :s
                                                 {:pattern '{:posts ?all}
                                                  :mode :replica
-                                                 :data tree})
+                                                 :data tree
+                                                 :start 1})
                                      _ (swap! db assoc-in [0 :open] true)
                                      [_ m1] (notify reg)
                                      c (reduce receive
@@ -1887,7 +2070,8 @@
                                          {:pattern '{:posts ?all}
                                           :mode :replica
                                           :scope [:member]
-                                          :data (fn [] {:member {:posts @db}})})
+                                          :data (fn [] {:member {:posts @db}})
+                                          :start 1})
                                      _ (swap! db assoc-in [0 :title] "T2")
                                      [_ m1] (notify reg
                                                     {:changes [[:member :posts
@@ -1928,6 +2112,7 @@
                                              :data (fn []
                                                      {:posts [{:post/id 1
                                                                :slug "x"}]})
+                                             :start 1
                                              :mode :replica
                                              :retry true})]
                                    (mapv :type m))))
@@ -1953,6 +2138,7 @@
                                                 :s
                                                 {:pattern pat
                                                  :data (fn [] @db)
+                                                 :start 1
                                                  :mode :replica})
                                      _ (reset! db {:posts [{:post/id 1
                                                             :slug "z"
@@ -1985,6 +2171,7 @@
                                          :s
                                          {:pattern '{:posts {{:slug "x"} ?p}}
                                           :data (fn [] {:member @db})
+                                          :start 1
                                           :scope [:member]
                                           :mode :replica})
                                      _ (reset! db {:posts [{:post/id 1
@@ -2024,12 +2211,14 @@
                                                            (fn [_ _] nil)})
                                                       :all
                                                       {:pattern '{:posts ?all}
+                                                       :start 1
                                                        :mode :replica
                                                        :data data})
                                     _ (reset! down true)
                                     [_ m1] (subscribe r0
                                                       :one
                                                       {:pattern '{:posts {1 ?p}}
+                                                       :start 1
                                                        :mode :replica
                                                        :data data
                                                        :retry true})]
@@ -2060,7 +2249,8 @@
                                                      id
                                                      {:pattern pat
                                                       :mode :replica
-                                                      :data src}))
+                                                      :data src
+                                                      :start 1}))
                                     hold (fn [id msgs]
                                            (evaluation/plain
                                              identity
@@ -2110,7 +2300,8 @@
                                                      id
                                                      {:pattern pat
                                                       :mode :replica
-                                                      :data src}))
+                                                      :data src
+                                                      :start 1}))
                                     only (fn [id read msgs]
                                            (every?
                                              (fn [[p c]]
@@ -2155,6 +2346,7 @@
                                                               :source src})
                                                            :s
                                                            {:pattern '{:pin ?p}
+                                                            :start 1
                                                             :mode :replica
                                                             :data tree})
                                         c (reduce receive
@@ -2187,7 +2379,8 @@
                                                 :s
                                                 {:pattern '{:posts ?all}
                                                  :mode :replica
-                                                 :data tree}))
+                                                 :data tree
+                                                 :start 1}))
                                         [_ m] (sub src)
                                         c (reduce receive
                                             (client {:replica (rep "c" 2000)})
@@ -2228,7 +2421,8 @@
                                                   :s
                                                   {:pattern '{:posts ?all}
                                                    :mode :replica
-                                                   :data tree})
+                                                   :data tree
+                                                   :start 1})
                                         c (reduce receive
                                             (client {:replica (rep "c" 2000)})
                                             m)
@@ -2258,6 +2452,7 @@
                                                         :tags ["a" "secret"]}})
                                             :s1
                                             {:pattern '{:name ?name :tags ?tags}
+                                             :start 1
                                              :mode :replica
                                              :scope [:member]
                                              :data {:member {:name "n"
@@ -2291,6 +2486,7 @@
                                             :now (constantly 1000)}))
                                      data {:posts [{:post/id 1 :title "old"}]}
                                      o {:pattern '{:posts ?all}
+                                        :start 1
                                         :mode :replica
                                         :data data}
                                      [reg m0] (subscribe (registry
@@ -2343,6 +2539,7 @@
                                                          :source data})
                                                       :a
                                                       {:pattern '{:posts ?all}
+                                                       :start 1
                                                        :mode :replica
                                                        :data data})
                                     c (reduce receive
@@ -2392,6 +2589,7 @@
                                     db (atom {:posts [{:post/id 1 :likes 0}]})
                                     data (fn [] @db)
                                     o {:pattern '{:posts ?all}
+                                       :start 1
                                        :mode :replica
                                        :data data}
                                     [reg m0] (subscribe (registry
@@ -2471,6 +2669,7 @@
                                              :on-unavailable (fn [_ _] nil)})
                                   :both
                                   {:pattern '{:users ?u :posts {{:slug "a"} ?p}}
+                                   :start 1
                                    :mode :replica
                                    :retry true
                                    :data tree})]
@@ -2511,10 +2710,13 @@
                                       (map (juxt :sub :type (comp :type :error))
                                         ms))))
                   sub (fn [reg id p]
-                        (subscribe
-                          reg
-                          id
-                          {:pattern p :mode :replica :retry true :data tree}))
+                        (subscribe reg
+                                   id
+                                   {:pattern p
+                                    :mode :replica
+                                    :retry true
+                                    :data tree
+                                    :start 1}))
                   [r1 _] (sub (registry {:replica (rep "server" 1000)
                                          :source tree
                                          :on-unavailable (fn [_ _] nil)})
@@ -2559,10 +2761,13 @@
                                      [{:post/id 1 :slug "a" :title "A"}])}
                   say (fn [ms] (mapv (juxt :sub :type (comp :type :error)) ms))
                   sub (fn [reg id p]
-                        (subscribe
-                          reg
-                          id
-                          {:pattern p :mode :replica :retry true :data tree}))
+                        (subscribe reg
+                                   id
+                                   {:pattern p
+                                    :mode :replica
+                                    :retry true
+                                    :data tree
+                                    :start 1}))
                   [r1 m1] (sub (registry {:replica (rep "server" 1000)
                                           :source tree
                                           :on-unavailable (fn [_ _] nil)})
@@ -2691,3 +2896,60 @@
                          {:pattern '{:a ?a} :data {:a 1} :version 50 :start 7})]
                  [(:type m) (:version m)])
                [:snapshot 7]))))
+
+#?(:clj (t/deftest not-added-kept-1
+          (t/is
+            (= (let [said? (fn [x] (boolean (re-find #"(?i)start" (str x))))]
+                 (try (let [[reg ms] (subscribe (registry)
+                                                :s
+                                                {:pattern '{:a {:b ?b}}
+                                                 :data {:a 5}})]
+                        (and (not (contains? (:sg.flybot.lasagna.sync/subs reg)
+                                             :s))
+                             (boolean (seq ms))
+                             (every? (fn [m]
+                                       (and (= :error (:type m))
+                                            (said? (pr-str (:error m)))))
+                                     ms)))
+                      (catch Throwable e
+                        (said? (str (ex-message e) (pr-str (ex-data e)))))))
+               true))))
+
+#?(:clj (t/deftest not-added-kept-2
+          (t/is
+            (= (let [said? (fn [x] (boolean (re-find #"(?i)start" (str x))))]
+                 (try (let [[reg ms]
+                              (subscribe
+                                (registry {:history (memory-history)})
+                                :s
+                                {:pattern '{:a ?a} :data {:a 1} :version 1})]
+                        (and (not (contains? (:sg.flybot.lasagna.sync/subs reg)
+                                             :s))
+                             (boolean (seq ms))
+                             (every? (fn [m]
+                                       (and (= :error (:type m))
+                                            (said? (pr-str (:error m)))))
+                                     ms)))
+                      (catch Throwable e
+                        (said? (str (ex-message e) (pr-str (ex-data e)))))))
+               true))))
+
+#?(:clj
+     (t/deftest not-added-kept-3
+       (t/is
+         (= (let [said? (fn [x] (boolean (re-find #"(?i)start" (str x))))
+                  [r1 _] (subscribe (registry {:history (memory-history)})
+                                    :s
+                                    {:pattern '{:a ?a} :data {:a 1} :start 7})]
+              (try (let [[_ ms] (subscribe
+                                  r1
+                                  :s
+                                  {:pattern '{:a ?a} :data {:a 1} :version 3})]
+                     (and (boolean (seq ms))
+                          (every? (fn [m]
+                                    (and (= :error (:type m))
+                                         (said? (pr-str (:error m)))))
+                                  ms)))
+                   (catch Throwable e
+                     (said? (str (ex-message e) (pr-str (ex-data e)))))))
+            true))))

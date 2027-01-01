@@ -19,7 +19,8 @@
         ; every client message
         to-server (fn to-server [msg]
                     (swap! sent conj msg)
-                    (let [[r msgs] (sync/handle @reg msg {:data #(deref db)})]
+                    (let [[r msgs]
+                            (sync/handle @reg msg {:data #(deref db) :start 1})]
                       (reset! reg r)
                       (swap! outbox into msgs)))
         conn (connect {:send to-server})
@@ -258,7 +259,8 @@
                                              (let [[r ms] (sync/handle
                                                             @reg
                                                             m
-                                                            {:data #(hash-map
+                                                            {:start 1
+                                                             :data #(hash-map
                                                                       :n
                                                                       @n)})]
                                                (reset! reg r)
