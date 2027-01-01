@@ -2,11 +2,12 @@
   "sync over real connections: Jetty and the JVM client, every test once per
    transport (WebSocket, SSE) and wire format. See `sync-transport-test`
    for what is about the transports themselves."
-  (:require [clojure.test :refer [deftest is testing use-fixtures]]
+  (:require [clojure.test :as t :refer [deftest is testing use-fixtures]]
             [ring.adapter.jetty :as jetty]
             [sg.flybot.lasagna.remote.format :as format]
             [sg.flybot.lasagna.remote.format.cbor :as cbor]
-            [sg.flybot.lasagna.remote.sync :as remote-sync]
+            [sg.flybot.lasagna.remote.sync :as remote-sync :refer
+             [close! clients start disconnect!]]
             [sg.flybot.lasagna.remote.sync.sse :as sse]
             [sg.flybot.lasagna.remote.sync.ws :as ws]
             [sg.flybot.lasagna.sync :as sync]
@@ -14,7 +15,8 @@
             [sg.flybot.lasagna.sync.lww :as lww]
             [sg.flybot.lasagna.sync.server :as server]
             [sg.flybot.lasagna.sync.path :as path]
-            [sg.flybot.lasagna.sync.subscription :as subscription]))
+            [sg.flybot.lasagna.sync.subscription :as subscription]
+            [sg.flybot.lasagna.remote.sync.transport :as transport]))
 
 ;;=============================================================================
 ;; Fixture: data, a sync server, Jetty
@@ -314,3 +316,81 @@
           r    (subscribe! c seen)]
       (is (= :encode (-> r :error :type)))
       (remote-sync/close! c))))
+
+(t/deftest drop-channel!-kept-1
+  (t/is
+    (= (let [srv (atom nil)
+             once (atom false)
+             ch (reify
+                  transport/Channel
+                    (send! [_ _] nil)
+                    (close! [_ _] nil)
+                    (wire-format [_] (format/edn)))]
+         (reset! srv (start {:registry ((requiring-resolve
+                                          'sg.flybot.lasagna.sync/registry))
+                             :data (fn [_]
+                                     (when (compare-and-set! once false true)
+                                       (transport/closed! @srv "a" ch))
+                                     {:n 1})}))
+         (transport/opened! @srv "a" {} ch)
+         (transport/received! @srv
+                              "a"
+                              {:type :subscribe :sub :s :pattern '{:n ?n}})
+         (Thread/sleep 5)
+         (server/expire! @srv 0)
+         {:connected (set (keys (clients @srv)))
+          :subscriptions-after-expiry (set (subscription/subscriptions
+                                             (server/registry @srv)))})
+       {:connected #{} :subscriptions-after-expiry #{}})))
+
+(t/deftest drop-channel!-kept-2
+  (t/is
+    (= (let [srv (atom nil)
+             once (atom false)
+             ch (reify
+                  transport/Channel
+                    (send! [_ _] nil)
+                    (close! [_ _] nil)
+                    (wire-format [_] (format/edn)))]
+         (reset! srv (start {:registry ((requiring-resolve
+                                          'sg.flybot.lasagna.sync/registry))
+                             :data (fn [_]
+                                     (when (compare-and-set! once false true)
+                                       (transport/closed! @srv "a" ch))
+                                     {:n 1})}))
+         (transport/opened! @srv "a" {} ch)
+         (transport/received! @srv
+                              "a"
+                              {:type :subscribe :sub nil :pattern '{:n ?n}})
+         (Thread/sleep 5)
+         (server/expire! @srv 0)
+         {:connected (set (keys (clients @srv)))
+          :subscriptions-after-expiry (set (subscription/subscriptions
+                                             (server/registry @srv)))})
+       {:connected #{} :subscriptions-after-expiry #{}})))
+
+(t/deftest drop-channel!-kept-3
+  (t/is
+    (= (let [srv (atom nil)
+             once (atom false)
+             ch (reify
+                  transport/Channel
+                    (send! [_ _] nil)
+                    (close! [this _] (transport/closed! @srv "a" this))
+                    (wire-format [_] (format/edn)))]
+         (reset! srv (start {:registry ((requiring-resolve
+                                          'sg.flybot.lasagna.sync/registry))
+                             :data (fn [_]
+                                     (when (compare-and-set! once false true)
+                                       (disconnect! @srv "a"))
+                                     {:n 1})}))
+         (transport/opened! @srv "a" {} ch)
+         (transport/received! @srv
+                              "a"
+                              {:type :subscribe :sub :s :pattern '{:n ?n}})
+         (Thread/sleep 5)
+         (server/expire! @srv 0)
+         {:connected (set (keys (clients @srv)))
+          :subscriptions-after-expiry (set (subscription/subscriptions
+                                             (server/registry @srv)))})
+       {:connected #{} :subscriptions-after-expiry #{}})))

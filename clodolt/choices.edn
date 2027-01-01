@@ -104,6 +104,16 @@
    :choice/ticket "1-20"
    :choice/why "The mend lets a lookup through only for a key that a map schema declares, and a list schema declares no keys."}
 
+  {:choice/id #uuid "423f2b29-9db2-4268-a49e-cf48fa1aa095"
+   :choice/about [sg.flybot.lasagna.remote.sync/hand-on! sg.flybot.lasagna.remote.sync/left-attached sg.flybot.lasagna.remote.sync/start]
+   :choice/choice "It is kept. The server finishes setting it up and then marks it as detached, like the client's other subscriptions. It goes on recording history, and the client can resume it on reconnecting, although the client may never have heard that it was made. It stays until the application's periodic `server/expire!` drops it, and its waiting time counts from when the set-up ended, not from when the connection closed. An application that never calls `server/expire!` keeps it for good. This is now stated in the documentation of `start`, so users may come to rely on it."
+   :choice/number "choice-58"
+   :choice/others ["Keep it detached, but count its waiting time from the moment the connection closed" "Remove it only if it is new, and detach it if the client was resuming one it already had" "Remove the subscription at once when its client is gone by the end of the set-up, so that the client has to subscribe anew"]
+   :choice/question "If a client's connection closes while the server is still setting up a subscription it asked for, is that half-made subscription kept for the client's return or thrown away?"
+   :choice/state :stands
+   :choice/ticket "1-27"
+   :choice/why "The ruling left open whether such a subscription is kept until expiry or never kept at all. The documentation says that subscriptions of a closed channel are detached and keep recording history so that a returning client can resume, and the mend treats this one in the same way, using the detach that was already there."}
+
   {:choice/id #uuid "4422bc91-1e20-42ef-b5bd-e189ebb1d5d1"
    :choice/about [sg.flybot.lasagna.remote.sync.ws/handler sg.flybot.lasagna.remote.sync.ws/origin-allowed? sg.flybot.lasagna.remote.sync.ws/wrap-sync]
    :choice/choice "No. By default, an upgrade whose Origin header differs from the host and port of its Host header is answered 403 with the text \"Origin not allowed\", and no WebSocket is opened. Applications that serve their pages from another host or port than the sync server, or that sit behind a proxy which changes the Host header, stop working until they list their origins. Requests without an Origin header are let through as before."
