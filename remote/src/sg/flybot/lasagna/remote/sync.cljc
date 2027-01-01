@@ -384,11 +384,21 @@
          (refuse!))))
 
 #?(:clj
+     (defn- detach-left!
+       "Detach what `msg` of client `cid`, now handled, left attached, as
+      `left-attached` says. One step for `open-channel!`, by the monitor of
+      `conns`: what the client subscribes on a newer connection is never
+      detached by this."
+       [{:keys [conns inner]} cid msg]
+       (locking conns
+         (server/detach! inner (left-attached (:open @conns) cid msg)))))
+
+#?(:clj
      (defn- hand-on!
        "Hand `msg` of client `cid`, connected by `conn`, to the inner server,
       as `incoming` says. The channel may close meanwhile: a subscription
       that this leaves attached is detached."
-       [{:keys [conns inner on-error] :as ctx} conn cid msg
+       [{:keys [inner on-error] :as ctx} conn cid msg
         {:keys [receive with-data?]}]
        (let [request (:request conn)]
          (try (server/receive!
@@ -399,9 +409,7 @@
                   {}))
               (catch clojure.lang.ExceptionInfo e
                 (answer-thrown! on-error e request))
-              (finally (server/detach!
-                         inner
-                         (left-attached (:open @conns) cid msg)))))))
+              (finally (detach-left! ctx cid msg))))))
 
 #?(:clj (defn- receive-from!
           "Handle `msg` from client `cid`. False when it is not connected."
@@ -447,9 +455,11 @@
 #?(:clj
      (defn- open-channel!
        "Client `cid` is connected by `conn` from now on; the channel it had
-      before is closed."
+      before is closed. Waits, by the monitor of `conns`, while
+      subscriptions are being detached (`drop-channel!`, `detach-left!`)."
        [{:keys [conns]} cid conn]
-       (let [[old _] (swap-vals! conns channel-opened cid conn)]
+       (let [[old _] (locking conns (swap-vals! conns channel-opened cid conn))]
+         ;; not under the monitor: closing a channel is the transport's work
          (when-let [prev (replaced-channel old cid (:channel conn))]
            (transport/close! prev "Replaced by a new connection")))))
 
@@ -476,15 +486,20 @@
 #?(:clj
      (defn- drop-channel!
        "Channel `ch` of client `cid` has closed: when it was the one the
-      client had open, its subscriptions are detached."
+      client had open, its subscriptions are detached. That is one step with
+      the client's removal for `open-channel!`, by the monitor of `conns`:
+      what the client subscribes on a newer connection is never detached by
+      the close of an older channel."
        [{:keys [conns inner] :as ctx} cid ch]
-       (let [[old new] (swap-vals! conns channel-closed cid ch)]
-         (when-not (identical? old new)
-           (server/detach! inner
-                           (filter #(own? cid %)
-                             (subscription/subscriptions (server/registry
-                                                           inner))))
-           (forget-unneeded! ctx)))))
+       (when (locking conns
+               (let [[old new] (swap-vals! conns channel-closed cid ch)]
+                 (when-not (identical? old new)
+                   (server/detach! inner
+                                   (filter #(own? cid %)
+                                     (subscription/subscriptions
+                                       (server/registry inner))))
+                   true)))
+         (forget-unneeded! ctx))))
 
 (defprotocol Clients
   "The connected clients of a server made by `start`."

@@ -424,3 +424,122 @@
          (close! c)
          {:more-than-15-opens-in-2-seconds? (> @opens 15)})
        {:more-than-15-opens-in-2-seconds? false})))
+
+(t/deftest drop-channel!-kept-4
+  (t/is
+    (= (let [srv (start {:registry ((requiring-resolve
+                                      'sg.flybot.lasagna.sync/registry))
+                         :data (constantly {:n 1})})
+             chan (fn [sent]
+                    (reify
+                      transport/Channel
+                        (send! [_ m] (swap! sent conj m))
+                        (close! [_ _] nil)
+                        (wire-format [_] (format/edn))))
+             sent (atom [])
+             a (chan (atom []))
+             b (chan sent)
+             sub {:type :subscribe :sub :s :pattern '{:n ?n}}
+             again (delay (future (transport/opened! srv "u" {} b)
+                                  (transport/received! srv "u" sub)))
+             cid (reify
+                   Object
+                     (hashCode [_] 1)
+                     (toString [_] "u")
+                     (equals [_ o]
+                       (when-not (contains? (clients srv) "u")
+                         (deref @again 1000 nil))
+                       (= "u" o)))]
+         (transport/opened! srv "u" {} a)
+         (transport/received! srv "u" sub)
+         (transport/closed! srv cid a)
+         @@again
+         (Thread/sleep 5)
+         (server/expire! srv 0)
+         {:connected (vec (keys (clients srv)))
+          :told (mapv :type @sent)
+          :subscriptions (vec (subscription/subscriptions (server/registry
+                                                            srv)))})
+       {:connected ["u"] :told [:snapshot] :subscriptions [["u" :s]]})))
+
+(t/deftest drop-channel!-kept-5
+  (t/is
+    (= (let [n (atom 1)
+             srv (start {:registry ((requiring-resolve
+                                      'sg.flybot.lasagna.sync/registry))
+                         :data (fn [_] {:n @n})})
+             chan (fn [sent]
+                    (reify
+                      transport/Channel
+                        (send! [_ m] (swap! sent conj m))
+                        (close! [_ _] nil)
+                        (wire-format [_] (format/edn))))
+             sent (atom [])
+             a (chan (atom []))
+             b (chan sent)
+             sub {:type :subscribe :sub :s :pattern '{:n ?n}}
+             again (delay (future (transport/opened! srv "u" {} b)
+                                  (transport/received! srv
+                                                       "u"
+                                                       (assoc sub :version 1))))
+             cid (reify
+                   Object
+                     (hashCode [_] 1)
+                     (toString [_] "u")
+                     (equals [_ o]
+                       (when-not (contains? (clients srv) "u")
+                         (deref @again 1000 nil))
+                       (= "u" o)))]
+         (transport/opened! srv "u" {} a)
+         (transport/received! srv "u" sub)
+         (transport/closed! srv cid a)
+         @@again
+         (Thread/sleep 5)
+         (server/expire! srv 0)
+         (reset! n 2)
+         (server/notify! srv)
+         {:connected (vec (keys (clients srv)))
+          :told (mapv :type @sent)
+          :subscriptions (vec (subscription/subscriptions (server/registry
+                                                            srv)))})
+       {:connected ["u"] :told [:resumed :push] :subscriptions [["u" :s]]})))
+
+(t/deftest drop-channel!-kept-6
+  (t/is
+    (= (let [srv (start {:registry ((requiring-resolve
+                                      'sg.flybot.lasagna.sync/registry))
+                         :data (constantly {:n 1})})
+             chan (fn [sent]
+                    (reify
+                      transport/Channel
+                        (send! [_ m] (swap! sent conj m))
+                        (close! [_ _] nil)
+                        (wire-format [_] (format/edn))))
+             sent (atom [])
+             a (chan (atom []))
+             b (chan sent)
+             sub {:type :subscribe :sub :s :pattern '{:n ?n}}
+             again (delay (future (transport/opened! srv "u" {} b)
+                                  (transport/received! srv
+                                                       "u"
+                                                       (assoc sub :version 1))))
+             cid (reify
+                   Object
+                     (hashCode [_] 1)
+                     (toString [_] "u")
+                     (equals [_ o]
+                       (when-not (contains? (clients srv) "u")
+                         (deref @again 1000 nil))
+                       (= "u" o)))]
+         (transport/opened! srv "u" {} a)
+         (transport/received! srv "u" sub)
+         (transport/received! srv "u" (assoc sub :sub :t))
+         (transport/closed! srv cid a)
+         @@again
+         (Thread/sleep 5)
+         (server/expire! srv 0)
+         {:connected (vec (keys (clients srv)))
+          :told (mapv :type @sent)
+          :subscriptions (vec (subscription/subscriptions (server/registry
+                                                            srv)))})
+       {:connected ["u"] :told [:resumed] :subscriptions [["u" :s]]})))

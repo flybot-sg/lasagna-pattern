@@ -609,6 +609,16 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/ticket "1-70"
    :choice/why "The ruling says a change is no longer in progress once accept has answered or thrown, and that one resent then is handed over again. The mend therefore records only the changes being decided right now."}
 
+  {:choice/id #uuid "f0458e02-5cc0-418c-8833-2be67fd27a69"
+   :choice/about [sg.flybot.lasagna.remote.sync/drop-channel! sg.flybot.lasagna.remote.sync/open-channel!]
+   :choice/choice "They stay attached. The new connection takes the old one's place, and the old one's later close changes nothing. Such a subscription goes on being served over the new connection, and `server/expire!` does not drop it while the client stays connected, even if the client no longer wants it. If the old connection's close is handled first, the same subscription is detached and may expire. Which of the two happens depends only on timing, and the client is not told."
+   :choice/number "choice-69"
+   :choice/others ["Attach all the client's subscriptions again whenever it reconnects, so that none expires while it is connected, whatever the order" "Detach all the client's subscriptions whenever a new connection replaces an old one, so that only those it subscribes again are live" "Remember which connection each subscription was last made or resumed on, and detach those of the old connection when it closes"]
+   :choice/question "When a client opens a new connection before the server has noticed that its old one closed, what happens to the subscriptions it had on the old one and does not ask for again?"
+   :choice/state :stands
+   :choice/ticket "1-31"
+   :choice/why "The ruling forbids an older close to detach what was subscribed again on a newer connection, and says that what was not subscribed again after a close stays detached. It does not speak of a connection that was replaced before its close was handled. The mend detaches only when the closed channel is still the one the client has open, and its note says that otherwise \"the older close changes nothing\"."}
+
   {:choice/id #uuid "f3624302-1cc3-4e70-9add-6597e8fc8aa4"
    :choice/about [sg.flybot.lasagna.sync.server/claim-change sg.flybot.lasagna.sync.server/receive-change! sg.flybot.lasagna.sync.server/start]
    :choice/choice "The second is dropped without a word. The first is decided once, and its one accept or reject message counts for both. The client is not told that the change is still being worked on, and gets no second answer."
