@@ -65,6 +65,10 @@
    - :codes  - Map of error-type to HTTP status (merged with the defaults,
                such as :forbidden 403 and :not-found 404)
 
+   A response that holds a value the negotiated format cannot write, e.g. a
+   `java.time.LocalDate` with no handler, is answered with an :encode-error
+   in that format: 500, or 200 when a write ran.
+
    Options:
    - :path      - Base path for API (default \"/api\")
    - :ex->error - (fn [throwable {:pattern p :context ring-request}]) →
@@ -149,7 +153,9 @@
 
 ;; For client implementations
 (defn encode
-  "Encode Clojure data to bytes. Format: :transit-json, :transit-msgpack, :edn."
+  "Encode Clojure data to bytes. Format: :transit-json, :transit-msgpack, :edn.
+   Throws for a value the format cannot write, e.g. a regular expression in
+   EDN."
   ([value fmt] (http/encode value fmt))
   ([value fmt opts] (http/encode value fmt opts)))
 

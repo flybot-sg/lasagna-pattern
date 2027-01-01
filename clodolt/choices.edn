@@ -114,6 +114,16 @@
    :choice/ticket "2-74"
    :choice/why "The ruling left the type open. The mend sends every message to a client through one path, which answers any message that fails to encode in the same way, as the documentation says for messages in general."}
 
+  {:choice/id #uuid "48982eb4-fca5-4c80-8421-b9b8a65f1905"
+   :choice/about [sg.flybot.lasagna.remote.format/edn sg.flybot.lasagna.remote.format/made-up-tag? sg.flybot.lasagna.remote.format/printed-tag? sg.flybot.lasagna.remote.http/default-formats]
+   :choice/choice "It is refused: encoding throws and the whole answer becomes an :encode-error. With the default settings the same record is still sent as a plain map in Transit. The same query can therefore succeed for a Transit client and fail for an EDN client, until the application gives a handler for the record or turns it into a map."
+   :choice/number "choice-48"
+   :choice/others ["Refuse records in Transit too, so that all default formats behave alike" "Write it with its class name as a tag and leave it to the client to read it" "Write the record as a plain map in EDN too, when the format is not strict"]
+   :choice/question "When an EDN answer holds a record (a typed map) that nobody has said how to write, is it sent as a plain map or refused?"
+   :choice/state :stands
+   :choice/ticket "1-24"
+   :choice/why "The ruling forbids EDN text that cannot be read back, but does not mention records. The mend counts a record's class name as a tag made up by printing, and keeps the default formats not strict so that Transit goes on writing records as maps."}
+
   {:choice/id #uuid "48c3c585-9989-4ee3-9379-84975ad8ad63"
    :choice/about [sg.flybot.lasagna.pattern.impl/mmap sg.flybot.lasagna.pattern.impl/mseq sg.flybot.lasagna.pattern.impl/note-kept]
    :choice/choice "No. Only elements of a list are kept in their original form. When the matched value itself is a map, $ still shows nil for a key the pattern asked for and did not find, and a list pattern on the string \"kv\" still gives the characters (\\k \\v). The same map matched by the same pattern can therefore look different in $ depending on whether it stands alone or in a list."
@@ -174,6 +184,16 @@
    :choice/state :stands
    :choice/ticket "2-94"
    :choice/why "The ruling asked only that both orders of arrival agree, and left open which edit wins. The mend's note says the time is not moved ahead so that a change refused because the clock was far ahead does not hold up those made once it is right."}
+
+  {:choice/id #uuid "7c5aad20-d182-4ba9-9015-a2751d0ea1c1"
+   :choice/about [sg.flybot.lasagna.remote.http/respond sg.flybot.lasagna.remote/make-handler]
+   :choice/choice "200, with an :encode-error in the body. Only when no write ran is it 500. A client or monitor that looks at the status alone takes the request for a success and has to look for :errors in the body. This now holds for EDN as it did for Transit, and it is stated in the public documentation, so clients may come to rely on it."
+   :choice/number "choice-50"
+   :choice/others ["Answer 200 with a short confirmation of the write in place of the part that could not be written" "Answer 500 in both cases, and say in the body that the write ran"]
+   :choice/question "If a request has changed data but its answer cannot be written in the client's format, which HTTP status does the client get?"
+   :choice/state :stands
+   :choice/ticket "1-24"
+   :choice/why "The ruling names only 500 and does not speak of writes. The mend keeps the rule the handler already had for Transit."}
 
   {:choice/id #uuid "7d6d5771-c6a1-4a06-a343-5ff6d8d4a7c5"
    :choice/about [sg.flybot.lasagna.pattern.impl/kept-map sg.flybot.lasagna.pattern.impl/mmap sg.flybot.lasagna.pattern.schema/filter-by-schema sg.flybot.lasagna.pattern.schema/looked-up-list sg.flybot.lasagna.pattern.schema/trim-looked-up]
@@ -288,6 +308,16 @@
    :choice/ticket "1-36"
    :choice/why "The ruling asks only for an option by which an origin is explicitly allowed. Exact comparison keeps out lookalike origins that merely start with an allowed one, which the mend tried."}
 
+  {:choice/id #uuid "b35d24ea-41ea-41cc-a403-d6c1f35cf6ec"
+   :choice/about [sg.flybot.lasagna.remote.format/edn sg.flybot.lasagna.remote.format/edn-problem]
+   :choice/choice "Only for a keyword or symbol whose name cannot be written: the message then gives the name, but not its place. For anything else, such as an object, a regular expression or a record, a format that is not strict says only that \"a value\" has no EDN syntax, without its type, tag or place in the data. In a large answer the developer has to search for it."
+   :choice/number "choice-52"
+   :choice/others ["Attach the value or the printed text to the exception" "Give the path to the value in the data" "Name the type or the made-up tag of the value"]
+   :choice/question "When EDN encoding refuses some data, does the error tell the developer which value was at fault and where it was?"
+   :choice/state :stands
+   :choice/ticket "1-24"
+   :choice/why "The check reads back the printed text as a whole, so it finds that the text is unreadable but not which value caused it. Names are checked one by one, so there the name is known."}
+
   {:choice/id #uuid "b4b8650c-919d-4fe7-972d-1ebe61667aa0"
    :choice/about [sg.flybot.lasagna.sync.visibility/opened sg.flybot.lasagna.sync.visibility/opened-list-entered? sg.flybot.lasagna.sync.visibility/write-allowed?]
    :choice/choice "It is judged without knowing what is inside. Whatever is thrown on opening, including serious errors such as a stack overflow, is swallowed, and the unopened holder is judged by its own kind. A holder that only answers lookups then does not count as a list or set, so the write is allowed if the addressed value itself is shown exactly as the source has it. A list or set that could not be opened, and may be partly hidden from the subscriber, is therefore not checked, and nobody is told of the failure at this step. This is now documented as a promise."
@@ -388,6 +418,16 @@
    :choice/ticket "1-47"
    :choice/why "The source keeps only the plain elements, not the tags that tell one add from another. Without this rule an offline removal would name a tag the restarted server does not know, and would do nothing. The mend names the case of the element added again as a limit."}
 
+  {:choice/id #uuid "e34240f6-7944-44e4-bb39-8a281068c96e"
+   :choice/about [sg.flybot.lasagna.remote.format/edn sg.flybot.lasagna.remote.format/made-up-tag? sg.flybot.lasagna.remote.format/printed-tag? sg.flybot.lasagna.remote.format/text-reads-back?]
+   :choice/choice "Yes, it is sent as printed, with status 200. Only #object, #error and tags that look like a class name (a dot and no namespace) count as made up by printing. A client that has no reader for the other tag still fails on the whole answer, and the server does not notice. What is sent can also depend on which printing libraries the server has loaded."
+   :choice/number "choice-49"
+   :choice/others ["Check the values themselves before printing, and allow only known plain types, as the strict format does" "Refuse every tag in the text that comes neither from a handler, nor from a tagged literal in the data, nor from EDN itself" "Send it but warn on the server that the tag has no handler"]
+   :choice/question "If a value has no handler but some library makes it print with a tag of its own, such as #time/date \"2024-01-01\", is it sent in EDN when the format is not strict?"
+   :choice/state :stands
+   :choice/ticket "1-24"
+   :choice/why "The mend judges by the printed text and looks for the tags that printing is known to make up. Its documentation says of the tags of tagged literals that it is for the reader to know them, and the format that is not strict leaves values without a handler to the format."}
+
   {:choice/id #uuid "e59a062a-9c53-418a-a986-2850b539c146"
    :choice/about [sg.flybot.lasagna.sync.connection/receive-answer! sg.flybot.lasagna.sync.connection/resync?]
    :choice/choice "No. Until the first answer has been delivered, such updates ask for nothing. This also holds when the server has resumed the subscription but the client found its data stale and asked for a fresh copy: if that request gets no answer, later updates do not repeat it, and the subscriber's callback stays uncalled until a reconnect."
@@ -486,4 +526,14 @@
    :choice/question "What happens with someone's own replica implementation that cannot tell a value the server only read from one that was edited?"
    :choice/state :stands
    :choice/ticket "1-47"
-   :choice/why "The mend's note says the protocol is kept apart from Replica so that other implementations stay valid and behave as before. How a value is stamped belongs to the implementation, so sync cannot do it in its place."}]}
+   :choice/why "The mend's note says the protocol is kept apart from Replica so that other implementations stay valid and behave as before. How a value is stamped belongs to the implementation, so sync cannot do it in its place."}
+
+  {:choice/id #uuid "fe43f70e-6957-4276-9854-062cc97c4d05"
+   :choice/about [sg.flybot.lasagna.remote.http/encoded-failure sg.flybot.lasagna.remote.http/respond]
+   :choice/choice "A general :encode-error with the reason \"Internal server error\". The application's whole error is dropped, including a readable reason and any other fields that could have been sent. This second failure is swallowed, so neither the application nor the log is told that its error was replaced."
+   :choice/number "choice-51"
+   :choice/others ["Keep the code and reason where they can be written, and leave out only the rest" "Let the failure through, so that the web server answers with a bare 500" "Send the fixed error, but also report the second failure on the server"]
+   :choice/question "When the application's own error, made for an answer that could not be written, itself holds something that cannot be written, what does the client get?"
+   :choice/state :stands
+   :choice/ticket "1-24"
+   :choice/why "The ruling wants a readable :encode-error in the negotiated format but does not say what its reason is in this case. The fixed text is the one the default error conversion already uses, and can always be written."}]}

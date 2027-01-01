@@ -114,28 +114,207 @@
   [f bs]
   (decode f (if (binary? f) bs (utf8-string bs))))
 
+(defn- read-edn
+  "The first value of EDN `text`, read with `opts` (`:readers`, `:default`).
+   Throws when it cannot be read."
+  {:examples {[{} "{:a [1 b]}"] '{:a [1 b]}
+              [{:default (fn [tag form] [tag form])} "#foo 1"] '[foo 1]}}
+  [opts text]
+  #?(:clj (edn/read-string opts text)
+     :cljs (reader/read-string opts text)))
+
+(defn- ident-reads-back?
+  "Whether keyword or symbol `v`, as printed, is read as that same one. EDN
+   has no escapes for names: one with a space would be read as two values."
+  {:examples {[:a/b] true
+              ['?x] true
+              [(keyword "first name")] false
+              [(keyword "")] false
+              [(symbol "a b")] false
+              [(symbol "nil")] false}}
+  [v]
+  (let [text (str v)
+        back (try (read-edn {} text)
+                  (catch #?(:clj Exception
+                            :cljs :default)
+                    _
+                    nil))]
+    (and (= (keyword? v) (keyword? back))
+         (= (symbol? v) (symbol? back))
+         (= text (str back)))))
+
+(defn- parts
+  "The values printed inside `x`, or nil when it holds none. A collection
+   that prints as an object, e.g. a queue on the JVM, is not opened: what it
+   holds is not in the text as such."
+  {:examples {[{:a 1}] [[:a 1]]
+              [[1 2]] [1 2]
+              [(tagged-literal 'foo :a)] ['foo :a]
+              [[]] nil
+              [:a] nil
+              ;; the JVM's own collections; in JS, plain values in their place
+              [#?(:clj (java.util.ArrayList. [3 4])
+                  :cljs [3 4])]
+                [3 4]
+              [#?(:clj (java.util.HashMap. {:b 1})
+                  :cljs [:b 1])]
+                [:b 1]
+              [#?(:clj (conj clojure.lang.PersistentQueue/EMPTY 1)
+                  :cljs 1)]
+                nil
+              [#?(:clj (java.util.ArrayDeque. [2])
+                  :cljs 2)]
+                nil}}
+  [x]
+  (cond (tagged-literal? x) [(:tag x) (:form x)]
+        #?(:clj (or (map? x)
+                    (vector? x)
+                    (set? x)
+                    (seq? x)
+                    (instance? java.util.List x)
+                    (instance? java.util.Set x))
+           :cljs (coll? x))
+          (seq x)
+        #?@(:clj [(instance? java.util.Map x) (mapcat (juxt key val) x)])))
+
+(defn- idents
+  "The set `found` with every keyword and symbol in `x`, at any depth."
+  {:examples
+     {[#{} {:a [:b 'c {:a 1}]}] #{:a :b 'c} [#{:z} :a] #{:z :a} [#{} 1] #{}}}
+  [found x]
+  (reduce idents (cond-> found (ident? x) (conj x)) (parts x)))
+
+(defn- text-tags
+  "How often each tag stands in EDN `text`, or nil when `text` cannot be
+   read. `tags` are those with a handler, which are counted even where EDN
+   has a reader of its own for them, as for `#inst`."
+  {:examples {[#{} "{:a [1 #foo #foo 2]}"] {'foo 2}
+              [#{} "[#my.app.Rec{:a 1}]"] {'my.app.Rec 1}
+              [#{'inst} "#inst 5"] {'inst 1}
+              [#{} "[1]"] {}
+              [#{} "[#\"a+\"]"] nil
+              [#{} "#'clojure.core/inc"] nil
+              [#{} "{:first name 1}"] nil}}
+  [tags text]
+  (let [seen (volatile! [])
+        ;; a tagged value is read as a volatile, equal to no other: whether
+        ;; two are the same key is for the real reader to say
+        note (fn [tag form] (vswap! seen conj tag) (volatile! form))]
+    (try (read-edn {:readers
+                      (into {} (map (fn [tag] [tag (partial note tag)])) tags)
+                    :default note}
+                   text)
+         (frequencies @seen)
+         (catch #?(:clj Exception
+                   :cljs :default)
+           _
+           nil))))
+
+(defn- printed-tag?
+  "Whether `tag` may be one that printing made up for a value with no syntax:
+   `#object`, `#error`, or the class name of a record. A tagged literal can
+   have the same tag: only the value tells which it is."
+  {:examples {['object] true
+              ['error] true
+              ['my.app.Rec] true
+              ['time/instant] false
+              ['my.app/rec] false
+              ['foo] false}}
+  [tag]
+  (or (contains? '#{object error} tag)
+      (and (nil? (namespace tag)) (str/includes? (name tag) "."))))
+
+(defn- made-up-tag?
+  "Whether printing made up a tag: one that it may make up stands more often
+   in the text than in the value. `chosen` and `written` are the counts by
+   tag of the value and of its text."
+  {:examples {[{} {'object 1}] true
+              [{'object 1} {'object 1}] false
+              [{'my.app.Rec 1} {'my.app.Rec 2}] true
+              [{} {'time/instant 1}] false
+              [{} {}] false}}
+  [chosen written]
+  (boolean (some (fn [[tag n]]
+                   (and (printed-tag? tag) (> n (get chosen tag 0))))
+                 written)))
+
+(defn- text-reads-back?
+  "Whether an EDN reader can read `text`, given readers for the tags that
+   someone chose. `tags` are those with a handler, `chosen` the counts of the
+   tagged literals in the value: a tag that printing made up has no reader."
+  {:examples {[#{} {} "{:a [1 2]}"] true
+              [#{} {'my.app.Rec 1} "#my.app.Rec {:a 1}"] true
+              [#{} {} "#my.app.Rec{:a 1}"] false
+              [#{} {'object 1} "#object 1"] true
+              [#{} {} "#object[java.lang.Object 0x1 \"o\"]"] false
+              [#{} {} "{:a #error {:cause \"boom\"}}"] false
+              [#{'error} {'error 1} "#error 1"] true
+              [#{} {} "[#\"a+\"]"] false}}
+  [tags chosen text]
+  (let [written (text-tags tags text)]
+    (and (some? written) (not (made-up-tag? chosen written)))))
+
+(defn- chosen-tags
+  "`found`, a count by tag, with the tagged literals in `x` added, at any
+   depth."
+  {:examples {[{}
+               {:a [(tagged-literal 'foo (tagged-literal 'my.app.Rec 1))
+                    (tagged-literal 'foo 2)]}]
+                {'foo 2 'my.app.Rec 1}
+              [{'foo 1} (tagged-literal 'foo 1)] {'foo 2}
+              [{} [1 'foo]] {}}}
+  [found x]
+  (reduce chosen-tags
+    (cond-> found (tagged-literal? x) (update (:tag x) (fnil inc 0)))
+    (parts x)))
+
+(defn- edn-problem
+  "Why `text`, `v` as printed, is not EDN that holds `v`, or nil when it is.
+   `tags` are those with a handler."
+  {:examples {[#{} {:a 1} "{:a 1}"] nil
+              [#{} (tagged-literal 'my.app.Rec 1) "#my.app.Rec 1"] nil
+              [#{} [(keyword "a b")] "[:a b]"]
+                "EDN has no syntax for the name :a b"
+              [#{} [1] "[#object[x]]"]
+                "EDN has no syntax for a value: its text cannot be read back"}}
+  [tags v text]
+  (if-let [bad (first (remove ident-reads-back? (idents #{} v)))]
+    (str "EDN has no syntax for the name " bad)
+    (when-not (text-reads-back? tags (chosen-tags {} v) text)
+      "EDN has no syntax for a value: its text cannot be read back")))
+
 ;;=============================================================================
 ;; EDN
 ;;=============================================================================
-
 (defn edn
-  "EDN text. Options: `:handlers`, `:strict?` (default true)."
+  "EDN text. Options: `:handlers`, `:strict?` (default true).
+
+   Strict or not, encoding throws for what EDN has no syntax for, e.g. an
+   object, a function, a regular expression, a record with no handler, or a
+   keyword with a space: text that an EDN reader cannot read back is never
+   produced. The tag of a tagged literal is written as it is: it is for the
+   reader to know."
   ([] (edn {}))
   ([{:keys [handlers strict?] :or {strict? true}}]
    (let [readers (into {} (map (fn [[tag {r :read}]] [tag r])) handlers)
-         default (fn [tag _] (reader-of {} tag))]
-     (reify Format
-       (id [_] :edn)
-       (media-type [_] "application/edn")
-       (binary? [_] false)
-       (encode [_ v]
-         (binding [*print-length* nil
-                   *print-level*  nil
-                   *print-meta*   false]
-           (pr-str (tagged v handlers strict?))))
-       (decode [_ text]
-         #?(:clj  (edn/read-string {:readers readers :default default} text)
-            :cljs (reader/read-string {:readers readers :default default} text)))))))
+         default (fn [tag _] (reader-of {} tag))
+         tags (set (keys handlers))]
+     (reify
+       Format
+         (id [_] :edn)
+         (media-type [_] "application/edn")
+         (binary? [_] false)
+         (encode [_ v]
+           (binding [*print-length* nil
+                     *print-level* nil
+                     *print-meta* false]
+             (let [plain (tagged v handlers strict?)
+                   text (pr-str plain)]
+               (when-let [problem (edn-problem tags plain text)]
+                 (throw (ex-info problem {:type :unreadable})))
+               text)))
+         (decode [_ text]
+           (read-edn {:readers readers :default default} text))))))
 
 ;;=============================================================================
 ;; Transit

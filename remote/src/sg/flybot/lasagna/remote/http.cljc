@@ -15,11 +15,11 @@
 ;;=============================================================================
 ;; Content Types & Negotiation
 ;;=============================================================================
-
 (def ^:private default-formats
   "The formats a handler speaks unless given `:formats`: those of
    `remote.format/formats`, transit+json first, not strict (a value with no
-   handler is left to the format, e.g. a record goes as a map)."
+   handler is left to the format: transit writes a record as a map, and a
+   format throws for what it cannot write, EDN too)."
   (format/formats {:strict? false}))
 
 (defn- parse-content-type
@@ -54,7 +54,7 @@
 (defn encode
   "Encode value to bytes. `fmt`: a `remote.format/Format`, or a keyword
    for one of `remote.format/formats` (see `format-of`). Options: `:handlers`,
-   with a keyword."
+   with a keyword. Throws for a value the format cannot write."
   ([value fmt] (encode value fmt {}))
   ([value fmt {:keys [handlers]}]
    (format/encode-bytes (format-of fmt handlers) value)))
@@ -213,22 +213,46 @@
                (.readAllBytes in)))
      :cljs body))
 
+(defn- encoded-failure
+  "The bytes in `fmt` of a response with `err` as an `:encode-error`; with a
+   fixed text in place of `err` when `err` does not encode either."
+  {:examples {;; the reason the app gives is kept
+              [(format/edn) {:code :custom :reason "No"}]
+                #(= {:errors [{:code :encode-error :reason "No"}]}
+                    (format/decode-bytes (format/edn) %))
+              ;; an error that holds a value the format cannot write
+              [(format/edn) {:code :custom :reason "No" :cause inc}]
+                #(= {:errors [{:code :encode-error
+                               :reason "Internal server error"}]}
+                    (format/decode-bytes (format/edn) %))}}
+  [fmt err]
+  (try (format/encode-bytes fmt (failure (assoc err :code :encode-error)))
+       (catch #?(:clj Throwable
+                 :cljs :default)
+         _
+         (format/encode-bytes fmt
+                              (failure (error :encode-error
+                                              "Internal server error"))))))
+
 (defn- respond
   "The Ring response with `status` and `response` encoded in `fmt`. A
-   response that does not encode (e.g. a value a strict format has no
-   handler for) becomes an `:encode-error` with the reason of `ex->error`: 500,
-   or 200 when a write ran."
+   response that does not encode (e.g. it holds a value the format cannot
+   write) becomes an `:encode-error` with the reason of `ex->error`, or a
+   fixed one when that does not encode either: 500, or 200 when a write ran."
   ([status response fmt] (respond status response fmt default-ex->error))
   ([status response fmt ex->error]
    (let [[status body]
-         ;; recovered here: the client gets an error it can read, not a bare 500
-         (try [status (format/encode-bytes fmt response)]
-              (catch #?(:clj Throwable :cljs :default) e
-                [(if (::wrote? (meta response)) 200 500)
-                 (format/encode-bytes fmt (failure (assoc (ex->error e) :code :encode-error)))]))]
-     {:status  status
+           ;; recovered here: the client gets an error it can read, not a bare 500
+           (try [status (format/encode-bytes fmt response)]
+                (catch #?(:clj Throwable
+                          :cljs :default)
+                  e
+                  [(if (::wrote? (meta response)) 200 500)
+                   (encoded-failure fmt (ex->error e))]))]
+     {:status status
       :headers {"Content-Type" (format/media-type fmt)}
-      :body    #?(:clj (ByteArrayInputStream. body) :cljs body)})))
+      :body #?(:clj (ByteArrayInputStream. body)
+               :cljs body)})))
 
 (defn- misplaced-write
   "A write key of `pattern` that is not the only key of a map nested from
