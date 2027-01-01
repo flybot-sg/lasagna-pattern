@@ -90,7 +90,7 @@
    :choice/number "choice-35"
    :choice/others ["Allow lookup by position, as in a vector, and trim the item found" "Pass any lookup on to the object and trim what it gives by the schema of the items" "Throw on such a lookup, so that the caller sees that it is not supported"]
    :choice/question "If the schema declares an object as a list of items, can an item still be looked up in it, by position or by a key such as an id?"
-   :choice/state :stands
+   :choice/state :overruled
    :choice/ticket "1-20"
    :choice/why "The mend lets a lookup through only for a key that a map schema declares, and a list schema declares no keys."}
 
@@ -154,6 +154,17 @@
    :choice/ticket "1-20"
    :choice/why "Where nothing can be hidden, there is nothing to trim. The trim likewise keeps other values whole under such a schema."}
 
+  {:choice/id #uuid "72f6c732-51ef-4906-a043-44ed298944d3"
+   :choice/about [sg.flybot.lasagna.pattern.impl/fail sg.flybot.lasagna.pattern.schema/check-pattern! sg.flybot.lasagna.pattern.schema/item-key-schemas sg.flybot.lasagna.pattern.schema/items-info sg.flybot.lasagna.pattern.schema/looks-up-items? sg.flybot.lasagna.pattern.schema/lookup-data sg.flybot.lasagna.pattern.schema/lookup-pattern]
+   :choice/choice "A pattern can do so too, such as {:posts {{:id 1} ?post}}, which was refused before. Each key must be a position (0 or more) or a map of fields that the items declare. A map key with a field the schema hides is refused, though the view handed to the body passes the same key on to the object. It works only on an object that both lists its items and can be looked up in. On an ordinary vector or list the same pattern fails, and this shows only when the data is there."
+   :choice/number "choice-37"
+   :choice/on [{:choice/id #uuid "b809ec3f-7d0f-4a14-85cd-1f1df73332c9"}]
+   :choice/others ["Allow any key, such as a keyword, and let the object decide" "Allow such patterns on ordinary vectors and lists too, by position or by searching for the fields" "Keep refusing every map pattern against a list, and allow lookup only in the view the body gets" "Refuse a key with a hidden field in the view as well"]
+   :choice/question "When the schema declares a list of items, can a pattern itself also look items up in an object by id or position, or can only the code that receives the result do so?"
+   :choice/state :stands
+   :choice/ticket "bug-4"
+   :choice/why "The ruling speaks only of lookups in the view. The mend's note says the refusal of such patterns had the same cause as the empty lookups, and that keys with hidden fields are refused so that hidden values cannot be guessed."}
+
   {:choice/id #uuid "7bf78a1c-4180-4b27-bcbe-d07d6ff739f6"
    :choice/about [sg.flybot.lasagna.sync.lww/avoiding-stamps sg.flybot.lasagna.sync.lww/edit-stamp sg.flybot.lasagna.sync.lww/stamp-used sg.flybot.lasagna.sync/change sg.flybot.lasagna.sync/edited-state]
    :choice/choice "Not always. If both edits are stamped with the same time, the one made later wins, because it gets a higher counter. But the time in a stamp still comes only from the clock and the subscription the edit is made through. If an earlier edit through another subscription was stamped with a later time, for example while the wall clock was ahead, that earlier edit wins over the newer one. The result is the same in whatever order the edits arrive."
@@ -163,6 +174,17 @@
    :choice/state :stands
    :choice/ticket "2-94"
    :choice/why "The ruling asked only that both orders of arrival agree, and left open which edit wins. The mend's note says the time is not moved ahead so that a change refused because the clock was far ahead does not hold up those made once it is right."}
+
+  {:choice/id #uuid "7d6d5771-c6a1-4a06-a343-5ff6d8d4a7c5"
+   :choice/about [sg.flybot.lasagna.pattern.impl/kept-map sg.flybot.lasagna.pattern.impl/mmap sg.flybot.lasagna.pattern.schema/filter-by-schema sg.flybot.lasagna.pattern.schema/looked-up-list sg.flybot.lasagna.pattern.schema/trim-looked-up]
+   :choice/choice "A map of only the items looked up, each trimmed and under the key it was asked for, such as {{:id 1} {...}}. It is not a list, although the schema declares one, and the object's other items are not in it. Inside a sequence pattern, an object that was only read stands there as its view instead."
+   :choice/number "choice-41"
+   :choice/on [{:choice/id #uuid "48c3c585-9989-4ee3-9379-84975ad8ad63"} {:choice/id #uuid "8793d5cd-7b91-4dbd-a26a-07164c7d9d05"}]
+   :choice/others ["Leave the object out of $" "Show a list of the items found, in keeping with the schema" "Show the view of the whole object in $, as when a variable is bound to it"]
+   :choice/question "After a pattern has looked up items in an object declared as a list, what does the whole matched value, $, show for that object?"
+   :choice/state :stands
+   :choice/ticket "bug-4"
+   :choice/why "The map matcher already gave a map of the matched keys for an object that is no map. The mend marks that map, so that the trim to a list schema keeps it instead of dropping it."}
 
   {:choice/id #uuid "878f8c2e-f8a3-4939-b155-b884c442abd3"
    :choice/about [sg.flybot.lasagna.pattern.impl/mzrepeat sg.flybot.lasagna.pattern.impl/try-lengths]
@@ -194,6 +216,17 @@
    :choice/ticket "1-65"
    :choice/why "With its own tag, a refused change can be dropped whole and a resent one adds only itself. Sets already keep a tag for each add in the same way."}
 
+  {:choice/id #uuid "945a9fa5-b990-4fc4-b15b-c630c6e8958d"
+   :choice/about [sg.flybot.lasagna.pattern.schema/item-positions sg.flybot.lasagna.pattern.schema/item-schemas sg.flybot.lasagna.pattern.schema/known-positions sg.flybot.lasagna.pattern.schema/look-up-item sg.flybot.lasagna.pattern.schema/position-schemas]
+   :choice/choice "That of the position at which the object lists the item, whatever key was used. A number that does not match the item's place is taken as an id. An item listed only past the last declared position gives nil or the default, although the object has it. If it stands at several positions, it keeps only what all of them declare. To find the place, the object's whole listing is read at a lookup, which can be slow for a large source."
+   :choice/number "choice-39"
+   :choice/on [{:choice/id #uuid "b809ec3f-7d0f-4a14-85cd-1f1df73332c9"}]
+   :choice/others ["Allow lookup only by position in such lists" "Take a number as the position and use the shape declared there, without reading the listing" "Trim every item by what all positions declare in common, wherever it stands"]
+   :choice/question "When the schema gives each position of a list its own shape, which shape limits an item that is looked up by an id or a number?"
+   :choice/state :stands
+   :choice/ticket "bug-4"
+   :choice/why "The ruling asks for trimming to what is declared for the items, but does not say which shape holds when they differ. The mend's note says that a number may be an id, and that a lookup should show no more than the listing does."}
+
   {:choice/id #uuid "9e9b1fc3-fa67-4dfb-aa31-8f18622ae112"
    :choice/about [sg.flybot.lasagna.pattern.impl/take-length]
    :choice/choice "To the first such value among the items the variable-length part took. If the items hold none, because it was the variable's earlier value that could not be looked into, it points to where these items start, not to where the earlier value was found."
@@ -223,6 +256,17 @@
    :choice/state :stands
    :choice/ticket "1-36"
    :choice/why "The ruling left an empty Origin open. The mend lets through only a missing Origin, as the sign of a client that is not a browser, and counts as the same origin only an http or https one that matches Host."}
+
+  {:choice/id #uuid "aa7f2595-59c0-4567-ba83-35edcb3a93fe"
+   :choice/about [sg.flybot.lasagna.pattern.impl/compile-pattern sg.flybot.lasagna.pattern.schema/check-pattern!]
+   :choice/choice "No, not unless the caller passes the :source option, which says what stands for a data source in the result. match-fn always does; the remote interface does not, so its clients are still refused. The same pattern and schema can therefore work in match-fn and be refused over remote. The documentation of compile-pattern now states that the option decides this too."
+   :choice/number "choice-38"
+   :choice/on [{:choice/id #uuid "9f401658-5ebb-4f80-b241-f696176894fa"}]
+   :choice/others ["Allow such patterns everywhere, remote clients included, and have the scan of a schema report them" "Allow them in compile-pattern by default and let remote opt out" "Offer a separate option for these lookups, apart from the one that says what stands for a source"]
+   :choice/question "Can remote clients, and code that compiles a pattern itself, also use patterns that look up an item by id or position where the schema declares a list?"
+   :choice/state :stands
+   :choice/ticket "bug-4"
+   :choice/why "The mend's note says that what remote clients can do, and what remote.malli/scan reports, should stay the same. Without :source the object is not shown as a view."}
 
   {:choice/id #uuid "b14e64e8-007c-4a57-bef2-4608b85c9d90"
    :choice/about [sg.flybot.lasagna.remote.sync.ws/handler sg.flybot.lasagna.remote.sync.ws/origin-allowed?]
@@ -353,6 +397,16 @@
    :choice/state :stands
    :choice/ticket "1-20"
    :choice/why "The ruling names objects that can be both looked up in and listed. The mend's note takes that as its limit and leaves the others as they were."}
+
+  {:choice/id #uuid "f8f96f3d-c68c-40b3-a4cb-e00093c0999b"
+   :choice/about [sg.flybot.lasagna.pattern.schema/found-items sg.flybot.lasagna.pattern.schema/note-positions sg.flybot.lasagna.pattern.schema/position-schemas sg.flybot.lasagna.pattern.schema/trim-in-turn]
+   :choice/choice "Only the fields that are declared by every position which can hold a value of its kind. Fields that just some of these positions declare are left out without a word. The same limit can apply in $ to an item that is itself a data source, so it may show less there than in the variable bound to it."
+   :choice/number "choice-40"
+   :choice/others ["Give nil or the default, as the item has no known position" "Show what any one of the positions declares" "Throw, so that the caller sees that the item's shape is not known"]
+   :choice/question "When each position of a list has its own shape and the object gives an item that it does not list, what is shown of that item?"
+   :choice/state :stands
+   :choice/ticket "bug-4"
+   :choice/why "The ruling wants nil only when the object has no such item, so the item is given. The mend keeps what all fitting positions agree on, so that nothing passes that one of them hides."}
 
   {:choice/id #uuid "fc12ad09-6605-45d5-816a-f5fa89375090"
    :choice/about [sg.flybot.lasagna.sync.lww/counter-cell sg.flybot.lasagna.sync.lww/counter-seen sg.flybot.lasagna.sync.lww/ends-known sg.flybot.lasagna.sync.lww/resolved]

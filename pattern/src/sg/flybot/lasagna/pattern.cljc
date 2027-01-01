@@ -81,6 +81,14 @@
                 An object that lists its items and is no Clojure collection
                 comes out as a view that lists and looks up only that; one
                 that can only be looked up in stays as it is.
+                Where the schema declares a list, the view passes each lookup,
+                such as by {:id 1} or by position, on to the object and trims
+                the item found. Where each position has its own schema, that is
+                the one of the position the object lists the item at, whatever
+                the key; an item that is not listed keeps only what is declared
+                by every position that can hold a value of its kind.
+                A map pattern looks items up in such an object too, by position
+                or by a map of fields the items declare.
                 A Malli schema without pm/schema throws.
      :resolve - custom symbol resolver (fn [sym] -> value)
      :eval-fn - custom form evaluator (fn [form] -> value)

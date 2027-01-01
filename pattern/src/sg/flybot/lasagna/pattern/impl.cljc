@@ -70,11 +70,23 @@
   (-bind [this _sym _v] this))
 
 (defn fail
-  "Create a failure with given reason, matcher type, and value"
+  "Create a failure with given reason, matcher type, and value.
+   A `reason` {::schema/refused text}, as the function of an :update may give
+   it reduced, says that the schema does not allow the pattern for this value:
+   the failure has the reason `text` and the type :pattern, whatever `mt` is."
+  {:examples {["why" :update nil] (MatchFailure. "why" :update [] nil 0)
+              [nil :update nil] (MatchFailure. nil :update [] nil 0)
+              ;; another map is a reason as any other
+              [{:a 1} :update nil] (MatchFailure. {:a 1} :update [] nil 0)
+              ;; refused by the schema, known only at match time
+              [{::schema/refused "no lookup by key"} :update nil]
+                (MatchFailure. "no lookup by key" :pattern [] nil 0)
+              ["why" :val 1 [:a] 2] (MatchFailure. "why" :val [:a] 1 2)}}
   ([reason mt value]
-   (MatchFailure. reason mt [] value 0))
-  ([reason mt value path depth]
-   (MatchFailure. reason mt path value depth)))
+   (if-let [refused (when (map? reason) (::schema/refused reason))]
+     (MatchFailure. refused :pattern [] value 0)
+     (MatchFailure. reason mt [] value 0)))
+  ([reason mt value path depth] (MatchFailure. reason mt path value depth)))
 
 (defn deeper-failure
   "Return the failure with greater depth (got further before failing)"
@@ -428,7 +440,7 @@
   "What stands for `m` after its values matched as `matched` tells, a seq of
    [key value what-stands-for-it]: `m` itself when they were only read, a
    missing key included, else `m` with the changed ones. For an ILookup that is
-   no map, a map of all the keys then."
+   no map, a map of all the keys then, marked as `mmap` marks its own."
   {:examples {[{:a 1} []] {:a 1}
               ;; a missing key that was only read
               [{:a 1} [[:a 1 1] [:b nil nil]]] {:a 1}
@@ -442,14 +454,17 @@
         put (fn [acc [k _ kept]] (assoc acc k kept))]
     (cond (empty? changed) m
           (map? m) (reduce put m changed)
-          :else (reduce put {} matched))))
+          :else (reduce put (with-meta {} {::schema/looked-up m}) matched))))
 
 ;;## Map matcher
 (defn mmap
   "A matcher that matches on `matcher-map`, a map of keys to matchers.
    Supports maps and ILookup implementations (for lazy data sources).
    For maps: preserves unmatched keys in :val (passthrough semantics).
-   For ILookup: returns only matched keys (can't enumerate all keys).
+   For ILookup: returns only matched keys (can't enumerate all keys), in a map
+   with the ILookup as ::schema/looked-up in its metadata: where the schema
+   declares a list, its trim then keeps the items looked up under their keys,
+   and can ask the ILookup where an item stands.
    In the $ of a sequence around it, a map or ILookup that was only read stays
    as it was, also without a key it does not have."
   [matcher-map]
@@ -477,7 +492,10 @@
                                       [k v (matched-value result v)])])))
                          ;; For maps: preserve unmatched keys (passthrough)
                          ;; For ILookup: start with empty map (can't enumerate)
-                         [(if (map? m) mr (assoc mr :val {})) []]
+                         [(if (map? m)
+                            mr
+                            (assoc mr
+                              :val (with-meta {} {::schema/looked-up m}))) []]
                          matcher-map)]
                  (if (failure? result)
                    result
@@ -2045,6 +2063,9 @@
                 collection, under the :schema. Without it the object itself
                 stays there untrimmed, for a caller that realizes it and then
                 calls `restrict-vars`.
+                With it, a map pattern can look up items, by position or by a
+                map of fields they declare, in a source for which the :schema
+                declares a list. Without it, such a pattern is refused.
      :resolve - custom symbol resolver (fn [sym] -> var-or-value)
      :eval-fn - custom form evaluator (fn [form] -> value)
      :opaque  - (fn [v]) flags the values a match does not look into.
@@ -2087,7 +2108,11 @@
                  checked (schema/check-pattern! rewritten
                                                 schema
                                                 core-pattern?
-                                                (or opaque (constantly false)))]
+                                                (or opaque (constantly false))
+                                                false
+                                                ;; items of a list are looked up
+                                                ;; only in views
+                                                (some? source))]
              (binding [*resolve-sym* (or resolve *resolve-sym*)
                        *eval-form* (or eval-fn *eval-form*)
                        *opaque* (or opaque *opaque*)]

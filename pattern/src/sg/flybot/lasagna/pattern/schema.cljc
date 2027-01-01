@@ -363,6 +363,332 @@
   [{:keys [valid-keys key-error child-schema]}]
   (boolean (or valid-keys key-error child-schema)))
 
+(defn- list-info?
+  "Whether `info` declares a list and no map."
+  {:examples {[{:type :seq}] true
+              [{:type :map}] false
+              [{:type :any}] false
+              [(union-of [:string (seq-of :number)])] true
+              [(union-of [{:a :number} (seq-of :number)])] false}}
+  [{:keys [type parts]}]
+  (or
+    (= :seq type)
+    (and (= :union type) (contains? parts :seq) (not (contains? parts :map)))))
+
+(defn- read-keys
+  "A map of those keys `ks` that lookup `v` has, with their values."
+  {:examples {[{:a 1 :b nil :z 0} [:a :b :c]] {:a 1 :b nil} [{:a 1} nil] {}}}
+  [v ks]
+  (into {} (keep #(let [x (get v % ::none)] (when (not= ::none x) [% x]))) ks))
+
+(defn- trim-elements
+  "Seq or set `data` with each element as `(trim-child v schema i)` gives it, or
+   nil at a position `child-schema` has no schema for. A vector or set stays one,
+   another seq is lazy unless `realize?`."
+  {:examples {[[1 2] {0 :number} (fn [v schema i] [v schema i]) false]
+                [[1 :number 0] nil]
+              [#{1} {0 :number} (fn [v _ _] (inc v)) false] #{2}
+              ['(1) {0 :number} (fn [v _ _] (inc v)) true] #(and (seq? %)
+                                                                 (= [2] %))}}
+  [data child-schema trim-child realize?]
+  (let [trim (fn [i v] (when-let [s (child-schema i)] (trim-child v s i)))]
+    (cond (vector? data) (into [] (map-indexed trim) data)
+          (set? data) (into #{} (map #(trim 0 %)) data)
+          :else (cond-> (map-indexed trim data) realize? doall))))
+
+(defn- trim-entries
+  "Map `m` with the keys that map `info` declares, each as `(trim-key k schema)`
+   gives it and its value as `(trim-child v schema k)` does. An entry goes with a
+   key that is trimmed to nil."
+  {:examples {[{:a 1 :z 0} {:valid-keys #{:a} :child-schema {:a :number}} nil
+               (fn [v schema k] [v schema k])]
+                {:a [1 :number :a]}
+              [{1 :a 2 :b nil :c} {:key-schema (constantly :number)}
+               (fn [k _] (when (= 1 k) k)) nil]
+                {1 :a nil :c}}}
+  [m {:keys [key-schema child-schema] :as info} trim-key trim-child]
+  (reduce-kv (fn [acc k v]
+               (if (key-problem info k)
+                 acc
+                 (let [key (cond-> k key-schema (trim-key (key-schema k)))]
+                   (cond-> acc
+                     (or (nil? k) (some? key))
+                       (assoc key
+                         (cond-> v
+                           child-schema (trim-child (child-schema k) k)))))))
+             {}
+             m))
+
+(defn- looked-up?
+  "Whether `v` is a map of lookup keys to what an object gave for them, as
+   `mark-looked-up` marks it, here and in the map matcher of impl."
+  {:examples {[{{:id 1} {:id 1}}] false
+              [(with-meta {{:id 2} {:id 2}} {::looked-up true})] true
+              [nil] false}}
+  [v]
+  (and (map? v) (boolean (::looked-up (meta v)))))
+
+(defn- mark-looked-up
+  "Map `v` marked as one of lookup keys to what an object gave for them, which a
+   trim to the schema of a list then keeps. Under any other schema the mark means
+   nothing. A marked map, and a value that is no map, is given back as it is.
+   The map matcher of impl, mmap, sets the same key, ::looked-up, itself in the
+   metadata of the map it makes of an object that is no map."
+  {:examples {[{0 :a}] #(and (= {0 :a} %) (looked-up? %))
+              ;; the mark stays when a key is added
+              [{}] #(looked-up? (assoc % {:id 1} {:id 1}))
+              [nil] nil
+              [[1]] [1]}}
+  [v]
+  (cond-> v
+    (and (map? v) (not (looked-up? v))) (vary-meta assoc ::looked-up true)))
+
+(defn- looked-up-list
+  "The seq info that the items in `value` are trimmed by, when `value` is a map
+   of items looked up in a list and `schema` declares one, else nil."
+  {:examples {[(mark-looked-up {0 1}) (seq-of :number)] #(= :seq (:type %))
+              [{0 1} (seq-of :number)] nil
+              [(mark-looked-up {:a 1}) {:a :number}] nil
+              [[1] (seq-of :number)] nil}}
+  [value schema]
+  (when (looked-up? value)
+    (let [info (get-schema-info schema)]
+      (when (list-info? info) (narrow info :seq)))))
+
+(defn- item-key-schemas
+  "The schemas that a map as lookup key, such as {:id 1}, is judged by in a list
+   that seq `info` describes: those of the elements that can be maps. Each is
+   taken with all alternatives of a union, as a key holds only some fields, which
+   may not tell the alternative."
+  {:examples
+     {[{:type :seq :child-schema (constantly {:id :number})}]
+        #(= [#{:id}] (map :valid-keys %))
+      [{:type :seq :positional? true :child-schema {0 :string 1 {:id :number}}}]
+        #(= [#{:id}] (map :valid-keys %))
+      [{:type :seq}] #(= [:any] (map :type %))
+      [{:type :seq :child-schema (constantly :string)}] []}}
+  [info]
+  (into []
+        (comp (map get-schema-info)
+              (filter #(#{:map :any} (:type (narrow % :map))))
+              (map #(dissoc % :resolve :by-value?)))
+        (elements info)))
+
+(defn- trim-lookup-key
+  "Lookup key `k` of a list that seq `info` describes, a map trimmed by
+   `(trim-key k schema)` to the fields that each element which can be a map
+   declares. Nil for a map when no element can be one."
+  {:examples {[{:id 1 :pw 2} {:child-schema (constantly {:id :number})}
+               (fn [k {:keys [valid-keys]}] (select-keys k valid-keys))]
+                {:id 1}
+              [{:id 1} {:child-schema (constantly :string)} nil] nil
+              [0 {:child-schema (constantly :string)} nil] 0}}
+  [k info trim-key]
+  (if (map? k)
+    (when-let [schemas (seq (item-key-schemas info))]
+      (reduce trim-key k schemas))
+    k))
+
+(defn- declared-item
+  "The schema of whatever a lookup may give in a list that seq `info` describes:
+   where each position has its own schema, the union of these, or nil when there
+   is no position. What is shown of the item that is found, `item-schemas` tells."
+  {:examples
+     {[{:type :seq}] :any
+      [{:type :seq :child-schema (constantly :number)}] :number
+      [{:type :seq :positional? true :child-schema {0 :number}}] #(= :number
+                                                                     (:type %))
+      [{:type :seq :positional? true :child-schema {0 :string 1 {:id :number}}}]
+        #(= #{:leaf :map} (set (keys (:parts %))))
+      [{:type :seq :positional? true :child-schema {}}] nil}}
+  [{:keys [child-schema positional?] :as info}]
+  (cond (nil? child-schema) :any
+        positional? (union-of (elements info))
+        :else (child-schema 0)))
+
+(defn- position-schemas
+  "The schemas that positional seq `info` has for an item at `positions`. Those
+   of all positions when it is not known where the item stands, so that nothing
+   passes that one of them hides. Empty when it only stands past the last one."
+  {:examples
+     {[{:type :seq :positional? true :child-schema {0 :any 1 :number}} [1]]
+        [:number]
+      ;; at two positions
+      [{:type :seq :positional? true :child-schema {0 :number 1 :any 2 :string}}
+       [0 2]]
+        [:number :string]
+      ;; not listed
+      [{:type :seq :positional? true :child-schema {0 :number 1 :string}} nil]
+        [:number :string]
+      ;; past the end
+      [{:type :seq :positional? true :child-schema {0 :number}} [1]] []}}
+  [{:keys [child-schema] :as info} positions]
+  (if positions (keep child-schema positions) (elements info)))
+
+(defn- item-schemas
+  "The schemas that an item looked up in a list that seq `info` describes is
+   trimmed by in turn. Empty when it is not declared. `positions`, where the item
+   stands in the list, or nil, counts only where each position has its own
+   schema."
+  {:examples
+     {[{:type :seq :child-schema (constantly :number)} nil] [:number]
+      [{:type :seq} nil] [:any]
+      [{:type :seq :positional? true :child-schema {0 :number 1 :string}} [1]]
+        [:string]
+      [{:type :seq :positional? true :child-schema {0 :number}} [1]] []}}
+  [{:keys [positional?] :as info} positions]
+  (if positional? (position-schemas info positions) [(declared-item info)]))
+
+(defn- trim-in-turn
+  "`item` as `(trim item schema)` gives it for each of `schemas` in turn. A
+   schema that drops it cannot describe a value of its kind, and is left out. Nil
+   when each of them drops it."
+  {:examples {[{:a 1 :b 2 :c 3} [[:a :b] [:b :c]] select-keys] {:b 2}
+              ;; a text and an item, of which only the second can be a map
+              [{:id 8 :name "b" :pw "y"} [:string [:id :name]]
+               (fn [v schema] (when (vector? schema) (select-keys v schema)))]
+                {:id 8 :name "b"}
+              [{:id 8} [:string] (constantly nil)] nil
+              [nil [:any] (fn [v _] v)] nil
+              [false [:any] (fn [v _] v)] false}}
+  [item schemas trim]
+  (reduce (fn [kept schema]
+            (let [trimmed (trim (if (some? kept) kept item) schema)]
+              (if (some? trimmed) trimmed kept)))
+    nil
+    schemas))
+
+(defn- note-positions
+  "`item` with `positions`, where a list has it, in its metadata: a later trim of
+   the items that were looked up has no listing to tell them from. As it is
+   without `positions`, or when it is no collection that holds metadata."
+  {:examples {[{:id 1} [0]] #(= [{:id 1} [0]] [% (::positions (meta %))])
+              [{:id 1} nil] #(nil? (meta %))
+              [5 [0]] 5
+              [nil [0]] nil}}
+  [item positions]
+  (if (and positions
+           (coll? item)
+           #?(:cljs (satisfies? IWithMeta item)
+              :default (instance? clojure.lang.IObj item)))
+    (vary-meta item assoc ::positions positions)
+    item))
+
+(defn- look-up-item
+  "The item that `source` gives for key `k`, such as {:id 1} or a position, in a
+   list that seq `info` describes, trimmed by `(trim item schema)` as its
+   `item-schemas` say. `not-found` when `source` has none or it is not declared.
+   `(places k item)` gives the positions of the item in the list, or nil when
+   they are not known. It is called only where each position has its own schema,
+   and the item then holds them, see `note-positions`."
+  {:examples
+     {;; by its id
+      [{{:id 1} {:id 1 :pw 2}} {:type :seq :child-schema (constantly [:id])} nil
+       select-keys {:id 1} :none]
+        {:id 1}
+      ;; by position
+      [[{:id 7 :pw 2}] {:type :seq :child-schema (constantly [:id])} nil
+       select-keys 0 :none]
+        {:id 7}
+      ;; no such item, and one that is nil
+      [{} {:type :seq :child-schema (constantly [:id])} nil select-keys {:id 9}
+       :none]
+        :none
+      [{{:id 2} nil} {:type :seq :child-schema (constantly [:id])} nil
+       (fn [item _] item) {:id 2} :none]
+        nil
+      ;; the position where it is listed hides the name, whatever the key is
+      [{1 {:id 1 :name "a"}}
+       {:type :seq :positional? true :child-schema {0 [:id] 1 [:id :name]}}
+       (constantly [0]) select-keys 1 :none]
+        #(= [{:id 1} [0]] [% (::positions (meta %))])
+      ;; listed past the last position
+      [{1 {:id 1}} {:type :seq :positional? true :child-schema {0 [:id]}}
+       (constantly [1]) select-keys 1 :none]
+        :none}}
+  [source info places trim k not-found]
+  (let [item (get source k ::none)
+        found? (not= ::none item)
+        positions (when (and found? (some? item) (:positional? info))
+                    (places k item))
+        schemas (when found? (seq (item-schemas info positions)))]
+    (if schemas
+      (note-positions (trim-in-turn item schemas trim) positions)
+      not-found)))
+
+(defn- noted-positions
+  "The positions that an earlier lookup noted in `item`, see `note-positions`, or
+   nil."
+  {:examples {[(with-meta {:id 1} {::positions [0]})] [0]
+              [{:id 2}] nil
+              [5] nil
+              [nil] nil}}
+  [item]
+  (::positions (meta item)))
+
+(defn- found-items
+  "A map of those keys `ks` under which `source`, a map of items looked up in a
+   list, has one that seq `info` declares, each with its item as
+   `(trim-child item schema k)` gives it. Where the item stands in the list is
+   what the lookup noted in it, see `note-positions`. An item without a note, as
+   one that a pattern replaced, stands where the one does that the object in the
+   mark of `source`, if any, gives for the key. Without both, where each position
+   has its own schema, it keeps only what all positions declare that can describe
+   it."
+  {:examples
+     {;; the lookup noted where the first stands
+      [{{:id 7} (with-meta {:id 7 :name "a"} {::positions [0]})
+        {:id 8} {:id 8 :name "b"}}
+       {:type :seq :positional? true :child-schema {0 [:id :name] 1 [:id]}}
+       [{:id 7} {:id 8}] (fn [item fields _] (select-keys item fields))]
+        {{:id 7} {:id 7 :name "a"} {:id 8} {:id 8}}
+      ;; the item was replaced, and the object tells where it stood
+      [(with-meta {{:id 7} {:id 7 :name "new"}}
+         {::looked-up {{:id 7} (with-meta {:id 7} {::positions [0]})}})
+       {:type :seq :positional? true :child-schema {0 [:id :name] 1 [:id]}}
+       [{:id 7}] (fn [item fields _] (select-keys item fields))]
+        {{:id 7} {:id 7 :name "new"}}
+      ;; no such item, and one that is nil
+      [{0 nil} {:type :seq} [0 1] (fn [item _ _] item)] {0 nil}
+      ;; a position that is not declared
+      [{1 (with-meta {:id 7} {::positions [1]})}
+       {:type :seq :positional? true :child-schema {0 [:id]}} [1]
+       (fn [item _ _] item)]
+        {}}}
+  [source info ks trim-child]
+  (let [object (::looked-up (meta source))
+        places (fn [k item]
+                 (or (noted-positions item) (noted-positions (get object k))))]
+    (into {}
+          (keep (fn [k]
+                  (let [trim #(trim-child %1 %2 k)
+                        item (look-up-item source info places trim k ::none)]
+                    (when (not= ::none item) [k item]))))
+          ks)))
+
+(defn- trim-looked-up
+  "Map `m` of items looked up in a list, marked as such, with its `found-items`
+   under seq `info`, each as `(trim-child item schema k)` gives it, and each key
+   as `(trim-key k schema)` does, see `trim-lookup-key`. The object that the mark
+   of `m` may hold is not kept: it can show what is hidden."
+  {:examples {[{{:id 1} 5} {:type :seq} (fn [k _] k) (fn [v _ k] [v k])]
+                #(and (= {{:id 1} [5 {:id 1}]} %) (looked-up? %))
+              [(with-meta {0 5} {::looked-up {0 5 1 :secret}}) {:type :seq} nil
+               (fn [v _ _] v)]
+                #(= {::looked-up true} (meta %))
+              ;; a number is a key as any other, also past the last position
+              [{0 5 1 6}
+               {:type :seq :positional? true :child-schema {0 :number}} nil
+               (fn [v schema _] [v schema])]
+                {0 [5 :number] 1 [6 :number]}
+              [{} {:type :seq} nil nil] {}}}
+  [m info trim-key trim-child]
+  (reduce-kv (fn [acc k item]
+               (let [key (trim-lookup-key k info trim-key)]
+                 (cond-> acc (some? key) (assoc key item))))
+             (mark-looked-up {})
+             (found-items m info (keys m) trim-child)))
+
 (defn ^:no-doc filter-by-schema
   "Trim `value` to what `schema` declares: a map to its declared keys, each key
    and value under its own schema, a seq or set element by element. A
@@ -370,11 +696,16 @@
    Drops a collection `schema` declares no map or seq for, with its entry when
    it is a key, and an object that holds values, such as an atom. `:any`, and a
    map or seq schema that declares no keys or elements, keep it whole.
+   Where `schema` declares a list, a map of the items that a pattern looked up
+   in it, see `mark-looked-up`, keeps its keys, each item trimmed.
 
    A trim before a match takes `opaque`: it keeps a value `(opaque v)` flags,
    and reads the declared keys of an ILookup into a map. Its options say what to
    read of a data source, which it otherwise leaves as it is:
    `:named` {key options}, only these keys, each with its own options.
+   `:view` (fn [source schema]) -> what stands for a source that is to be read by
+   `:named` keys where `schema` declares a list, at any depth of `:named`.
+   Without it, such a source is dropped.
    `:read?` all, at any depth: a source that lists its items becomes a vector,
    and an ILookup whose keys `schema` cannot list throws.
    `:source` (fn [source schema]) -> what stands for a source that lists its
@@ -386,73 +717,59 @@
                 (partial = {:a :e :b {:c 1}})}}
   ([value schema] (filter-by-schema value schema nil))
   ([value schema opaque] (filter-by-schema value schema opaque nil))
-  ([value schema opaque {:keys [named read? source] :as opts}]
-   (let [value (if (and read? (source? value) (not (opaque value)))
-                 (vec (seq value))
-                 value)
+  ([value schema opaque {:keys [named read? source view] :as opts}]
+   (let [kept? (boolean (and opaque (opaque value)))
+         looked-up (when-not kept? (looked-up-list value schema))
          everywhere (when (or read? source) opts)
-         below #(or everywhere (get named %))
+         trim-key #(filter-by-schema %1 %2 opaque everywhere)
+         trim-child (fn [v s k]
+                      (filter-by-schema v
+                                        s
+                                        opaque
+                                        (or everywhere
+                                            (cond-> (get named k)
+                                              view (assoc :view view)))))
+         value
+           (if (and read? (source? value) (not kept?)) (vec (seq value)) value)
          lookup? (and opaque
                       (or (lookup-only? value) (and named (source? value))))
          kind (if lookup? :map (value-kind value))]
-     (if (or (nil? kind) (and opaque (opaque value)))
-       (if (and source (source? value)) (source value schema) value)
-       (let [data (clojure-data value)
-             resolved (info-of schema data)
-             {:keys [type valid-keys key-error key-schema child-schema]
-              :as info}
-               (narrow resolved kind)
-             ks (if named (keys named) valid-keys)
-             listed (when (and lookup? (= :map type) ks)
-                      (into {}
-                            (keep #(let [v (get value % ::none)]
-                                     (when (not= ::none v) [% v])))
-                            ks))
-             value (or listed value)
-             data (or listed data)
-             trim-key #(cond-> %
-                         key-schema
-                           (filter-by-schema (key-schema %) opaque everywhere))]
-         (cond (and read?
-                    (lookup-only? value)
-                    (= :map type)
-                    (or key-error child-schema))
-                 (throw (ex-info
-                          "The schema does not list the keys of this lookup"
-                          {::unlisted true}))
-               (or (= type :any)
-                   (and (lookup-only? value)
-                        (if read? (= :map type) (#{:map :seq} type))))
-                 value
-               (and (map? data) (= type :map))
-                 (cond-> (if (declares? info)
-                           (reduce-kv (fn [acc k v]
-                                        (if (key-problem info k)
-                                          acc
-                                          (let [key (trim-key k)]
-                                            (cond-> acc
-                                              (or (nil? k) (some? key))
-                                                (assoc key
-                                                  (cond-> v
-                                                    child-schema
-                                                      (filter-by-schema
-                                                        (child-schema k)
-                                                        opaque
-                                                        (below k))))))))
-                                      {}
-                                      data)
-                           value)
-                   (and (map? value) (seq (:branches resolved)))
-                     (vary-meta assoc ::branches (:branches resolved)))
-               (and (= :seq kind) (= type :seq))
-                 (if child-schema
-                   (let [trim (fn [i v]
-                                (when-let [s (child-schema i)]
-                                  (filter-by-schema v s opaque (below i))))]
-                     (cond (vector? data) (into [] (map-indexed trim) data)
-                           (set? data) (into #{} (map #(trim 0 %)) data)
-                           :else (cond-> (map-indexed trim data) read? doall)))
-                   value)))))))
+     (cond
+       looked-up (trim-looked-up value looked-up trim-key trim-child)
+       (or (nil? kind) kept?)
+         (if (and source (source? value)) (source value schema) value)
+       (and view named (source? value) (list-info? (get-schema-info schema)))
+         (view value schema)
+       :else
+         (let [data (clojure-data value)
+               resolved (info-of schema data)
+               {:keys [type valid-keys key-error child-schema] :as info}
+                 (narrow resolved kind)
+               ks (if named (keys named) valid-keys)
+               listed (when (and lookup? (= :map type) ks) (read-keys value ks))
+               value (or listed value)
+               data (or listed data)]
+           (cond (and read?
+                      (lookup-only? value)
+                      (= :map type)
+                      (or key-error child-schema))
+                   (throw (ex-info
+                            "The schema does not list the keys of this lookup"
+                            {::unlisted true}))
+                 (or (= type :any)
+                     (and (lookup-only? value)
+                          (if read? (= :map type) (#{:map :seq} type))))
+                   value
+                 (and (map? data) (= type :map))
+                   (cond-> (if (declares? info)
+                             (trim-entries data info trim-key trim-child)
+                             value)
+                     (and (map? value) (seq (:branches resolved)))
+                       (vary-meta assoc ::branches (:branches resolved)))
+                 (and (= :seq kind) (= type :seq))
+                   (if child-schema
+                     (trim-elements data child-schema trim-child read?)
+                     value)))))))
 
 (defn- read-declared
   "`value` as a pattern may see it: what `schema` declares, with the data sources
@@ -632,152 +949,287 @@
     (when (hides? (child-schema k))
       {::undeclared (when (seq path) (assoc-in {} path ["disallowed key"]))})))
 
-(defn ^:no-doc check-pattern!
-  "Validate pattern against schema. Throws on violation.
-   Returns the pattern, the symbol of each variable marked with the schema of
-   the value it binds (see `mark-var`). In it, these patterns trim their value
-   before matching, so they see only what the schema declares:
-   - a seq pattern with a variable-length element against a positional
-     schema. From that element on, each element meets the union of the
-     positions it may hold.
-   - a map or seq pattern against a union that picks its alternative, or that
-     meets a collection of the other kind. The first reads a data source as far
-     as the pattern does, where what is declared depends on the value: a
-     variable is marked with what all alternatives declare.
-   - one that compares a collection or calls a function on its value. It reads
-     the data sources too. In a chain, it does not trim again what
-     `passes-trimmed?` says a step before trimmed or made.
-   core-pattern? checks if x is a (? :type ...) pattern, and opaque flags the
-   values that trim keeps."
-  {:examples {;; without a schema, the pattern as is
-              ['(? :any) nil seq?] (partial = '(? :any))}}
-  ([ptn schema core-pattern?]
-   (check-pattern! ptn schema core-pattern? (constantly false)))
-  ([ptn schema core-pattern? opaque]
-   (check-pattern! ptn schema core-pattern? opaque false))
-  ([ptn schema core-pattern? opaque trimmed?]
-   (if-not (and schema (core-pattern? ptn))
-     ptn
-     (let [;; the function of (? :sub p f) meets what p gives
-           ptn (if (and (= :sub (second ptn)) (= 4 (count ptn)))
-                 (list '? :-> (nth ptn 2) (list '? :sub (nth ptn 3)))
-                 ptn)
-           ptn-type (second ptn)
-           value-type (whole-value-type ptn)
-           info (get-schema-info schema)
-           check (fn [x s trimmed?]
-                   (if (and s (core-pattern? x))
-                     (check-pattern! x s core-pattern? opaque trimmed?)
-                     x))]
-       (when-not (accepts? info value-type)
-         (throw (ex-info (str
-                           "Schema violation: pattern "
-                           ptn-type
-                           " vs schema "
-                           (:type info)
-                           (when (= [:map :seq] [ptn-type (:type info)])
-                             " (the schema declares a list, no lookup by key)"))
-                         {:pattern-type ptn-type
-                          :schema-type (:type info)
-                          :schema schema})))
-       ;; a keyword reads a key of a map this schema does not declare
-       (when (and (= :sub ptn-type)
-                  (not= :any (:type info))
-                  (not (fn? (last ptn))))
-         (throw (ex-info (str "(? :sub "
-                              (pr-str (last ptn))
-                              ") needs a function under a schema")
-                         {:value (last ptn) :schema schema})))
-       (let [{:keys [child-schema positional?] :as narrowed} (narrow info
-                                                                     ptn-type)
-             var-len (when (and positional? (= :seq ptn-type))
-                       (first-var-length ptn core-pattern?))
-             test? (and (not= :any (:type info))
-                        (or (#{:pred :sub} ptn-type)
-                            (not= ptn-type value-type)))
-             trim
-               (when-not trimmed?
-                 (cond
-                   test? (list '?
-                               :update
-                               #(read-declared % schema opaque {:read? true}))
-                   (or var-len (and (:resolve info) (#{:map :seq} ptn-type)))
-                     (let [opts (cond-> (reads ptn core-pattern?)
-                                  (= :map ptn-type)
-                                    (update :named
-                                            #(into {}
-                                                   (map
-                                                     (fn [[k below]]
-                                                       [k
-                                                        (when (by-value? info k)
-                                                          below)]))
-                                                   %)))]
-                       (list '? :update #(read-declared % schema opaque opts)))
-                   (and (#{:map :seq} ptn-type) (not= :any (:type info)))
-                     (list '?
-                           :update
-                           #(trim-other-kind % ptn-type schema opaque))))
-             steps (fn [ptns]
-                     (first (reduce (fn [[checked trimmed?] x]
-                                      [(conj checked (check x schema trimmed?))
-                                       (or trimmed?
-                                           (passes-trimmed? x core-pattern?))])
-                              [[] trimmed?]
-                              ptns)))
-             tail (when var-len
-                    (union-of (take-while some?
-                                          (map child-schema
-                                            (iterate inc var-len)))))
-             checked
-               (case ptn-type
-                 :map (into
-                        []
-                        (mapcat
-                          (fn [[k child]]
-                            (when-let [why (or (key-problem narrowed k)
-                                               (guess-problem narrowed k))]
-                              (throw
-                                (if-let [[_ detail] (when (map? why)
-                                                      (find why ::undeclared))]
-                                  (ex-info (cond-> (str (with-key "Key" k)
-                                                        " not in schema")
-                                             detail (str ": " (pr-str detail)))
-                                           {:key k ::undeclared true})
-                                  (ex-info (str (with-key "Invalid key" k)
-                                                ": "
-                                                (pr-str why))
-                                           {:key k :error why}))))
-                            [k
-                             (check child
-                                    (when child-schema (child-schema k))
-                                    false)]))
-                        (partition 2 (drop 2 ptn)))
-                 :seq (into []
-                            (map-indexed
-                              (fn [i child]
-                                (let [s (if (and var-len (>= i var-len))
-                                          tail
-                                          (when child-schema (child-schema i)))]
-                                  (when (and child-schema
-                                             (nil? s)
-                                             (core-pattern? child)
-                                             (= :one (second child)))
-                                    (throw (ex-info (str "Position "
-                                                         i
-                                                         " not in schema")
-                                                    {:position i
-                                                     :schema schema
-                                                     ::undeclared true})))
-                                  (check child s false))))
-                            (drop 2 ptn))
-                 :val (drop 2 ptn)
-                 :-> (steps (drop 2 ptn))
-                 ;; Other pattern types meet the same value
-                 (mapv #(check % schema trimmed?) (drop 2 ptn)))
-             checked-ptn (mark-var (with-meta (apply list '? ptn-type checked)
-                                     (meta ptn))
-                                   schema)]
-         (if trim (list '? :-> trim checked-ptn) checked-ptn))))))
+(defn- refuse!
+  "Throws `refusal`, a [message data], if there is one."
+  {:examples {[nil] nil}}
+  [[message data :as refusal]]
+  (when refusal (throw (ex-info message data))))
+
+(defn- element-schemas
+  "The schemas of what the `n` parts of a seq pattern meet under seq `info`, in
+   order, nil where it declares none. From `var-len` on, the index of the first
+   part of variable length, if any, that is the union of the positions that are
+   left."
+  {:examples {[{:child-schema {0 :number 1 :string}} 1 3]
+                #(= [:number :string :string]
+                    (into [(first %)] (map :type) (rest %)))
+              [{:child-schema {0 :number}} nil 2] [:number nil]
+              ;; no position is left
+              [{:child-schema {0 :number}} 1 2] [:number nil]
+              [{} nil 1] [nil]
+              [{} nil 0] []}}
+  [{:keys [child-schema]} var-len n]
+  (let [tail (when var-len
+               (union-of
+                 (take-while some? (map child-schema (iterate inc var-len)))))]
+    (mapv (fn [i]
+            (cond (and var-len (>= i var-len)) tail
+                  child-schema (child-schema i)))
+      (range n))))
+
+(defn- position-refusal
+  "Why `child`, the part of a seq pattern at position `i`, is refused where list
+   `schema` declares no such position, as [message data], or nil when `child`
+   does not need an element there."
+  {:examples {[:seq 2 '(? :one) seq?]
+                ["Position 2 not in schema"
+                 {:position 2 :schema :seq ::undeclared true}]
+              [:seq 2 '(? :repeat) seq?] nil}}
+  [schema i child core-pattern?]
+  (when (and (core-pattern? child) (= :one (second child)))
+    [(str "Position " i " not in schema")
+     {:position i :schema schema ::undeclared true}]))
+
+(defn- check-elements!
+  "The parts `args` of a seq pattern, each checked by
+   `(check pattern schema trimmed?)` under what `info`, that of list `schema`,
+   declares where it stands, see `element-schemas`. Throws for one that needs a
+   position that is not declared."
+  {:examples {[['(? :one)] {:child-schema {0 :number}} nil :seq seq? vector]
+                [['(? :one) :number false]]
+              ;; nothing is left for the second, which may be empty
+              [['(? :one) '(? :repeat)] {:child-schema {0 :number}} nil :seq
+               seq? vector]
+                [['(? :one) :number false] ['(? :repeat) nil false]]}}
+  [args {:keys [child-schema] :as info} var-len schema core-pattern? check]
+  (mapv (fn [i child s]
+          (when (and child-schema (nil? s))
+            (refuse! (position-refusal schema i child core-pattern?)))
+          (check child s false))
+    (range)
+    args
+    (element-schemas info var-len (count args))))
+
+(defn- key-refusal
+  "Why map `info` refuses key `k` of a pattern, as [message data], or nil."
+  {:examples {[{:valid-keys #{:a}} :a] nil
+              [{:valid-keys #{:a}} :pw] ["Key :pw not in schema"
+                                         {:key :pw ::undeclared true}]
+              [{:key-error (constantly "bad")} :a] ["Invalid key :a: \"bad\""
+                                                    {:key :a :error "bad"}]}}
+  [info k]
+  (when-let [why (or (key-problem info k) (guess-problem info k))]
+    (if-let [[_ detail] (when (map? why) (find why ::undeclared))]
+      [(cond-> (str (with-key "Key" k) " not in schema")
+         detail (str ": " (pr-str detail))) {:key k ::undeclared true}]
+      [(str (with-key "Invalid key" k) ": " (pr-str why))
+       {:key k :error why}])))
+
+(defn- check-entries!
+  "The keys and patterns `args` of a map pattern, each pattern checked by
+   `(check pattern schema trimmed?)` under what map `info` declares for its key.
+   Throws for a key that `info` refuses."
+  {:examples {[[:a '(? :any)] {:valid-keys #{:a} :child-schema {:a :number}}
+               vector]
+                [:a ['(? :any) :number false]]
+              [nil {} vector] []}}
+  [args {:keys [child-schema] :as info} check]
+  (into []
+        (mapcat (fn [[k child]]
+                  (refuse! (key-refusal info k))
+                  [k (check child (when child-schema (child-schema k)) false)]))
+        (partition 2 args)))
+
+(defn- check-steps
+  "The steps `ptns` of a chain, each checked by `(check pattern schema trimmed?)`.
+   A step is trimmed when the chain is, or when `passes-trimmed?` says so of one
+   before it."
+  {:examples {[['(? :pred) '(? :any)] :number seq? false vector]
+                [['(? :pred) :number false] ['(? :any) :number true]]
+              [['(? :any) '(? :any)] :number seq? false vector]
+                [['(? :any) :number false] ['(? :any) :number false]]}}
+  [ptns schema core-pattern? trimmed? check]
+  (first (reduce (fn [[checked trimmed?] x]
+                   [(conj checked (check x schema trimmed?))
+                    (or trimmed? (passes-trimmed? x core-pattern?))])
+           [[] trimmed?]
+           ptns)))
+
+(defn- kind-refusal
+  "Why a pattern of `ptn-type` does not meet a schema of `schema-type`."
+  {:examples
+     {[:map :string] "Schema violation: pattern :map vs schema :string"
+      [:map :seq]
+        "Schema violation: pattern :map vs schema :seq (the schema declares a list, no lookup by key)"}}
+  [ptn-type schema-type]
+  (str "Schema violation: pattern "
+       ptn-type
+       " vs schema "
+       schema-type
+       (when (= [:map :seq] [ptn-type schema-type])
+         " (the schema declares a list, no lookup by key)")))
+
+(defn- item-source?
+  "Whether `v` lists its items, can be looked up in, and is no Clojure
+   collection."
+  {:examples {[[1]] false [nil] false [{:a 1}] false}}
+  [v]
+  (and (source? v)
+       #?(:cljs (satisfies? ILookup v)
+          :default (instance? clojure.lang.ILookup v))))
+
+(defn- lookup-data
+  "`value` when a pattern may look up items of a list in it: an object that lists
+   its items and can be looked up in, the items already looked up in one, or a
+   value `opaque` flags. Else a reduced {::refused why}."
+  {:examples {[[1] (constantly false) "why"] #(and (reduced? %)
+                                                   (= {::refused "why"} @%))
+              [nil (constantly false) "why"] #(= {::refused "why"} @%)
+              [[1] (constantly true) "why"] [1]
+              [(mark-looked-up {0 1}) (constantly false) "why"] {0 1}}}
+  [value opaque why]
+  (if (or (opaque value) (looked-up? value) (item-source? value))
+    value
+    (reduced {::refused why})))
+
+(defn- lookup-pattern
+  "Map pattern `ptn` as one that looks up items of a list: it fails with `why` on
+   a value that `lookup-data` refuses. No step changes the value, so that an
+   object that was only read stays as it was in the $ of a sequence around it."
+  {:examples {['(? :map 0 (? :any)) (constantly false) "why"]
+                #(= '[4 :-> :update (? :map 0 (? :any))]
+                    [(count %) (nth % 1) (second (nth % 2)) (nth % 3)])}}
+  [ptn opaque why]
+  (list '? :-> (list '? :update #(lookup-data % opaque why)) ptn))
+
+(defn- pattern-refusal
+  "Why `schema` refuses core pattern `ptn` itself, whatever its parts are, as
+   [message data], or nil. `items?` tells that it looks up items of a list."
+  {:examples {['(? :map :a (? :any)) :string false]
+                ["Schema violation: pattern :map vs schema :string"
+                 {:pattern-type :map :schema-type :string :schema :string}]
+              ['(? :map 0 (? :any)) :seq true] nil
+              ['(? :map :a (? :any)) :map false] nil
+              ;; a keyword reads a key of a map this schema does not declare
+              ['(? :sub :k) :string false]
+                ["(? :sub :k) needs a function under a schema"
+                 {:value :k :schema :string}]
+              ['(? :sub :k) :any false] nil}}
+  [[_ ptn-type :as ptn] schema items?]
+  (let [{:keys [type] :as info} (get-schema-info schema)]
+    (cond (not (or items? (accepts? info (whole-value-type ptn))))
+            [(kind-refusal ptn-type type)
+             {:pattern-type ptn-type :schema-type type :schema schema}]
+          (and (= :sub ptn-type) (not= :any type) (not (fn? (last ptn))))
+            [(str "(? :sub "
+                  (pr-str (last ptn))
+                  ") needs a function under a schema")
+             {:value (last ptn) :schema schema}])))
+
+(defn- split-sub
+  "Core pattern `ptn`, with (? :sub p f) as a chain: f meets what p gives."
+  {:examples {['(? :sub (? :any) inc)] '(? :-> (? :any) (? :sub inc))
+              ['(? :sub inc)] '(? :sub inc)
+              ['(? :any)] '(? :any)}}
+  [ptn]
+  (if (and (= :sub (second ptn)) (= 4 (count ptn)))
+    (list '? :-> (nth ptn 2) (list '? :sub (nth ptn 3)))
+    ptn))
+
+(defn- trim-kind
+  "Which trim the value of core pattern `ptn` needs before the match under
+   `info`, see `trim-step`, or nil. `items?` tells that `ptn` looks up items of a
+   list, `var-len` is the index of its first part of variable length against a
+   positional schema, if any."
+  {:examples {;; calls a function on its value
+              ['(? :pred) {:type :number} false nil] :read-all
+              ;; compares a collection
+              ['(? :val {:a 1}) {:type :map} false nil] :read-all
+              ['(? :val 1) {:type :number} false nil] nil
+              ;; what an item shows depends on the content of the list
+              ['(? :map) {:type :seq :resolve identity} true nil] :seal
+              ['(? :map) {:type :seq :positional? true} true nil] :seal
+              ['(? :map) {:type :seq} true nil] :other-kind
+              ['(? :map) {:type :union :resolve identity} false nil] :read-named
+              ['(? :seq) {:type :seq} false 1] :read-named
+              ['(? :map) {:type :map} false nil] :other-kind
+              ['(? :map) {:type :any} false nil] nil}}
+  [[_ ptn-type :as ptn] {:keys [type resolve] :as info} items? var-len]
+  (let [collection? (#{:map :seq} ptn-type)
+        typed? (not= :any type)]
+    (cond (and typed?
+               (or (#{:pred :sub} ptn-type)
+                   (not= ptn-type (whole-value-type ptn))))
+            :read-all
+          (and items? (or resolve (:positional? (narrow info :seq)))) :seal
+          (or var-len (and resolve collection?)) :read-named
+          (and collection? typed?) :other-kind)))
+
+(defn- items-info
+  "The info of a map of lookup keys to the items they give in the list that
+   `info-of-list` declares, for a map pattern. A map as key is undeclared when it
+   has a field that an element which can be a map hides: a match would tell it. A
+   number is taken also past the last position of a tuple, as it may be an id:
+   what the object gives for it decides."
+  {:examples
+     {[(get-schema-info (seq-of {:id :number}))]
+        #(= [nil {::undeclared {:pw ["disallowed key"]}} nil]
+            [(key-problem % {:id 1}) (key-problem % {:pw 1}) (key-problem % 7)])
+      ;; the second position hides the name
+      [(info {:type :seq
+              :positional? true
+              :child-schema {0 {:id :number :name :string} 1 {:id :number}}})]
+        #(= [nil {::undeclared {:name ["disallowed key"]}} nil nil]
+            [(key-problem % {:id 8}) (key-problem % {:id 8 :name "b"})
+             (key-problem % 1) (key-problem % 2)])
+      ;; a tuple without positions has no item
+      [(info {:type :seq :positional? true :child-schema {}})]
+        #(= {::undeclared nil} (key-problem % 0))}}
+  [info-of-list]
+  (let [own (narrow info-of-list :seq)
+        item (declared-item own)
+        hidden-field (fn [k s]
+                       (guess-problem {:key-schema (constantly s)
+                                       :child-schema (constantly s)}
+                                      k))]
+    (info {:type :map
+           :key-error (fn [k]
+                        (cond (map? k) (some #(hidden-field k %)
+                                             (item-key-schemas own))
+                              (nil? item) {::undeclared nil}))
+           :child-schema (constantly item)})))
+
+(defn- looks-up-items?
+  "Whether a :map pattern with the keys `ks` is a lookup of items in the list
+   that `info` declares: each key is a position, or a map, which stands for
+   fields of an item, where an item can be a map. False without keys, and when
+   `info` takes a map too: then the schema of the map judges the keys. Whether
+   the items declare the fields, or a tuple has the position, is not told here,
+   see `items-info`."
+  {:examples {[(get-schema-info (seq-of {:id :number})) [{:id 1} 0]] true
+              [(get-schema-info (seq-of :any)) [{:id 1}]] true
+              ;; a list that declares no elements
+              [(info {:type :seq}) [{:id 1}]] true
+              ;; no item is a map
+              [(get-schema-info (seq-of :string)) [{:id 1}]] false
+              ;; a position is taken whatever the items are
+              [(get-schema-info (seq-of :string)) [0]] true
+              ;; the map part judges the keys
+              [(union-of [{:a :number} (seq-of {:id :number})]) [{:id 1}]] false
+              [(get-schema-info :any) [{:id 1}]] false
+              ;; a list or a leaf
+              [(union-of [:string (seq-of {:id :number})]) [{:id 1} 0]] true
+              ;; no lookup of an item
+              [(get-schema-info (seq-of {:id :number})) []] false
+              [(get-schema-info (seq-of {:id :number})) [:a]] false
+              [(get-schema-info (seq-of {:id :number})) [-1]] false}}
+  [info ks]
+  (boolean (and (list-info? info)
+                (seq ks)
+                (every? #(or (nat-int? %)
+                             (and (map? %)
+                                  (seq (item-key-schemas (narrow info :seq)))))
+                        ks))))
 
 (deftype ^:no-doc DeclaredSource [listed lookup]
   #?@(:cljs [ILookup (-lookup [_ k] (lookup k nil))
@@ -832,11 +1284,73 @@
              (child-schema k))
       nil)))
 
+(defn- lookup-info
+  "The info, of those `info` declares, that a lookup of key `k` meets in a
+   source: a seq info where a list answers it. Where a map is declared too, that
+   one answers each key it declares, and the list another key if the source lists
+   no map. `content`, a delay of what the source lists, is read only when it
+   decides."
+  {:examples {[{:type :any} :a (delay {})] {:type :any}
+              [{:type :map} :a (delay {})] {:type :map}
+              [{:type :seq} {:id 1} (delay [])] {:type :seq}
+              [(union-of [:string (seq-of :number)]) 0 (delay [1])]
+                #(= :seq (:type %))
+              ;; a map or a list
+              [(union-of [{:a :number} (seq-of :number)]) :a (delay [1])]
+                #(= :union (:type %))
+              [(union-of [{:a :number} (seq-of :number)]) :b (delay [1])]
+                #(= :seq (:type %))
+              [(union-of [{:a :number} (seq-of :number)]) :b (delay {:b 1})]
+                #(= :union (:type %))}}
+  [info k content]
+  (let [{:keys [resolve parts] :as own}
+          (if (by-value? info k) (info-of info @content) info)]
+    (if (or (list-info? own)
+            (and (:seq parts)
+                 (nil? (declared-child own k))
+                 (not (map? @content))))
+      (narrow (if resolve (resolve @content) own) :seq)
+      own)))
+
+(defn- item-positions
+  "The positions in `items` of `item`, which a lookup of key `k` gave: where it
+   itself stands, else where an equal one does, or nil. Only `k` when that is one
+   of them. A number that is none of them is an id, and tells no position."
+  {:examples {[[:a :b :a] :latest :a] [0 2]
+              [[:a :b :a] 2 :a] [2]
+              ;; the ids start at 1
+              [[{:id 1} {:id 2}] 1 {:id 1}] [0]
+              [[{:id 1} {:id 2}] {:id 2} {:id 2}] [1]
+              [[:a] 0 :b] nil
+              [nil 0 :a] nil}}
+  [items k item]
+  (let [where (fn [same?]
+                (seq (keep-indexed (fn [i x] (when (same? item x) i)) items)))
+        positions (or (where identical?) (where =))]
+    (if (some #(= k %) positions) [k] positions)))
+
+(defn- known-positions
+  "The positions of `item`, which a lookup of key `k` gave, in a list: those that
+   `items`, the listing, tells, else those that an earlier lookup noted in it. A
+   view that is sealed once more lists new views inside its items, so the item
+   equals none of them. Nil when neither tells any."
+  {:examples {[[{:id 7} {:id 8}] {:id 8} {:id 8}] [1]
+              ;; the listing counts more than the note
+              [[{:id 7} {:id 8}] :b (with-meta {:id 8} {::positions [0]})] [1]
+              ;; not equal to what is listed
+              [[{:id 7 :notes 1}] {:id 7}
+               (with-meta {:id 7 :notes 2} {::positions [0]})]
+                [0]
+              [[{:id 7}] {:id 9} {:id 9}] nil}}
+  [items k item]
+  (or (item-positions items k item) (noted-positions item)))
+
 (defn- look-up-declared
   "The value of key `k` in `source`, trimmed by `(trim value schema)`, or
-   `not-found` when `source` has none or `schema` does not declare `k`.
-   `(data)`, the content of `source`, is called only when the schema of `k`
-   depends on it."
+   `not-found` when `source` has none or `schema` does not declare `k`. Where
+   `schema` declares a list, `source` is asked for any `k`, see `look-up-item`.
+   `(data)`, the content of `source`, is called only when what is declared for
+   the value depends on it."
   {:examples
      {[{:a 1 :pw 2} {:a :number} (constantly {}) filter-by-schema :a :none] 1
       [{:a 1 :pw 2} {:a :number} (constantly {}) filter-by-schema :pw :none]
@@ -846,19 +1360,34 @@
        nil]
         {:b 1}}}
   [source schema data trim k not-found]
-  (let [info (get-schema-info schema)
-        child (declared-child (if (by-value? info k) (info-of info (data)) info)
-                              k)
-        v (if child (get source k ::none) ::none)]
-    (if (= ::none v) not-found (trim v child))))
+  (let [content (delay (data))
+        info (lookup-info (get-schema-info schema) k content)]
+    (if (= :seq (:type info))
+      (look-up-item source
+                    info
+                    #(known-positions @content %1 %2)
+                    trim
+                    k
+                    not-found)
+      (let [child (declared-child info k)
+            v (if child (get source k ::none) ::none)]
+        (if (= ::none v) not-found (trim v child))))))
 
 (defn ^:no-doc seal-source
   "What stands for `source`, an object that lists its items and is no Clojure
    collection, in a result under `schema`, as the `:source` of
    `filter-by-schema`: a view that lists and looks up only what `schema`
    declares, at any depth, as the trim of a map or seq of the same content
-   would. It reads `source` when it is read itself. Nil when `schema` declares
-   no map or seq, and `source` itself when `schema` hides nothing."
+   would. Where `schema` declares a list, the view passes each lookup, such as by
+   an item's id or by position, on to `source` and trims the item found: nil or
+   the default comes back only when `source` has no such item, or lists it past
+   the last position that `schema` declares. Where each position has its own
+   schema, the item is trimmed by that of the position it is listed at, whatever
+   the key is. One that is not listed is trimmed by those of all positions that
+   can describe it. It reads `source` when it is read itself. Nil when `schema`
+   declares no map or seq, and `source` itself when `schema` hides nothing.
+   A view that a pattern is to match takes `opaque`: a value it flags, `source`
+   or one in it, stays as it is, see `filter-by-schema`."
   {:examples
      {;; what is not declared is not listed
       [(->DeclaredSource (constantly {:name "a" :pw "x"}) (constantly "x"))
@@ -873,13 +1402,145 @@
        (seq-of {:id :number})]
         #(= [{:id 1}] (vec (seq %)))
       [(->DeclaredSource (constantly {:pw "x"}) (constantly nil)) :string] nil}}
-  [source schema]
-  (case (source-trim schema)
-    :whole source
-    :drop nil
-    :declared (let [data #(source-data (seq source))
-                    trim #(filter-by-schema %1 %2 nil {:source seal-source})]
-                (->DeclaredSource
-                  #(trim (data) schema)
-                  (fn [k not-found]
-                    (look-up-declared source schema data trim k not-found))))))
+  ([source schema] (seal-source source schema nil))
+  ([source schema opaque]
+   (case (if (and opaque (opaque source)) :whole (source-trim schema))
+     :whole source
+     :drop nil
+     :declared
+       (let [data #(source-data (seq source))
+             seal #(seal-source %1 %2 opaque)
+             trim #(filter-by-schema %1 %2 opaque {:source seal})]
+         (->DeclaredSource
+           #(trim (data) schema)
+           (fn [k not-found]
+             (look-up-declared source schema data trim k not-found)))))))
+
+(defn- named-reads
+  "What core pattern `ptn` reads of a data source before it matches, as options
+   of `filter-by-schema`: a map pattern reads below a key only where the schema
+   of the key depends on the value, as `info` says."
+  {:examples {['(? :map :a (? :val 1)) {:by-value? #{:a}} seq?]
+                {:named {:a {:read? true}}}
+              ['(? :map :a (? :val 1)) {} seq?] {:named {:a nil}}
+              ['(? :seq (? :one)) {} seq?] {:read? true}}}
+  [ptn info core-pattern?]
+  (let [below-by-value (fn [[k below]] [k (when (by-value? info k) below)])]
+    (cond-> (reads ptn core-pattern?)
+      (= :map (second ptn)) (update :named #(into {} (map below-by-value) %)))))
+
+(defn- seal-list
+  "`value` as a pattern that looks up items of a list may see it, where the
+   content of the list decides what an item shows: a source as its sealed view,
+   which can still answer any key, and other data trimmed to `schema`. A value
+   that `opaque` flags stays as it is."
+  {:examples {[[{:a 1 :b 2}] (seq-of {:b :number}) (constantly false)] [{:b 2}]
+              [nil (seq-of {:b :number}) (constantly false)] nil
+              [[{:a 1 :b 2}] (seq-of {:b :number}) (constantly true)] [{:a 1
+                                                                        :b 2}]
+              [(->DeclaredSource (constantly []) (constantly {:a 1 :b 2}))
+               (seq-of {:b :number}) (constantly false)]
+                #(= {:b 2} (get % {:b 2}))}}
+  [value schema opaque]
+  (filter-by-schema value schema opaque {:source #(seal-source %1 %2 opaque)}))
+
+(defn- trim-step
+  "The pattern that trims a value to `schema` before core pattern `ptn` meets it,
+   or nil without a `kind`, as `trim-kind` gives it:
+   `:read-all` reads the data sources in it too.
+   `:seal` gives the sealed view of a source, see `seal-list`.
+   `:read-named` reads a source as far as `ptn` does. With `views?`, one that
+   `ptn` looks up items of a list in is sealed instead.
+   `:other-kind` trims only a collection of another kind than `ptn` is for."
+  {:examples {[nil '(? :any) :any (constantly false) seq? false] nil
+              [:other-kind '(? :seq) {:a :number} (constantly false) seq? false]
+                #(= [[:a 1]] (vec ((nth % 2) {:a 1 :b 2})))
+              [:read-all '(? :pred) {:a :number} (constantly false) seq? false]
+                #(= {:a 1} ((nth % 2) {:a 1 :b 2}))
+              [:seal '(? :map) (seq-of {:a :number}) (constantly false) seq?
+               true]
+                #(= [{:a 1}] ((nth % 2) [{:a 1 :b 2}]))}}
+  [kind ptn schema opaque core-pattern? views?]
+  (let [trim (case kind
+               :read-all #(read-declared % schema opaque {:read? true})
+               :seal #(seal-list % schema opaque)
+               :read-named
+                 (let [opts (cond-> (named-reads ptn
+                                                 (get-schema-info schema)
+                                                 core-pattern?)
+                              views? (assoc :view #(seal-source %1 %2 opaque)))]
+                   #(read-declared % schema opaque opts))
+               :other-kind #(trim-other-kind % (second ptn) schema opaque)
+               nil)]
+    (when trim (list '? :update trim))))
+
+(defn ^:no-doc check-pattern!
+  "Validate pattern against schema. Throws on violation.
+   Returns the pattern, the symbol of each variable marked with the schema of
+   the value it binds (see `mark-var`). In it, these patterns trim their value
+   before matching, so they see only what the schema declares:
+   - a seq pattern with a variable-length element against a positional
+     schema. From that element on, each element meets the union of the
+     positions it may hold.
+   - a map or seq pattern against a union that picks its alternative, or that
+     meets a collection of the other kind. The first reads a data source as far
+     as the pattern does, where what is declared depends on the value: a
+     variable is marked with what all alternatives declare.
+   - one that compares a collection or calls a function on its value. It reads
+     the data sources too. In a chain, it does not trim again what
+     `passes-trimmed?` says a step before trimmed or made.
+   core-pattern? checks if x is a (? :type ...) pattern, and opaque flags the
+   values that trim keeps. trimmed? tells that the value is trimmed already.
+   views? tells that the caller shows data sources as views, see `seal-source`.
+   Only then may a map pattern look up items where the schema declares a list,
+   by position or by a map of fields that the items declare, see
+   `looks-up-items?`. It matches only an object that lists its items and can be
+   looked up in, and meets its sealed view where the content of the list decides
+   what an item shows. Without views?, a map pattern against a list is refused."
+  {:examples {;; without a schema, the pattern as is
+              ['(? :any) nil seq?] (partial = '(? :any))}}
+  ([ptn schema core-pattern?]
+   (check-pattern! ptn schema core-pattern? (constantly false)))
+  ([ptn schema core-pattern? opaque]
+   (check-pattern! ptn schema core-pattern? opaque false))
+  ([ptn schema core-pattern? opaque trimmed?]
+   (check-pattern! ptn schema core-pattern? opaque trimmed? false))
+  ([ptn schema core-pattern? opaque trimmed? views?]
+   (if-not (and schema (core-pattern? ptn))
+     ptn
+     (let [[_ ptn-type & args :as ptn] (split-sub ptn)
+           info (get-schema-info schema)
+           items? (and views?
+                       (= :map ptn-type)
+                       (looks-up-items? info (take-nth 2 args)))
+           _ (refuse! (pattern-refusal ptn schema items?))
+           declared (if items? (items-info info) (narrow info ptn-type))
+           var-len (when (and (:positional? declared) (= :seq ptn-type))
+                     (first-var-length ptn core-pattern?))
+           check #(check-pattern! %1 %2 core-pattern? opaque %3 views?)
+           checked (case ptn-type
+                     :map (check-entries! args declared check)
+                     :seq (check-elements! args
+                                           declared
+                                           var-len
+                                           schema
+                                           core-pattern?
+                                           check)
+                     :val args
+                     :-> (check-steps args schema core-pattern? trimmed? check)
+                     ;; Other pattern types meet the same value
+                     (mapv #(check % schema trimmed?) args))
+           checked-ptn
+             (cond-> (mark-var (with-meta (apply list '? ptn-type checked)
+                                 (meta ptn))
+                               schema)
+               items? (lookup-pattern opaque
+                                      (kind-refusal ptn-type (:type info))))
+           trim (when-not trimmed?
+                  (trim-step (trim-kind ptn info items? var-len)
+                             ptn
+                             schema
+                             opaque
+                             core-pattern?
+                             views?))]
+       (if trim (list '? :-> trim checked-ptn) checked-ptn)))))
