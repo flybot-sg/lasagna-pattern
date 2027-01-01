@@ -633,6 +633,7 @@ It says now: (is (= {:a 0 :b 0}"
   {:choice/id #uuid "ed2a1d43-b9e6-4f28-8ccc-f38d1f851f4a"
    :choice/about [sg.flybot.lasagna.sync/new-start sg.flybot.lasagna.sync/subscribe]
    :choice/choice "No. Subscribing draws the random start itself, and there is no option to set the number or the source of randomness; a start given by the caller is overwritten. The same call on the same registry therefore gives a different registry and different messages each time, although the documentation calls these functions pure. Tests and replays have to read the number from the server's answer."
+   :choice/contested-by "bug-6"
    :choice/number "choice-74"
    :choice/others ["Draw one random number when the registry is made and derive every start from it, so that later calls are repeatable" "Let the caller give the start with each subscription, and draw one only when it is missing" "Let the registry take an option for the function that gives the start, random by default"]
    :choice/question "Can a program that uses the server's subscription functions decide or repeat the version numbers, for example in a test or when replaying recorded events?"
