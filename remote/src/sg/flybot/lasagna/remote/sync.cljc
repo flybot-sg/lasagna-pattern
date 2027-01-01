@@ -710,12 +710,27 @@
       :channel ch
       :last-format fmt)))
 
+(defn- link-uses?
+  "Whether `link` is open on channel `ch`: not when that has closed or been
+   replaced since it opened, nor when the link was stopped."
+  {:examples {[{:channel :ch :stopped? false} :ch] true
+              [{:channel nil :stopped? false} :ch] false
+              [{:channel :ch2 :stopped? false} :ch] false
+              [{:channel :ch :stopped? true} :ch] false
+              [{:channel nil :stopped? true} :ch] false}}
+  [link ch]
+  (and (not (:stopped? link)) (= ch (:channel link))))
+
 (defn- on-link-open!
-  "Channel `ch` has opened: use it, or close it when the link was stopped."
+  "Channel `ch` has opened: use it, or close it when the link was stopped.
+   The subscriptions are sent again before `on-status` is told `:open`, so
+   that what it sends reaches the server after them. It is not told when
+   `ch` is no longer in use by then, e.g. as it closed meanwhile."
   [{:keys [link c on-status]} ch]
   (if (:stopped? (swap! link link-opened ch (transport/wire-format ch)))
     (transport/close! ch "Closed by the client")
-    (do (on-status :open) (conn/resubscribe! c (fn [_])))))
+    (do (conn/resubscribe! c (fn [_]))
+        (when (link-uses? @link ch) (on-status :open)))))
 
 (defn- link-received
   "`link` once a message from the server has been received: the connection
@@ -817,7 +832,12 @@
                      whether the attempt failed to open or opened and was
                      then ended; back to the first only once a message from
                      the server has been received on the connection
-   - `:on-status`  — fn called with `:open` or `:closed`
+   - `:on-status`  — fn called with `:open` or `:closed`; with `:open` each
+                     time the channel opens, after `resubscribe!`: what it
+                     does then, e.g. a change or a new subscription, reaches
+                     the server after the existing subscriptions. A channel
+                     that closes before `resubscribe!` is done is told only
+                     as `:closed`.
    - `:on-restore` — with a `:store`, called with `restore!`'s result
                      before the channel opens: attach listeners here
    - `:formats`    — the `remote.format/Format`s to offer, preferred

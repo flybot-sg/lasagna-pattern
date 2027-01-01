@@ -7,7 +7,7 @@
             [sg.flybot.lasagna.remote.format :as format]
             [sg.flybot.lasagna.remote.format.cbor :as cbor]
             [sg.flybot.lasagna.remote.sync :as remote-sync :refer
-             [close! clients start disconnect! connect]]
+             [close! clients start disconnect! connect reconnect!]]
             [sg.flybot.lasagna.remote.sync.sse :as sse]
             [sg.flybot.lasagna.remote.sync.ws :as ws]
             [sg.flybot.lasagna.sync :as sync]
@@ -543,3 +543,176 @@
           :subscriptions (vec (subscription/subscriptions (server/registry
                                                             srv)))})
        {:connected ["u"] :told [:resumed] :subscriptions [["u" :s]]})))
+
+(t/deftest link-uses?-kept-1
+  (t/is
+    (= (let [calls (atom [])
+             stub (reify
+                    conn/Connection
+                      (restore! [_ cb]
+                        (swap! calls conj :restore)
+                        (cb {:result :restored}))
+                      (resubscribe! [_ _] (swap! calls conj :resubscribe)))
+             ch (reify
+                  transport/Channel
+                    (send! [_ _] (swap! calls conj :send))
+                    (close! [_ _] (swap! calls conj :close-channel))
+                    (wire-format [_] (format/transit-json)))
+             t (reify
+                 transport/Transport
+                   (open! [_ _ _ {:keys [on-open]}] (on-open ch)))]
+         (with-redefs [conn/connect (fn [_] stub)]
+           (connect t
+                    {:client-id "c"
+                     :store :a-store
+                     :on-restore (fn [_] (swap! calls conj :on-restore))
+                     :on-status (fn [s] (swap! calls conj [:on-status s]))}))
+         @calls)
+       [:restore :on-restore :resubscribe [:on-status :open]])))
+
+(t/deftest link-uses?-kept-2
+  (t/is
+    (= (let [rep (fn [a]
+                   ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                     {:actor a
+                      :collections {[:posts] :post/id}
+                      :types {'[:posts ?_ :likes] :counter
+                              '[:posts ?_ :tags] :set}}))
+             tree {:posts [{:post/id 1 :title :old}]}
+             s (start {:registry
+                         ((requiring-resolve 'sg.flybot.lasagna.sync/registry)
+                           {:replica (rep "server") :source (fn [] tree)})
+                       :data (fn [_] tree)
+                       :accept (fn [_ cb] (cb {:result :ok}))})
+             c (atom nil)
+             out (atom {})
+             go (atom nil)
+             t (reify
+                 transport/Transport
+                   (open! [_ cid _ {:keys [on-open on-message on-close]}]
+                     (reset! go
+                       (fn []
+                         (let [f (format/transit-json)
+                               closed (atom false)
+                               up (promise)
+                               end (fn []
+                                     (when (compare-and-set! closed false true)
+                                       (transport/closed! s cid @up)
+                                       (on-close)))
+                               ch (fn [to]
+                                    (reify
+                                      transport/Channel
+                                        (send! [_ m]
+                                          (let [x (format/encode f m)]
+                                            (when-not @closed
+                                              (to (format/decode f x)))))
+                                        (close! [_ _] (end))
+                                        (wire-format [_] f)))]
+                           (deliver up (ch on-message))
+                           (transport/opened! s cid {} @up)
+                           (on-open (ch (fn [m]
+                                          (transport/received! s cid m)))))))))
+             on (fn [st]
+                  (when (= :open st)
+                    (conn/change!
+                      @c
+                      :s
+                      (fn [d] (assoc-in d [:posts {:post/id 1} :title] :new))
+                      (fn [r]
+                        (swap! out assoc
+                          :change
+                          (if-let [e (:error r)]
+                            {:refused (:type e)}
+                            :accepted))))))]
+         (reset! c (connect t
+                            {:client-id "c"
+                             :replica (rep "c")
+                             :retry-ms [20 20]
+                             :on-status on}))
+         (conn/subscribe! @c
+                          :s
+                          '{:posts ?all}
+                          {:mode :replica}
+                          (fn [_])
+                          (fn [_]))
+         (@go)
+         (let [r @out]
+           (close! @c)
+           r))
+       {:change :accepted})))
+
+(t/deftest link-uses?-kept-3
+  (t/is
+    (= (let [rep (fn [a]
+                   ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                     {:actor a
+                      :collections {[:posts] :post/id}
+                      :types {'[:posts ?_ :likes] :counter
+                              '[:posts ?_ :tags] :set}}))
+             tree {:posts [{:post/id 1 :title :old}]}
+             serve (fn []
+                     (start {:registry ((requiring-resolve
+                                          'sg.flybot.lasagna.sync/registry)
+                                         {:replica (rep "server")
+                                          :source (fn [] tree)})
+                             :data (fn [_] tree)
+                             :accept (fn [_ cb] (cb {:result :ok}))}))
+             srv (atom (serve))
+             c (atom nil)
+             log (atom [])
+             q (java.util.concurrent.LinkedBlockingQueue.)
+             t (reify
+                 transport/Transport
+                   (open! [_ cid _ {:keys [on-open on-message on-close]}]
+                     (let [s @srv
+                           f (format/transit-json)
+                           closed (atom false)
+                           up (promise)
+                           end (fn []
+                                 (when (compare-and-set! closed false true)
+                                   (transport/closed! s cid @up)
+                                   (on-close)))
+                           ch (fn [who to]
+                                (reify
+                                  transport/Channel
+                                    (send! [_ m]
+                                      (let [x (format/encode f m)]
+                                        (when-not @closed
+                                          (swap! log conj
+                                            [who (:type m) (:sub m)])
+                                          (to (format/decode f x)))))
+                                    (close! [_ _] (end))
+                                    (wire-format [_] f)))]
+                       (deliver up (ch :to-client on-message))
+                       (transport/opened! s cid {} @up)
+                       (on-open (ch :to-server
+                                    (fn [m] (transport/received! s cid m))))
+                       (.put q :opened))))
+             on (fn [st]
+                  (when (= :open st)
+                    (conn/subscribe! @c
+                                     :t
+                                     '{:posts ?all}
+                                     {:mode :replica}
+                                     (fn [_])
+                                     (fn [_]))))]
+         (reset! c (connect t
+                            {:client-id "c"
+                             :replica (rep "c")
+                             :retry-ms [20 20]
+                             :on-status (fn [st] (when @c (on st)))}))
+         (.poll q)
+         (conn/subscribe! @c
+                          :s
+                          '{:posts ?all}
+                          {:mode :replica}
+                          (fn [_])
+                          (fn [_]))
+         (reset! log [])
+         (reconnect! @c)
+         (.poll q 3000 java.util.concurrent.TimeUnit/MILLISECONDS)
+         (let [r @log]
+           (close! @c)
+           r))
+       [[:to-server :subscribe :s] [:to-client :resumed :s]
+        [:to-server :subscribe :t] [:to-client :snapshot :t]])))

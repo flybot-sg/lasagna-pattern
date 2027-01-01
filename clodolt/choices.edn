@@ -468,6 +468,16 @@
    :choice/ticket "1-23"
    :choice/why "The ruling left open what :response holds for an undecodable body. In the mend a missing key differs from a body that decoded to nil, and the cause keeps the decoding error from being hidden."}
 
+  {:choice/id #uuid "c0856de4-8521-4b2f-b537-81d00f804922"
+   :choice/about [sg.flybot.lasagna.remote.sync/connect sg.flybot.lasagna.remote.sync/on-link-open!]
+   :choice/choice "After the client has sent its existing subscriptions and waiting changes again, but without waiting for the server's answers. What the application sends on hearing :open therefore goes out behind them. :open does not mean that the subscriptions are in place or the data is fresh: the server may still refuse one of them or answer that it is unavailable. This order is now documented for :on-status, so applications may come to rely on it."
+   :choice/number "choice-70"
+   :choice/others ["Tell :open as soon as the channel opens, but hold back what the application sends until the subscriptions have gone out" "Tell :open at once, and have a change refused for an unknown subscription sent again after resubscribing instead of rolled back" "Tell :open only once the server has answered the subscriptions" "Tell of two moments, one when the channel is open and another when the subscriptions are restored"]
+   :choice/question "When a client's connection to the server opens again, at what point is the application told that it is open?"
+   :choice/state :stands
+   :choice/ticket "1-32"
+   :choice/why "The documentation named both steps but not their order. The ruling went by likeness to changes made while closed or just after a reconnect, which go out after the subscription and are accepted. Calling resubscribe! first is enough for that order, and the mend passes it a callback that ignores the results."}
+
   {:choice/id #uuid "c11c560b-f3ec-4819-b0f5-70a892fbec84"
    :choice/about [sg.flybot.lasagna.sync.client-view/answered sg.flybot.lasagna.sync.client-view/built-on sg.flybot.lasagna.sync.client-view/merged-state sg.flybot.lasagna.sync.client-view/push-received]
    :choice/choice "The accepted change stays visible as long as another unanswered change touches one of the same paths, until a push, snapshot or resume arrives. With no such change waiting, it is no longer shown from the acceptance until the data comes. This holds for every kind of value, not only counters."
@@ -568,6 +578,16 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/state :stands
    :choice/ticket "1-24"
    :choice/why "The mend judges by the printed text and looks for the tags that printing is known to make up. Its documentation says of the tags of tagged literals that it is for the reader to know them, and the format that is not strict leaves values without a handler to the format."}
+
+  {:choice/id #uuid "e3688ab0-4a42-4962-bcb8-a80fe90d63e7"
+   :choice/about [sg.flybot.lasagna.remote.sync/connect sg.flybot.lasagna.remote.sync/link-uses? sg.flybot.lasagna.remote.sync/on-link-open!]
+   :choice/choice "No. :open is left out for that connection, and if the channel closed, the application is told only :closed. It can therefore hear :closed several times in a row, or as the very first status, with no :open between. Code that pairs each :closed with an earlier :open, or counts connections by :open, will miss such short ones. This is now documented."
+   :choice/number "choice-71"
+   :choice/others ["Leave out the :closed as well when no :open was told, so that the two always come in pairs" "Tell :open and then :closed in that order, even though the connection is already gone" "Tell of such a connection with a status of its own, such as a failed attempt"]
+   :choice/question "If a connection opens but is lost or stopped again before the client has finished sending its subscriptions, does the application hear that it was open?"
+   :choice/state :stands
+   :choice/ticket "1-32"
+   :choice/why "With :open now told after the sending, the channel may already be gone by then. The mend's note says that it would otherwise be announced as open after its :closed, so the client first checks that the channel is still the one in use."}
 
   {:choice/id #uuid "e59a062a-9c53-418a-a986-2850b539c146"
    :choice/about [sg.flybot.lasagna.sync.connection/receive-answer! sg.flybot.lasagna.sync.connection/resync?]
