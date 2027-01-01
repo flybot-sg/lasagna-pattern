@@ -308,6 +308,16 @@
    :choice/ticket "1-70"
    :choice/why "The contract says the accept function must call its callback, and the mend relies on that. It keeps the record apart from the subscription's life on purpose, so that a reconnect during a slow accept does not lead to a second count."}
 
+  {:choice/id #uuid "bd094958-7088-4963-9506-23212b4c4a9c"
+   :choice/about [sg.flybot.lasagna.remote.client/failure-data sg.flybot.lasagna.remote.client/read-response sg.flybot.lasagna.remote.client/try-decode]
+   :choice/choice "Only that it could not be read. The exception carries the :status but no :response key, and the decoder's error is attached as its cause. The raw text or bytes, the content type and the headers are not passed on, so the caller cannot see what the proxy wrote. Whatever is thrown while decoding, including serious errors such as a stack overflow, is treated in this way."
+   :choice/number "choice-42"
+   :choice/others ["Attach only ordinary exceptions as the cause and let serious errors through" "Put the raw body or its beginning, and perhaps the content type, under a separate key such as :body" "Put the raw body, as text or bytes, in :response" "Set :response to nil or to a marker that says it could not be decoded"]
+   :choice/question "When the server answers with an error and its body cannot be read in the client's format, such as a proxy's HTML page, what does the caller learn about that body?"
+   :choice/state :stands
+   :choice/ticket "1-23"
+   :choice/why "The ruling left open what :response holds for an undecodable body. In the mend a missing key differs from a body that decoded to nil, and the cause keeps the decoding error from being hidden."}
+
   {:choice/id #uuid "c11c560b-f3ec-4819-b0f5-70a892fbec84"
    :choice/about [sg.flybot.lasagna.sync.client-view/answered sg.flybot.lasagna.sync.client-view/built-on sg.flybot.lasagna.sync.client-view/merged-state sg.flybot.lasagna.sync.client-view/push-received]
    :choice/choice "The accepted change stays visible as long as another unanswered change touches one of the same paths, until a push, snapshot or resume arrives. With no such change waiting, it is no longer shown from the acceptance until the data comes. This holds for every kind of value, not only counters."
@@ -327,6 +337,26 @@
    :choice/state :stands
    :choice/ticket "1-47"
    :choice/why "The ruling says that reading is not an edit and that a pending edit wins over unchanged values, but it leaves open what holds when the source did change while the server was down. The canonical state is only in memory, so on a first read a changed value looks the same as an unchanged one, and the mend stamps both at time 0."}
+
+  {:choice/id #uuid "cd636974-1a5f-457b-b50a-82d76b7e7e5e"
+   :choice/about [sg.flybot.lasagna.remote.client/read-response]
+   :choice/choice "The decoder's own error, as before, with no :status added and nothing to say that the request itself succeeded. Code that looks for :status in the exception does not find it there, so such a case has to be handled apart from an error status."
+   :choice/number "choice-44"
+   :choice/others ["Return nil for a success with an empty body" "Throw the same kind of exception as for an error status, with the :status and the decoding error as its cause"]
+   :choice/question "When the server reports success but the body cannot be read, for example an empty 204 or a proxy's login page sent with 200, what does the caller get?"
+   :choice/state :stands
+   :choice/ticket "1-23"
+   :choice/why "The ruling covers only non-success statuses. The mend's note says that a decoding error on a 2xx answer is still thrown as it is."}
+
+  {:choice/id #uuid "d4f9e2c7-3ee6-4306-a4ad-efb8f08f7b2d"
+   :choice/about [sg.flybot.lasagna.remote.client/read-response sg.flybot.lasagna.remote.client/success?]
+   :choice/choice "Only 200 to 299. Every other status, including a redirect such as 302 or a 304, now throws an exception with its :status. Before, everything below 400 was taken for a success and its body was returned as the answer if it could be decoded. The exception does not say where a redirect points."
+   :choice/number "choice-43"
+   :choice/others ["Accept only 200, as the one status that carries an answer" "Follow redirects in the client itself" "Keep taking every status below 400 for a success" "Throw on a redirect and include its target address in the exception"]
+   :choice/question "Which HTTP statuses does the client take for a success, and what happens with a redirect that reaches it?"
+   :choice/state :stands
+   :choice/ticket "1-23"
+   :choice/why "The ruling speaks of a non-success status without saying where success ends. The mend's note says that a redirect was decoded as if it were the answer."}
 
   {:choice/id #uuid "d9ed4313-509b-434b-a3c4-22d8b9e3f973"
    :choice/about [sg.flybot.lasagna.sync.connection/restore*! sg.flybot.lasagna.sync/held-deltas sg.flybot.lasagna.sync/remember sg.flybot.lasagna.sync/restore]
@@ -407,6 +437,16 @@
    :choice/state :stands
    :choice/ticket "bug-4"
    :choice/why "The ruling wants nil only when the object has no such item, so the item is given. The mend keeps what all fitting positions agree on, so that nothing passes that one of them hides."}
+
+  {:choice/id #uuid "fa3392a8-7cef-4fa0-96f7-b98e4f6a492c"
+   :choice/about [sg.flybot.lasagna.remote.client/read-response sg.flybot.lasagna.remote.client/try-decode]
+   :choice/choice "Only by trying to decode it. The content type the server declared is not looked at. If a foreign body happens to decode, as plain text may in a lenient format such as EDN, whatever comes out is given as :response, with no sign that it did not come from the API."
+   :choice/number "choice-45"
+   :choice/others ["Accept as :response only a decoded body that has the form of the API's own errors" "Decode only when the response's content type is that of the client's format" "Give the decoded body but add the declared content type, so that the caller can judge"]
+   :choice/question "How does the client decide whether an error's body is a real answer in its format or something else, such as a proxy's plain text?"
+   :choice/state :stands
+   :choice/ticket "1-23"
+   :choice/why "The ruling ties :response to whether the body is well formed in the client's format and does not mention the content type. The mend hands on only the status and the body."}
 
   {:choice/id #uuid "fc12ad09-6605-45d5-816a-f5fa89375090"
    :choice/about [sg.flybot.lasagna.sync.lww/counter-cell sg.flybot.lasagna.sync.lww/counter-seen sg.flybot.lasagna.sync.lww/ends-known sg.flybot.lasagna.sync.lww/resolved]
