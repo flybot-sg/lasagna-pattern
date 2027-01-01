@@ -640,8 +640,8 @@
   "`sub-opts` with the `:start` that `sync.result` and `sync.replication`
    count from, whose first version is the one after it, for the `:start` that
    `subscribe` is given, which is the first version itself. It does not judge
-   a missing one: `subscribe` refuses that (see `missing-start`), and adds
-   nothing with what is answered here for it."
+   the `:start`: `subscribe` refuses one that is missing or not an integer
+   (see `missing-start`) before it asks here."
   {:examples {[{:data {:a 1} :start 7}] {:data {:a 1} :start 6}
               [{:start 1}] {:start 0}
               [{:start 0}] {:start -1}
@@ -651,9 +651,40 @@
   [sub-opts]
   (update sub-opts :start (fnil dec 1)))
 
+(defn- non-integer-start
+  "The error for a subscription to be added with `sub-opts` whose `:start` is
+   given but is not an integer, or nil; nil too where none is given, which
+   `missing-start` tells."
+  {:examples
+     {[{:data {:a 1} :start 7}] nil
+      [{:start 0}] nil
+      [{:start -1}] nil
+      [{:start nil}] nil
+      [{}] nil
+      [{:data {:a 1} :start 1.5}]
+        {:type :invalid-start
+         :message
+           "The :start must be an integer: it is the first version of a new subscription"}
+      [{:start "7"}]
+        {:type :invalid-start
+         :message
+           "The :start must be an integer: it is the first version of a new subscription"}
+      [{:start false}]
+        {:type :invalid-start
+         :message
+           "The :start must be an integer: it is the first version of a new subscription"}}}
+  [{:keys [start]}]
+  (when-not (or (nil? start) (integer? start))
+    (:error
+      (sg.flybot.lasagna.sync.evaluation/error
+        :invalid-start
+        "The :start must be an integer: it is the first version of a new subscription"))))
+
 (defn- missing-start
   "The error for a subscription to be added with `sub-opts` that have no
-   `:start`, or nil; nil where it is given."
+   `:start` that can be used: `:missing-start` where there is none, the error
+   of `non-integer-start` where it is not an integer; nil where an integer is
+   given."
   {:examples
      {[{:data {:a 1} :start 7}] nil
       [{:start 0}] nil
@@ -667,18 +698,20 @@
          :message
            "The :start is missing: a new subscription needs its first version, an integer"}}}
   [sub-opts]
-  (when (nil? (:start sub-opts))
+  (if (nil? (:start sub-opts))
     (:error
       (sg.flybot.lasagna.sync.evaluation/error
         :missing-start
-        "The :start is missing: a new subscription needs its first version, an integer"))))
+        "The :start is missing: a new subscription needs its first version, an integer"))
+    (non-integer-start sub-opts)))
 
 (defn- not-added
   "The error for which a new subscription is refused, or nil where it is to be
    added. `compiled` is its pattern as `sync.evaluation/compile*` answers it,
    `checked` what a first run of a `:replica` one on no data gave, else nil.
-   An invalid pattern is told before a missing `:start`. Any other error of
-   `checked` refuses nothing: it may be for want of data."
+   An invalid pattern is told before a `:start` that is missing or not an
+   integer. Any other error of `checked` refuses nothing: it may be for want
+   of data."
   {:examples
      {[{:matcher :m} nil {:start 7}] nil
       [{:matcher :m} nil {:start 0}] nil
@@ -705,8 +738,8 @@
 (defn subscribe
   "Add subscription `id` and evaluate it once. Returns `[registry messages]`,
    normally one `:snapshot`, or an `:error` when the pattern is invalid or the
-   `:start` is missing (the subscription is then not added) or the pattern
-   does not match yet.
+   `:start` is missing or not an integer (the subscription is then not added)
+   or the pattern does not match yet.
 
    Subscription:
    - `:pattern` — the pattern
@@ -715,9 +748,11 @@
                   Structural authorization applies exactly as for a pull.
    - `:start`   — required: an integer, the first version of a new
                   subscription, exactly as given. Left out or nil, it is a
-                  `:missing-start` error, also when the subscription would
-                  replace another. Not needed, and not used, when the
-                  subscription is resumed, which keeps the version held.
+                  `:missing-start` error, and anything else that is not an
+                  integer, e.g. a fraction or a text, an `:invalid-start`
+                  one, also when the subscription would replace another. Not
+                  needed, and not used, when the subscription is resumed,
+                  which keeps the version held.
    - `:mode`    — `:view` (default) or `:replica`
    - `:scope`   — `:replica` only: the path in `:data` the subscription
                   works in, e.g. `[:member]`. The pattern and all replica
@@ -759,8 +794,8 @@
    all of it, as one value when the list has no declared identity.
 
    An existing subscription with the same id is otherwise replaced; where the
-   new one is not added, for an invalid pattern or a missing `:start`, the
-   old one is removed all the same."
+   new one is not added, for an invalid pattern or a `:start` that is missing
+   or not an integer, the old one is removed all the same."
   [reg id {:keys [pattern mode] :as sub-opts}]
   (if-let [resumed (resume reg id sub-opts)]
     (resubscribed reg id sub-opts resumed)
@@ -775,17 +810,17 @@
                       {}
                       (assoc opts :sg.flybot.lasagna.sync/context {:sub id})))
           reg (update reg :sg.flybot.lasagna.sync/subs dissoc id)
-          refused (not-added compiled checked sub-opts)
-          sub-opts (counted-from sub-opts)]
+          refused (not-added compiled checked sub-opts)]
       (cond refused [reg
                      [(sg.flybot.lasagna.sync.message/error-msg id refused)]]
-            (= :replica mode) (recorded (subscribe-replica reg id sub-opts))
-            :else (sg.flybot.lasagna.sync.result/subscribed (partial difference
-                                                                     reg)
-                                                            reg
-                                                            id
-                                                            sub-opts
-                                                            matcher)))))
+            (= :replica mode)
+              (recorded (subscribe-replica reg id (counted-from sub-opts)))
+            :else (sg.flybot.lasagna.sync.result/subscribed
+                    (partial difference reg)
+                    reg
+                    id
+                    (counted-from sub-opts)
+                    matcher)))))
 
 (defn- untold
   "Registry `reg` in which the client of subscription `id` counts as not told
@@ -1042,10 +1077,11 @@
    Client messages:
    - `{:type :subscribe :sub id :pattern p :mode m? :scope s? :version v? :retry r?}` — needs
      `:data`, the subscriber's own data tree (or a no-arg fn returning it),
-     and beside it `:start`, the first version of a new subscription: the
-     caller's to give, not the client's. Where it is missing or nil, and no
-     existing subscription is resumed, the answer is a `:missing-start` error
-     and no subscription is added (see `subscribe`)
+     and beside it `:start`, an integer, the first version of a new
+     subscription: the caller's to give, not the client's. Where it is
+     missing or nil, and no existing subscription is resumed, the answer is a
+     `:missing-start` error, where it is anything else that is not an integer
+     an `:invalid-start` one, and no subscription is added (see `subscribe`)
    - `{:type :unsubscribe :sub id}`
    - `{:type :resync :sub id}`
 

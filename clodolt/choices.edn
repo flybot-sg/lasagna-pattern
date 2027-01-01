@@ -30,7 +30,7 @@
    :choice/number "choice-80"
    :choice/others ["Answer with an error message that says the start must be an integer, and add no subscription" "Treat anything that is not an integer as a missing start"]
    :choice/question "What happens when a first version number is given but is not an integer, such as a text or a fraction?"
-   :choice/state :stands
+   :choice/state :overruled
    :choice/ticket "bug-7"
    :choice/why "The documentation says the start is an integer, but the ruling asks for an error only where it is missing or nil. The mend tests only for nil and passes any other value on to the counting as before."}
 
@@ -378,6 +378,17 @@
    :choice/ticket "1-13"
    :choice/why "The ruling wants untouched elements to stay as they were and also wants $ to agree with the variables, and here the two pull apart. The mend's note says the converted form is what variables and later steps have always got, but is no transformation of the element, so it keeps both side by side."}
 
+  {:choice/id #uuid "87e81d59-ac8b-4f32-9892-da37608d5bff"
+   :choice/about [sg.flybot.lasagna.sync/handle sg.flybot.lasagna.sync/missing-start sg.flybot.lasagna.sync/non-integer-start sg.flybot.lasagna.sync/subscribe]
+   :choice/choice "Yes. The error has a new type of its own, :invalid-start, while a number that is absent or nil still gives :missing-start. Code that handles only :missing-start does not catch the new case. The type is now documented for `subscribe` and `handle`, so callers and clients may come to rely on it."
+   :choice/number "choice-81"
+   :choice/on [{:choice/id #uuid "a7f979b2-c533-42dc-b542-5691aa866e56"}]
+   :choice/others ["Use :missing-start for both cases, and let only the message text differ" "Use a general type, such as the :bad-message already given for malformed client messages" "Use one new type for every start that cannot be used, in place of :missing-start"]
+   :choice/question "When a new subscription is refused because its first version number is given but is not an integer, can a program tell this from the case where the number was left out?"
+   :choice/state :stands
+   :choice/ticket "bug-8"
+   :choice/why "The ruling asks for an error that says the start must be an integer, but names no type. The documentation already ties :missing-start to a start that is left out or nil, and the mend keeps that meaning and adds a second type beside it."}
+
   {:choice/id #uuid "892a18de-a943-486b-933c-57c6921d342e"
    :choice/about [sg.flybot.lasagna.pattern.schema/function-input sg.flybot.lasagna.pattern.schema/needs-trim? sg.flybot.lasagna.pattern.schema/trim-kind sg.flybot.lasagna.pattern.schema/trim-step]
    :choice/choice "No, not when a schema is given. What a :sub function gets is trimmed inside flagged values too, so fields the schema does not declare are missing, and a flagged value of a kind the schema does not declare there can become nil. A flagged data source is handed over as a limited view. A function that used to recognise or read such a value by its undeclared fields no longer can. The trim made for a predicate still leaves flagged values as they are."
@@ -397,6 +408,17 @@
    :choice/state :stands
    :choice/ticket "1-65"
    :choice/why "With its own tag, a refused change can be dropped whole and a resent one adds only itself. Sets already keep a tag for each add in the same way."}
+
+  {:choice/id #uuid "8e075232-c191-4ac3-9a2f-acd0f997ed63"
+   :choice/about [sg.flybot.lasagna.sync/non-integer-start]
+   :choice/choice "No. It always has the same text, \"The :start must be an integer: it is the first version of a new subscription\", without the value or its type. The error goes out as a message to the client, and nothing is reported separately on the server, so whoever looks for the mistake has to find out elsewhere what the program passed."
+   :choice/number "choice-82"
+   :choice/on [{:choice/id #uuid "a7f979b2-c533-42dc-b542-5691aa866e56"}]
+   :choice/others ["Include the printed value or its type in the message" "Send the client the fixed text, and report the value given on the server"]
+   :choice/question "Does the error for a first version number that is not an integer say what was given instead?"
+   :choice/state :stands
+   :choice/ticket "bug-8"
+   :choice/why "The ruling asks only that the error says the start must be an integer. The mend gives it a fixed text, as the error for a missing start has, and sends it the same way."}
 
   {:choice/id #uuid "945a9fa5-b990-4fc4-b15b-c630c6e8958d"
    :choice/about [sg.flybot.lasagna.pattern.schema/item-positions sg.flybot.lasagna.pattern.schema/item-schemas sg.flybot.lasagna.pattern.schema/known-positions sg.flybot.lasagna.pattern.schema/look-up-item sg.flybot.lasagna.pattern.schema/position-schemas]

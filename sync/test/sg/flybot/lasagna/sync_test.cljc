@@ -2953,3 +2953,44 @@
                    (catch Throwable e
                      (said? (str (ex-message e) (pr-str (ex-data e)))))))
             true))))
+
+#?(:clj (t/deftest handle-kept-4
+          (t/is (= (let [db (atom {:a 1})
+                         [reg m1] (subscribe (registry)
+                                             :s
+                                             {:pattern '{:a ?a}
+                                              :data (fn [] @db)
+                                              :start 1.5})
+                         _ (swap! db assoc :a 2)
+                         [_ m2] (notify reg)]
+                     (mapv (fn [m] (select-keys m [:type :base :version]))
+                       (concat m1 m2)))
+                   [{:type :error}]))))
+
+#?(:clj (t/deftest handle-kept-5
+          (t/is (= (let [[reg msgs] (subscribe (registry)
+                                               :s
+                                               {:pattern '{:a ?a}
+                                                :data {:a 1}
+                                                :start 7M})
+                         m (first msgs)
+                         t (str (:message (:error m)))]
+                     [(count msgs) (:type m) (:sub m)
+                      (boolean (re-find #"(?i)start" t))
+                      (boolean (re-find #"(?i)integer|whole number" t))
+                      (vec (keys (:sg.flybot.lasagna.sync/subs reg)))])
+                   [1 :error :s true true []]))))
+
+#?(:clj (t/deftest handle-kept-6
+          (t/is (= (let [[reg msgs] (subscribe (registry)
+                                               :s
+                                               {:pattern '{:a ?a}
+                                                :data {:a 1}
+                                                :start false})
+                         m (first msgs)
+                         t (str (:message (:error m)))]
+                     [(count msgs) (:type m) (:sub m)
+                      (boolean (re-find #"(?i)start" t))
+                      (boolean (re-find #"(?i)integer|whole number" t))
+                      (vec (keys (:sg.flybot.lasagna.sync/subs reg)))])
+                   [1 :error :s true true []]))))
