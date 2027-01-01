@@ -1288,6 +1288,30 @@ Found while another was mended."}
    :ticket/title "unsubscribe! and a second subscribe! drop callbacks that are still waiting"
    :ticket/why "Each callback is documented to be called exactly once, but forget removes the :waiting one and the pending changes without calling anything, and subscribe*! overwrites the :waiting one of the same id."}
 
+  {:ticket/id #uuid "3dbb3b00-74b6-42e7-a3f6-72fa8b89febf"
+   :ticket/about [sg.flybot.lasagna.pattern.schema/declared-child sg.flybot.lasagna.pattern.schema/look-up-declared]
+   :ticket/learnt "{:owner \"sg.flybot.lasagna.pattern\"}"
+   :ticket/number "bug-4"
+   :ticket/repro "; in sg.flybot.lasagna.pattern.schema
+(let [item {:id 1 :name \"a\" :pw \"x\"} source (->DeclaredSource (constantly [item]) (fn [k not-found] (if (= k {:id 1}) item not-found)))] (get (seal-source source (seq-of {:id :number :name :string})) {:id 1}))
+; must be {:id 1 :name \"a\"}
+
+; in sg.flybot.lasagna.pattern.schema
+(let [items {{:id 1} {:id 1 :author {:name \"a\" :pw \"x\"}} {:id 2} {:id 2 :author {:name \"b\" :pw \"y\"}}} source (->DeclaredSource (constantly (vals items)) (fn [k not-found] (get items k not-found)))] (get (seal-source source (seq-of {:id :number :author {:name :string}})) {:id 2} :none))
+; must be {:id 2 :author {:name \"b\"}}
+
+; in sg.flybot.lasagna.pattern
+(let [item {:id 1 :name \"a\" :pw \"x\"} source (schema/->DeclaredSource (constantly [item]) (fn [k not-found] (if (= k {:id 1}) item not-found)))] ((match-fn {:posts ?posts} (get ?posts {:id 1}) {:schema {:posts (schema/seq-of {:id :number :name :string})}}) {:posts source}))
+; must be {:id 1 :name \"a\"}"
+   :ticket/severity :medium
+   :ticket/shown? true
+   :ticket/source "a person, who contests it"
+   :ticket/state :open
+   :ticket/title "Looking up an item by its id in a collection gives nothing when the schema declares a list of items"
+   :ticket/why "The person who owns the system says: \"I do not want choice-35. Where the schema declares a list of items, an item must still be looked up by its id in a collection: the lookup gives the item trimmed to what the schema declares, not nothing.\"
+
+This overrules choice-35, which was made for ticket 1-20. It was open: If the schema declares an object as a list of items, can an item still be looked up in it, by position or by a key such as an id? Chosen was: No, not when the schema hides something in the items. The view then lists and counts the trimmed items, but every lookup gives nil or the default, without an error, even if the object itself could answer it. Lookup works only where the schema declares a map. Wanted is: Where the schema declares a list of items, the view passes a lookup (such as by an item's id) on to the object itself and gives the item found trimmed to what the schema declares for the items; nil or the default comes back only when the object has no such item."}
+
   {:ticket/id #uuid "3e89e5e8-6cde-4dde-826c-d0848d890ec3"
    :ticket/about [sg.flybot.lasagna.remote.sync]
    :ticket/number "found-10"

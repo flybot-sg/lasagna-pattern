@@ -86,6 +86,7 @@
   {:choice/id #uuid "36ffd20f-3c15-49ec-bad8-1f22af785482"
    :choice/about [sg.flybot.lasagna.pattern.schema/declared-child sg.flybot.lasagna.pattern.schema/look-up-declared]
    :choice/choice "No, not when the schema hides something in the items. The view then lists and counts the trimmed items, but every lookup gives nil or the default, without an error, even if the object itself could answer it. Lookup works only where the schema declares a map."
+   :choice/contested-by "bug-4"
    :choice/number "choice-35"
    :choice/others ["Allow lookup by position, as in a vector, and trim the item found" "Pass any lookup on to the object and trim what it gives by the schema of the items" "Throw on such a lookup, so that the caller sees that it is not supported"]
    :choice/question "If the schema declares an object as a list of items, can an item still be looked up in it, by position or by a key such as an id?"
