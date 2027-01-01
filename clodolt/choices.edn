@@ -529,6 +529,17 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/ticket "1-23"
    :choice/why "The ruling covers only non-success statuses. The mend's note says that a decoding error on a 2xx answer is still thrown as it is."}
 
+  {:choice/id #uuid "d2fbdab2-99db-4ae0-bedd-68712ce3914c"
+   :choice/about [sg.flybot.lasagna.remote.sync/Client sg.flybot.lasagna.remote.sync/link-outdated sg.flybot.lasagna.remote.sync/link-refuses? sg.flybot.lasagna.remote.sync/linked-connection sg.flybot.lasagna.remote.sync/on-link-open! sg.flybot.lasagna.remote.sync/open-link!]
+   :choice/choice "Only after the old attempt has ended. The client does not break off the attempt. It waits until the attempt opens, and then closes it unused, or until it fails. Then it waits the usual reconnect delay, which may have grown through earlier failures, and only then asks for a connection with the new session. If the old attempt hangs, the new session is held up for as long as the transport lets it hang, as the client sets no time limit of its own. The client is offline meanwhile. This order is now documented for reconnect!, so applications may come to rely on it."
+   :choice/number "choice-72"
+   :choice/on [{:choice/id #uuid "ccf3f5c7-9a1b-4602-b876-9b85bf79d341"}]
+   :choice/others ["Break off the attempt in flight, where the transport can do so, and open a new one at once" "Start a new attempt at once beside the old one, and close the old one if it still opens" "Wait for the old attempt only for a set time, then start a new one anyway" "Wait for the old attempt to end, but then open the new one without the reconnect delay"]
+   :choice/question "When the program asks a client to reconnect, for example after a login or logout, while a connection is still being opened, is a new one started at once or only after the old attempt has ended?"
+   :choice/state :stands
+   :choice/ticket "1-33"
+   :choice/why "The ruling left this timing open. The mend only marks the attempt as outdated and lets its close or failure lead to the usual reconnect, so that there is never more than one attempt at a time. A reconnect the program asks for already went through the same delay as a lost connection."}
+
   {:choice/id #uuid "d4f9e2c7-3ee6-4306-a4ad-efb8f08f7b2d"
    :choice/about [sg.flybot.lasagna.remote.client/read-response sg.flybot.lasagna.remote.client/success?]
    :choice/choice "Only 200 to 299. Every other status, including a redirect such as 302 or a 304, now throws an exception with its :status. Before, everything below 400 was taken for a success and its body was returned as the answer if it could be decoded. The exception does not say where a redirect points."

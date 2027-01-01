@@ -7,7 +7,7 @@
             [sg.flybot.lasagna.remote.format :as format]
             [sg.flybot.lasagna.remote.format.cbor :as cbor]
             [sg.flybot.lasagna.remote.sync :as remote-sync :refer
-             [close! clients start disconnect! connect reconnect!]]
+             [close! clients start disconnect! connect reconnect! open?]]
             [sg.flybot.lasagna.remote.sync.sse :as sse]
             [sg.flybot.lasagna.remote.sync.ws :as ws]
             [sg.flybot.lasagna.sync :as sync]
@@ -716,3 +716,128 @@
            r))
        [[:to-server :subscribe :s] [:to-client :resumed :s]
         [:to-server :subscribe :t] [:to-client :snapshot :t]])))
+
+(t/deftest linked-connection-kept-2
+  (t/is
+    (= (let [log (atom [])
+             tries (atom [])
+             note (fn [x] (swap! log conj x) nil)
+             t (reify
+                 transport/Transport
+                   (open! [_ _ _ cbs]
+                     (let [up (atom true)
+                           ch (reify
+                                transport/Channel
+                                  (send! [_ m] (note :sent))
+                                  (close! [_ _]
+                                    (when (compare-and-set! up true false)
+                                      (note :closed)
+                                      ((:on-close cbs))))
+                                  (wire-format [_] (format/edn)))]
+                       (swap! tries conj
+                         {:open (fn [] (note :opened) ((:on-open cbs) ch))})
+                       nil)))
+             c (connect t
+                        {:retry-ms [5000 5000]
+                         :on-status (fn [st]
+                                      (when (= :open st) (note :told-open)))})]
+         (reconnect! c)
+         ((:open (first @tries)))
+         (let [r {:log @log :open? (open? c)}]
+           (close! c)
+           r))
+       {:log [:opened :closed] :open? false})))
+
+(t/deftest linked-connection-kept-3
+  (t/is
+    (= (let [session (atom :a)
+             log (atom [])
+             tries (atom [])
+             note (fn [& xs] (swap! log conj (vec xs)) nil)
+             n (fn [x] (count (filter #(= x %) @log)))
+             t (reify
+                 transport/Transport
+                   (open! [_ _ _ cbs]
+                     (let [s @session
+                           up (atom true)
+                           ch (reify
+                                transport/Channel
+                                  (send! [_ m] (note :sent s (:type m)))
+                                  (close! [_ _]
+                                    (when (compare-and-set! up true false)
+                                      (note :closed s)
+                                      ((:on-close cbs))))
+                                  (wire-format [_] (format/edn)))]
+                       (note :asked s)
+                       (swap! tries conj
+                         {:s s
+                          :open (fn [] (note :opened s) ((:on-open cbs) ch))})
+                       nil)))
+             c (connect t {:retry-ms [20 20]})
+             open-of (fn [s]
+                       (when-let [a (first (filter #(= s (:s %)) @tries))]
+                         ((:open a))))]
+         (reset! session :b)
+         (reconnect! c)
+         (open-of :a)
+         (Thread/sleep 300)
+         (reset! session :c)
+         (reconnect! c)
+         (open-of :b)
+         (Thread/sleep 300)
+         (open-of :c)
+         (let [r {:open? (open? c)
+                  :a-closed (n [:closed :a])
+                  :b-closed (n [:closed :b])
+                  :c-opened (n [:opened :c])
+                  :c-closed (n [:closed :c])}]
+           (close! c)
+           r))
+       {:open? true :a-closed 1 :b-closed 1 :c-opened 1 :c-closed 0})))
+
+(t/deftest linked-connection-kept-4
+  (t/is
+    (= (let [session (atom :a)
+             log (atom [])
+             tries (atom [])
+             note (fn [& xs] (swap! log conj (vec xs)) nil)
+             n (fn [x] (count (filter #(= x %) @log)))
+             t (reify
+                 transport/Transport
+                   (open! [_ _ _ cbs]
+                     (let [s @session
+                           up (atom true)
+                           ch (reify
+                                transport/Channel
+                                  (send! [_ m] (note :sent s (:type m)))
+                                  (close! [_ _]
+                                    (when (compare-and-set! up true false)
+                                      (note :closed s)
+                                      ((:on-close cbs))))
+                                  (wire-format [_] (format/edn)))]
+                       (note :asked s)
+                       (swap! tries conj
+                         {:s s
+                          :open (fn [] (note :opened s) ((:on-open cbs) ch))})
+                       nil)))
+             c (connect t {:retry-ms [20 20]})
+             open-of (fn [s]
+                       (when-let [a (first (filter #(= s (:s %)) @tries))]
+                         ((:open a))))]
+         (open-of :a)
+         (reset! session :b)
+         (reconnect! c)
+         (Thread/sleep 300)
+         (reset! session :c)
+         (reconnect! c)
+         (open-of :b)
+         (Thread/sleep 300)
+         (open-of :c)
+         (let [r {:open? (open? c)
+                  :a-closed (n [:closed :a])
+                  :b-closed (n [:closed :b])
+                  :c-opened (n [:opened :c])
+                  :c-closed (n [:closed :c])}]
+           (close! c)
+           r))
+       {:open? true :a-closed 1 :b-closed 1 :c-opened 1 :c-closed 0})))

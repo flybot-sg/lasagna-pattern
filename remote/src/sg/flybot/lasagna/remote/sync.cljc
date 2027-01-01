@@ -653,7 +653,12 @@
     "Close the channel and open a new one, e.g. after a login, logout or
      role change: the server builds the client's data tree from the
      connection's request, so a new one carries the new session. Resuming
-     then drops what the new tree no longer shows.")
+     then drops what the new tree no longer shows.
+
+     A channel still being opened is covered too: if it opens, it is closed
+     at once, unused and not told as `:open`. The new one is opened once
+     the old one has closed or failed to open, after the reconnect delay.
+     Does nothing when the connection was closed for good.")
   (close! [c]
     "Close the connection for good: no more reconnecting."))
 
@@ -661,7 +666,9 @@
   "The state of a client's connection before it first opens, its link:
    `:channel`, the channel while open; `:last-format`, the format the last
    channel used; `:stopped?`, whether it was closed for good; `:retry-ms`,
-   `[first max]` reconnect delays; `:delay-ms`, the next one."
+   `[first max]` reconnect delays; `:delay-ms`, the next one. From the first
+   attempt to open it on, also `:outdated?`, whether a reconnect was asked
+   for since the last attempt began (see `link-begun`, `link-outdated`)."
   {:examples {[[20 60000]] {:channel nil
                             :last-format nil
                             :stopped? false
@@ -694,17 +701,29 @@
       (transport/send! ch msg)
       (run! #(format/encode % msg) (formats-to-check now formats)))))
 
+(defn- link-refuses?
+  "Whether `link` is not to use a channel of the attempt last begun: it was
+   stopped, or a reconnect was asked for since."
+  {:examples {[{:stopped? false}] false
+              [{:stopped? false :outdated? false}] false
+              [{:stopped? false :outdated? true}] true
+              [{:stopped? true :outdated? false}] true
+              [{:stopped? true :outdated? true}] true}}
+  [link]
+  (boolean (or (:stopped? link) (:outdated? link))))
+
 (defn- link-opened
   "`link` once channel `ch`, of wire format `fmt`, has opened. The reconnect
    delay stays: a channel that opens may still be ended at once. `link`
-   itself when it was stopped: the channel is then not to be used."
+   itself when it refuses the channel (`link-refuses?`): that is then not to
+   be used."
   {:examples
      {[{:channel nil :last-format nil :stopped? false :delay-ms 80} :ch :edn]
         {:channel :ch :last-format :edn :stopped? false :delay-ms 80}
       [{:channel nil :last-format nil :stopped? true :delay-ms 80} :ch :edn]
         {:channel nil :last-format nil :stopped? true :delay-ms 80}}}
   [link ch fmt]
-  (if (:stopped? link)
+  (if (link-refuses? link)
     link
     (assoc link
       :channel ch
@@ -712,22 +731,24 @@
 
 (defn- link-uses?
   "Whether `link` is open on channel `ch`: not when that has closed or been
-   replaced since it opened, nor when the link was stopped."
+   replaced since it opened, nor when the link was stopped or a reconnect
+   asked for."
   {:examples {[{:channel :ch :stopped? false} :ch] true
               [{:channel nil :stopped? false} :ch] false
               [{:channel :ch2 :stopped? false} :ch] false
               [{:channel :ch :stopped? true} :ch] false
               [{:channel nil :stopped? true} :ch] false}}
   [link ch]
-  (and (not (:stopped? link)) (= ch (:channel link))))
+  (and (not (link-refuses? link)) (= ch (:channel link))))
 
 (defn- on-link-open!
-  "Channel `ch` has opened: use it, or close it when the link was stopped.
+  "Channel `ch` has opened: use it, or close it when the link refuses it, as
+   it was stopped or a reconnect asked for since the attempt began.
    The subscriptions are sent again before `on-status` is told `:open`, so
    that what it sends reaches the server after them. It is not told when
    `ch` is no longer in use by then, e.g. as it closed meanwhile."
   [{:keys [link c on-status]} ch]
-  (if (:stopped? (swap! link link-opened ch (transport/wire-format ch)))
+  (if (link-refuses? (swap! link link-opened ch (transport/wire-format ch)))
     (transport/close! ch "Closed by the client")
     (do (conn/resubscribe! c (fn [_]))
         (when (link-uses? @link ch) (on-status :open)))))
@@ -779,9 +800,24 @@
   (let [[before _] (swap-vals! link link-retried)]
     (when-let [ms (retry-wait before)] (after-ms ms open!))))
 
+(defn- link-begun
+  "`link` as an attempt to open a channel begins: its request is yet to be
+   made, so it is not outdated."
+  {:examples {[{:channel nil :stopped? false}]
+                {:channel nil :stopped? false :outdated? false}
+              [{:channel nil :stopped? false :outdated? true}]
+                {:channel nil :stopped? false :outdated? false}
+              [{:channel nil :stopped? true :outdated? true}]
+                {:channel nil :stopped? true :outdated? false}}}
+  [link]
+  (assoc link :outdated? false))
+
 (defn- open-link!
   "Open a channel for the connection `ctx`, and again whenever it closes."
-  [{:keys [transport client-id formats] :as ctx}]
+  [{:keys [transport client-id formats link] :as ctx}]
+  ;; before the transport makes its request: a reconnect asked for from here
+  ;; on outdates this attempt
+  (swap! link link-begun)
   (transport/open! transport
                    client-id
                    formats
@@ -791,10 +827,23 @@
                       (fn [] (on-link-close! ctx (fn [] (open-link! ctx))))}))
 
 (defn- close-link!
-  "Close the channel of `link`, an atom, when it is open."
+  "Close the channel that `link`, the state and not its atom, has open, if
+   any."
   [link]
-  (some-> (:channel @link)
+  (some-> (:channel link)
           (transport/close! "Closed by the client")))
+
+(defn- link-outdated
+  "`link` once a reconnect is asked for: the channel it has, or the attempt
+   to open one that has begun, is of an old request and not to be used."
+  {:examples {[{:channel nil :stopped? false :outdated? false}]
+                {:channel nil :stopped? false :outdated? true}
+              [{:channel :ch :stopped? false :outdated? false}]
+                {:channel :ch :stopped? false :outdated? true}
+              [{:channel nil :stopped? false :outdated? true}]
+                {:channel nil :stopped? false :outdated? true}}}
+  [link]
+  (assoc link :outdated? true))
 
 (defn- linked-connection
   "The `conn/Connection` `c` that is also the `Client` of `link`, an atom."
@@ -817,8 +866,8 @@
     Client
       (open? [_] (some? (:channel @link)))
       (client-id [_] client-id)
-      (reconnect! [_] (close-link! link))
-      (close! [_] (swap! link assoc :stopped? true) (close-link! link))))
+      (reconnect! [_] (close-link! (swap! link link-outdated)))
+      (close! [_] (close-link! (swap! link assoc :stopped? true)))))
 
 (defn connect
   "A `sync.connection` over `transport`, a `transport/Transport`, e.g.
