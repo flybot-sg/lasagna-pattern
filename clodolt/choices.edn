@@ -257,6 +257,7 @@
   {:choice/id #uuid "6c27b0c9-b52b-41f0-adf9-9b4658b68a9f"
    :choice/about [sg.flybot.lasagna.sync/counted-from sg.flybot.lasagna.sync/handle sg.flybot.lasagna.sync/subscribe]
    :choice/choice "It is not refused and nothing warns of it. The first version is then always 1, also when the start is given as nil, both through `subscribe` and through `handle`. A program that forgets the start, or was written before it was required, goes on working. But after a restart or a replacement its versions repeat, so a client that holds an old number can be taken to be up to date and keep old data. The documentation now states this, so callers may come to rely on it."
+   :choice/contested-by "bug-7"
    :choice/number "choice-75"
    :choice/others ["Answer with an :error message and do not add the subscription" "Start at 1 but warn on the server" "Throw an error that says the start is missing"]
    :choice/question "What happens when a program adds a subscription without giving the required first version number?"

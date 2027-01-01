@@ -2057,6 +2057,30 @@ It has 427 lines of code, docstrings, comments and :examples aside; more than 30
    :ticket/title "Entities with an equal :sort key iterate in a different order on each replica"
    :ticket/why "seq sorts by the key alone, so ties follow the hash map's order, which depends on insertion and platform. The same data then lists differently, a query finds another first match, and the resume digests differ."}
 
+  {:ticket/id #uuid "603187f3-80fd-437c-8c91-63da054ea7af"
+   :ticket/about [sg.flybot.lasagna.sync/counted-from sg.flybot.lasagna.sync/handle sg.flybot.lasagna.sync/subscribe]
+   :ticket/learnt "{:owner \"sg.flybot.lasagna.sync\", :said [\"contest choice-75: the start is required, a missing start is an error\"]}"
+   :ticket/number "bug-7"
+   :ticket/repro "; in sg.flybot.lasagna.sync
+(try (let [[_ msgs] (subscribe (registry) :s {:pattern '{:a ?a} :data {:a 1}})] (mapv :type msgs)) (catch Throwable _ [:error]))
+; must be [:error]
+
+; in sg.flybot.lasagna.sync
+(try (let [[_ msgs] (subscribe (registry) :s {:pattern '{:a ?a} :data {:a 1} :start nil})] (mapv :type msgs)) (catch Throwable _ [:error]))
+; must be [:error]
+
+; in sg.flybot.lasagna.sync
+(try (let [[_ msgs] (handle (registry) {:type :subscribe :sub :s :pattern '{:a ?a}} {:data {:a 1}})] (mapv :type msgs)) (catch Throwable _ [:error]))
+; must be [:error]"
+   :ticket/severity :medium
+   :ticket/shown? true
+   :ticket/source "a person, who contests it"
+   :ticket/state :open
+   :ticket/title "subscribe without a :start is not refused: it silently counts from version 1, where a missing start should be an error"
+   :ticket/why "The person who owns the system says: \"contest choice-75: the start is required, a missing start is an error\"
+
+This overrules choice-75, which was made for ticket bug-6. It was open: What happens when a program adds a subscription without giving the required first version number? Chosen was: It is not refused and nothing warns of it. The first version is then always 1, also when the start is given as nil, both through `subscribe` and through `handle`. A program that forgets the start, or was written before it was required, goes on working. But after a restart or a replacement its versions repeat, so a client that holds an old number can be taken to be up to date and keep old data. The documentation now states this, so callers may come to rely on it. Wanted is: The start is required: when a subscription is added without a first version number, or with nil, through `subscribe` or through `handle`, it is an error that says the start is missing, and no subscription is added. Versions never silently start at 1."}
+
   {:ticket/id #uuid "633ea87f-130f-40cb-aed0-79c492654d31"
    :ticket/about [sg.flybot.lasagna.pattern.impl/try-lengths]
    :ticket/fixed-by "nsxtqmnqulsozzknssypyskqwrxpkkmr"
