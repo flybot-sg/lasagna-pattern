@@ -314,6 +314,16 @@
    :choice/ticket "1-52"
    :choice/why "The mend's note says that one registry cannot know which versions another gave before a restart, so the version itself has to differ, and that with 2^52 possible starts a meeting is too unlikely to matter. The limit keeps the numbers exact in ClojureScript."}
 
+  {:choice/id #uuid "34528ae7-bf17-4cb4-941e-d827473f2c20"
+   :choice/about [sg.flybot.flybot-site.ui.core.pull/resolve-pull]
+   :choice/choice "It still reports \"Post saved\", goes on as after a successful save, and does not check whether a post came back. Only edits and restores of older versions are checked. A new post that was not saved, but whose answer arrives without a post, is therefore shown as a success."
+   :choice/number "choice-158"
+   :choice/others ["Check the answer to a create in the same way, and say that the post was not saved and keep the form" "Report success only when a post came back, and otherwise show a general message that the result is not known"]
+   :choice/question "When someone creates a new post and the server's answer holds no saved post, what does the page tell them?"
+   :choice/state :stands
+   :choice/ticket "bug-10"
+   :choice/why "The ruling speaks only of the answer to an edit or a restore, and the owner's words are about a post that was deleted meanwhile, which cannot happen to one being created. The mend sends edits and restores through one shared check and leaves the create branch as it was."}
+
   {:choice/id #uuid "36ffd20f-3c15-49ec-bad8-1f22af785482"
    :choice/about [sg.flybot.lasagna.pattern.schema/declared-child sg.flybot.lasagna.pattern.schema/look-up-declared]
    :choice/choice "No, not when the schema hides something in the items. The view then lists and counts the trimmed items, but every lookup gives nil or the default, without an error, even if the object itself could answer it. Lookup works only where the schema declares a map."
@@ -537,6 +547,16 @@
    :choice/ticket "2-95"
    :choice/why "The ruling treats the value as a path that cannot be read, and the report asks for the failure to be kept to that path. The mend takes this to be the path being read, as when a database fails, so that nothing read there is merged in part."}
 
+  {:choice/id #uuid "5c637717-fdc9-47d8-8dcc-9847ad32e34f"
+   :choice/about [sg.flybot.flybot-site.server.system.api/member-posts sg.flybot.flybot-site.server.system.api/member-write-step sg.flybot.flybot-site.server.system.api/missing-post-answer]
+   :choice/choice "Only the member who wrote the post, and admins, who are told of any post. Any other member gets \"You don't own this post\", the same as for a post that was never there or that belongs to someone else. A member who edits a post that never existed is also told that they do not own it."
+   :choice/number "choice-159"
+   :choice/others ["Answer other members that there is no such post, instead of that they do not own it" "Tell every member who tries to edit it that the post was deleted" "Tell only admins, and refuse all members as before"]
+   :choice/question "Who is told that a post was deleted when they try to edit it: everyone, or only some people?"
+   :choice/state :stands
+   :choice/ticket "bug-10"
+   :choice/why "The owner wants the editor told, and a member may edit only their own posts. The mend's note says that anyone else \"is refused as before, and so does not learn that there was a post\"."}
+
   {:choice/id #uuid "5ccf3df7-9637-4701-b9f8-7e33ceff09c5"
    :choice/about [sg.flybot.lasagna.sync.lww/put]
    :choice/choice "Nothing. A nil query counts as no query, so the call changes nothing and gives no error, where it used to remove every entity. An empty query, `(assoc posts {} nil)`, still matches and removes them all. Code that cleared a collection with a nil query now silently does nothing, and nil and {} mean opposite things here."
@@ -597,6 +617,16 @@
    :choice/state :overruled
    :choice/ticket "bug-6"
    :choice/why "The ruling makes the start required and forbids `subscribe` to draw one, but leaves open how a missing one is refused. The mend fills in a fixed number, so that the same call still gives the same result, and leaves it to the docstring to warn of the danger."}
+
+  {:choice/id #uuid "6db2ae67-c526-4981-a011-7d30b188ef9f"
+   :choice/about [sg.flybot.flybot-site.ui.core.pull/edit-answered sg.flybot.flybot-site.ui.core.pull/resolve-pull]
+   :choice/choice "An error notice \"Edit not saved\" with \"The post may have been deleted meanwhile.\" appears, and everything else stays as it was. The form keeps the text, and the post list still shows the post although it may be gone. The page offers no way to save the text as a new post, so the editor has to copy it out, and saving again fails in the same way. A failed restore gets the same words, though the person edited nothing."
+   :choice/number "choice-162"
+   :choice/others ["Give a failed restore a message of its own" "Load the posts again, so that the page shows what is really there" "Offer to save the text as a new post" "Remove the deleted post from the list, but keep the form open"]
+   :choice/question "After an edit or restore comes back without a saved post, what does the page show, and what can the editor do with the text?"
+   :choice/state :stands
+   :choice/ticket "bug-10"
+   :choice/why "The ruling wants the editor told and able to keep the text, and asks nothing more of the page. An answer without a post does not say why it is missing, so the message says only \"may have been\", and the mend leaves the posts, the view and the form untouched."}
 
   {:choice/id #uuid "7105c9b3-4cb6-43c3-8df5-357967de79fa"
    :choice/about [sg.flybot.lasagna.sync.lww/merge-cell sg.flybot.lasagna.sync.lww/merged-contents sg.flybot.lasagna.sync.lww/removal]
@@ -861,7 +891,7 @@ It says now: [:push true true] true"
    :choice/number "choice-155"
    :choice/others ["Answer nil, but log that an update was dropped" "Answer with a value of its own that tells a post deleted during the edit from one that was never there" "Bring the whole post back with the edit applied, so that the later action wins" "Throw an error saying that the post was deleted meanwhile, so that the editor can keep the text"]
    :choice/question "If someone saves an edit to a post that another person deleted a moment before, what happens to the edit, and is the editor told why?"
-   :choice/state :stands
+   :choice/state :overruled
    :choice/ticket "found-106"
    :choice/why "The promises name update and create apart but do not say what an update of a missing post answers. The ruling went by likeness to an update begun after the delete was over, which answers nil and leaves no post. The mend checks for the post within the write and answers nil when it is not there afterwards."}
 
@@ -1251,6 +1281,16 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/ticket "2-95"
    :choice/why "The ruling says only that it is reported. The mend stops at the first value that does not fit and passes it through the same report as any path that cannot be read, with the reason and the place in the cause."}
 
+  {:choice/id #uuid "d4a93fa0-7567-4586-9876-d47e40232c6d"
+   :choice/about [sg.flybot.flybot-site.server.system.db.post/lost-edit-answer sg.flybot.flybot-site.server.system.db.post/posts sg.flybot.flybot-site.server.system.db.post/update-post!]
+   :choice/choice "As an ordinary return value: an error map of type :not-found with a fixed English message. Nothing is thrown, and the server does not log the lost edit. Code that only checks whether the answer is nil now takes the error for a saved post. The type does not itself say that the post was deleted; only the message does. The deleted post, with its author, is attached as metadata for server code to use. This is now documented for `posts`, so programs may come to rely on it."
+   :choice/number "choice-161"
+   :choice/others ["Return the error, but also log the lost edit on the server" "Throw an exception that says the post was deleted" "Use an error type of its own, such as :deleted or :conflict, so that programs can tell this case without reading the message"]
+   :choice/question "In what form does a program that updates a deleted post get the error: thrown, or as an answer?"
+   :choice/state :stands
+   :choice/ticket "bug-10"
+   :choice/why "The ruling asks for an error but not in which form. Refusals such as \"You don't own this post\" are already given as error values, and the mend uses the same form. The author is needed to decide which member may be told, and is kept out of the part that goes to the client."}
+
   {:choice/id #uuid "d4d626ff-dc71-4e1f-a3a3-5287ee2bd3d1"
    :choice/about [sg.flybot.lasagna.remote.sync/advance-link! sg.flybot.lasagna.remote.sync/link-advanced sg.flybot.lasagna.remote.sync/next-unsent]
    :choice/choice "No to both. Each kept message is struck off just before it is sent, and is tried once. If the format cannot carry it or the send throws for any reason, including serious errors, the failure is swallowed and the next one is sent. If the connection is breaking and the message is dropped without an error, it is lost too. The server may then go on running the subscription, and neither the program nor a log is told. Only messages not yet tried wait for the next connection."
@@ -1566,6 +1606,16 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/state :stands
    :choice/ticket "1-65"
    :choice/why "The ruling wants each change to count only for itself and a refused one to leave nothing. The documentation already said that a concurrent edit keeps the count from before the delete."}
+
+  {:choice/id #uuid "fc88d98d-ad67-49fa-ae34-113e26093cdf"
+   :choice/about [sg.flybot.flybot-site.server.system.db.post/deleted-post sg.flybot.flybot-site.server.system.db.post/deletion sg.flybot.flybot-site.server.system.db.post/posts sg.flybot.flybot-site.server.system.db.post/update-post!]
+   :choice/choice "It looks in the database's history for any deletion of that post, however long ago. It does not know when the editor opened the post, so an edit of a post deleted a year ago is also answered with \"deleted meanwhile\". If no deletion is found, the posts source still answers a bare nil with no error. The distinction depends on the database keeping its history: if old history is removed, a deleted post looks like one that never was."
+   :choice/number "choice-160"
+   :choice/others ["Give an error for every edit of a post that is not there, without looking whether it ever was" "Give the error only when the post vanishes between being found and being written" "Have the editor's page send when or in what version it read the post, and say \"meanwhile\" only if the deletion came later" "Keep a record of deleted posts of its own, apart from the history"]
+   :choice/question "How does the system decide that a post was \"deleted meanwhile\", and what does an edit of a post that was never there get?"
+   :choice/state :stands
+   :choice/ticket "bug-10"
+   :choice/why "The wanted behaviour names only a post that was deleted, and an update carries nothing about when the editor read it. The history already holds every deletion, and the mend keeps nil for a post that was never there."}
 
   {:choice/id #uuid "fdba2e98-a2db-444f-bd6e-4e57cba3089f"
    :choice/about [sg.flybot.lasagna.sync/SourceReplica sg.flybot.lasagna.sync/replica-fns]

@@ -24,13 +24,53 @@
   {:pattern '{:owner {:users ?users}}
    :then    (fn [r] {:db #(assoc % :admin-users (get r 'users))})})
 
+(defn- edit-answered
+  "The effects of the answer to an edit or a restore, by the post it holds.
+   Without a saved post it is told that the edit was not saved, and the posts,
+   the view and the form stay as they are, so that the editor keeps the text."
+  {:examples
+     {;; saved
+      [{:post/id 1 :post/title "T"}]
+        (fn [effect]
+          (= {:history :push :toast {:type :success :title "Post saved"}}
+             (dissoc effect :db)))
+      ;; the post was deleted meanwhile
+      [nil] (fn [effect]
+              (and (= {:toast {:type :error
+                               :title "Edit not saved"
+                               :message
+                                 "The post may have been deleted meanwhile."}}
+                      (dissoc effect :db))
+                   (= {:loading? false
+                       :view :edit
+                       :posts [{:post/id 1}]
+                       :form {:title "T"}}
+                      ((:db effect)
+                        {:loading? true
+                         :view :edit
+                         :posts [{:post/id 1}]
+                         :form {:title "T"}}))))
+      ;; a map that is no post
+      [{}] (fn [effect] (= :error (get-in effect [:toast :type])))}}
+  [post]
+  (if (:post/id post)
+    {:db #(db/post-updated % post)
+     :history :push
+     :toast {:type :success :title "Post saved"}}
+    {:db #(assoc % :loading? false)
+     :toast {:type :error
+             :title "Edit not saved"
+             :message "The post may have been deleted meanwhile."}}))
+
 ;;=============================================================================
 ;; Resolve
 ;;=============================================================================
 (defn resolve-pull
   "Resolve a named pull operation to {:pattern ... :then ...}.
    Returns nil if no fetch needed (e.g., guest with cached post).
-   Mutation specs use the response directly — no re-fetch."
+   Mutation specs use the response directly — no re-fetch.
+   An edit or a restore whose response holds no saved post is never reported
+   as saved: its :then tells that the edit was not saved."
   {:examples {;; --- select-post ---
               ;; cached + guest → nil (no fetch needed)
               [:select-post {:selected-id 1 :posts [{:post/id 1}] :user nil}]
@@ -67,10 +107,7 @@
                      {:pattern {role-key {:posts {[{:post/id id}
                                                    (db/form->post-data db)]
                                                     '?post}}}
-                      :then (fn [r]
-                              {:db #(db/post-updated % (get r 'post))
-                               :history :push
-                               :toast {:type :success :title "Post saved"}})})
+                      :then (fn [r] (edit-answered (get r 'post)))})
       :delete-post (let [id (first args)
                          role-key (if (db/admin-or-owner? db) :admin :member)]
                      {:pattern {role-key {:posts {[{:post/id id} nil] '?_}}}
@@ -86,10 +123,7 @@
                                         {:post/title (:post/title version)
                                          :post/content (:post/content version)}]
                                          '?post}}}
-           :then (fn [r]
-                   {:db #(db/post-updated % (get r 'post))
-                    :history :push
-                    :toast {:type :success :title "Post saved"}})})
+           :then (fn [r] (edit-answered (get r 'post)))})
       :fetch-profile {:pattern (cond-> '{:member {:me/profile ?profile}}
                                  (db/admin-or-owner? db) (assoc :owner
                                                            '{:users ?users}))

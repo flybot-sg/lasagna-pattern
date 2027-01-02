@@ -322,9 +322,16 @@
 (defn- post-author-email [post]
   (get-in post [:post/author :user/email]))
 
-(defn- owns-post? [posts user-email query]
-  (when-let [post (get posts query)]
-    (= (post-author-email post) user-email)))
+(defn- owns-post?
+  "True when `post` is there and the user with `user-email` wrote it."
+  {:examples {[{:post/id 1 :post/author {:user/email "a@x"}} "a@x"] true
+              [{:post/id 1 :post/author {:user/email "a@x"}} "b@x"] false
+              [{:post/id 1} "a@x"] false
+              ;; no post, nobody's
+              [nil "a@x"] nil
+              [nil nil] nil}}
+  [post user-email]
+  (when post (= (post-author-email post) user-email)))
 
 (defn- client-posts
   "Posts a client writes: a create sets :post/author to `user-id`, and the
@@ -339,14 +346,90 @@
                            (nil? query) (coll/mutate! posts nil (assoc value :post/author user-id))
                            :else (coll/mutate! posts query value))))))
 
+(defn- member-write-step
+  "What is to be done with the write of `query` and `value` by the member with
+   `user-email`, where `post` is what `query` finds now:
+   :write, :refuse, or :ask-if-deleted for an update of a post that is not there."
+  {:examples
+     {;; a create
+      [nil "a@x" nil {:post/title "T"}] :write
+      ;; an update and a delete of an own post
+      [{:post/id 1 :post/author {:user/email "a@x"}} "a@x" {:post/id 1}
+       {:post/title "T"}]
+        :write
+      [{:post/id 1 :post/author {:user/email "a@x"}} "a@x" {:post/id 1} nil]
+        :write
+      ;; of another's post
+      [{:post/id 1 :post/author {:user/email "b@x"}} "a@x" {:post/id 1}
+       {:post/title "T"}]
+        :refuse
+      [{:post/id 1 :post/author {:user/email "b@x"}} "a@x" {:post/id 1} nil]
+        :refuse
+      ;; an update of a post that is gone: whose it was is not known yet
+      [nil "a@x" {:post/id 1} {:post/title "T"}] :ask-if-deleted
+      [nil "a@x" {:post/id 1} {}] :ask-if-deleted
+      ;; a delete of a post that is gone
+      [nil "a@x" {:post/id 1} nil] :refuse}}
+  [post user-email query value]
+  (cond (or (nil? query) (owns-post? post user-email)) :write
+        (and (nil? post) (some? value)) :ask-if-deleted
+        :else :refuse))
+
+(def ^:private not-owned
+  "The refusal of a write by a member to a post that is not theirs."
+  (coll/error :forbidden "You don't own this post"))
+
+(defn- missing-post-answer
+  "The answer to an update, by the member with `user-email`, of a post that is not
+   there, by what the posts answered to it: their error that the post was deleted
+   meanwhile, if the member wrote the post that the error has as its deleted-post
+   in the metadata, or else the refusal, which does not tell that there was a post."
+  {:examples {;; the member's own post was deleted meanwhile
+              [(with-meta (coll/error :not-found "Deleted")
+                 {:sg.flybot.flybot-site.server.system.db.post/deleted-post
+                    {:post/id 1 :post/author {:user/email "a@x"}}}) "a@x"]
+                (partial = (coll/error :not-found "Deleted"))
+              ;; another's post was: a stranger is not told of it
+              [(with-meta (coll/error :not-found "Deleted")
+                 {:sg.flybot.flybot-site.server.system.db.post/deleted-post
+                    {:post/id 1 :post/author {:user/email "a@x"}}}) "b@x"]
+                (partial = (coll/error :forbidden "You don't own this post"))
+              ;; an error that does not say whose post it was; its message is
+              ;; another, as metadata does not tell two keys apart
+              [(coll/error :not-found "Deleted, no author known") "a@x"]
+                (partial = (coll/error :forbidden "You don't own this post"))
+              ;; never there
+              [nil "a@x"]
+                (partial = (coll/error :forbidden "You don't own this post"))
+              ;; no error is not taken for a saved edit
+              [{:post/id 1} "a@x"]
+                (partial = (coll/error :forbidden "You don't own this post"))}}
+  [answer user-email]
+  (if (and (coll/error? answer)
+           (owns-post?
+             (:sg.flybot.flybot-site.server.system.db.post/deleted-post
+               (meta answer))
+             user-email))
+    answer
+    not-owned))
+
 (defn- member-posts
-  "Posts a member writes: an update or a delete needs a post `user-email` wrote."
+  "Posts a member writes: an update or a delete needs a post `user-email` wrote.
+   An update of a post of theirs that was deleted meanwhile answers the error of
+   `posts` that says so. They are asked with an empty edit, so that nothing of the
+   edit is written without the check of who owns the post."
   [posts user-email]
   (coll/wrap-mutable posts
                      (fn [posts query value]
-                       (if (or (nil? query) (owns-post? posts user-email query))
-                         (coll/mutate! posts query value)
-                         (coll/error :forbidden "You don't own this post")))))
+                       (case (member-write-step (when query (get posts query))
+                                                user-email
+                                                query
+                                                value)
+                         :write (coll/mutate! posts query value)
+                         :ask-if-deleted (missing-post-answer
+                                           (coll/mutate! posts query {})
+                                           user-email)
+                         :refuse not-owned))))
 
 (defn- roles-lookup
   "Each user's roles, read by {:user/id ..}. A create of

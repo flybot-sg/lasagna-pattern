@@ -1,5 +1,5 @@
 (ns sg.flybot.flybot-site.server.system.api-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :as t :refer [deftest is]]
             [flybot.oie.core :as oie]
             [malli.core :as m]
             [malli.util :as mu]
@@ -9,7 +9,8 @@
             [sg.flybot.lasagna.pattern.impl :as impl]
             [sg.flybot.lasagna.pattern.schema :as schema]
             [sg.flybot.lasagna.remote :as remote]
-            [sg.flybot.lasagna.testing :refer [like?]]))
+            [sg.flybot.lasagna.testing :refer [like?]]
+            [sg.flybot.lasagna.collection :as coll]))
 
 (deftest sample-data-test
   (is (true? (m/validate (mu/select-keys (schema/form schema) [:guest :member])
@@ -151,3 +152,17 @@
         (is (= :schema-violation
                (code (pull #{:member} '{:member {:secret {[nil {:x 1}] ?r}}}))))
         (db/release-conn! conn)))))
+
+(t/deftest member-posts-kept-1
+  (t/is (= (let [conn (db/create-conn!)
+                 p (db/posts conn {:indexes #{#{:post/id} #{:post/title}}})
+                 post (coll/mutate! p
+                                    nil
+                                    {:post/title "Only title"
+                                     :post/content "old"
+                                     :post/tags ["a"]})]
+             (coll/mutate! p {:post/id (:post/id post)} nil)
+             (boolean (coll/error? (coll/mutate! p
+                                                 {:post/title "Only title"}
+                                                 {:post/content "new"}))))
+           true)))

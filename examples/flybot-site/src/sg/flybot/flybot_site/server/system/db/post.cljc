@@ -139,6 +139,128 @@
     (update-tx eid updates)
     []))
 
+(defn- create-post!
+  "Writes a new post of data and answers it as it is read back."
+  [conn data]
+  (let [ts (now)
+        entity (merge (prepare-post-for-db data)
+                      {:post/id (next-id conn)
+                       :post/created-at ts
+                       :post/updated-at ts})]
+    (d/transact conn [entity])
+    (when (:post/featured? entity)
+      (unfeature-siblings! conn (:post/id entity) (:post/pages entity)))
+    (mu/log ::db-create :entity :post :id (:post/id entity))
+    ;; Re-fetch to get expanded author
+    (normalize-post (find-by conn {:post/id (:post/id entity)}))))
+
+(defn- lost-edit-answer
+  "The answer to an edit of a post that is not there, by the post that was deleted:
+   an error that says so, or nil if there never was one. The error has the post as
+   ::deleted-post in its metadata, for who must know whose it was; it is not in
+   the error itself, which goes to the editor."
+  {:examples
+     {;; deleted meanwhile
+      [{:post/id 1 :post/author {:user/email "a@x"}}]
+        (fn [answer]
+          (and
+            (=
+              {::coll/error
+                 {:type :not-found
+                  :message
+                    "The post was deleted meanwhile. Your edit was not saved."}}
+              answer)
+            (= {::deleted-post {:post/id 1 :post/author {:user/email "a@x"}}}
+               (meta answer))))
+      ;; never there
+      [nil] nil}}
+  [post]
+  (when post
+    (with-meta (coll/error
+                 :not-found
+                 "The post was deleted meanwhile. Your edit was not saved.")
+      {::deleted-post post})))
+
+(defn- featured-on
+  "The pages that an edit with updates makes post the featured one of: those it is
+   given, or else those it has; nil if the edit does not feature it."
+  {:examples {[{:post/featured? true :post/pages #{"home"}}
+               {:post/id 1 :post/pages ["blog"]}]
+                #{"home"}
+              ;; the pages are not edited
+              [{:post/featured? true} {:post/id 1 :post/pages ["blog"]}]
+                ["blog"]
+              [{:post/featured? true} {:post/id 1}] nil
+              ;; not featured by this edit
+              [{:post/featured? false :post/pages #{"home"}} {:post/id 1}] nil
+              [{} {:post/id 1 :post/pages ["blog"]}] nil}}
+  [updates post]
+  (when (:post/featured? updates)
+    (or (:post/pages updates) (:post/pages post))))
+
+(defn- deletion
+  "The last deletion in history of a post that query found until then, as
+   [transaction entity-id]; nil if there is none. Like a fetch, it goes by the
+   first field of query. A value that an edit replaced is no deletion: only with
+   the post itself is its :post/id retracted in the same transaction."
+  {:examples
+     {[[[7 :post/id 1 10 true] [7 :post/id 1 12 false]] {:post/id 1}] [12 7]
+      ;; by another field than the id
+      [[[7 :post/id 1 10 true] [7 :post/title "A" 10 true]
+        [7 :post/id 1 12 false] [7 :post/title "A" 12 false]] {:post/title "A"}]
+        [12 7]
+      ;; renamed, and still there
+      [[[7 :post/id 1 10 true] [7 :post/title "A" 10 true]
+        [7 :post/title "A" 11 false] [7 :post/title "B" 11 true]]
+       {:post/title "A"}]
+        nil
+      ;; of several, the last
+      [[[7 :post/id 1 12 false] [7 :post/title "A" 12 false]
+        [8 :post/id 2 14 false] [8 :post/title "A" 14 false]] {:post/title "A"}]
+        [14 8]
+      ;; there, never there, and nothing asked for
+      [[[7 :post/id 1 10 true]] {:post/id 1}] nil
+      [[] {:post/id 1}] nil
+      [[[7 :post/id 1 12 false]] {:post/id nil}] nil
+      [[[7 :post/id 1 12 false]] {}] nil}}
+  [history query]
+  (let [[k v] (first query)]
+    (when (and k (some? v))
+      (->> (d/q `[:find ~'?tx ~'?e :in ~'$ ~'?v :where
+                  [~'?e ~k ~'?v ~'?tx false] [~'?e :post/id ~'_ ~'?tx false]]
+                history
+                v)
+           (sort-by first)
+           last))))
+
+(defn- deleted-post
+  "Reads the post that query found until it was deleted, as it was just before
+   that; nil if there never was one, or if a post with its :post/id is there again."
+  [conn query]
+  (let [db @conn]
+    (when-let [[tx eid] (deletion (d/history db) query)]
+      (let [post (normalize-post
+                   (d/pull (d/as-of db (dec tx)) '[* {:post/author [*]}] eid))]
+        (when-not (post-eid db (:post/id post)) post)))))
+
+(defn- update-post!
+  "Writes the edit data to the post that query finds in source, and answers the
+   post as it is read back. Where the post is not there, before the write or when
+   it is written, nothing is written and the answer is that of lost-edit-answer."
+  [{:keys [conn] :as source} query data]
+  (if-let [{:post/keys [id] :as post} (coll/fetch source query)]
+    (let [updates (merge (prepare-post-for-db data)
+                         {:post/id id :post/updated-at (now)})
+          {:keys [db-after]}
+            (d/transact conn [[:db.fn/call update-existing-tx updates]])]
+      ;; Not there after the write: it was gone, and nothing was written
+      (if (post-eid db-after id)
+        (do (unfeature-siblings! conn id (featured-on updates post))
+            (mu/log ::db-update :entity :post :id id)
+            (coll/fetch source {:post/id id}))
+        (lost-edit-answer (deleted-post conn {:post/id id}))))
+    (lost-edit-answer (deleted-post conn query))))
+
 (defrecord PostsDataSource [conn]
   coll/DataSource
     (fetch [_ query]
@@ -158,38 +280,12 @@
              (mu/log ::db-list-all-error :error (ex-message e))
              (throw e))))
     (create! [_ data]
-      (try
-        (let [ts (now)
-              entity (merge (prepare-post-for-db data)
-                            {:post/id (next-id conn)
-                             :post/created-at ts
-                             :post/updated-at ts})]
-          (d/transact conn [entity])
-          (when (:post/featured? entity)
-            (unfeature-siblings! conn (:post/id entity) (:post/pages entity)))
-          (mu/log ::db-create :entity :post :id (:post/id entity))
-          ;; Re-fetch to get expanded author
-          (normalize-post (find-by conn {:post/id (:post/id entity)})))
-        (catch Exception e
-          (mu/log ::db-create-error :data data :error (ex-message e))
-          (throw e))))
+      (try (create-post! conn data)
+           (catch Exception e
+             (mu/log ::db-create-error :data data :error (ex-message e))
+             (throw e))))
     (update! [this query data]
-      (try (when-let [post (coll/fetch this query)]
-             (let [updates (merge (prepare-post-for-db data)
-                                  {:post/id (:post/id post)
-                                   :post/updated-at (now)})
-                   {:keys [db-after]}
-                     (d/transact conn
-                                 [[:db.fn/call update-existing-tx updates]])]
-               ;; Not there after the write: it was gone, and nothing was written
-               (when (post-eid db-after (:post/id post))
-                 (when (:post/featured? updates)
-                   (unfeature-siblings! conn
-                                        (:post/id post)
-                                        (or (:post/pages updates)
-                                            (:post/pages post))))
-                 (mu/log ::db-update :entity :post :id (:post/id post))
-                 (coll/fetch this {:post/id (:post/id post)}))))
+      (try (update-post! this query data)
            (catch Exception e
              (mu/log ::db-update-error
                      :query query
@@ -275,10 +371,16 @@
 ;;=============================================================================
 ;; Collection Constructor
 ;;=============================================================================
-
 (defn posts
   "Create a posts collection for the given Datahike connection.
-   When a post is marked featured, other featured posts sharing a page are un-featured."
+   When a post is marked featured, other featured posts sharing a page are un-featured.
+   An update of a post that was deleted meanwhile writes nothing and answers a
+   :not-found error as a value, which says that the edit was not saved. Its
+   metadata has the post as it last was, with its author, as ::deleted-post.
+   An update of a post that was never there answers nil."
   ([conn] (posts conn {}))
   ([conn {:keys [indexes] :or {indexes #{#{:post/id}}} :as opts}]
-   (coll/collection (->PostsDataSource conn) (assoc opts :id-key :post/id :indexes indexes))))
+   (coll/collection (->PostsDataSource conn)
+                    (assoc opts
+                      :id-key :post/id
+                      :indexes indexes))))

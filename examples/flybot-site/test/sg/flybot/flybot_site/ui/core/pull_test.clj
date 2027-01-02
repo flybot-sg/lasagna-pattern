@@ -1,5 +1,5 @@
 (ns sg.flybot.flybot-site.ui.core.pull-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :as t :refer [deftest is]]
             [sg.flybot.flybot-site.ui.core.db :as db]
             [sg.flybot.flybot-site.ui.core.pull :refer [resolve-pull]]))
 
@@ -130,3 +130,51 @@
              :role/name)))
   (is (= '{:owner {:users/roles {[{:user/id "u1" :role/name :admin} nil] ?_}}}
          (:pattern (resolve-pull [:revoke-admin "u1"] {})))))
+
+(t/deftest resolve-pull-kept-1
+  (t/is (= (let [{:keys [then]}
+                   (resolve-pull
+                     [:restore-version
+                      {:post/id 1 :post/title "Old" :post/content "Old"}]
+                     {:selected-id 1
+                      :posts [{:post/id 1 :post/title "T" :post/content "C"}]
+                      :user nil})
+                 saved {'post
+                          {:post/id 1 :post/title "Old" :post/content "Old"}}]
+             (mapv (fn [r]
+                     (= {:type :success :title "Post saved"} (:toast (then r))))
+               [saved {'post nil} saved]))
+           [true false true])))
+
+(t/deftest resolve-pull-kept-2
+  (t/is (= (with-redefs [db/form->post-data (constantly {:post/title "T"
+                                                         :post/content
+                                                           "my text"})]
+             (let [state {:selected-id 1
+                          :view :edit
+                          :loading? true
+                          :posts
+                            [{:post/id 1 :post/title "Old" :post/content "Old"}]
+                          :form {:title "T" :content "my text"}
+                          :user nil}
+                   {:keys [then]} (resolve-pull :update-post state)
+                   effect (then {'post nil})]
+               (:form ((or (:db effect) identity) state))))
+           {:title "T" :content "my text"})))
+
+(t/deftest resolve-pull-kept-3
+  (t/is (= (with-redefs [db/form->post-data (constantly {:post/title "T"
+                                                         :post/content "C"})]
+             (let [{:keys [then]} (resolve-pull
+                                    :update-post
+                                    {:selected-id 1 :posts [] :user nil})
+                   t (:toast (then {'post nil}))]
+               (and
+                 (map? t)
+                 (not= :success (:type t))
+                 (not= "Post saved" (:title t))
+                 (boolean
+                   (re-find
+                     #"(?i)not|n['’]t|nothing|unable|fail|lost|unsaved|discard"
+                     (pr-str (dissoc t :type)))))))
+           true)))

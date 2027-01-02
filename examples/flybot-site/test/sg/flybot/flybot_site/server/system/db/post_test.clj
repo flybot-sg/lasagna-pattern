@@ -214,4 +214,7 @@
                                     a)})
                        (catch Exception _ {:answer :an-error-was-thrown}))))
               (finally ((f "release-conn!") conn))))
-       {:answer nil})))
+       {:answer
+          (coll/error
+            :not-found
+            "The post was deleted meanwhile. Your edit was not saved.")})))
