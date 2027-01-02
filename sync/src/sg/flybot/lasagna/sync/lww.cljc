@@ -43,7 +43,12 @@
      another at the same time stays (add wins). Each add carries a unique
      tag, and a remove removes only the tags it has seen.
 
-   Deleting the attribute itself is still last-writer-wins against them.
+   Deleting the attribute itself ends every counter entry and every add to
+   the set with an earlier `[hlc actor]` stamp; later ones stay, in whatever
+   order they arrive. The cell then keeps the stamp of the latest such
+   removal, `:removed [hlc actor]`, which ends older changes that arrive
+   after it. A counter entry under a bare actor has no time, and is ended by
+   any removal of the attribute.
 
    Values are compared with `sync/same-value?`: byte arrays (`byte[]` on the
    JVM, `Int8Array`/`Uint8Array` in JavaScript), anywhere in a leaf, by
@@ -667,23 +672,175 @@
                         (merge-with merge-entry (:counter a) (:counter b)))}
       since (assoc :since since))))
 
+(defn- contents-kind
+  "The kind of contents, `:counter` or `:set`, by which cells `a` and `b`
+   merge: that of both, or of one when the other is a tombstone. Nil when they
+   are last-writer-wins."
+  {:examples {[{:counter {}} {:counter {}}] :counter
+              [{:deleted true} {:set {}}] :set
+              [{:counter {}} {:deleted true}] :counter
+              [{:counter {}} {:set {}}] nil
+              [{:deleted true} {:deleted true}] nil
+              [{:value 1} {:deleted true}] nil
+              [{:value 1} {:counter {}}] nil}}
+  [a b]
+  (some (fn [kind]
+          (when (and (some #(contains? % kind) [a b])
+                     (every? #(or (contains? % kind) (:deleted %)) [a b]))
+            kind))
+        [:counter :set]))
+
+(defn- removal
+  "The stamp, `[hlc actor]` as `entry-order` has it, of the latest removal at
+   its own path that `cell` knows of: a tombstone's own, or what a counter or
+   set keeps as `:removed`; nil when there is none."
+  {:examples {[{:deleted true :hlc [2 0] :actor :b}] [[2 0] ":b"]
+              [{:counter {} :hlc [3 0] :actor "c" :removed [[2 0] "b"]}] [[2 0]
+                                                                          "b"]
+              [{:counter {} :hlc [3 0] :actor "c"}] nil
+              [nil] nil}}
+  [cell]
+  (if (:deleted cell)
+    (entry-order [(:hlc cell) (:actor cell)])
+    (:removed cell)))
+
+(defn- outlives?
+  "Is what was made under `tag`, a tag or a bare actor, later than the removal
+   stamped `removed`? At the same time the actor decides, as between cells. A
+   bare actor has no time, so it is older than any edit."
+  {:examples {[[[2 0] "b"] [[3 0] "a"]] true
+              [[[2 0] "b"] [[1 0] "c"]] false
+              [[[2 0] "b"] [[2 0] "c"]] true
+              [[[2 0] "b"] [[2 0] "a"]] false
+              [[[2 0] "b"] [[2 0] "b"]] false
+              [[[2 0] "b"] "c"] false}}
+  [removed tag]
+  (pos? (compare (entry-order tag) removed)))
+
+(defn- entries-left
+  "Those of a counter's `entries` that outlive the removal `removed`."
+  {:examples
+     {[[[2 0] "b"]
+       {"c" {:p 9 :n 0} [[1 0] "a"] {:p 5 :n 0} [[3 0] "c"] {:p 1 :n 0}}]
+        {[[3 0] "c"] {:p 1 :n 0}}
+      [[[2 0] "b"] {}] {}}}
+  [removed entries]
+  (into {} (filter (fn [[k _]] (outlives? removed k))) entries))
+
+(defn- ops-left
+  "The elements of a set, `{element {:add tags :rem tags}}`, with only the
+   tags that outlive the removal `removed`, and without the elements that have
+   none. A removed tag goes as its add does: that is ended whenever it comes."
+  {:examples {[[[2 0] "b"]
+               {:old {:add #{[[1 0] "a"]}}
+                :new {:add #{[[1 0] "a"] [[3 0] "c"]} :rem #{[[1 0] "a"]}}
+                :gone {:rem #{[[3 0] "c"]}}}]
+                {:new {:add #{[[3 0] "c"]} :rem #{}}
+                 :gone {:add #{} :rem #{[[3 0] "c"]}}}
+              [[[2 0] "b"] {}] {}}}
+  [removed elements]
+  (let [left (fn [tags] (into #{} (filter #(outlives? removed %)) tags))]
+    (into {}
+          (keep (fn [[e ops]]
+                  (let [added (left (:add ops))
+                        gone (left (:rem ops))]
+                    (when (or (seq added) (seq gone))
+                      [e {:add added :rem gone}]))))
+          elements)))
+
+(defn- merge-sets
+  "The `:set` of cells `a` and `b` merged: of each element, every tag added
+   and every tag removed."
+  {:examples {[{:set {:x {:add #{[[1 0] "a"]}}}}
+               {:set {:x {:rem #{[[1 0] "a"]}} :y {:add #{[[2 0] "b"]}}}}]
+                {:set {:x {:add #{[[1 0] "a"]} :rem #{[[1 0] "a"]}}
+                       :y {:add #{[[2 0] "b"]}}}}
+              [{} {:set {:y {:add #{[[2 0] "b"]}}}}]
+                {:set {:y {:add #{[[2 0] "b"]}}}}}}
+  [a b]
+  {:set (merge-with (fn [x y]
+                      {:add (into (or (:add x) #{}) (:add y))
+                       :rem (into (or (:rem x) #{}) (:rem y))})
+                    (:set a)
+                    (:set b))})
+
+(defn- merged-contents
+  "The contents of `kind` of cells `a` and `b` merged, one of which may be a
+   tombstone, without what the latest removal that either knows of has ended,
+   and with the stamp of that as `:removed`."
+  {:examples {[:counter {:deleted true :hlc [2 0] :actor "b"}
+               {:counter {[[1 0] "a"] {:p 5 :n 0} [[3 0] "c"] {:p 1 :n 0}}
+                :hlc [3 0]
+                :actor "c"}]
+                {:counter {[[3 0] "c"] {:p 1 :n 0}} :removed [[2 0] "b"]}
+              [:set {:set {:x {:add #{[[1 0] "a"]}}} :hlc [1 0] :actor "a"}
+               {:deleted true :hlc [2 0] :actor "b"}]
+                {:set {} :removed [[2 0] "b"]}
+              [:set {:set {:x {:add #{[[1 0] "a"]}}}} {:set {}}]
+                {:set {:x {:add #{[[1 0] "a"]}}}}}}
+  [kind a b]
+  (let [removed (latest [(removal a) (removal b)])
+        held #(if (:deleted %) {} %)
+        [merge-kind left] (case kind
+                            :counter [merge-counters entries-left]
+                            :set [merge-sets ops-left])
+        contents (merge-kind (held a) (held b))]
+    (if removed
+      (assoc contents
+        kind (left removed (get contents kind))
+        :removed removed)
+      contents)))
+
 (defn- merge-cell
   "Merge two cells for the same path. Two counters or two sets merge their
-   contents, stamped with the later of the two; anything else is
-   last-writer-wins."
+   contents, stamped with the later of the two. A tombstone ends what a
+   counter or set holds from before it, and the merged cell keeps its stamp as
+   `:removed`, so that older changes that arrive later are ended too; it is
+   the tombstone itself when that is the later and nothing outlives it.
+   Anything else is last-writer-wins. The order of merging makes no
+   difference."
+  {:examples
+     {[nil {:value 1 :hlc [1 0] :actor "a"}] {:value 1 :hlc [1 0] :actor "a"}
+      [{:value 1 :hlc [1 0] :actor "a"} {:deleted true :hlc [2 0] :actor "b"}]
+        {:deleted true :hlc [2 0] :actor "b"}
+      ;; all that was counted is older than the tombstone
+      [{:counter {[[1 0] "a"] {:p 5 :n 0}} :hlc [1 0] :actor "a"}
+       {:deleted true :hlc [2 0] :actor "b"}]
+        {:deleted true :hlc [2 0] :actor "b"}
+      ;; a later counter remembers the tombstone
+      [{:deleted true :hlc [2 0] :actor "b"}
+       {:counter {[[3 0] "c"] {:p 1 :n 0}} :hlc [3 0] :actor "c"}]
+        {:counter {[[3 0] "c"] {:p 1 :n 0}}
+         :hlc [3 0]
+         :actor "c"
+         :removed [[2 0] "b"]}
+      ;; which ends an older entry that arrives last
+      [{:counter {[[3 0] "c"] {:p 1 :n 0}}
+        :hlc [3 0]
+        :actor "c"
+        :removed [[2 0] "b"]}
+       {:counter {[[1 0] "a"] {:p 5 :n 0}} :hlc [1 0] :actor "a"}]
+        {:counter {[[3 0] "c"] {:p 1 :n 0}}
+         :hlc [3 0]
+         :actor "c"
+         :removed [[2 0] "b"]}
+      ;; a tombstone that arrives last ends only what is older
+      [{:set {:old {:add #{[[1 0] "a"]}} :new {:add #{[[3 0] "c"]}}}
+        :hlc [3 0]
+        :actor "c"} {:deleted true :hlc [2 0] :actor "b"}]
+        {:set {:new {:add #{[[3 0] "c"]} :rem #{}}}
+         :hlc [3 0]
+         :actor "c"
+         :removed [[2 0] "b"]}}}
   [current cell]
-  (let [later (if (or (nil? current) (wins? cell current)) cell current)]
-    (cond (nil? current) cell
-          (and (contains? current :counter) (contains? cell :counter))
-            (merge (dissoc later :since) (merge-counters current cell))
-          (and (contains? current :set) (contains? cell :set))
-            (assoc later
-              :set (merge-with (fn [a b]
-                                 {:add (into (or (:add a) #{}) (:add b))
-                                  :rem (into (or (:rem a) #{}) (:rem b))})
-                               (:set current)
-                               (:set cell)))
-          :else later)))
+  (let [later (if (or (nil? current) (wins? cell current)) cell current)
+        kind (when current (contents-kind current cell))]
+    (if (nil? kind)
+      later
+      (let [contents (merged-contents kind current cell)]
+        (if (and (:deleted later) (empty? (get contents kind)))
+          later
+          (merge (dissoc later :deleted :since :removed) contents))))))
 
 (defn- merge-cells
   "Merge `delta` into `trie`. Returns `[trie changed-paths]`."
@@ -1087,7 +1244,25 @@
 
 (defn- cell-problem
   "Why `cell` is not one a client may send at `path` (`entity?` when it is
-   an entity's own path), or nil."
+   an entity's own path), or nil. `:removed` is for merging to say: a client
+   that removes an attribute sends a tombstone, whose time is checked."
+  {:examples {[{[:n] :counter} [:n] false
+               {:counter {[[3 0] "c"] {:p 1 :n 0}} :hlc [3 0] :actor "c"}]
+                nil
+              [{[:n] :counter} [:n] false
+               {:counter {[[3 0] "c"] {:p 1 :n 0}}
+                :hlc [3 0]
+                :actor "c"
+                :removed [[2 0] "b"]}]
+                "a client's :counter or :set cell has no :removed"
+              [{[:t] :set} [:t] false
+               {:set {:x {:add #{[[3 0] "c"]}}}
+                :hlc [3 0]
+                :actor "c"
+                :removed [[2 0] "b"]}]
+                "a client's :counter or :set cell has no :removed"
+              [{[:t] :set} [:t] false {:deleted true :hlc [3 0] :actor "c"}]
+                nil}}
   [types path entity? cell]
   (let [kinds (filter #(contains? cell %) [:value :deleted :counter :set])
         actor (:actor cell)
@@ -1110,6 +1285,8 @@
             (str "a " t " path takes a " t " cell")
           (and (not t) (or (contains? cell :counter) (contains? cell :set)))
             "only declared paths take :counter or :set cells"
+          (and t (not (:deleted cell)) (contains? cell :removed))
+            "a client's :counter or :set cell has no :removed"
           (contains? cell :counter) (counter-problem actor cell)
           (contains? cell :set)
             (let [s (:set cell)]

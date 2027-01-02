@@ -1,5 +1,5 @@
 (ns sg.flybot.lasagna.sync.lww-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :as t :refer [deftest is]]
             [sg.flybot.lasagna.sync :as sync]
             [sg.flybot.lasagna.sync.evaluation :as evaluation]
             [sg.flybot.lasagna.sync.lww :as lww :refer [drift-check replica]]
@@ -748,3 +748,61 @@
                                                               #(assoc %
                                                                  :likes
                                                                    "many"))))))))))))))))))))))))))))))))
+
+#?(:clj
+     (t/deftest cell-problem-kept-1
+       (t/is
+         (= (let [r (replica {:actor "x"
+                              :now (constantly 1000)
+                              :types {[:n] :counter}})]
+              (sync/validate r
+                             {[:n] {:counter {[[3 0] "c"] {:p 1 :n 0}}
+                                    :hlc [3 0]
+                                    :actor "c"
+                                    :removed [[2 0] "b"]}}))
+            {:error
+               {:type :invalid-delta
+                :message
+                  "[:n]: a client's :counter or :set cell has no :removed"}}))))
+
+#?(:clj (t/deftest cell-problem-kept-2
+          (t/is (= (let [r (replica {:actor "x"
+                                     :collections {[:posts] :post/id}
+                                     :types {'[:posts ?_ :likes] :counter}})
+                         l [:posts {:post/id 1} :likes]]
+                     (get-in (sync/as-data
+                               r
+                               (reduce (fn [s x] (sync/merge-delta r s x))
+                                 (sync/empty-state r)
+                                 [{l {:deleted true :hlc [2 0] :actor "b"}}
+                                  {l {:counter {"c" {:p 1 :n 0}}
+                                      :hlc [3 0]
+                                      :actor "c"}}]))
+                             l))
+                   0))))
+
+#?(:clj (t/deftest cell-problem-kept-3
+          (t/is
+            (=
+              (let [r (replica {:actor "x"
+                                :collections {[:posts] :post/id}
+                                :types {'[:posts ?_ :likes] :counter}})
+                    p [:posts {:post/id 1} :likes]
+                    perms (fn perms [xs]
+                            (if (seq xs)
+                              (for [x xs q (perms (remove #{x} xs))] (cons x q))
+                              [[]]))
+                    c (fn [k t n]
+                        {p {:counter {k {:p n :n 0}} :hlc [t 0] :actor "a"}})
+                    ds [(c "a" 1 100) {p {:deleted true :hlc [2 0] :actor "b"}}
+                        (c "c" 3 10) (c [[4 0] "a"] 4 1)]]
+                (count (set (map (fn [ds]
+                                   (get-in (sync/as-data
+                                             r
+                                             (reduce (fn [s x]
+                                                       (sync/merge-delta r s x))
+                                               (sync/empty-state r)
+                                               ds))
+                                           p))
+                              (perms ds)))))
+              1))))
