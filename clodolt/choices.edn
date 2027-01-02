@@ -214,6 +214,16 @@
    :choice/ticket "bug-6"
    :choice/why "The ruling left this open, and noted that the listed subscribe message has no start and that a version is a number the server gives. The mend reads the start only from the options and documents it as \"the caller's to give, not the client's\"."}
 
+  {:choice/id #uuid "308aedc1-9aab-479e-9ac9-161c69d7c964"
+   :choice/about [sg.flybot.lasagna.sync.lww/set-cell sg.flybot.lasagna.sync.lww/set-seen]
+   :choice/choice "It depends on the history. If the set, or something above it, was held or removed before and is no longer shown, the empty set is written and the attribute is there but empty. If nothing was ever there, nothing is written and the attribute is missing, as before. Two entities created with the same data can therefore differ: one created for the first time lacks the attribute, while one created again after a delete has it as an empty set."
+   :choice/number "choice-119"
+   :choice/others ["Always write an empty set that is given where none is shown, also for an entity created for the first time" "Never write an empty set, so that the attribute is missing in both cases"]
+   :choice/question "When an entity is given with an empty set, such as no tags, is the attribute stored as an empty set or left out?"
+   :choice/state :stands
+   :choice/ticket "1-66"
+   :choice/why "The ruling wants every attribute given after a delete to be written anew, and speaks only of that case. The mend's note says that a set that was never there \"is compared as before\", and that comparison finds no elements to add and so gives no change."}
+
   {:choice/id #uuid "32fa3e0d-49d8-4e19-af06-2f4ca4e589e1"
    :choice/about [sg.flybot.lasagna.sync.replication/new-subscription sg.flybot.lasagna.sync.result/subscribed sg.flybot.lasagna.sync/subscribe]
    :choice/choice "By chance. Each new subscription starts counting at a random whole number below 2^52 and goes up by one from there. Nothing is remembered or compared, so a repeat is very unlikely but not ruled out, and it would not be noticed: a client holding such a number could still be told it is up to date and keep old data. Versions stay single whole numbers, so messages keep their form."
@@ -753,6 +763,16 @@
    :choice/state :stands
    :choice/ticket "1-36"
    :choice/why "The ruling asks only for an option by which an origin is explicitly allowed. Exact comparison keeps out lookalike origins that merely start with an allowed one, which the mend tried."}
+
+  {:choice/id #uuid "b2be893e-b5b0-4184-9da6-151ba46d0967"
+   :choice/about [sg.flybot.lasagna.sync.lww/set-cell sg.flybot.lasagna.sync.lww/set-seen]
+   :choice/choice "No. The re-creation itself also removes every old element it does not name, as far as the person's copy still held it. If the delete is refused but the re-creation is accepted, the set holds the elements given, without the old ones. Only elements added by others that this person had not seen can remain beside them. This differs from a counter, where the number given is added to the old count when the delete was refused."
+   :choice/number "choice-118"
+   :choice/others ["Refuse a re-creation whose delete was refused" "Write only the new elements and leave the removal of the old ones to the delete, so that they stay if it is refused, as a counter's old count does"]
+   :choice/question "If someone deletes an entity and creates it again with a different set of values (such as tags), and the delete is then refused, do the old values that were not given again stay?"
+   :choice/state :stands
+   :choice/ticket "1-66"
+   :choice/why "The ruling says that the elements given are added anew, but not what becomes of old ones when the delete does not hold. The mend keeps what an ordinary set edit does, removing the held tags of elements that are not given, and an example in it says that an old element not given again \"does not come back\"."}
 
   {:choice/id #uuid "b35d24ea-41ea-41cc-a403-d6c1f35cf6ec"
    :choice/about [sg.flybot.lasagna.remote.format/edn sg.flybot.lasagna.remote.format/edn-problem]

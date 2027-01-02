@@ -806,3 +806,55 @@
                                            p))
                               (perms ds)))))
               1))))
+
+#?(:clj (t/deftest set-seen-kept-1
+          (t/is (= (let [t (atom 1000)
+                         r (replica {:actor "c"
+                                     :types '{[:m :tags] :set}
+                                     :now (fn [] (swap! t + 10))})
+                         s (sync/merge-delta
+                             r
+                             (sync/empty-state r)
+                             {[:m :tags] {:set {:a {:add #{[[1 0] "x"]}}}
+                                          :hlc [1 0]
+                                          :actor "x"}
+                              [:m] {:deleted true :hlc [4 0] :actor "y"}})]
+                     (:data (sync/merge-delta
+                              r
+                              s
+                              (sync/local-delta r s {:m {:tags #{:a}}}))))
+                   {:m {:tags #{:a}}}))))
+
+#?(:clj (t/deftest set-seen-kept-2
+          (t/is
+            (= (let [t (atom 1000)
+                     r (replica {:actor "c"
+                                 :collections {[:posts] :id}
+                                 :types '{[:posts ?_ :meta :info :tags] :set}
+                                 :now (fn [] (swap! t + 10))})
+                     step (fn [s after]
+                            (sync/merge-delta r s (sync/local-delta r s after)))
+                     post {:id 1 :meta {:info {:tags #{:a :b} :lang "en"}}}]
+                 (:data (reduce step
+                          (sync/empty-state r)
+                          [{:posts [post]} {:posts []} {:posts [post]}])))
+               {:posts {{:id 1} {:id 1
+                                 :meta {:info {:tags #{:a :b}
+                                               :lang "en"}}}}}))))
+
+#?(:clj (t/deftest set-seen-kept-3
+          (t/is
+            (= (let [t (atom 1000)
+                     r (replica {:actor "c"
+                                 :collections {[:posts] :id}
+                                 :types '{[:posts ?_ :tags] :set}
+                                 :now (fn [] (swap! t + 10))})
+                     step
+                       (fn [s after]
+                         (sync/merge-delta r s (sync/local-delta r s after)))]
+                 (:data (reduce step
+                          (sync/empty-state r)
+                          [{:posts [{:id 1 :title "t" :tags #{:a}}]}
+                           {:posts [{:id 1 :title "t"}]}
+                           {:posts [{:id 1 :title "t" :tags #{}}]}])))
+               {:posts {{:id 1} {:id 1 :title "t" :tags #{}}}}))))
