@@ -23,6 +23,16 @@
    :choice/ticket "1-65"
    :choice/why "The counter is rebuilt from a plain number in the source, which does not say which changes are in it, and sync leaves storage to the application."}
 
+  {:choice/id #uuid "03c0c624-7445-4c6e-9aa9-b5dd466681af"
+   :choice/about [sg.flybot.lasagna.sync.client-view/from-saved sg.flybot.lasagna.sync.client-view/restore]
+   :choice/choice "They are loaded and resent in whatever order the saved map is read, which may be arbitrary. An edit of an entity can therefore still reach the server before the edit that creates it. Nothing warns of this, and the public documentation does not mention it. From then on that order is taken for the true one and is saved as such, with newer edits after it."
+   :choice/number "choice-104"
+   :choice/others ["Load them as they are, but report to the application that their order is not known" "Resend edits that create an entity before all others" "Work out the order from the time stamps inside the saved edits, where the replica has them"]
+   :choice/question "What happens to more than 8 unanswered edits that a client saved before this update, when their order was not recorded?"
+   :choice/state :stands
+   :choice/ticket "1-60"
+   :choice/why "Such a view has no :order, and the mend's note says it is taken in the order it is read. The part that holds the edits knows nothing of how a replica stamps them, so it cannot read an order from the edits itself."}
+
   {:choice/id #uuid "06d5ca30-8189-4c63-be9c-7a05571ac15c"
    :choice/about [sg.flybot.lasagna.sync/counted-from sg.flybot.lasagna.sync/missing-start]
    :choice/choice "It is not checked. Only a start that is absent or nil gets the :missing-start error. A fraction such as 1.5 is accepted and counted from, and a text makes the call fail with the platform's own arithmetic error on the JVM, not with a message that says what is wrong with the start."
@@ -153,6 +163,16 @@
    :choice/state :stands
    :choice/ticket "found-16"
    :choice/why "The ruling says that a Java collection equals a Clojure one with the same contents, but speaks only of judging write permission. The mend's note says the general comparison is left unchanged so that replicas and digests are not affected, and that without the wider comparison some equal contents would be refused."}
+
+  {:choice/id #uuid "2bc48b2b-06a7-4a93-86e1-79b7a524016d"
+   :choice/about [sg.flybot.lasagna.sync.client-view/from-saved sg.flybot.lasagna.sync.client-view/order-to-save sg.flybot.lasagna.sync.client-view/restore sg.flybot.lasagna.sync.client-view/to-save sg.flybot.lasagna.sync.client-view/view]
+   :choice/choice "The view of a subscription, which is what gets saved, then has an extra field, :order, listing the ids of the edits in the order they were made. The edits themselves stay a map from id to edit. With 8 or fewer there is no such field, and the order rests on the store giving the map back in the order it was written. A store of the application's own that does not keep the order of small maps can therefore still mix them up. The field is now documented for `view`, so programs that read or save views may come to rely on it, and have to keep it when they copy or convert a view."
+   :choice/number "choice-103"
+   :choice/others ["Always add the list of ids, however few edits there are, so that the order never depends on the store" "Give each edit a running number or time of its own, and sort by it when they are loaded or resent" "Save the edits as a list of id and edit pairs in place of a map"]
+   :choice/question "When a client has more than 8 unanswered edits, how is their order kept in the data it saves, so that it is still known after a restart?"
+   :choice/state :stands
+   :choice/ticket "1-60"
+   :choice/why "A map of more than 8 entries loses its order when it is written as text and read again. The mend's note says that a view with 8 or fewer stays as before, and that the edits are still a map, so that the code which saves, restores and resends them needs no change."}
 
   {:choice/id #uuid "2dde4af9-6194-499c-802a-e944b479ed50"
    :choice/about [sg.flybot.lasagna.sync/handle]

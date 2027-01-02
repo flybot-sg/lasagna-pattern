@@ -1,27 +1,94 @@
 (ns sg.flybot.lasagna.sync.client-view
   "What a client holds of its subscriptions, as plain data: the view of each, how a server message changes it, which changes are pending, and which views are stale. Pure: it is given a client or a view, and answers a client, a view or a message. It knows no `Replica` or `ViewDelta`: where a delta is to be merged or patched, or a state digested, it is given a function that does it. Sending, waiting and storing are for its callers, see `sync.connection`.")
 
+(defn- order-to-save
+  "The change ids of `pending` in order, where a map of so many loses its
+   order when it is written and read again: over 8. Else nil."
+  {:examples {[nil] nil
+              [{:c2 1 :c1 2}] nil
+              [(apply array-map (range 16))] nil
+              [(apply array-map (range 18))] [0 2 4 6 8 10 12 14 16]}}
+  [pending]
+  (when (< 8 (count pending)) (vec (keys pending))))
+
+(defn- to-save
+  "View `v` as it can be written and read again: with `:order` where its
+   pending changes would lose theirs (see `order-to-save`)."
+  {:examples {[nil] nil
+              [{:version 1 :result 2}] {:version 1 :result 2}
+              [{:pending {:c1 1}}] {:pending {:c1 1}}
+              [{:pending (apply array-map (range 18))}]
+                {:pending (apply array-map (range 18))
+                 :order [0 2 4 6 8 10 12 14 16]}}}
+  [v]
+  (if-let [order (order-to-save (:pending v))]
+    (assoc v :order order)
+    v))
+
 (defn view
   "The client's view of subscription `id`.
 
    - `:view` mode: `{:version :result}`
    - `:replica` mode: `{:mode :replica :version :state :pending :acked}`,
      where `:state` is the confirmed replica state and `:pending` the local
-     changes not yet acked, `{change-id delta}`. `:acked`, absent when empty,
+     changes not yet acked, `{change-id delta}`, iterated in the order they
+     were made, however many there are. `:acked`, absent when empty,
      holds in the same form the changes that were acked before the server
      sent what they made, while a pending change that touches one of the
      same paths may be built on them. They are shown, but never sent again
 
    Plus `:error` when the last message was an error and `:stale? true` when
-   a push did not match the version held and a `resync` is needed."
+   a push did not match the version held and a `resync` is needed.
+
+   Over 8 pending changes come with `:order`, their ids in the order they
+   were made: a map of so many loses its order when it is saved as text and
+   read again, and `restore` puts it back by that."
   [c id]
-  (get-in c [:sg.flybot.lasagna.sync/views id]))
+  (to-save (get-in c [:sg.flybot.lasagna.sync/views id])))
+
+(defn- ordered
+  "The map of `entries`, `[key value]` pairs with distinct keys, that is
+   iterated in their order, however many there are. Taking a key out of it
+   keeps the order of the others; adding one may not, see `made-after`."
+  {:examples {[[[:c2 1] [:c1 2]]] {:c2 1 :c1 2} [[]] {}}}
+  [entries]
+  (apply array-map (mapcat identity entries)))
+
+(defn- in-order
+  "The entries of `pending` in the order of the change ids `order`. An id that
+   is not pending is left out; a change that `order` does not name comes last."
+  {:examples {[{:c1 1 :c2 2} [:c2 :c1]] [[:c2 2] [:c1 1]]
+              [{:c1 1 :c2 2} [:c2 :gone]] [[:c2 2] [:c1 1]]
+              [{} []] []
+              [(into (hash-map) (map vec (partition 2 (range 18))))
+               [0 2 4 6 8 10 12 14 16]]
+                [[0 1] [2 3] [4 5] [6 7] [8 9] [10 11] [12 13] [14 15]
+                 [16 17]]}}
+  [pending order]
+  (concat (keep (fn [id] (find pending id)) order)
+          (remove (comp (set order) key) pending)))
+
+(defn- from-saved
+  "View `v`, as `to-save` answered it, as the client holds it: its pending
+   changes in the order they were made, and no `:order` beside them."
+  {:examples {[nil] nil
+              [{:version 1 :result 2}] {:version 1 :result 2}
+              [{:pending {:c1 1}}] {:pending {:c1 1}}
+              [{:pending {:c1 1 :c2 2} :order [:c2 :c1]}] {:pending {:c2 2
+                                                                     :c1 1}}}}
+  [{:keys [pending order] :as v}]
+  (if order
+    (-> v
+        (assoc :pending (ordered (in-order pending order)))
+        (dissoc :order))
+    v))
 
 (defn restore
   "Put back a view of subscription `id` saved earlier (see `view`), e.g.
-   from a `Store` after a restart."
+   from a `Store` after a restart. Its pending changes are again in the order
+   they were made."
   [c id v]
-  (assoc-in c [:sg.flybot.lasagna.sync/views id] v))
+  (assoc-in c [:sg.flybot.lasagna.sync/views id] (from-saved v)))
 
 (defn forget
   "Drop the client's view of subscription `id`."
@@ -45,16 +112,32 @@
   [merged {:keys [state pending acked]}]
   (reduce merged (reduce merged state (vals acked)) (vals pending)))
 
+(defn- made-after
+  "The entries of `pending`, in order, with `delta` under `change-id` made
+   after them. A change that is pending already keeps its place."
+  {:examples {[{:c2 1} :c1 2] [[:c2 1] [:c1 2]]
+              [{:c2 1 :c1 2} :c2 3] [[:c2 3] [:c1 2]]
+              [nil :c1 2] [[:c1 2]]
+              [(apply array-map (range 16)) 16 17] [[0 1] [2 3] [4 5] [6 7]
+                                                    [8 9] [10 11] [12 13]
+                                                    [14 15] [16 17]]}}
+  [pending change-id delta]
+  (if (contains? pending change-id)
+    (seq (assoc pending change-id delta))
+    (concat pending [[change-id delta]])))
+
 (defn with-pending
   "Client `c` with local change `delta` of subscription `id` pending under
-   `change-id`, and the message that tells the server of it. Returns `[client
-   message]`."
+   `change-id`, after those made before it, and the message that tells the
+   server of it. Returns `[client message]`."
   {:examples
      {[{:sg.flybot.lasagna.sync/views {:s {:state 1 :pending {}}}} :s :c1 2]
         [{:sg.flybot.lasagna.sync/views {:s {:state 1 :pending {:c1 2}}}}
          {:type :change :sub :s :change-id :c1 :delta 2}]}}
   [c id change-id delta]
-  [(assoc-in c [:sg.flybot.lasagna.sync/views id :pending change-id] delta)
+  [(update-in c
+              [:sg.flybot.lasagna.sync/views id :pending]
+              (fn [pending] (ordered (made-after pending change-id delta))))
    {:type :change :sub id :change-id change-id :delta delta}])
 
 (defn snapshot-received
