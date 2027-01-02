@@ -94,6 +94,16 @@
    :choice/ticket "1-58"
    :choice/why "The ruling says only that the error goes to :on-store-error. The mend gives it the type the stores already use for their own errors, whatever was thrown."}
 
+  {:choice/id #uuid "0a898aed-de33-4adb-97d4-7cd5da082214"
+   :choice/about [sg.flybot.lasagna.sync.lww/id-problem sg.flybot.lasagna.sync.lww/removed-with?]
+   :choice/choice "Yes, if the same change removes the entity, or something that contains it, with a time stamp no earlier than that of the id's removal. If the entity's removal is stamped earlier, or comes in a separate change, the whole change is refused, even if the server already holds the entity as removed."
+   :choice/number "choice-148"
+   :choice/others ["Accept it whenever the same change removes the entity, whatever the time stamps" "Also look at what the server holds, and accept it when the entity is already removed there" "Refuse every removal of an id attribute, since removing the entity is enough"]
+   :choice/question "May a client's change remove an entity's id attribute when the same change also removes the entity itself?"
+   :choice/state :stands
+   :choice/ticket "2-98"
+   :choice/why "The ruling refuses a removal of the id attribute \"alone\" without saying what counts as alone. The mend's reasoning is that the id then goes with its entity and its removal takes away nothing more, while with an earlier removal an entity written again in between would lose only its id. The check is given the change and not the server's state."}
+
   {:choice/id #uuid "0ba5ca94-70a4-47eb-9160-72d0bd11ad26"
    :choice/about [sg.flybot.lasagna.remote.http/make-handler sg.flybot.lasagna.remote.http/outcome]
    :choice/choice "The calling thread does all the work. The handler computes the whole response just as in the one-argument way and calls respond before it returns. A slow query or write therefore holds a server thread as long as before, even with :async? true. The application's api-fn is still a function of the request alone that returns its data directly. It is not given respond and raise, and has no way to answer later. The documentation says that both ways can be used, but not that the async one blocks."
@@ -843,6 +853,26 @@
    :choice/state :stands
    :choice/ticket "2-79"
    :choice/why "Those who ruled did not settle what the send itself should do. The mend's note says that the connection already handles a :reject and an :error from the server, by rolling back the change or ending the new subscription and calling the callback, so an answer in the server's place needs no change there."}
+
+  {:choice/id #uuid "9c6f91e7-cd6c-424d-93a8-811772e14764"
+   :choice/about [sg.flybot.lasagna.sync.lww/gone-paths sg.flybot.lasagna.sync.lww/id-problem sg.flybot.lasagna.sync.lww/validate-delta]
+   :choice/choice "It is refused as :invalid-delta, and with it everything else in the same change. The old form of such a removal marks every field of every entity as removed, the id included, and not the entity itself. This is now taken for a removal of the id alone. The user's removal is therefore undone once the server answers, and the error speaks only of the id. Removing a single entity already had the new form and still works. Neither the documentation nor the error mentions older clients."
+   :choice/number "choice-146"
+   :choice/others ["Accept the old form when the change removes every field the server holds of the entity" "Refuse it with an error that says the client has to be updated" "Turn the old form into a removal of the entity when it arrives or when a saved change is loaded"]
+   :choice/question "What happens when a client that is not yet updated, or a change saved offline before the update, removes a whole collection or a map that contains one?"
+   :choice/state :stands
+   :choice/ticket "2-98"
+   :choice/why "The ruling refuses a removal of the id attribute alone. The mend's note says that for an entity of only an id, the old form is \"the very delta that is now refused\", so it changes what replicas send from now on and makes no exception for changes already made."}
+
+  {:choice/id #uuid "9e943ad0-57b2-424d-b3e4-c0ae04be63ad"
+   :choice/about [sg.flybot.lasagna.sync.lww/diff-walk sg.flybot.lasagna.sync.lww/gone-paths sg.flybot.lasagna.sync.lww/replaced-leaves]
+   :choice/choice "The entity as a whole, for every entity their copy held. Fields they were never sent, or that others wrote earlier without their knowing, are removed too, where before they stayed. Entities their copy did not hold are not touched, so the collection need not be empty afterwards. The same holds when the server finds the collection gone from its source."
+   :choice/number "choice-147"
+   :choice/others ["Leave the id out of the removed fields, so that fields the person never saw stay with their entity" "Put one removal on the collection itself, so that entities the person never saw go too, which validate now refuses from clients" "Remove the fields the copy held, as before, and add a removal of the entity only where it has no field but its id"]
+   :choice/question "When someone removes a whole collection, or a map that contains one, what is removed of each entity: only the fields their copy held, or the entity as a whole?"
+   :choice/state :stands
+   :choice/ticket "2-98"
+   :choice/why "The replica's own removals have to pass the new check, which lets an id go only with its entity. Removing a single entity already worked this way, and the documentation says that it also removes attributes the deleting replica never saw."}
 
   {:choice/id #uuid "9e9b1fc3-fa67-4dfb-aa31-8f18622ae112"
    :choice/about [sg.flybot.lasagna.pattern.impl/take-length]

@@ -895,3 +895,53 @@
                                         #{}))
                    {[:posts {:id 1} :id] {:value 1 :hlc [0 0] :actor "s"}
                     [:posts {:id 1} :tags] {:set {} :hlc [0 0] :actor "s"}}))))
+
+#?(:clj (t/deftest replaced-leaves-kept-1
+          (t/is (= (let [r (replica {:actor "c"
+                                     :collections {[:posts] :post/id}
+                                     :now (constantly 1700000000000)})
+                         s (sync/empty-state r)
+                         d (sync/local-delta r
+                                             s
+                                             (update (sync/as-data r s)
+                                                     :posts
+                                                     conj
+                                                     {:post/id {:org 1 :n 2}
+                                                      :title "x"}))]
+                     (let [v (sync/validate r d)]
+                       (or (get-in v [:error :type]) v)))
+                   :invalid-delta))))
+
+#?(:clj (t/deftest replaced-leaves-kept-2
+          (t/is
+            (= (let [r (replica {:actor "c"
+                                 :collections {[:board :posts] :id}
+                                 :now (constantly 1700000000000)})
+                     cell (fn [v] {:value v :hlc [1000 0] :actor "s"})
+                     s (sync/merge-delta r
+                                         (sync/empty-state r)
+                                         {[:board :name] (cell "b")
+                                          [:board :posts {:id 1} :id] (cell 1)
+                                          [:board :posts {:id 1} :title]
+                                            (cell "a")})]
+                 (sync/delta-paths
+                   r
+                   (sync/local-delta r s (dissoc (sync/as-data r s) :board))))
+               #{[:board :posts {:id 1}] [:board :name]}))))
+
+#?(:clj
+     (t/deftest replaced-leaves-kept-3
+       (t/is
+         (= (let [r (replica {:actor "c"
+                              :collections {[:posts] :id}
+                              :now (constantly 1700000000000)})
+                  cell (fn [v] {:value v :hlc [1000 0] :actor "s"})
+                  known {[:posts {:id 1} :id] (cell 1)
+                         [:posts {:id 1} :title] (cell "a")}
+                  s (sync/merge-delta r (sync/empty-state r) known)
+                  server
+                    (sync/merge-delta r s {[:posts {:id 1} :hidden] (cell "h")})
+                  d (sync/local-delta r s (dissoc (sync/as-data r s) :posts))]
+              (mapv #(into {} %)
+                (:posts (sync/as-data r (sync/merge-delta r server d)))))
+            []))))

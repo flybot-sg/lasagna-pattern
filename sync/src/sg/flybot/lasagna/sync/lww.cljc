@@ -472,10 +472,73 @@
       (mapcat (fn [[k child]] (leaves-of collections (conj path k) child)) v)
       [[path v]])))
 
+(defn- gone-paths
+  "The paths to put a tombstone on when all of `v`, stored data at `path`, is
+   removed: each entity of a declared collection in it, which also removes what
+   is in the entity, and each leaf outside of those."
+  {:examples
+     {[{[:posts] :id} [:posts] {{:id 1} {:id 1 :t "a"} {:id 2} {:id 2}}]
+        (fn [paths] (= #{[:posts {:id 1}] [:posts {:id 2}]} (set paths)))
+      ;; a collection in a map that is removed
+      [{[:board :posts] :id} [:board]
+       {:name "b" :posts {{:id 1} {:id 1 :t "a"}}}]
+        (fn [paths] (= #{[:board :name] [:board :posts {:id 1}]} (set paths)))
+      ;; a collection inside an entity of another
+      [{[:posts] :id [:posts {:id 1} :notes] :id} [:posts {:id 1} :notes]
+       {{:id 7} {:id 7 :n 1}}]
+        [[:posts {:id 1} :notes {:id 7}]]
+      [{[:posts] :id [:posts {:id 1} :notes] :id} [:posts]
+       {{:id 1} {:id 1 :notes {{:id 7} {:id 7 :n 1}}}}]
+        [[:posts {:id 1}]]
+      [{[:posts] :id} [:posts] {}] empty?
+      ;; no collection
+      [{} [:a] {:b {:c 1}}] [[:a :b :c]]
+      [{} [:a] 1] [[:a]]}}
+  [collections path v]
+  (cond (not (container? collections path v)) [path]
+        (contains? collections path) (map #(conj path %) (keys v))
+        :else (mapcat (fn [[k child]]
+                        (gone-paths collections (conj path k) child))
+                v)))
+
+(defn- replaced-leaves
+  "`[[path value-or-::gone] ...]` for what differs at `path` between `before`,
+   stored data, and `after`, normalized, where at most one of them is a
+   container or either is `::absent`: the leaves of `after` that `before` does
+   not have, and what of `before` is gone (see `gone-paths`)."
+  {:examples {[{} [:a] 1 2] [[[:a] 2]]
+              [{} [:a] 1 ::absent] [[[:a] ::gone]]
+              [{} [:a] ::absent {:b 1}] [[[:a :b] 1]]
+              [{} [:a] 1 {:b 1}] [[[:a :b] 1] [[:a] ::gone]]
+              [{} [:a] {:b 1} 2] [[[:a] 2] [[:a :b] ::gone]]
+              ;; a collection that is removed: its entity, not the leaves of that
+              [{[:posts] :id} [:posts] {{:id 1} {:id 1 :t "a"}} ::absent]
+                [[[:posts {:id 1}] ::gone]]
+              [{[:posts] :id} [:posts] ::absent {{:id 1} {:id 1}}]
+                [[[:posts {:id 1} :id] 1]]
+              [{[:posts] :id} [:posts] {} ::absent] []}}
+  [collections path before after]
+  (let [leaves
+          (fn [v]
+            (if (= ::absent v) {} (into {} (leaves-of collections path v))))
+        old (leaves before)
+        new (leaves after)
+        ;; `after` is no container here if `before` is one, so nothing in
+        ;; `before` is left
+        gone (if (container? collections path before)
+               (gone-paths collections path before)
+               (remove #(contains? new %) (keys old)))]
+    (concat (for [[p v] new
+                  :when (not (value/same-value? v (get old p ::absent)))]
+              [p v])
+            (for [p gone] [p ::gone]))))
+
 (defn- diff-walk
   "`[[path value-or-::gone] ...]` for the leaves that differ between `before`
    (stored data) and `after`. Identical subtrees are skipped, so the cost
-   follows what changed, not the size of the data."
+   follows what changed, not the size of the data. An entity of a declared
+   collection that is removed, by itself, with its collection or with a map
+   above that, is gone as one, not leaf by leaf."
   [collections path before after]
   (if (identical? before after)
     nil
@@ -514,20 +577,7 @@
                           (diff-walk collections (conj path k) b ::absent))))
                     before)
                   changes))
-            :else (let [old (if (= ::absent before)
-                              {}
-                              (into {} (leaves-of collections path before)))
-                        new (if (= ::absent after)
-                              {}
-                              (into {} (leaves-of collections path after)))]
-                    (concat (for [[p v] new
-                                  :when (not (value/same-value?
-                                               v
-                                               (get old p ::absent)))]
-                              [p v])
-                            (for [p (keys old)
-                                  :when (not (contains? new p))]
-                              [p ::gone])))))))
+            :else (replaced-leaves collections path before after)))))
 
 (defn- keyed-by-id
   "The value at `path` in `tree`, what a user or source has, or `::absent`,
@@ -1652,6 +1702,100 @@
                 "a :set cell adds only this actor's tags"))
           :else nil)))
 
+(defn- removed-with?
+  "Does `delta` remove something above `path`, no earlier than `cell`, its
+   tombstone at `path`? Then `cell` removes nothing that this does not."
+  {:examples {[{[:posts {:id 1}] {:deleted true :hlc [5 0] :actor "c"}}
+               [:posts {:id 1} :id] {:deleted true :hlc [5 0] :actor "c"}]
+                true
+              [{[:posts {:id 1}] {:deleted true :hlc [6 0] :actor "c"}}
+               [:posts {:id 1} :notes {:id 7} :id]
+               {:deleted true :hlc [5 0] :actor "c"}]
+                true
+              ;; an entity written again between the two would lose its id alone
+              [{[:posts {:id 1}] {:deleted true :hlc [4 0] :actor "c"}}
+               [:posts {:id 1} :id] {:deleted true :hlc [5 0] :actor "c"}]
+                false
+              [{[:posts {:id 1} :id] {:deleted true :hlc [5 0] :actor "c"}}
+               [:posts {:id 1} :id] {:deleted true :hlc [5 0] :actor "c"}]
+                false
+              [{[:posts {:id 2}] {:deleted true :hlc [5 0] :actor "c"}}
+               [:posts {:id 1} :id] {:deleted true :hlc [5 0] :actor "c"}]
+                false
+              ;; not a cell that a client may send
+              [{[:posts {:id 1}] {:deleted true :hlc "now" :actor "c"}}
+               [:posts {:id 1} :id] {:deleted true :hlc [5 0] :actor "c"}]
+                false}}
+  [delta path cell]
+  (boolean (some (fn [i]
+                   (let [above (get delta (subvec path 0 i))]
+                     (and (:deleted above)
+                          (hlc? (:hlc above))
+                          (not (wins? cell above)))))
+                 (range (count path)))))
+
+(defn- id-problem
+  "Why a client may not send `cell` at `path`, one of `delta`, for the sake of
+   an entity's id, or nil: in a declared collection the id attribute is the id
+   in the path, so a cell there makes that very value, and none is below it. It
+   is removed only with its entity, see `removed-with?`. An attribute of the
+   same name deeper in the entity, or outside declared collections, is no id.
+   `path` and `cell` are such that `path-problem` and `cell-problem` find
+   nothing wrong with them."
+  {:examples
+     {[{[:posts] :id} {} [:posts {:id 5} :id] {:value 5}] nil
+      [{[:posts] :id} {} [:posts {:id 5} :id] {:value 1}]
+        "the :id of an entity is the id in its path"
+      [{[:posts] :id} {} [:posts {:id 5} :id] {:value "5"}]
+        "the :id of an entity is the id in its path"
+      [{[:posts] :id} {} [:posts {:id 5} :id] {:value nil}]
+        "the :id of an entity is the id in its path"
+      ;; removed alone, also where the id is nil
+      [{[:posts] :id} {} [:posts {:id 5} :id]
+       {:deleted true :hlc [5 0] :actor "c"}]
+        "the :id of an entity is the id in its path"
+      [{[:posts] :id} {} [:posts {:id nil} :id]
+       {:deleted true :hlc [5 0] :actor "c"}]
+        "the :id of an entity is the id in its path"
+      ;; removed with its entity
+      [{[:posts] :id} {[:posts {:id 5}] {:deleted true :hlc [5 0] :actor "c"}}
+       [:posts {:id 5} :id] {:deleted true :hlc [5 0] :actor "c"}]
+        nil
+      ;; another id is none, also where the entity is removed
+      [{[:posts] :id} {[:posts {:id 5}] {:deleted true :hlc [5 0] :actor "c"}}
+       [:posts {:id 5} :id] {:value 1 :hlc [5 0] :actor "c"}]
+        "the :id of an entity is the id in its path"
+      ;; below it
+      [{[:posts] :id} {} [:posts {:id 5} :id :id] {:value 5}]
+        "the :id of an entity is the id in its path"
+      ;; the entity itself, and its other attributes
+      [{[:posts] :id} {} [:posts {:id 5}] {:deleted true}] nil
+      [{[:posts] :id} {} [:posts {:id 5} :title] {:value "a"}] nil
+      [{[:posts] :id} {} [:posts {:id 5} :author :id] {:value 1}] nil
+      ;; a collection inside an entity of another
+      [{[:posts] :id [:posts {:id 1} :notes] :id} {}
+       [:posts {:id 1} :notes {:id 7} :id] {:value 7}]
+        nil
+      [{[:posts] :id [:posts {:id 1} :notes] :id} {}
+       [:posts {:id 1} :notes {:id 7} :id] {:value 1}]
+        "the :id of an entity is the id in its path"
+      ;; not declared
+      [{} {} [:posts {:id 5} :id] {:value 1}] nil}}
+  [collections delta path cell]
+  (some
+    (fn [[c id-key]]
+      (let [n (count c)]
+        (when (and (< (inc n) (count path))
+                   (= c (subvec path 0 n))
+                   (= id-key (nth path (inc n)))
+                   (not (if (:deleted cell)
+                          (removed-with? delta path cell)
+                          (and (= (+ 2 n) (count path))
+                               (value/same-value? (cell-value cell)
+                                                  (get (nth path n) id-key))))))
+          (str "the " (pr-str id-key) " of an entity is the id in its path"))))
+    collections))
+
 (defn- validate-delta
   {:examples {[{} {} 60000 (constantly 1700000000000)
                {[:title] {:value "a" :hlc [1700000000000 0] :actor "x"}}]
@@ -1660,16 +1804,18 @@
   (let [bad (fn [msg] {:error {:type :invalid-delta :message msg}})]
     (if-not (map? delta)
       (bad "a delta is a map of path to cell")
-      (let [problem (some (fn [[path cell]]
-                            (when-let [p (or (path-problem collections path)
-                                             (cell-problem
-                                               types
-                                               path
-                                               (= (vec path)
-                                                  (entity-of collections path))
-                                               cell))]
-                              (str (pr-str path) ": " p)))
-                          delta)
+      (let [problem
+              (some
+                (fn [[path cell]]
+                  (when-let [p (or (path-problem collections path)
+                                   (cell-problem
+                                     types
+                                     path
+                                     (= (vec path) (entity-of collections path))
+                                     cell)
+                                   (id-problem collections delta path cell))]
+                    (str (pr-str path) ": " p)))
+                delta)
             actors (set (map :actor (vals delta)))]
         (cond problem (bad problem)
               (< 1 (count actors)) (bad "a change comes from one actor")
@@ -2153,7 +2299,9 @@
    segments, have cells at or above a collection, address an entity other
    than by `{id-key v}`, mix actors, put another actor's entries in a
    `:counter` or `:set`, give a `:counter` a `:since`, or are stamped too far
-   ahead.
+   ahead. It also refuses those that would make the id attribute of an entity
+   in a declared collection anything other than the id in its path: another
+   value, a removal of that attribute alone, or a write below it.
 
    `restrict` keeps a cell only where the subscriber's tree shows an equal
    value: for a `:counter` its total, for a `:set` its elements. Elsewhere
