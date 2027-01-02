@@ -114,11 +114,36 @@
                   (cond-> {:type :resumed :sub id :version (:version sub)}
                     replica? (assoc :digest d)))))))))
 
+(defn- taken-up
+  "Subscription `sub` as it is when its client asks for it again with `asked`:
+   on the new tree, no longer detached, and with no error counted as told, so
+   that the client is told the one its pattern gives now though it is the same
+   again. The last result and its version are kept."
+  {:examples
+     {[{:version 7 :result {'n 1} :data {:n 1} :error {:type :unavailable}}
+       {:data {:n 2} :retry true}]
+        {:version 7 :result {'n 1} :data {:n 2} :retry? true}
+      [{:version 7 :result nil :data {:n 1} :error {:type :match-failure}}
+       {:data {:n 1}}]
+        {:version 7 :result nil :data {:n 1} :retry? false}
+      [{:version 7 :result {'n 1} :data {:n 1} :retry? true :detached-at 5}
+       {:data {:n 1}}]
+        {:version 7 :result {'n 1} :data {:n 1} :retry? false}
+      [{:mode :replica :version 1 :data {:a 1} :detached-at 5}
+       {:data {:a 2} :retry true}]
+        {:mode :replica :version 1 :data {:a 2} :retry? true}}}
+  [sub {:keys [data retry]}]
+  (-> sub
+      (assoc :data data
+             :retry? (boolean retry))
+      (dissoc :detached-at :error)))
+
 (defn resubscribed
   "Existing subscription `id` taken up again by a client that `msgs` bring up
    to date (see `resume`). A `:view` subscription follows its new tree at
    once: `difference` is what `sync.result` is given, `record` as for
-   `recorded`."
+   `recorded`. Where its pattern gives an error now, that `:error` comes after
+   `:resumed`, also when the client was told the same before."
   {:examples {[nil nil
                {:sg.flybot.lasagna.sync/subs
                   {:s {:mode :replica :version 1 :data {:a 1} :detached-at 5}}}
@@ -134,13 +159,8 @@
                 [{:sg.flybot.lasagna.sync/subs
                     {:s {:mode :replica :version 1 :data {:a 1} :retry? false}}}
                  [{:type :resumed :sub :s :version 1 :digest "d"}]]}}
-  [difference record reg id {:keys [data retry]} msgs]
-  (let [reg (update-in reg
-                       [:sg.flybot.lasagna.sync/subs id]
-                       #(-> %
-                            (assoc :data data
-                                   :retry? (boolean retry))
-                            (dissoc :detached-at)))]
+  [difference record reg id asked msgs]
+  (let [reg (update-in reg [:sg.flybot.lasagna.sync/subs id] taken-up asked)]
     (if (sg.flybot.lasagna.sync.subscription/replica?
           (get-in reg [:sg.flybot.lasagna.sync/subs id]))
       [reg msgs]

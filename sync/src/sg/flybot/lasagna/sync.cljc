@@ -763,8 +763,13 @@
                   reconnecting. If the subscription that gave it still
                   exists with the same pattern, mode and scope, and its
                   history reaches back, the client gets the pushes it missed
-                  and a `:resumed` message instead of a snapshot. Otherwise
-                  it is a new subscription, which needs a `:start`.
+                  and a `:resumed` message instead of a snapshot. Where the
+                  pattern of a `:view` subscription answers an error now,
+                  e.g. `:unavailable`, that `:error` follows `:resumed`,
+                  also when the client was told the same before, and with
+                  `:retry` or without; only `notify` leaves an unchanged
+                  error unsaid. Otherwise it is a new subscription, which
+                  needs a `:start`.
    - `:retry`   — true when the client sends again a subscription or
                   change answered `:unavailable`, as `sync.connection`
                   does. A `:replica` subscription whose tree cannot be

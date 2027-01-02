@@ -2994,3 +2994,66 @@
                       (boolean (re-find #"(?i)integer|whole number" t))
                       (vec (keys (:sg.flybot.lasagna.sync/subs reg)))])
                    [1 :error :s true true []]))))
+
+#?(:clj (t/deftest subscribe-kept-4
+          (t/is
+            (= (let [down (atom false)
+                     data #(if @down (throw (ex-info "down" {})) {:n 1})
+                     [r _] (subscribe (registry {:on-unavailable (fn [_ _])})
+                                      :s
+                                      {:pattern '{:n ?n} :data data :start 7})
+                     _ (reset! down true)
+                     [r _] (notify r)]
+                 (second
+                   (subscribe r :s {:pattern '{:n ?n} :data data :version 7})))
+               [{:type :resumed :sub :s :version 7}
+                {:type :error
+                 :sub :s
+                 :error {:type :unavailable :message "Data unavailable"}}]))))
+
+#?(:clj (t/deftest subscribe-kept-5
+          (t/is
+            (= (let [down (atom false)
+                     data #(if @down (throw (ex-info "down" {})) {:n 1})
+                     [r _] (subscribe (registry {:on-unavailable (fn [_ _])})
+                                      :s
+                                      {:pattern '{:n ?n} :data data :start 7})
+                     _ (reset! down true)
+                     [r _] (notify r)]
+                 (second
+                   (subscribe
+                     r
+                     :s
+                     {:pattern '{:n ?n} :data data :version 7 :retry true})))
+               [{:type :resumed :sub :s :version 7}
+                {:type :error
+                 :sub :s
+                 :error {:type :unavailable :message "Data unavailable"}}]))))
+
+#?(:clj
+     (t/deftest subscribe-kept-6
+       (t/is
+         (= (let [db (atom {:kind :a :n 1})
+                  data #(deref db)
+                  pattern '{:kind :a :n ?n}
+                  [r _] (subscribe (registry)
+                                   :s
+                                   {:pattern pattern :data data :start 7})
+                  _ (reset! db {:kind :b :n 2})
+                  [r told] (notify r)
+                  told (vec told)]
+              {:told told
+               :asked-again
+                 (second
+                   (subscribe r :s {:pattern pattern :data data :version 7}))})
+            {:told [{:type :error
+                     :sub :s
+                     :error {:type :match-failure
+                             :message "Predicate fail"
+                             :path [:kind]}}]
+             :asked-again [{:type :resumed :sub :s :version 7}
+                           {:type :error
+                            :sub :s
+                            :error {:type :match-failure
+                                    :message "Predicate fail"
+                                    :path [:kind]}}]}))))

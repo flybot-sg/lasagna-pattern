@@ -441,6 +441,16 @@
    :choice/ticket "1-12"
    :choice/why "The ruling asks for the path of the opaque element, which is known when it is among the items. For the other case it names no place, and the mend uses the position where the comparison was made."}
 
+  {:choice/id #uuid "9ec28c5c-4cbe-4115-b07e-447b7f9fdd5c"
+   :choice/about [sg.flybot.lasagna.sync.resumption/resubscribed sg.flybot.lasagna.sync/subscribe]
+   :choice/choice "Both, as separate messages: first the updates it missed and :resumed, then the :error. The :resumed message therefore does not mean that the query works now or that the data held is current. A client that takes it for success must be ready for an error right behind it, and nothing in :resumed says that one is coming. This order is now documented."
+   :choice/number "choice-84"
+   :choice/others ["Put the error into the :resumed message, so that one message tells both" "Send the error before :resumed" "Send the missed updates and then the error alone, without :resumed"]
+   :choice/question "When a client takes a live query up again but the query gives an error now, is it still told that it has resumed, or only that there is an error?"
+   :choice/state :stands
+   :choice/ticket "1-53"
+   :choice/why "The ruling keeps the promised missed updates and :resumed, and puts the error after them, as was already done when the client had not been told of the error before. The client thus keeps its last result and version while it learns that the query fails now."}
+
   {:choice/id #uuid "9f401658-5ebb-4f80-b241-f696176894fa"
    :choice/about [sg.flybot.lasagna.pattern.impl/compile-pattern sg.flybot.lasagna.pattern.impl/match-fn sg.flybot.lasagna.pattern.schema/wrap-with-schema-filter]
    :choice/choice "Not by default. compile-pattern still leaves the object untrimmed in the result, and the caller must realize it and then call restrict-vars, or pass the new option :source, a function that says what stands for the object. Nothing warns a caller who does neither. The option is documented, so others may come to rely on it, while the function match-fn passes for it is marked as not part of the documentation."
@@ -633,6 +643,16 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/state :stands
    :choice/ticket "1-23"
    :choice/why "The ruling speaks of a non-success status without saying where success ends. The mend's note says that a redirect was decoded as if it were the answer."}
+
+  {:choice/id #uuid "d4fe49af-2582-471d-af6c-c860f2e27014"
+   :choice/about [sg.flybot.lasagna.sync.resumption/resubscribed sg.flybot.lasagna.sync.resumption/taken-up sg.flybot.lasagna.sync/subscribe]
+   :choice/choice "Yes, every time it asks to take the subscription up again, whether it marks the request as a retry or is simply reconnecting, and for every kind of error, not only for data that is unavailable. A client that reconnects often therefore hears the same unchanged error each time. Only updates the server sends by itself after a data change still leave an unchanged error unsaid. This is now documented for `subscribe`, so clients may come to rely on it."
+   :choice/number "choice-83"
+   :choice/others ["Leave the error unsaid, but mark the :resumed message to show that the earlier error still holds" "Repeat only an :unavailable error, which the client is expected to retry, and leave other unchanged errors unsaid" "Repeat the error only when the client marks the request as a retry"]
+   :choice/question "When a client reconnects to a live query and the query still gives the same error the client was told before (the data cannot be read, or the pattern does not match), is it told that error again?"
+   :choice/state :stands
+   :choice/ticket "1-53"
+   :choice/why "The promises did not say what follows a resume when the data still cannot be read. The ruling went by likeness to a resume where the client had not been told before, to a repeated first request and to a resync, which all answer the error. The mend forgets the error told before whenever a subscription is taken up again, without looking at the retry mark or the kind of error."}
 
   {:choice/id #uuid "d87c0770-829f-4915-a942-a3fe87e2cd5e"
    :choice/about [sg.flybot.lasagna.sync.evaluation/compile-opts sg.flybot.lasagna.sync.evaluation/error-value? sg.flybot.lasagna.sync.evaluation/refusal]
