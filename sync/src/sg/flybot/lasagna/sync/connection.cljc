@@ -54,11 +54,13 @@
     "The pure client's view of subscription `id` (see `sync/view`), or nil.")
   (data [conn id]
     "Data of `:replica` subscription `id`, pending changes included.")
-  (subscribe! [conn id pattern listener cb] [conn id pattern opts listener cb]
+  (subscribe! [conn id pattern listener cb]
+              [conn id pattern opts listener cb]
     "Subscribe `id` to `pattern`. `cb` gets the first result or an error,
-     once; `listener` gets every later change. An `:unavailable` error is
-     not passed on: the subscription is sent again, with backoff, and what
-     the client holds stays.
+     once; `listener` gets every later change, and an error; once the error
+     has ended it gets the result again, also when that is as before. An
+     `:unavailable` error is not passed on: the subscription is sent again,
+     with backoff, and what the client holds stays.
 
      `opts`: `{:mode :replica :scope [...]}` for a replica subscription
      (default `:view` mode).")
@@ -73,7 +75,8 @@
   (unsubscribe! [conn id cb]
     "Stop subscription `id`. `cb` gets `{:result id}` once the message is
      sent.")
-  (change! [conn id f cb] [conn id f opts cb]
+  (change! [conn id f cb]
+           [conn id f opts cb]
     "Edit `:replica` subscription `id`: `f` turns its data (see `data`) into
      the new data, and must be pure. The change shows in the listener at
      once. `cb` gets `{:result change-id}` when the server acks it, or
@@ -84,6 +87,11 @@
      changes nothing calls `cb` with `{:result nil}` right away. A change
      that `:send` throws on, e.g. holding a value the transport cannot
      encode, is rolled back too, and `cb` gets `{:error {:type :send}}`.
+
+     An edit that cannot be made calls `cb` with an error right away, and
+     nothing is applied, kept pending or sent: `:type` `:not-replica` when
+     `id` is not a `:replica` subscription, `:no-snapshot` when its first
+     snapshot has not come yet, so that there is no data to edit.
 
      `opts`: `{:paths [...]}`, where `f` changes the data, so that only they
      are compared (see `sync/change`).")
@@ -166,14 +174,42 @@
             (evaluation/run pattern (sync/replica-data c id) (:run-opts state))
           :else {:result (:result v)})))
 
+(defn- next-delivered
+  "What the listener is to have been given last, where that was `delivered`
+   before and the current result is `result`: `result`, but for an error it
+   was given (see `after-error`) that still stands over an equal result, which
+   stays. `error` is the one the client's view holds now, or nil."
+  {:examples {[{:result 1} {:result 2} nil] {:result 2}
+              [{:result 1} {:result 1} nil] {:result 1}
+              [nil {:result 1} nil] {:result 1}
+              [{:error {:type :e} :over {:result 1}} {:result 1} nil] {:result
+                                                                         1}
+              [{:error {:type :e} :over {:result 1}} {:result 1} {:type :e}]
+                {:error {:type :e} :over {:result 1}}
+              [{:error {:type :e} :over {:result 1}} {:result 2} {:type :e}]
+                {:result 2}}}
+  [delivered result error]
+  (if (and (some? error)
+           (contains? delivered :over)
+           (value/same-value? result (:over delivered)))
+    delivered
+    result))
+
 (defn- deliver-changed!
   "Call the listener when the current result differs from the last one it
-   was given (`sync/same-value?`: byte arrays by their bytes)."
+   was given (`sync/same-value?`: byte arrays by their bytes). An error it was
+   given in between counts as a change once it no longer stands: the result is
+   then given again, also when it equals the one before the error."
   [conn id]
-  (let [[old new] (swap-vals!
-                    (::state conn)
-                    (fn [state]
-                      (assoc-in state [:delivered id] (current state id))))
+  (let [[old new] (swap-vals! (::state conn)
+                              (fn [state]
+                                (update-in state
+                                           [:delivered id]
+                                           next-delivered
+                                           (current state id)
+                                           (:error (client-view/view (:client
+                                                                       state)
+                                                                     id)))))
         result (get-in new [:delivered id])]
     (when-not (value/same-value? result (get-in old [:delivered id]))
       (when-let [listener (get-in new [:subs id :listener])]
@@ -247,35 +283,121 @@
   (send! conn {:type :unsubscribe :sub id})
   (cb {:result id}))
 
+(defn- change-refusal
+  "Why subscription `id` cannot be edited, as an error, or nil when it can:
+   given the `mode` it was subscribed with and the client's view `v` of it.
+   Only a snapshot gives a view its `:state`. Without one there is nothing to
+   edit, also when the view has a stale mark from an early push, or the result
+   of an earlier `:view` subscription by the same id."
+  {:examples
+     {[:s :replica {:mode :replica :version 1 :state {} :pending {}}] nil
+      [:s :replica
+       {:mode :replica :version 1 :state {} :pending {} :stale? true}]
+        nil
+      [:s :replica nil] {:type :no-snapshot
+                         :message "Subscription :s has no snapshot yet"}
+      [:s :replica {:stale? true}]
+        {:type :no-snapshot :message "Subscription :s has no snapshot yet"}
+      [[:user 1] :replica {:version 1 :result {:posts []}}]
+        {:type :no-snapshot
+         :message "Subscription [:user 1] has no snapshot yet"}
+      [:s nil {:version 1 :result {}}]
+        {:type :not-replica
+         :message "Subscription :s is not a :replica subscription"}
+      [:s nil nil] {:type :not-replica
+                    :message "Subscription :s is not a :replica subscription"}}}
+  [id mode v]
+  (cond (not= :replica mode) {:type :not-replica
+                              :message (str "Subscription "
+                                            (pr-str id)
+                                            " is not a :replica subscription")}
+        (not (contains? v :state))
+          {:type :no-snapshot
+           :message (str "Subscription " (pr-str id) " has no snapshot yet")}
+        :else nil))
+
+(defn- with-change
+  "The connection's `state` after an edit, and what is to be done, given what
+   `sync/change` answered: `[state {:send message}]`, with `cb` kept for the
+   server's answer, or `[state {:answer result}]`, for `cb` at once, when the
+   edit changed nothing."
+  {:examples {[{:client {:n 1} :changes {}} :c1 :cb
+               [{:n 2} {:type :change :change-id :c1}]]
+                [{:client {:n 2} :changes {:c1 :cb}}
+                 {:send {:type :change :change-id :c1}}]
+              [{:client {:n 1} :changes {}} :c1 :cb [{:n 1} nil]]
+                [{:client {:n 1} :changes {}} {:answer {:result nil}}]}}
+  [state change-id cb [client msg]]
+  (let [state (assoc state :client client)]
+    (if msg
+      [(assoc-in state [:changes change-id] cb) {:send msg}]
+      [state {:answer {:result nil}}])))
+
+(defn- edited
+  "The connection's `state` after `f` edits subscription `id`, and what is to
+   be done, as `with-change` answers it. An edit that is refused (see
+   `change-refusal`) changes nothing, does not call `f`, and has the error as
+   its `:answer`."
+  {:examples
+     {[{:client {:sg.flybot.lasagna.sync/views {}}
+        :subs {:s {:mode :replica}}
+        :changes {}} :s :c1 identity nil :cb]
+        [{:client {:sg.flybot.lasagna.sync/views {}}
+          :subs {:s {:mode :replica}}
+          :changes {}}
+         {:answer {:error {:type :no-snapshot
+                           :message "Subscription :s has no snapshot yet"}}}]
+      [{:client {:sg.flybot.lasagna.sync/views {}} :subs {} :changes {}} :s :c1
+       identity nil :cb]
+        [{:client {:sg.flybot.lasagna.sync/views {}} :subs {} :changes {}}
+         {:answer {:error
+                     {:type :not-replica
+                      :message
+                        "Subscription :s is not a :replica subscription"}}}]}}
+  [state id change-id f paths cb]
+  (let [c (:client state)]
+    (if-let [error (change-refusal id
+                                   (get-in state [:subs id :mode])
+                                   (client-view/view c id))]
+      [state {:answer {:error error}}]
+      (with-change
+        state
+        change-id
+        cb
+        (sync/change c id change-id (f (sync/replica-data c id)) paths)))))
+
 (defn- change*!
-  ([conn id f cb]
-   (change*! conn id f {} cb))
+  ([conn id f cb] (change*! conn id f {} cb))
   ([conn id f {:keys [paths]} cb]
-   (if-not (= :replica (get-in @(::state conn) [:subs id :mode]))
-     (cb {:error {:type :not-replica :message (str "Subscription " (pr-str id) " is not a :replica subscription")}})
-     (let [change-id (random-uuid)
-           msg       (volatile! nil)]
-       (swap! (::state conn)
-              (fn [state]
-                (let [c        (:client state)
-                      [c' m]   (sync/change c id change-id (f (sync/replica-data c id)) paths)]
-                  (vreset! msg m)
-                  (cond-> (assoc state :client c')
-                    m (assoc-in [:changes change-id] cb)))))
-       (if-let [m @msg]
-         (do (deliver-changed! conn id)
+   (let [change-id (random-uuid)
+         outcome (volatile! nil)]
+     (swap! (::state conn) (fn [state]
+                             (let [[state' o]
+                                     (edited state id change-id f paths cb)]
+                               (vreset! outcome o)
+                               state')))
+     (if-let [m (:send @outcome)]
+       (do (deliver-changed! conn id)
+           (persist! conn id)
+           ;; recovered here: a change that cannot be sent is rolled
+           ;; back, so the view never shows what the server will not get
+           (when-let [e (try (send! conn m)
+                             nil
+                             (catch #?(:clj Exception
+                                       :cljs :default)
+                               e
+                               e))]
+             (swap! (::state conn) #(-> %
+                                        (update :client
+                                                sync/receive
+                                                {:type :reject
+                                                 :sub id
+                                                 :change-id change-id})
+                                        (update :changes dissoc change-id)))
+             (deliver-changed! conn id)
              (persist! conn id)
-             ;; recovered here: a change that cannot be sent is rolled
-             ;; back, so the view never shows what the server will not get
-             (when-let [e (try (send! conn m) nil
-                               (catch #?(:clj Exception :cljs :default) e e))]
-               (swap! (::state conn) #(-> %
-                                          (update :client sync/receive {:type :reject :sub id :change-id change-id})
-                                          (update :changes dissoc change-id)))
-               (deliver-changed! conn id)
-               (persist! conn id)
-               (cb {:error {:type :send :message (ex-message e)}})))
-         (cb {:result nil}))))))
+             (cb {:error {:type :send :message (ex-message e)}})))
+       (cb (:answer @outcome))))))
 
 (defn- retry-later!
   "Run `f` after a delay that doubles each time for `k`, from the first of
@@ -375,6 +497,31 @@
   (boolean (and stale?
                 (or (= :resumed type) (and (= :push type) (not waiting?))))))
 
+(defn- after-error
+  "What the listener was last given, once it is given the server's `error`,
+   where that was `delivered` before: the error, and as `:over` the last
+   result given before it, also when another error came in between."
+  {:examples {[{:result 1} {:type :e}] {:error {:type :e} :over {:result 1}}
+              [nil {:type :e}] {:error {:type :e} :over nil}
+              [{:error {:type :e} :over {:result 1}} {:type :f}]
+                {:error {:type :f} :over {:result 1}}}}
+  [delivered error]
+  {:error error
+   :over (if (contains? delivered :over) (:over delivered) delivered)})
+
+(defn- deliver-error!
+  "Call the listener of subscription `id` with the server's `error`, and
+   record that it was given it (see `after-error`)."
+  [conn id error]
+  (let [state (swap! (::state conn) (fn [state]
+                                      (cond-> state
+                                        (contains? (:subs state) id)
+                                          (update-in [:delivered id]
+                                                     after-error
+                                                     error))))]
+    (when-let [listener (get-in state [:subs id :listener])]
+      (listener {:error error}))))
+
 (defn- receive-answer!
   [conn {:keys [type sub change-id] :as msg}]
   (case type
@@ -413,8 +560,7 @@
                   (swap! (::state conn) assoc-in [:delivered sub] result)
                   (waiting result))))
         waiting nil
-        (= :error type) (when-let [listener (get-in new [:subs sub :listener])]
-                          (listener {:error (:error msg)}))
+        (= :error type) (deliver-error! conn sub (:error msg))
         :else (deliver-changed! conn sub)))))
 
 (defn connect

@@ -353,3 +353,76 @@
          (receive! c (push 10))
          @sent)
        [:subscribe :resync :resync :resync :resync])))
+
+(t/deftest change*!-kept-1
+  (t/is
+    (= (let [c (connect {:send (fn [_])
+                         :replica ((requiring-resolve
+                                     'sg.flybot.lasagna.sync.lww/replica)
+                                    {:actor "c"
+                                     :collections {[:posts] :post/id}})})
+             got (atom [])]
+         (subscribe! c :s '{:posts ?all} {:mode :replica} (fn [_]) (fn [_]))
+         (let [threw (try (change! c
+                                   :s
+                                   (fn [d] (update d :n inc))
+                                   (fn [r] (swap! got conj r)))
+                          nil
+                          (catch Throwable e (.getName (class e))))
+               e (:error (first @got))]
+           {:threw threw
+            :calls (count @got)
+            :error? (and (keyword? (:type e)) (string? (:message e)))}))
+       {:threw nil :calls 1 :error? true})))
+
+(t/deftest change*!-kept-2
+  (t/is
+    (= (let [c (connect {:send (fn [_])
+                         :replica ((requiring-resolve
+                                     'sg.flybot.lasagna.sync.lww/replica)
+                                    {:actor "c"
+                                     :collections {[:posts] :post/id}})})
+             got (atom [])]
+         (subscribe! c :s '{:posts ?all} {:mode :replica} (fn [_]) (fn [_]))
+         (receive! c
+                   {:type :error
+                    :sub :s
+                    :error {:type :unavailable :message "not now"}})
+         (let [threw (try (change!
+                            c
+                            :s
+                            (fn [d]
+                              (assoc-in d [:posts {:post/id 1} :title] "x"))
+                            (fn [r] (swap! got conj r)))
+                          nil
+                          (catch Throwable e (.getName (class e))))
+               e (:error (first @got))]
+           {:threw threw
+            :calls (count @got)
+            :error? (and (keyword? (:type e)) (string? (:message e)))}))
+       {:threw nil :calls 1 :error? true})))
+
+(t/deftest change*!-kept-3
+  (t/is
+    (= (let [c (connect {:send (fn [_])
+                         :replica ((requiring-resolve
+                                     'sg.flybot.lasagna.sync.lww/replica)
+                                    {:actor "c"
+                                     :collections {[:posts] :post/id}})})
+             got (atom [])]
+         (subscribe! c :s '{:posts ?all} {:mode :replica} (fn [_]) (fn [_]))
+         (unsubscribe! c :s (fn [_]))
+         (subscribe! c :s '{:posts ?all} {:mode :replica} (fn [_]) (fn [_]))
+         (let [threw (try (change!
+                            c
+                            :s
+                            (fn [d]
+                              (assoc-in d [:posts {:post/id 1} :title] "x"))
+                            (fn [r] (swap! got conj r)))
+                          nil
+                          (catch Throwable e (.getName (class e))))
+               e (:error (first @got))]
+           {:threw threw
+            :calls (count @got)
+            :error? (and (keyword? (:type e)) (string? (:message e)))}))
+       {:threw nil :calls 1 :error? true})))

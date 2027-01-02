@@ -44,6 +44,16 @@
    :choice/ticket "2-74"
    :choice/why "The ruling left the form open. The mend's note says that nil or a plain string could be the id of another subscription of the same client, which would then take the error for its own, while the printed text still lets the client see which id was meant."}
 
+  {:choice/id #uuid "1082d71a-eb42-4a21-b6d4-24d5b2d93bd2"
+   :choice/about [sg.flybot.lasagna.sync.connection/deliver-changed! sg.flybot.lasagna.sync.connection/next-delivered]
+   :choice/choice "It gets the new result at once, with no sign that the error still stands. The client then no longer remembers that the listener was given an error. If the error ends later and the result is still that one, the listener is not called, so it never learns when the error ended. A result equal to the one before the error is held back until the error is over."
+   :choice/number "choice-90"
+   :choice/others ["Give the new result at once, and give it again when the error ends" "Give the new result together with the error that still stands" "Hold back every result until the error has ended"]
+   :choice/question "If the result changes while a live query's error still stands, for example through the user's own edit, what does the listener hear then and when the error ends?"
+   :choice/state :stands
+   :choice/ticket "1-57"
+   :choice/why "An edit is promised to show in the listener at once. The mend records only what the listener was given last, so a different result takes the place of the error in that record. Its note speaks only of equal results while the error stands."}
+
   {:choice/id #uuid "11b9ed67-6e60-495c-8149-e92038e94bad"
    :choice/about [sg.flybot.lasagna.remote.sync.ws/same-origin? sg.flybot.lasagna.remote.sync.ws/with-port]
    :choice/choice "Yes, when the Host header names no port. Only host and port are compared, and a missing port is filled in from the page's own scheme on both sides, so both http://app.example and https://app.example match the Host app.example. An insecure page on the same host name can therefore open the WebSocket of the secure site, and there is no option to forbid it."
@@ -165,6 +175,16 @@
    :choice/ticket "1-37"
    :choice/why "The ruling asks that the send drops the message and returns normally, by likeness to the server's channel and the SSE channel. The mend only swallows the failure and leaves it to the socket's own close and error events to end the connection."}
 
+  {:choice/id #uuid "3ccd24ee-aea1-4c2a-ac5b-2102bb5ccff6"
+   :choice/about [sg.flybot.lasagna.sync.connection/Connection sg.flybot.lasagna.sync.connection/change-refusal sg.flybot.lasagna.sync.connection/edited]
+   :choice/choice "By an error type of its own, :no-snapshot, with the message \"Subscription <id> has no snapshot yet\". An id that is unknown, or not subscribed as a :replica, still gives :not-replica. The program has to make the edit again itself once the data is there. The type is now documented for `change!`, so applications may come to rely on it."
+   :choice/number "choice-88"
+   :choice/others ["Use :unavailable, the type already used for data that cannot be read just then" "Use one general type for every edit that cannot be made, and let only the message differ" "Use the existing :not-replica type for this case too"]
+   :choice/question "When a program edits a subscription whose first data has not arrived yet, how can it tell this error from other reasons an edit is refused?"
+   :choice/state :stands
+   :choice/ticket "1-57"
+   :choice/why "The ruling requires an error but says that no type is promised for it. The mend puts the new case beside the :not-replica refusal that was already there, and its documentation gives the reason as there being no data to edit yet."}
+
   {:choice/id #uuid "423f2b29-9db2-4268-a49e-cf48fa1aa095"
    :choice/about [sg.flybot.lasagna.remote.sync/hand-on! sg.flybot.lasagna.remote.sync/left-attached sg.flybot.lasagna.remote.sync/start]
    :choice/choice "It is kept. The server finishes setting it up and then marks it as detached, like the client's other subscriptions. It goes on recording history, and the client can resume it on reconnecting, although the client may never have heard that it was made. It stays until the application's periodic `server/expire!` drops it, and its waiting time counts from when the set-up ended, not from when the connection closed. An application that never calls `server/expire!` keeps it for good. This is now stated in the documentation of `start`, so users may come to rely on it."
@@ -224,6 +244,16 @@
    :choice/state :stands
    :choice/ticket "1-13"
    :choice/why "The ruling speaks of elements. The mend's note says that earlier drafts changed the answers at the top, and that these were put back to what they were."}
+
+  {:choice/id #uuid "4c92e2c3-b7c4-49ea-b5ad-b8dad04174fa"
+   :choice/about [sg.flybot.lasagna.sync.connection/Connection sg.flybot.lasagna.sync.connection/after-error sg.flybot.lasagna.sync.connection/deliver-changed! sg.flybot.lasagna.sync.connection/deliver-error! sg.flybot.lasagna.sync.connection/next-delivered]
+   :choice/choice "Yes. The listener is called again with the full result, although it equals the last one it was given. The repeated result is the only sign that the error is over; nothing marks it as a repeat. To bring this about, the server sends an update that carries no change (a nil delta), which other clients of the protocol will also receive. This is now documented for `subscribe!`, so listeners may come to rely on it."
+   :choice/number "choice-89"
+   :choice/others ["Do not call the listener, but let the application ask whether an error still stands" "Say nothing, since the result has not changed, and leave the error standing until the next real change" "Tell the listener with a separate sign that the error has ended, without repeating the result"]
+   :choice/question "When a live query gave an error and then works again with the same result as before, is the listener told?"
+   :choice/state :stands
+   :choice/ticket "1-57"
+   :choice/why "The documentation said only that the listener is called when the result changes after the first one. The mend's note says that the error otherwise \"stood for good\" for the listener, so it counts an error in between as a change."}
 
   {:choice/id #uuid "50a3a6e7-8b0b-4d0b-8c09-7a72e9d81b78"
    :choice/about [sg.flybot.lasagna.pattern.impl/into-or-vec sg.flybot.lasagna.pattern.impl/like sg.flybot.lasagna.pattern.impl/rebuild]
@@ -449,6 +479,16 @@
    :choice/state :stands
    :choice/ticket "bug-8"
    :choice/why "The ruling asks only that the error says the start must be an integer. The mend gives it a fixed text, as the error for a missing start has, and sends it the same way."}
+
+  {:choice/id #uuid "92b4e263-e8c9-4fce-9f26-3ea19a8fb0b8"
+   :choice/about [sg.flybot.lasagna.sync.connection/change-refusal sg.flybot.lasagna.sync.connection/edited]
+   :choice/choice "No. The check is made only in the connection's `change!`. The pure `sync/change` is left as it was and does not itself answer with an error, so a program that calls it before the first snapshot can still meet the exception and has to check for itself that data is there."
+   :choice/number "choice-91"
+   :choice/others ["Keep the check in the connection, and state in the documentation of `sync/change` that a snapshot is needed first" "Let `sync/change` throw a clear error that says the snapshot is missing" "Make the check in `sync/change`, so that every caller gets an error or an unchanged state"]
+   :choice/question "Is a program that uses the pure client functions directly, without a connection, also protected when it edits a subscription that has no data yet?"
+   :choice/state :stands
+   :choice/ticket "1-57"
+   :choice/why "The report and the ruling speak only of the connection's `change!`, where a callback can take the error. What the pure function should do came up on the way and was not settled, and the mend does not change it."}
 
   {:choice/id #uuid "945a9fa5-b990-4fc4-b15b-c630c6e8958d"
    :choice/about [sg.flybot.lasagna.pattern.schema/item-positions sg.flybot.lasagna.pattern.schema/item-schemas sg.flybot.lasagna.pattern.schema/known-positions sg.flybot.lasagna.pattern.schema/look-up-item sg.flybot.lasagna.pattern.schema/position-schemas]
