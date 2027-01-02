@@ -572,3 +572,41 @@
        {:callback [{:error {:type :match-failure :message "no match"}}]
         :listener [{:result {}}]
         :view {:result {}}})))
+
+(t/deftest resync?-kept-1
+  (t/is (= (let [sent (atom [])
+                 got (atom [])
+                 c (connect {:send (fn [m] (swap! sent conj (:type m)))})]
+             (subscribe! c :s '{:a ?a} (fn [_]) (fn [x] (swap! got conj x)))
+             (let [n (count @sent)]
+               (receive! c
+                         {:type :push
+                          :sub :s
+                          :from 4
+                          :to 5
+                          :base 4
+                          :version 5
+                          :delta {'a 5}})
+               {:by-push (subvec @sent n) :callback-got @got}))
+           {:by-push [:resync] :callback-got []})))
+
+(t/deftest resync?-kept-2
+  (t/is
+    (= (let [sent (atom [])
+             got (atom [])
+             c (connect {:send (fn [m] (swap! sent conj (:type m)))})]
+         (subscribe! c :s '{:a ?a} (fn [_]) (fn [_]))
+         (receive! c {:type :snapshot :sub :s :version 1 :result {'a 1}})
+         (subscribe! c :s '{:a ?a} (fn [_]) (fn [x] (swap! got conj x)))
+         (resubscribe! c (fn [_]))
+         (let [n (count @sent)]
+           (receive! c
+                     {:type :push
+                      :sub :s
+                      :from 8
+                      :to 9
+                      :base 8
+                      :version 9
+                      :delta {'a 9}})
+           {:by-push (subvec @sent n) :callback-got @got}))
+       {:by-push [:resync] :callback-got []})))

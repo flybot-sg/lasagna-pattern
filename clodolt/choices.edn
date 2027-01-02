@@ -782,6 +782,17 @@
    :choice/ticket "bug-8"
    :choice/why "The ruling asks for an error that says the start must be an integer, but names no type. The documentation already ties :missing-start to a start that is left out or nil, and the mend keeps that meaning and adds a second type beside it."}
 
+  {:choice/id #uuid "88f59303-3d14-4591-8033-155ac56f5a22"
+   :choice/about [sg.flybot.lasagna.sync.connection/resync?]
+   :choice/choice "No. It said: [:push true true] false
+It says now: [:push true true] true"
+   :choice/number "choice-153"
+   :choice/others ["It stays as it was, and a mend that goes against it is not kept."]
+   :choice/question "Does what the test or example at sg.flybot.lasagna.sync.connection/resync? said before still hold?"
+   :choice/state :stands
+   :choice/ticket "bug-5"
+   :choice/why "All judges of the appeal found that it shows nothing but the fault that was ruled on, and that what it is changed to follows from the ruling. The example [:push true true] false shows only that a push that did not apply asks for no :resync while subscribe! still waits. That is the very call and answer reported as the fault. The ruling says such a push always sends exactly one :resync, also while subscribe! still waits for its first answer, so the answer becomes true, as case :c2 also demands. The changed example still tries the same call, and the other examples stay as they are. | The example shows only that (resync? :push true true) is false, meaning a push that did not apply asks for no :resync while subscribe! still waits. The fault report names this very call and says it must return true. The ruling says such a push always sends exactly one :resync, also while subscribe! waits for its first answer, so true follows, as case :c2 also requires. The same call is still tried and the other examples stay as they are. | The example shows only that resync? answers false for a push that did not apply while subscribe! still waits, which is the very call and answer the report names as the fault. The ruling says such a push always sends exactly one :resync, also while subscribe! waits for its first answer, so the same call must answer true, as case :c2 also holds."}
+
   {:choice/id #uuid "892a18de-a943-486b-933c-57c6921d342e"
    :choice/about [sg.flybot.lasagna.pattern.schema/function-input sg.flybot.lasagna.pattern.schema/needs-trim? sg.flybot.lasagna.pattern.schema/trim-kind sg.flybot.lasagna.pattern.schema/trim-step]
    :choice/choice "No, not when a schema is given. What a :sub function gets is trimmed inside flagged values too, so fields the schema does not declare are missing, and a flagged value of a kind the schema does not declare there can become nil. A flagged data source is handed over as a limited view. A function that used to recognise or read such a value by its undeclared fields no longer can. The trim made for a predicate still leaves flagged values as they are."

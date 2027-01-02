@@ -623,21 +623,20 @@
    whether `subscribe!` still waits for its first answer and whether the
    subscription is stale once the message is applied. Every push that does
    not apply asks, also when the subscription was stale before it: an earlier
-   `:resync` may have been answered with an error or not at all. While
-   `subscribe!` waits, a push asks for nothing, as the answer is still to
-   come; a `:resumed` that leaves the subscription stale always asks."
+   `:resync` may have been answered with an error or not at all. A `:resumed`
+   that leaves the subscription stale always asks too. That `subscribe!`
+   waits makes no difference to either: its callback is kept for the answer."
   {:examples {[:push false true] true
               [:push false false] false
               [:push false nil] false
-              [:push true true] false
+              [:push true true] true
               [:resumed true true] true
               [:resumed false true] true
               [:resumed true false] false
               [:error false true] false
               [:snapshot false false] false}}
-  [type waiting? stale?]
-  (boolean (and stale?
-                (or (= :resumed type) (and (= :push type) (not waiting?))))))
+  [type _waiting? stale?]
+  (boolean (and stale? (contains? #{:push :resumed} type))))
 
 (defn- after-error
   "What the listener was last given, once it is given the server's `error`,
