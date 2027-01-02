@@ -83,25 +83,39 @@
     :else                not-found))
 
 (defn- put
-  "Put `e` into `entities` (`{id-query entity}`) at query `q`: nil removes
-   the entities matching `q`, a sequential puts each, a map is keyed by its
-   id (or by `q` when it has none)."
+  "Put `e` into `entities` (`{id-query entity}`) at query `q`, which is nil
+   where an entity is added without one: nil removes the entities matching
+   `q`, and without a query is no entity, so it changes nothing; a sequential
+   puts each without a query, a map is keyed by its id (or by `q` when it has
+   none)."
+  {:examples
+     {[:id {{:id 1} {:id 1}} nil {:id 2}] {{:id 1} {:id 1} {:id 2} {:id 2}}
+      ;; nil without a query is no entity
+      [:id {{:id 1} {:id 1}} nil nil] {{:id 1} {:id 1}}
+      [:id {} nil nil] {}
+      [:id {{:id 1} {:id 1}} nil [{:id 2} nil [nil {:id 3}] nil]]
+        {{:id 1} {:id 1} {:id 2} {:id 2} {:id 3} {:id 3}}
+      ;; nil at a query removes what matches it
+      [:id {{:id 1} {:id 1} {:id 2} {:id 2}} {:id 1} nil] {{:id 2} {:id 2}}
+      [:id {{:id 1} {:id 1 :by "bob"} {:id 2} {:id 2 :by "ann"}} {:by "bob"}
+       nil]
+        {{:id 2} {:id 2 :by "ann"}}
+      [:id {{:id 1} {:id 1}} {} nil] {}
+      [:id {{:id 1} {:id 1}} nil [{:id 2} [{:id 3} nil] {:id 4}]]
+        (partial
+          =
+          {{:id 1} {:id 1} {:id 2} {:id 2} {:id 3} {:id 3} {:id 4} {:id 4}})}}
   [id-key entities q e]
-  (cond
-    (nil? e)
-    (if (id-query? id-key q)
-      (dissoc entities q)
-      (into {} (remove (fn [[_ v]] (matches? q v))) entities))
-
-    (sequential? e)
-    (reduce #(put id-key %1 nil %2) entities e)
-
-    :else
-    (let [id (get e id-key)]
-      (cond
-        (some? id)           (assoc entities {id-key id} e)
-        (id-query? id-key q) (assoc entities q e)
-        :else (throw (ex-info "Entity has no id" {:id-key id-key :entity e}))))))
+  (cond (and (nil? q) (nil? e)) entities
+        (nil? e) (if (id-query? id-key q)
+                   (dissoc entities q)
+                   (into {} (remove (fn [[_ v]] (matches? q v))) entities))
+        (sequential? e) (reduce #(put id-key %1 nil %2) entities e)
+        :else (let [id (get e id-key)]
+                (cond (some? id) (assoc entities {id-key id} e)
+                      (id-query? id-key q) (assoc entities q e)
+                      :else (throw (ex-info "Entity has no id"
+                                            {:id-key id-key :entity e}))))))
 
 #?(:clj
    (deftype EntityColl [id-key sort-fn entities]
@@ -181,11 +195,10 @@
 
 (defn entity-coll
   "An empty `EntityColl` keyed by `id-key`, iterating in `sort-fn` order
-   (default `id-key`)."
-  ([id-key]
-   (entity-coll id-key id-key))
-  ([id-key sort-fn]
-   (->EntityColl id-key sort-fn {})))
+   (default `id-key`). A nil added to it, by `conj` or within a list, is no
+   entity and changes nothing; only `(assoc coll query nil)` removes."
+  ([id-key] (entity-coll id-key id-key))
+  ([id-key sort-fn] (->EntityColl id-key sort-fn {})))
 
 ;;=============================================================================
 ;; Layout
@@ -202,12 +215,16 @@
 
 (defn- entities-map
   "`{id-query entity}` from what a user or source put at a collection path."
+  {:examples
+     {[:id [{:id 1} nil {:id 2}]] (partial = {{:id 1} {:id 1} {:id 2} {:id 2}})
+      [:id (array-map {:id 1} {:id 1} nil nil)] (partial = {{:id 1} {:id 1}})
+      [:id {{:id 1} {:id 1} {:id 2} [{:id 2} nil]}]
+        (partial = {{:id 1} {:id 1} {:id 2} {:id 2}})}}
   [id-key v]
-  (cond
-    (instance? EntityColl v) (.-entities ^EntityColl v)
-    (map? v)                 (reduce-kv (fn [m q e] (put id-key m q e)) {} v)
-    (nil? v)                 nil
-    :else                    (put id-key {} nil (vec v))))
+  (cond (instance? EntityColl v) (.-entities ^EntityColl v)
+        (map? v) (reduce-kv (fn [m q e] (put id-key m q e)) {} v)
+        (nil? v) nil
+        :else (put id-key {} nil (vec v))))
 
 (defn- normalize-at
   "The value at `path` as stored: a declared collection becomes

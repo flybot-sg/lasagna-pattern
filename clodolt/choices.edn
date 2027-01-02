@@ -356,6 +356,16 @@
    :choice/ticket "found-17"
    :choice/why "The ruling wants sets whose elements differ to be different in either order, but speaks of the types of the elements and not of a set's own idea of sameness. The mend's note counts taking 1 and 1.0, or \"a\" and \"A\", for the same as part of the same fault, and treats sorted maps like sorted sets."}
 
+  {:choice/id #uuid "5ccf3df7-9637-4701-b9f8-7e33ceff09c5"
+   :choice/about [sg.flybot.lasagna.sync.lww/put]
+   :choice/choice "Nothing. A nil query counts as no query, so the call changes nothing and gives no error, where it used to remove every entity. An empty query, `(assoc posts {} nil)`, still matches and removes them all. Code that cleared a collection with a nil query now silently does nothing, and nil and {} mean opposite things here."
+   :choice/number "choice-106"
+   :choice/others ["Let an explicit nil query still match every entity, and ignore nil only for `conj` and lists" "Throw an error when the query is nil" "Treat an empty query like a nil one, so that neither can remove a whole collection"]
+   :choice/question "If a program removes entities by a query and the query itself is nil, as in `(assoc posts nil nil)`, is everything removed or nothing?"
+   :choice/state :stands
+   :choice/ticket "1-63"
+   :choice/why "The ruling says that only nil put at a query removes, and does not say whether nil can be such a query. `conj` and list elements are put with a nil query, so `put` cannot tell them from an explicit one and treats both alike. An example in the mend keeps {} as a query that matches everything."}
+
   {:choice/id #uuid "5e4d55e8-c122-4278-9cbf-2a86caa4f339"
    :choice/about [sg.flybot.lasagna.pattern.schema/check-steps sg.flybot.lasagna.pattern.schema/filtered-result sg.flybot.lasagna.pattern.schema/mark-made sg.flybot.lasagna.pattern.schema/restore-step sg.flybot.lasagna.pattern.schema/stand-in]
    :choice/choice "Not in every case. Made values are recognised by a note in their metadata. One that cannot hold metadata can still be trimmed in $, without a failure, in two cases: when the whole pattern is a chain that goes on after it with a step that makes nothing new, or when only some alternatives of an :or make it and another step follows. This is named as a limit in the mend's note, but not in the documentation of match-fn, which promises that made values are kept whole."
@@ -713,6 +723,16 @@
    :choice/state :stands
    :choice/ticket "1-70"
    :choice/why "The contract says the accept function must call its callback, and the mend relies on that. It keeps the record apart from the subscription's life on purpose, so that a reconnect during a slow accept does not lead to a second count."}
+
+  {:choice/id #uuid "bc805559-7570-4aa0-8028-c04128c6193d"
+   :choice/about [sg.flybot.lasagna.sync.lww/entity-coll sg.flybot.lasagna.sync.lww/put]
+   :choice/choice "It is skipped without a word. Nothing is added or removed, and the other entities in the list are taken in as usual, also in nested lists. No error, warning or report tells the program or the operator that a nil was there, so a source that gives nil by mistake, for example for a row it failed to read, is not noticed. An entity without an id, by contrast, still throws. This is now documented for `entity-coll`, so users may come to rely on it."
+   :choice/number "choice-105"
+   :choice/others ["Skip a nil in a list from a source, but throw when a program adds one itself with `conj`" "Skip the nil but report it to the application or a log" "Throw an error, as for an entity without an id, so that nothing of that edit or read is taken in"]
+   :choice/question "What happens when nil is added to a collection of entities without saying which entity it is for, for example by `(conj posts nil)` or as an element of a list read from the source?"
+   :choice/state :stands
+   :choice/ticket "1-63"
+   :choice/why "The documentation said that `conj` adds an entity and that `(assoc posts query nil)` removes, but not what a nil without a query does. The ruling went by likeness to a nil entry in a source's map by id, which is read as no entity, without an error, while the others stay."}
 
   {:choice/id #uuid "bd094958-7088-4963-9506-23212b4c4a9c"
    :choice/about [sg.flybot.lasagna.remote.client/failure-data sg.flybot.lasagna.remote.client/read-response sg.flybot.lasagna.remote.client/try-decode]
