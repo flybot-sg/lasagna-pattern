@@ -849,3 +849,219 @@
            (close! c)
            r))
        {:open? true :a-closed 1 :b-closed 1 :c-opened 1 :c-closed 0})))
+
+(t/deftest Clients-kept-1
+  (t/is
+    (= (let [fmt (format/edn)
+             registry (requiring-resolve 'sg.flybot.lasagna.sync/registry)
+             replica (requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+             coll {[:posts] :post/id}
+             tree {:posts [{:post/id 1 :title "a"}]}
+             got (atom [])
+             answers (atom [])
+             srv (start {:registry (registry {:replica (replica {:actor "server"
+                                                                 :collections
+                                                                   coll})
+                                              :source tree})
+                         :data (constantly {:m tree})
+                         :on-error (fn [_ _])
+                         :accept (fn [_ cb]
+                                   (cb {:error {:type :db
+                                                :cause (ex-info "boom" {})}})
+                                   (throw (ex-info "after" {})))})
+             t (reify
+                 transport/Transport
+                   (open! [_ cid _ {:keys [on-open on-message on-close]}]
+                     (let [up? (atom true)
+                           sch (promise)
+                           end (fn []
+                                 (when (compare-and-set! up? true false)
+                                   (transport/closed! srv cid @sch)
+                                   (on-close)))
+                           ch (fn [f]
+                                (reify
+                                  transport/Channel
+                                    (send! [_ m]
+                                      (let [s (format/encode fmt m)]
+                                        (when @up? (f (format/decode fmt s)))))
+                                    (close! [_ _] (end))
+                                    (wire-format [_] fmt)))]
+                       (deliver sch
+                                (ch (fn [m] (swap! got conj m) (on-message m))))
+                       (transport/opened! srv cid {} @sch)
+                       (on-open (ch (fn [m]
+                                      (transport/received! srv cid m)))))))
+             c (connect t {:replica (replica {:actor "me" :collections coll})})]
+         (conn/subscribe! c
+                          :mine
+                          '{:posts ?all}
+                          {:mode :replica :scope [:m]}
+                          (fn [_])
+                          (fn [_]))
+         (reset! got [])
+         (conn/change! c
+                       :mine
+                       #(assoc-in % [:posts {:post/id 1} :title] "b")
+                       #(swap! answers conj (get-in % [:error :type])))
+         (let [r {:answers @answers
+                  :pending (count (:pending (conn/view c :mine)))
+                  :received (mapv (fn [m] [(:type m) (get-in m [:error :type])
+                                           (contains? m :change-id)])
+                              @got)}]
+           (close! c)
+           r))
+       {:answers [:encode] :pending 0 :received [[:reject :encode true]]})))
+
+(t/deftest Clients-kept-2
+  (t/is
+    (= (let [fmt (format/edn)
+             registry (requiring-resolve 'sg.flybot.lasagna.sync/registry)
+             replica (requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+             coll {[:posts] :post/id}
+             tree {:posts [{:post/id 1 :title "a"}]}
+             held (atom [])
+             answers (atom {})
+             srv (start {:registry (registry {:replica (replica {:actor "server"
+                                                                 :collections
+                                                                   coll})
+                                              :source tree})
+                         :data (constantly {:m tree})
+                         :on-error (fn [_ _])
+                         :accept (fn [_ cb] (swap! held conj cb))})
+             t (reify
+                 transport/Transport
+                   (open! [_ cid _ {:keys [on-open on-message on-close]}]
+                     (let [up? (atom true)
+                           sch (promise)
+                           end (fn []
+                                 (when (compare-and-set! up? true false)
+                                   (transport/closed! srv cid @sch)
+                                   (on-close)))
+                           ch (fn [f]
+                                (reify
+                                  transport/Channel
+                                    (send! [_ m]
+                                      (let [s (format/encode fmt m)]
+                                        (when @up? (f (format/decode fmt s)))))
+                                    (close! [_ _] (end))
+                                    (wire-format [_] fmt)))]
+                       (deliver sch (ch on-message))
+                       (transport/opened! srv cid {} @sch)
+                       (on-open (ch (fn [m]
+                                      (transport/received! srv cid m)))))))
+             c (connect t {:replica (replica {:actor "me" :collections coll})})]
+         (conn/subscribe! c
+                          :mine
+                          '{:posts ?all}
+                          {:mode :replica :scope [:m]}
+                          (fn [_])
+                          (fn [_]))
+         (let [before (conn/data c :mine)]
+           (conn/change! c
+                         :mine
+                         #(assoc-in % [:posts {:post/id 1} :title] "b")
+                         #(swap! answers assoc :first %))
+           (conn/change! c
+                         :mine
+                         #(assoc-in % [:posts {:post/id 1} :title] "c")
+                         #(swap! answers assoc :second %))
+           (loop [n 0]
+             (when-let [cb (and (< n 10) (peek @held))]
+               (swap! held pop)
+               (cb {:error {:type :db :cause (ex-info "boom" {})}})
+               (recur (inc n))))
+           (let [r {:answers (update-vals @answers #(get-in % [:error :type]))
+                    :pending (count (:pending (conn/view c :mine)))
+                    :rolled-back? (= before (conn/data c :mine))}]
+             (close! c)
+             r)))
+       {:answers {:first :encode :second :encode}
+        :pending 0
+        :rolled-back? true})))
+
+(t/deftest Clients-kept-3
+  (t/is
+    (= (let [v (let [fmt (format/edn)
+                     registry (requiring-resolve
+                                'sg.flybot.lasagna.sync/registry)
+                     replica (requiring-resolve
+                               'sg.flybot.lasagna.sync.lww/replica)
+                     coll {[:posts] :post/id}
+                     tree {:posts [{:post/id 1 :title "a"}]}
+                     sent (atom [])
+                     answer (atom :none)
+                     opens (atom 0)
+                     again (promise)
+                     srv (start
+                           {:registry (registry {:replica (replica
+                                                            {:actor "server"
+                                                             :collections coll})
+                                                 :source tree})
+                            :data (constantly {:m tree})
+                            :on-error (fn [_ _])
+                            :accept (fn [_ cb]
+                                      (cb {:error {:type :db
+                                                   :message "failed"
+                                                   :cause (ex-info "boom"
+                                                                   {})}}))})
+                     t (reify
+                         transport/Transport
+                           (open! [_ cid _
+                                   {:keys [on-open on-message on-close]}]
+                             (let [up? (atom true)
+                                   sch (promise)
+                                   end (fn []
+                                         (when (compare-and-set! up? true false)
+                                           (transport/closed! srv cid @sch)
+                                           (on-close)))
+                                   ch (fn [f]
+                                        (reify
+                                          transport/Channel
+                                            (send! [_ m]
+                                              (let [s (format/encode fmt m)]
+                                                (when @up?
+                                                  (f (format/decode fmt s)))))
+                                            (close! [_ _] (end))
+                                            (wire-format [_] fmt)))]
+                               (deliver sch (ch on-message))
+                               (transport/opened! srv cid {} @sch)
+                               (on-open
+                                 (ch (fn [m]
+                                       (swap! sent conj (:type m))
+                                       (transport/received! srv cid m)))))))
+                     c (connect
+                         t
+                         {:replica (replica {:actor "me" :collections coll})
+                          :retry-ms [10 10]
+                          :on-status (fn [s]
+                                       (when (and (= :open s)
+                                                  (= 2 (swap! opens inc)))
+                                         (deliver again true)))})]
+                 (conn/subscribe! c
+                                  :mine
+                                  '{:posts ?all}
+                                  {:mode :replica :scope [:m]}
+                                  (fn [_])
+                                  (fn [_]))
+                 (conn/change! c
+                               :mine
+                               #(assoc-in % [:posts {:post/id 1} :title] "b")
+                               #(reset! answer %))
+                 (reconnect! c)
+                 (let [back (deref again 5000 false)
+                       r {:reconnected back
+                          :times-change-was-sent (count (filter #{:change}
+                                                          @sent))
+                          :callback-answer @answer
+                          :pending-changes (count (:pending
+                                                    (conn/view c :mine)))}]
+                   (close! c)
+                   r))]
+         (boolean (and ((fn [v]
+                          (and (true? (:reconnected v))
+                               (= 1 (:times-change-was-sent v))
+                               (= :encode
+                                  (get-in v [:callback-answer :error :type]))
+                               (= 0 (:pending-changes v))))
+                         v))))
+       true)))

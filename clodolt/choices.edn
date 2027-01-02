@@ -214,6 +214,16 @@
    :choice/ticket "bug-6"
    :choice/why "The ruling left this open, and noted that the listed subscribe message has no start and that a version is a number the server gives. The mend reads the start only from the options and documents it as \"the caller's to give, not the client's\"."}
 
+  {:choice/id #uuid "2fe745e8-8de6-466c-aacb-f196a5f12cdf"
+   :choice/about [sg.flybot.lasagna.remote.sync/encode-answers sg.flybot.lasagna.remote.sync/tell!]
+   :choice/choice "By a general :error of :type :encode for the subscription, with no change id and no sign that it concerns a refused change. The client cannot tie it to the change, which therefore stays pending and is sent again at each reconnect. The documentation of start does not mention this exception: it says that a :reject is always replaced by a :reject with the same id."
+   :choice/number "choice-122"
+   :choice/others ["Close the client's connection" "Send a :reject with the change id as printed text in a marked form, as is done for a subscription id that cannot be carried, and have the client match it" "Send nothing to the client and only report it on the server" "State the exception in the public documentation"]
+   :choice/question "If a change is refused and its own id is what the client's format cannot carry, how is the client told?"
+   :choice/state :stands
+   :choice/ticket "2-73"
+   :choice/why "The ruling asks for a :reject with the same change id and does not say what holds when that id cannot be sent. The mend tries the :reject forms first and then the plain errors, so that, as its note says, \"the client still hears of it\"."}
+
   {:choice/id #uuid "308aedc1-9aab-479e-9ac9-161c69d7c964"
    :choice/about [sg.flybot.lasagna.sync.lww/set-cell sg.flybot.lasagna.sync.lww/set-seen]
    :choice/choice "It depends on the history. If the set, or something above it, was held or removed before and is no longer shown, the empty set is written and the attribute is there but empty. If nothing was ever there, nothing is written and the attribute is missing, as before. Two entities created with the same data can therefore differ: one created for the first time lacks the attribute, while one created again after a delete has it as an empty set."
@@ -621,6 +631,16 @@
    :choice/ticket "1-21"
    :choice/why "The result of a function is no longer trimmed, and the ruling says that undeclared source data never comes out. The mend therefore removes everything undeclared before the function runs."}
 
+  {:choice/id #uuid "8ae09217-987c-4f52-a852-985681344c55"
+   :choice/about [sg.flybot.lasagna.remote.sync/encode-answers sg.flybot.lasagna.remote.sync/tell!]
+   :choice/choice "It gets a general :error of :type :encode for the subscription, without the change's id. The change is neither confirmed nor rolled back on the client: it stays pending, its callback is not called, and it is sent again at each reconnect, although the server has accepted it. Only the server's :on-error hears of the cause. The documentation of start does not say that an accepted change can stay pending in this way."
+   :choice/number "choice-120"
+   :choice/others ["Send a :reject with the change id, so that the change ends, though the client then rolls back something the server has stored" "Send an :ack with the change id and a note that its result could not be sent" "Send an :ack with the same change id but without the part that cannot be written, so that the change ends as accepted" "Send the :error with the change id added, and have the client end the change on it"]
+   :choice/question "When the server has accepted a client's change but the message saying so cannot be written in the client's format, what does the client hear, and does the change end there?"
+   :choice/state :stands
+   :choice/ticket "2-73"
+   :choice/why "Those who ruled found nothing that settles this case. The mend's note says that the change was accepted, so rejecting it would be wrong, and it leaves every message other than a :reject as it was."}
+
   {:choice/id #uuid "8b1f67da-d495-48bd-bead-f6a86b86aecd"
    :choice/about [sg.flybot.lasagna.sync.lww/counter-cell sg.flybot.lasagna.sync.lww/merge-counters sg.flybot.lasagna.sync.lww/replica]
    :choice/choice "One entry for every change ever made to it, kept and sent to subscribers until the state is rebuilt from the source. A counter that changes often therefore grows without limit in between."
@@ -662,6 +682,16 @@
    :choice/state :stands
    :choice/ticket "bug-4"
    :choice/why "The ruling asks for trimming to what is declared for the items, but does not say which shape holds when they differ. The mend's note says that a number may be an id, and that a lookup should show no more than the listing does."}
+
+  {:choice/id #uuid "94cd3454-073c-48ed-97fc-fd89ca9913c7"
+   :choice/about [sg.flybot.lasagna.remote.sync/encode-answers sg.flybot.lasagna.remote.sync/start sg.flybot.lasagna.remote.sync/tell!]
+   :choice/choice "Only that the change was refused and that an answer could not be encoded. The :reject has the change's id and an error of :type :encode with the message \"Internal server error\". The application's whole error is dropped, including its type and any parts that could have been written, and nothing says that something was left out. The user's edit is rolled back for good without the real reason. The failure to encode goes to the server's :on-error. This is now documented for start, so clients may come to rely on it."
+   :choice/number "choice-121"
+   :choice/others ["Keep the original error's type and message where they can be written, and leave out only the rest" "Say in the error which value could not be encoded" "Send the :encode error, but add the original error's type" "Send the original error as printed text"]
+   :choice/question "When the server refuses a change and the reason for the refusal cannot be written in the client's format, what does the client learn about why?"
+   :choice/state :stands
+   :choice/ticket "2-73"
+   :choice/why "The promises did not say how a refused change ends when its answer does not encode. The ruling went by likeness to an accept function that throws, where the client gets a :reject with a general error that does not say what it was. The mend reuses the fixed :encode errors already sent in place of other messages."}
 
   {:choice/id #uuid "9e9b1fc3-fa67-4dfb-aa31-8f18622ae112"
    :choice/about [sg.flybot.lasagna.pattern.impl/take-length]

@@ -199,15 +199,64 @@
                       (ex-message e))))))
 
 #?(:clj
+     (defn- encode-answers
+       "What to send a client in place of `msg`, which could not be encoded,
+      in the order to try them: the `encode-errors` of its subscription. For
+      a `:reject` of a change, they come first as `:reject`s with its
+      `:change-id`, as the client ends a change only on an answer with its
+      id; the plain errors are left for a `:change-id` that the format
+      cannot carry."
+       {:examples {[{:type :reject :sub :mine :change-id 7 :error {:type :db}}]
+                     [{:type :reject
+                       :sub :mine
+                       :change-id 7
+                       :error {:type :encode :message "Internal server error"}}
+                      {:type :reject
+                       :sub {::unencodable ":mine"}
+                       :change-id 7
+                       :error {:type :encode :message "Internal server error"}}
+                      {:type :error
+                       :sub :mine
+                       :error {:type :encode :message "Internal server error"}}
+                      {:type :error
+                       :sub {::unencodable ":mine"}
+                       :error {:type :encode :message "Internal server error"}}]
+                   [{:type :reject :sub :mine :error {:type :db}}]
+                     [{:type :error
+                       :sub :mine
+                       :error {:type :encode :message "Internal server error"}}
+                      {:type :error
+                       :sub {::unencodable ":mine"}
+                       :error {:type :encode :message "Internal server error"}}]
+                   [{:type :snapshot :sub :mine :data {:n 1}}]
+                     [{:type :error
+                       :sub :mine
+                       :error {:type :encode :message "Internal server error"}}
+                      {:type :error
+                       :sub {::unencodable ":mine"}
+                       :error {:type :encode
+                               :message "Internal server error"}}]}}
+       [msg]
+       (let [errors (encode-errors (:sub msg))]
+         (if (and (= :reject (:type msg)) (contains? msg :change-id))
+           (into (mapv #(assoc %
+                          :type :reject
+                          :change-id (:change-id msg))
+                   errors)
+                 errors)
+           errors))))
+
+#?(:clj
      (defn- tell!
        "Send `msg`, with the client's own subscription id, to a connected
       client. One that cannot be encoded, e.g. for a value with no handler,
-      is reported and the client hears of it: nothing else fails."
+      is reported and the client hears of it, as `encode-answers` says:
+      nothing else fails."
        [on-error {ch :channel request :request} msg]
        (when-let [e (send-failure ch msg)]
          (report! on-error e request "a message cannot be encoded")
          ;; the first that goes
-         (some #(nil? (send-failure ch %)) (encode-errors (:sub msg))))))
+         (some #(nil? (send-failure ch %)) (encode-answers msg)))))
 
 #?(:clj
      (defn- sender
@@ -558,7 +607,10 @@
 
       A message to a client that cannot be encoded in its format goes to
       `:on-error`, and the client gets an `:error` of `:type` `:encode` in
-      its place. Its `:sub` is the subscription's id or, where the format
+      its place. In place of a `:reject` it gets a `:reject` with the same
+      `:change-id`, whose `:error` has the `:type` `:encode` and does not
+      say what could not be encoded: the change is rolled back and not sent
+      again. The `:sub` is the subscription's id or, where the format
       cannot carry the id itself, `{::unencodable text}` with the id as
       printed. Nothing is thrown to the caller of `server/notify!`,
       `resync!` or `transport/received!`, and every other subscription and
