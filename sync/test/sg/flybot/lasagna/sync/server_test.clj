@@ -1,5 +1,5 @@
 (ns sg.flybot.lasagna.sync.server-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :as t :refer [deftest is]]
             [sg.flybot.lasagna.sync :as sync]
             [sg.flybot.lasagna.sync.client-view :as client-view]
             [sg.flybot.lasagna.sync.evaluation :as evaluation]
@@ -579,3 +579,61 @@
                                                       [(:type m)
                                                        (:change-id m)]))
                                                  @out))})))))))))))))))))))))
+
+(t/deftest start-kept-1
+  (t/is (= (let [srv (atom nil)
+                 sent (atom [])
+                 once (atom false)
+                 send (fn [m]
+                        (when (compare-and-set! once false true)
+                          (receive! @srv {:type :nonsense :sub :x}))
+                        (swap! sent conj (:type m)))]
+             (reset! srv (start {:registry (sync/registry) :send send}))
+             (receive! @srv
+                       {:type :subscribe :sub :s :pattern '{:n ?n}}
+                       {:data (fn [] {:n 1}) :start 0})
+             @sent)
+           [:snapshot :error])))
+
+(t/deftest start-kept-2
+  (t/is (= (let [srv (atom nil)
+                 inner (atom nil)
+                 call (fn [sub]
+                        (try (receive!
+                               @srv
+                               {:type :subscribe :sub sub :pattern '{:n ?n}}
+                               {:data (fn [] {:n 1}) :start 0})
+                             :returned
+                             (catch clojure.lang.ExceptionInfo e :threw)))
+                 send (fn [m]
+                        (if (= :a (:sub m))
+                          (reset! inner (call :b))
+                          (throw (ex-info (str :send-failed) {}))))]
+             (reset! srv (start {:registry (sync/registry) :send send}))
+             (let [outer (call :a)] {:inner @inner :outer outer}))
+           {:inner :returned :outer :threw})))
+
+(t/deftest start-kept-3
+  (t/is
+    (= (let [db (atom {:n 1})
+             srv (atom nil)
+             sent (atom [])
+             left (atom 3)
+             send (fn [m]
+                    (when (pos? (first (swap-vals! left dec)))
+                      (swap! db update :n inc)
+                      (deref (future (notify! @srv) :done) 400 :waiting))
+                    (swap! sent conj m))]
+         (reset! srv (start {:registry (sync/registry) :send send}))
+         (receive! @srv
+                   {:type :subscribe :sub :s :pattern '{:n ?n}}
+                   {:data (fn [] @db) :start 0})
+         (loop [i 0]
+           (when (and (< (count @sent) 4) (< i 60))
+             (java.lang.Thread/sleep 50)
+             (recur (inc i))))
+         @sent)
+       '[{:type :snapshot :sub :s :version 0 :result {n 1}}
+         {:type :push :sub :s :base 0 :version 1 :delta {:replace {n 2}}}
+         {:type :push :sub :s :base 1 :version 2 :delta {:replace {n 3}}}
+         {:type :push :sub :s :base 2 :version 3 :delta {:replace {n 4}}}])))

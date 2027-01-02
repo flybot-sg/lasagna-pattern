@@ -44,6 +44,16 @@
    :choice/ticket "bug-7"
    :choice/why "The documentation says the start is an integer, but the ruling asks for an error only where it is missing or nil. The mend tests only for nil and passes any other value on to the counting as before."}
 
+  {:choice/id #uuid "0743df38-d9d3-4dec-b904-562b25969567"
+   :choice/about [sg.flybot.lasagna.sync.server/apply! sg.flybot.lasagna.sync.server/next-batch sg.flybot.lasagna.sync.server/post sg.flybot.lasagna.sync.server/send-all! sg.flybot.lasagna.sync.server/start]
+   :choice/choice "In one order for the whole server. Only one message is handed to the application's :send function at a time, and all messages of one change go out before any of the next, whichever clients they are for. A slow send to one client therefore holds up the messages to all others, unless :send itself only puts them in a queue. This is now documented for :send, so applications may come to rely on it."
+   :choice/number "choice-112"
+   :choice/others ["Keep the order only within each subscription or client, so that messages to different clients can go out at the same time" "Leave the sending unordered, and have the client ask for a fresh copy when it notices that an update came before the data it builds on" "Number the messages and leave it to the transport to put them in order"]
+   :choice/question "When several threads change the server's data at once, in what order do the resulting messages go out: in one order for the whole server, or separately for each client or subscription?"
+   :choice/state :stands
+   :choice/ticket "1-69"
+   :choice/why "The documentation said nothing about order between threads. The ruling went by likeness to the same changes made by one thread, which go out in the order of the changes. The mend puts the messages in order in the same swap that changes the registry, and there is one such state for the whole server."}
+
   {:choice/id #uuid "07b10ad0-28bf-42f5-bbad-769d205bc4e5"
    :choice/about [sg.flybot.lasagna.remote.sync/encode-errors sg.flybot.lasagna.remote.sync/start]
    :choice/choice "The error's subscription field holds a small marked map with the id as printed text, {:sg.flybot.lasagna.remote.sync/unencodable \"<the printed id>\"}, in place of the id. An id the format can carry is still sent as it is. The error therefore does not match the client's own subscription id: a client must know this form and compare the printed text to tie the error to its subscription. The form is now documented, so clients may come to rely on it."
@@ -143,6 +153,16 @@
    :choice/state :stands
    :choice/ticket "1-12"
    :choice/why "The ruling wants any matching length to be taken over an :opaque failure, while the mend's note wants every answer without an opaque value to stay as it was."}
+
+  {:choice/id #uuid "1de4b6de-5df1-4cbd-9d54-924ba716ad01"
+   :choice/about [sg.flybot.lasagna.sync.server/send-all! sg.flybot.lasagna.sync.server/send-batch! sg.flybot.lasagna.sync.server/start sg.flybot.lasagna.sync.server/try-send!]
+   :choice/choice "The call that was doing the sending gets it, once everything that waits has been sent, even if the message that failed came from another call's change. The call whose message failed has then already returned and is not told. If several sends fail, only the first exception is thrown, and the others are dropped without a word. Nothing says which message failed, and it is not sent again. Serious errors, such as running out of memory, are held back in the same way while the sending goes on."
+   :choice/number "choice-114"
+   :choice/others ["Attach the later exceptions to the first, so that none is lost" "Give send failures to an error handler, together with the message that failed" "Hold back only ordinary exceptions and let serious errors through at once" "Throw each exception to the call whose change made the message, which would then have to wait for it"]
+   :choice/question "If the application's :send function throws, who gets the exception, and when?"
+   :choice/state :stands
+   :choice/ticket "1-69"
+   :choice/why "The ruling wants the exception to reach the caller without stopping later messages, but does not say which caller when one call sends for others, nor what becomes of further exceptions. The mend keeps the first one until nothing waits, and the call that sends is the only one still there to get it."}
 
   {:choice/id #uuid "2001c7c1-0878-43b8-ad59-32922a252085"
    :choice/about [sg.flybot.lasagna.sync.evaluation/evaluate* sg.flybot.lasagna.sync.evaluation/first-refusal sg.flybot.lasagna.sync.evaluation/refused]
@@ -255,6 +275,16 @@
    :choice/state :stands
    :choice/ticket "1-27"
    :choice/why "The ruling left open whether such a subscription is kept until expiry or never kept at all. The documentation says that subscriptions of a closed channel are detached and keep recording history so that a returning client can resume, and the mend treats this one in the same way, using the detach that was already there."}
+
+  {:choice/id #uuid "44105b4a-482f-4e63-8184-03ad3140df91"
+   :choice/about [sg.flybot.lasagna.sync.server/next-batch sg.flybot.lasagna.sync.server/post sg.flybot.lasagna.sync.server/send-all!]
+   :choice/choice "They wait in memory, for all clients, without a limit on their number or on the time. Other calls go on changing data and return normally, so nothing shows them that no message goes out any more. If the send never returns, the server sends nothing further until it is restarted, and there is no warning and no call to clear or look at what waits."
+   :choice/number "choice-115"
+   :choice/others ["Give up on a send after a set time and go on with the next message" "Limit how many messages may wait, and make callers wait or fail when the limit is reached" "Limit what waits for each client, and send a client that falls behind a fresh copy instead" "Offer a way to see how many messages wait, or warn when they grow many"]
+   :choice/question "What happens to the messages that wait if one call of the application's :send function takes very long or never returns?"
+   :choice/state :stands
+   :choice/ticket "1-69"
+   :choice/why "The mend lets only one call send at a time and has every other add its messages to the same list. It leaves it to the :send function to return, and neither the ruling nor the mend's note speaks of one that does not."}
 
   {:choice/id #uuid "4422bc91-1e20-42ef-b5bd-e189ebb1d5d1"
    :choice/about [sg.flybot.lasagna.remote.sync.ws/handler sg.flybot.lasagna.remote.sync.ws/origin-allowed? sg.flybot.lasagna.remote.sync.ws/wrap-sync]
@@ -693,6 +723,16 @@
    :choice/state :stands
    :choice/ticket "1-58"
    :choice/why "The ruling says that the operation goes on as it would without a store, and does not say what should still be saved. The mend keeps the saving of a whole subscription as one item and adds only the report of the failure."}
+
+  {:choice/id #uuid "ad17a897-218d-427e-ac86-aa0e1d31dff9"
+   :choice/about [sg.flybot.lasagna.sync.server/apply! sg.flybot.lasagna.sync.server/post sg.flybot.lasagna.sync.server/send-all! sg.flybot.lasagna.sync.server/start]
+   :choice/choice "No. It leaves its messages to the call that is sending and returns at once, so its return no longer means that its messages have been sent. The call that is sending also sends everything that others add meanwhile, and returns only when nothing is left, so under steady load one caller can be kept busy for a long time with the messages of others. A call made from within :send works the same way: its messages go out after those already waiting. This is now documented for :send."
+   :choice/number "choice-113"
+   :choice/others ["Hand all sending to a thread of its own, so that no caller sends or waits" "Let each call wait for its turn and send its own messages, so that they are out when it returns" "Let the sending call stop after its own messages and pass the rest on to another caller"]
+   :choice/question "When a call such as `notify!` or `receive!` changes data while another call is still sending messages, does it wait until its own messages are out?"
+   :choice/state :stands
+   :choice/ticket "1-69"
+   :choice/why "The ruling asks for the order and that calls from within :send still work, but does not say who sends or whether a call waits. The mend's note says that none waits for another, and that this keeps calls from within :send working."}
 
   {:choice/id #uuid "b14e64e8-007c-4a57-bef2-4608b85c9d90"
    :choice/about [sg.flybot.lasagna.remote.sync.ws/handler sg.flybot.lasagna.remote.sync.ws/origin-allowed?]

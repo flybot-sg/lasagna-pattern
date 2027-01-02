@@ -58,16 +58,89 @@
            [srv opts]
     "Tell sync that data changed outside it; see `sync/notify`."))
 
+(defn- swap-step!
+  "Swap `state` with `f`, a fn of it returning `[state answer]`. Returns the
+   answer."
+  [state f]
+  (let [answer (volatile! nil)]
+    (swap! state (fn [s]
+                   (let [[s a] (f s)]
+                     (vreset! answer a)
+                     s)))
+    @answer))
+
+(defn- post
+  "Put `messages` in order after those of earlier changes. Returns
+   `[state batch]`: the batch is what the caller has to send now, or nil when
+   there is nothing to send or another call is sending, which then sends these
+   too. `:outbox` is what waits for the call that is sending; there is none
+   while nobody sends."
+  {:examples {;; nobody is sending: the caller does
+              [{:registry 1} [:a :b]] [{:registry 1 :outbox []} [:a :b]]
+              [{:registry 1} nil] [{:registry 1} nil]
+              [{:registry 1} []] [{:registry 1} nil]
+              ;; changed while an earlier change is being sent
+              [{:registry 2 :outbox []} [:c]] [{:registry 2 :outbox [:c]} nil]
+              [{:registry 3 :outbox [:c]} [:d :e]] [{:registry 3
+                                                     :outbox [:c :d :e]} nil]
+              [{:registry 3 :outbox [:c]} nil] [{:registry 3 :outbox [:c]}
+                                                nil]}}
+  [{:keys [outbox] :as state} messages]
+  (cond outbox [(assoc state :outbox (into outbox messages)) nil]
+        (seq messages) [(assoc state :outbox []) (vec messages)]
+        :else [state nil]))
+
+(defn- next-batch
+  "What the call that is sending sends next, once its batch is out. Returns
+   `[state batch]`: the batch is all that waits, or nil when nothing does, and
+   then nobody is sending any more."
+  {:examples {[{:registry 2 :outbox [:c :d]}] [{:registry 2 :outbox []} [:c :d]]
+              [{:registry 2 :outbox []}] [{:registry 2} nil]}}
+  [{:keys [outbox] :as state}]
+  (if (seq outbox)
+    [(assoc state :outbox []) outbox]
+    [(dissoc state :outbox) nil]))
+
+(defn- try-send!
+  "Send `msg`. Returns nil, or what `send` threw."
+  [send msg]
+  (try (send msg)
+       nil
+       (catch #?(:clj Throwable
+                 :cljs :default)
+         e
+         e)))
+
+(defn- send-batch!
+  "Send each message of `batch`, whatever `send` throws on others. Returns
+   `thrown` or, where that is nil, the first exception of these."
+  [send batch thrown]
+  (reduce (fn [thrown msg] (let [e (try-send! send msg)] (or thrown e)))
+    thrown
+    batch))
+
+(defn- send-all!
+  "Send `batch` and then what was posted meanwhile, until nothing waits. Then
+   throw the first exception of `send`, if any."
+  [state send batch]
+  (loop [batch batch
+         thrown nil]
+    (if batch
+      ;; the next is taken only once this one is out
+      (let [thrown (send-batch! send batch thrown)]
+        (recur (swap-step! state next-batch) thrown))
+      (when thrown (throw thrown)))))
+
 (defn- apply!
   "Swap the server's state in `state` with `f` returning
-   `[state messages]`, then send the messages."
+   `[state messages]`, and send the messages in the order of the swaps, see
+   `post`. While another call is sending, or this one is made from within
+   `send`, that one sends them and this returns at once."
   [state send f]
-  (let [msgs (volatile! nil)]
-    (swap! state (fn [s]
-                   (let [[s ms] (f s)]
-                     (vreset! msgs ms)
-                     s)))
-    (run! send @msgs)))
+  (when-let [batch (swap-step! state
+                               (fn [s]
+                                 (let [[s messages] (f s)] (post s messages))))]
+    (send-all! state send batch)))
 
 (defn- with-registry
   "The server's state with its registry changed by `f`, a fn of the registry
@@ -223,7 +296,15 @@
 (defn start
   "A `Server`. Options:
    - `:registry` — a `sync/registry` (required)
-   - `:send`     — fn of one server message (required)
+   - `:send`     — fn of one server message (required). It is called for one
+                   message at a time, in the order in which the registry was
+                   changed: all messages of one change before any of the
+                   next. A call that changes the registry while another is
+                   sending, or from within `:send`, leaves its messages to
+                   the one that is sending and returns without waiting for
+                   them. An exception it throws does not stop later
+                   messages: the first one goes to the caller that was
+                   sending, once all that wait are sent.
    - `:accept`   — fn of `[proposal cb]` for `:replica` changes (default:
                    accept everything). It must call `cb`; an exception it
                    throws goes to the caller of `receive!`. While it runs for
@@ -233,7 +314,8 @@
                    change resent is handled anew."
   [{:keys [registry send accept] :or {accept (fn [_ cb] (cb {:result :ok}))}}]
   (assert (fn? send) "start needs a :send function")
-  (let [;; :running is the changes in progress, {[sub change-id] claim}
+  (let [;; :running is the changes in progress, {[sub change-id] claim};
+        ;; while messages are being sent, :outbox is those that wait
         state (atom {:registry registry :running {} :claims 0})
         apply! (fn [f]
                  (sg.flybot.lasagna.sync.server/apply! state
@@ -255,7 +337,8 @@
           (let [refusal (sg.flybot.lasagna.sync.message/refusal msg :reject)]
             (cond refusal (do (when (= :reject (:type refusal))
                                 (read-first! (:sub refusal)))
-                              (send refusal))
+                              ;; in order too: after what was just read
+                              (apply! (fn [r] [r [refusal]])))
                   (not= :change (:type msg))
                     ;; drawn once, out here: the swap may be retried
                     (let [opts (with-start opts (new-start))]
