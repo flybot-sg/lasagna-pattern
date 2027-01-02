@@ -33,6 +33,16 @@
    :choice/ticket "1-60"
    :choice/why "Such a view has no :order, and the mend's note says it is taken in the order it is read. The part that holds the edits knows nothing of how a replica stamps them, so it cannot read an order from the edits itself."}
 
+  {:choice/id #uuid "0647e6f8-aab7-4248-b6e9-32ee54e30a30"
+   :choice/about [sg.flybot.lasagna.remote.sync.ws/send-or-refuse! sg.flybot.lasagna.remote.sync.ws/too-large?]
+   :choice/choice "It goes only by the size limit in its own :framing setting, and checks each message against it before sending. It does not ask the server for its limit, and it does not react to the server closing the connection because a message was too large (code 1009). If the server or something in between has a lower limit than the client's setting, the change is still sent again at every reconnect, and the endless loop remains."
+   :choice/number "choice-142"
+   :choice/others ["Also treat a close with code 1009 as a refusal of the message that was being sent" "Give up on a change after it has been followed by a lost connection several times" "Have the server tell its limit when the connection opens, and check against that"]
+   :choice/question "How does the client know that a message is too large for the server, and what if the server's limit is lower than the client thinks?"
+   :choice/state :stands
+   :choice/ticket "2-79"
+   :choice/why "The documentation says that both sides must use the same :framing, and the ruling takes from this that the client can know the limit. The mend runs the same reassembly on the client that the server does."}
+
   {:choice/id #uuid "06d5ca30-8189-4c63-be9c-7a05571ac15c"
    :choice/about [sg.flybot.lasagna.sync/counted-from sg.flybot.lasagna.sync/missing-start]
    :choice/choice "It is not checked. Only a start that is absent or nil gets the :missing-start error. A fraction such as 1.5 is accepted and counted from, and a text makes the call fail with the platform's own arithmetic error on the JVM, not with a message that says what is wrong with the start."
@@ -63,6 +73,16 @@
    :choice/state :stands
    :choice/ticket "2-74"
    :choice/why "The ruling left the form open. The mend's note says that nil or a plain string could be the id of another subscription of the same client, which would then take the error for its own, while the printed text still lets the client see which id was meant."}
+
+  {:choice/id #uuid "08b190f5-dbb4-4bae-a910-2388cd887540"
+   :choice/about [sg.flybot.lasagna.remote.sync.ws/client-send! sg.flybot.lasagna.remote.sync.ws/send-or-refuse!]
+   :choice/choice "Only when the connection is back and the change is about to be sent. Until then it is kept pending and shows locally like any other change, and nothing warns that it can never be sent. At the reconnect it is rolled back and its callback gets the error, which may be long after the user made the change."
+   :choice/number "choice-143"
+   :choice/others ["Accept it while offline, but warn the program that it is over the limit" "Check the size when the change is made, also while offline, and refuse it at once"]
+   :choice/question "When a user makes a change that is too large while offline, when is it refused?"
+   :choice/state :stands
+   :choice/ticket "2-79"
+   :choice/why "The check sits in the sending of an open WebSocket, where the message is encoded and split into frames. The mend's note says that what was asked while disconnected is covered too, as nothing is left to send on reconnect."}
 
   {:choice/id #uuid "08d07e35-cadd-4046-a153-1313c716109b"
    :choice/about [sg.flybot.lasagna.sync.connection/persist! sg.flybot.lasagna.sync.connection/store-error]
@@ -651,6 +671,16 @@
    :choice/ticket "1-26"
    :choice/why "The ruling requires a new request only at the next update that does not apply, and says that it is not settled whether an error alone should cause one. Asking again with delays is promised only for :unavailable. The mend ties the request to arriving updates and adds no timer."}
 
+  {:choice/id #uuid "83299969-54c1-4a9a-a679-47f270f4f08d"
+   :choice/about [sg.flybot.lasagna.remote.sync.ws/refusal sg.flybot.lasagna.remote.sync.ws/send-or-refuse!]
+   :choice/choice "Only its type, :too-large, and the fixed text \"Message too large\". It gives neither the size of the message nor the limit, so a program cannot tell the user how much to cut, or split the change to fit, without working this out itself. The type is now documented for `transport`, so programs may come to rely on it."
+   :choice/number "choice-144"
+   :choice/others ["Add the size of the message and the limit to the error" "Name the part of the change that takes the most room" "Use the general type :send, as for other messages that cannot be sent"]
+   :choice/question "What does the error for a message that is too large tell the program?"
+   :choice/state :stands
+   :choice/ticket "2-79"
+   :choice/why "The ruling asks only for an error. The mend uses the type name that the framing already has for a message over its limit."}
+
   {:choice/id #uuid "84182292-7bc2-40bb-9e25-e13625639ae7"
    :choice/about [sg.flybot.lasagna.remote.sync/advance-link! sg.flybot.lasagna.remote.sync/on-link-open! sg.flybot.lasagna.remote.sync/send-on-link!]
    :choice/choice "No. The unsent message is remembered and sent by the remote client's own connection handling, before it calls `resubscribe!`. `resubscribe!` itself still speaks only of the subscriptions the client has. A program that brings its own `:send` and calls `resubscribe!` after a reconnect must therefore keep and send dropped unsubscribes itself."
@@ -803,6 +833,16 @@
    :choice/state :stands
    :choice/ticket "2-77"
    :choice/why "The link keeps only the unsent unsubscribes and no record of what the server was told earlier. One of those who ruled said that a subscription the server never heard of needs no message, but the ruling does not forbid one."}
+
+  {:choice/id #uuid "9c5d52d8-8037-49d8-a6ae-e9a8bd0e256e"
+   :choice/about [sg.flybot.lasagna.remote.sync.ws/client-send! sg.flybot.lasagna.remote.sync.ws/refusal sg.flybot.lasagna.remote.sync.ws/send-or-refuse! sg.flybot.lasagna.remote.sync.ws/transport]
+   :choice/choice "Not from the call itself. `send!` returns normally, sends nothing and leaves the connection open. The refusal comes through the connection's `on-message` handler, before `send!` returns, in the form of an answer from the server: a :reject for a change, an :error for anything else. Nothing marks it as made on the client. A program that uses the transport directly and ignores incoming messages does not notice that its message was dropped, and its handler must be able to run in the middle of a send. This is now documented for `transport`, so programs may come to rely on it."
+   :choice/number "choice-141"
+   :choice/others ["Answer through `on-message`, but mark the answer as made by the client" "Return from `send!` whether the message was sent" "Send it all the same and let the server close the connection" "Throw an error from `send!`, as for a value that cannot be put in the wire format"]
+   :choice/question "When a program hands a message that is too large directly to an open connection's send function, how does it learn that the message was not sent?"
+   :choice/state :stands
+   :choice/ticket "2-79"
+   :choice/why "Those who ruled did not settle what the send itself should do. The mend's note says that the connection already handles a :reject and an :error from the server, by rolling back the change or ending the new subscription and calling the callback, so an answer in the server's place needs no change there."}
 
   {:choice/id #uuid "9e9b1fc3-fa67-4dfb-aa31-8f18622ae112"
    :choice/about [sg.flybot.lasagna.pattern.impl/take-length]
@@ -1331,6 +1371,17 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/state :stands
    :choice/ticket "1-70"
    :choice/why "The ruling wants the change stored once and one answer to serve both, by likeness to a change resent after it was stored, which also counts once. It left open how often the answer is repeated. The answer goes out by subscription, so the mend takes one message to be enough."}
+
+  {:choice/id #uuid "f3b07da9-79f4-4540-9d5d-c2988ff9a89c"
+   :choice/about [sg.flybot.lasagna.remote.sync.ws/refusal sg.flybot.lasagna.remote.sync.ws/send-or-refuse! sg.flybot.lasagna.remote.sync.ws/transport]
+   :choice/choice "The send throws an error of type :too-large, unlike for every other message that is too large, and the program's callback for ending the subscription gets an error. The server is not told that the subscription has ended, so it may go on holding it if it has it. This exception is now documented for `transport`."
+   :choice/number "choice-145"
+   :choice/on [{:choice/id #uuid "d7b646d7-ebef-457d-a19a-9c587d925a69"}]
+   :choice/others ["Answer it with an :error for the subscription, like other messages" "Close the connection, so that the server detaches the subscription" "Drop the message without an error, since the subscription is gone on the client anyway"]
+   :choice/question "What happens when the message that ends a subscription is itself too large to send?"
+   :choice/state :stands
+   :choice/ticket "2-79"
+   :choice/why "The mend's note says that the server never refuses an :unsubscribe, so there is no answer to give in its place, and that the callback is given what is thrown as an error."}
 
   {:choice/id #uuid "f5ffe3b9-8c79-4f6d-abe5-e8ca1b9d0f5f"
    :choice/about [sg.flybot.lasagna.sync.evaluation/evaluate* sg.flybot.lasagna.sync.evaluation/refused-beside sg.flybot.lasagna.sync.evaluation/run]

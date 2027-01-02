@@ -315,12 +315,241 @@
               (catch java.util.concurrent.CompletionException e
                 (when-not (socket-failure? e) (throw e)))))))
 
+(defn- new-client
+  "What the client's side of one socket works with: the `framing`, the
+   `handlers` given to `open!`, the ids of the frames sent, and its `:state`:
+   `:fmt`, the format once it is open, `:chunks`, a message being reassembled,
+   and `:closed?`."
+  [framing handlers]
+  (assoc (select-keys handlers [:on-open :on-message :on-close])
+    :framing framing
+    :next-id (counter)
+    :state (atom {:fmt nil :chunks nil :closed? false})))
+
+(defn- client-closed!
+  "The socket of `client` has closed or failed to open: tell `:on-close`, the
+   first time only."
+  [{:keys [state on-close]}]
+  (let [[before _] (swap-vals! state assoc :closed? true)]
+    (when-not (:closed? before) (on-close))))
+
+(defn- client-opened!
+  "The socket of `client` has opened in format `fmt`: tell `:on-open`, with
+   its `channel`."
+  [{:keys [state on-open]} fmt channel]
+  (swap! state assoc :fmt fmt)
+  (on-open channel))
+
+(defn- received-messages
+  "What the client has after `frame` from the server, in format `fmt`, when
+   `chunks` was the message being reassembled: `[chunks messages]`, with the
+   message that is now whole, if any. A frame of the other kind (text for a
+   binary format, or the reverse) changes nothing; a message over the size
+   limit, out of order or unreadable is dropped."
+  {:examples {[(chunk/whole) (format/transit-json) nil
+               (format/encode (format/transit-json) {:a 1})]
+                [nil [{:a 1}]]
+              [(chunk/chunked {:size 4}) (format/transit-json) nil
+               (first (chunk/frames (chunk/chunked {:size 4}) 1 "12345678"))]
+                [{:id "1" :n 2 :parts ["1234"] :size 4} []]
+              [(chunk/whole {:max-size 3}) (format/transit-json) nil "1234"]
+                [nil []]
+              [(chunk/whole) (format/transit-json) nil "[not transit"] [nil []]
+              [(chunk/whole) (format/transit-json) {:id "1"}
+               #?(:clj (byte-array [1])
+                  :cljs (js/Uint8Array. 1))]
+                [{:id "1"} []]}}
+  [framing fmt chunks frame]
+  (if (not= (format/binary? fmt) (chunk/bytes?* frame))
+    [chunks []]
+    (let [[state data] (chunk/reassemble framing chunks frame)
+          msg (if (or (nil? data) (keyword? data))
+                :sg.flybot.lasagna.remote.sync.transport/unreadable
+                (sg.flybot.lasagna.remote.sync.transport/decode fmt data))]
+      [state
+       (if (= :sg.flybot.lasagna.remote.sync.transport/unreadable msg)
+         []
+         [msg])])))
+
+(defn- client-received!
+  "Take `frame` from the server, and give `:on-message` the message it
+   completes, if any (see `received-messages`). Frames before the socket is
+   open are dropped."
+  [{:keys [state framing on-message]} frame]
+  (let [{:keys [fmt chunks]} @state]
+    (when fmt
+      (let [[chunks msgs] (received-messages framing fmt chunks frame)]
+        (swap! state assoc :chunks chunks)
+        (run! on-message msgs)))))
+
+(defn- too-large?
+  "Whether `fs`, the frames of one message, are over the size limit of
+   `framing`: whether the other side, putting them together, would refuse
+   them as `::chunk/too-large`."
+  {:examples
+     {[(chunk/whole {:max-size 3}) ["123"]] false
+      [(chunk/whole {:max-size 3}) ["1234"]] true
+      [(chunk/whole {:max-size 3}) []] false
+      [(chunk/chunked {:size 4 :max-size 8})
+       (chunk/frames (chunk/chunked {:size 4 :max-size 8}) 1 "12345678")]
+        false
+      [(chunk/chunked {:size 4 :max-size 8})
+       (chunk/frames (chunk/chunked {:size 4 :max-size 8}) 1 "123456789")]
+        true}}
+  [framing fs]
+  (boolean (some (fn [[_ data]] (= ::chunk/too-large data))
+                 (reductions (fn [[state _] frame]
+                               (chunk/reassemble framing state frame))
+                             [nil nil]
+                             fs))))
+
+(defn- refusal
+  "The answer to client message `msg`, which is over the size limit, in the
+   server's place: a `:reject` of a `:change`, else an `:error` for its
+   subscription. Nil for an `:unsubscribe`, which no answer of the server
+   refuses."
+  {:examples {[{:type :change :sub :s :change-id :c1 :delta {:x 1}}]
+                {:type :reject
+                 :sub :s
+                 :change-id :c1
+                 :error {:type :too-large :message "Message too large"}}
+              [{:type :subscribe :sub :s :pattern {}}]
+                {:type :error
+                 :sub :s
+                 :error {:type :too-large :message "Message too large"}}
+              [{:type :unsubscribe :sub :s}] nil}}
+  [{:keys [type sub change-id]}]
+  (let [error {:type :too-large :message "Message too large"}]
+    (case type
+      :change {:type :reject :sub sub :change-id change-id :error error}
+      :unsubscribe nil
+      {:type :error :sub sub :error error})))
+
+(defn- send-or-refuse!
+  "Give `fs`, the frames of client message `msg`, to `send-all!`. When they
+   are `too-large?` for `framing`, send nothing, and give the `refusal` to
+   `on-message`, or throw when there is none."
+  [framing msg fs send-all! on-message]
+  (if (too-large? framing fs)
+    (if-let [answer (refusal msg)]
+      (on-message answer)
+      (throw (ex-info "Message too large" {:type :too-large})))
+    (send-all! fs)))
+
+(defn- client-send!
+  "Encode `msg` and give its frames to `send-all!`, or refuse it (see
+   `send-or-refuse!`)."
+  [{:keys [state framing next-id on-message]} msg send-all!]
+  (send-or-refuse!
+    framing
+    msg
+    (chunk/frames framing (next-id) (format/encode (:fmt @state) msg))
+    send-all!
+    on-message))
+
+#?(:clj
+     (defn- jdk-channel
+       "The `transport/Channel` of `client` on the JDK's `ws`, in format `fmt`."
+       [client ^WebSocket ws fmt]
+       (reify
+         sg.flybot.lasagna.remote.sync.transport/Channel
+           (send! [_ msg] (client-send! client msg #(send-frames! ws %)))
+           (close! [_ reason]
+             (.sendClose ws WebSocket/NORMAL_CLOSURE (str reason)))
+           (wire-format [_] fmt))))
+
+#?(:clj
+     (defn- jdk-listener
+       "The JDK's listener for the socket of `client`, which offered `formats`.
+      It puts the parts of each frame together."
+       [client formats]
+       (let [text (StringBuilder.)
+             binary (ByteArrayOutputStream.)]
+         (reify
+           WebSocket$Listener
+             (onOpen [_ ws]
+               (.request ws 1)
+               (if-let [f (chosen formats (.getSubprotocol ws))]
+                 (client-opened! client f (jdk-channel client ws f))
+                 (do (.abort ws) (client-closed! client))))
+             (onText [_ ws data last?]
+               (.append text data)
+               (when last?
+                 (let [frame (str text)]
+                   (.setLength text 0)
+                   (client-received! client frame)))
+               (.request ws 1)
+               nil)
+             (onBinary [_ ws data last?]
+               (let [bs (byte-array (.remaining data))]
+                 (.get data bs)
+                 (.write binary bs))
+               (when last?
+                 (let [frame (.toByteArray binary)]
+                   (.reset binary)
+                   (client-received! client frame)))
+               (.request ws 1)
+               nil)
+             (onClose [_ _ _ _] (client-closed! client) nil)
+             (onError [_ _ _] (client-closed! client))))))
+
+#?(:cljs
+     (defn- js-channel
+       "The `transport/Channel` of `client` on the `js/WebSocket` `ws`, in
+      format `fmt`."
+       [client ^js ws fmt]
+       (reify
+         sg.flybot.lasagna.remote.sync.transport/Channel
+           (send! [_ msg]
+             (client-send! client msg (fn [fs] (run! #(.send ws %) fs))))
+           (close! [_ reason] (.close ws 1000 (str reason)))
+           (wire-format [_] fmt))))
+
+(defn- open-socket!
+  "Open a WebSocket to `url` for `client`, offering `formats` as
+   subprotocols."
+  [client url formats]
+  (let [tokens (mapv format/token formats)]
+    #?(:clj (let [^WebSocket$Listener listener (jdk-listener client formats)
+                  builder (.newWebSocketBuilder ^HttpClient @http-client)]
+              (when (seq tokens)
+                (.subprotocols builder
+                               (first tokens)
+                               (into-array String (rest tokens))))
+              (-> builder
+                  (.buildAsync (URI. url) listener)
+                  (.exceptionally
+                    (reify
+                      java.util.function.Function
+                        (apply [_ _] (client-closed! client) nil)))))
+       :cljs (let [ws (js/WebSocket. url (clj->js tokens))]
+               (set! (.-binaryType ws) "arraybuffer")
+               (set! (.-onopen ws)
+                     (fn [_]
+                       (if-let [f (chosen formats (.-protocol ws))]
+                         (client-opened! client f (js-channel client ws f))
+                         (.close ws 1000 "No format in common"))))
+               (set! (.-onmessage ws)
+                     (fn [e]
+                       (let [d (.-data e)]
+                         (client-received!
+                           client
+                           (if (string? d) d (js/Uint8Array. d))))))
+               (set! (.-onclose ws) (fn [_] (client-closed! client)))))))
+
 (defn transport
   "A `transport/Transport` opening WebSockets to `url` (`ws://` or
    `wss://`), with the client id in its `client` query parameter, offering
    the connection's formats as subprotocols. `send!` on a channel whose
    socket is closing, closed or broken drops the message; it throws only for
-   a value that cannot be put in the wire format. Options:
+   a value that cannot be put in the wire format, and for an `:unsubscribe`
+   over the size limit of `:framing`.
+
+   Any other message over that limit is not sent, as the server would close
+   the socket for it. It is answered here in the server's place, through
+   `on-message` and before `send!` returns, with an error of `:type`
+   `:too-large`: a change with a `:reject`, a subscription with an `:error`.
+   The socket stays open. Options:
    - `:framing` — a `chunk/Framing`, the same as the server's (default
                   `(chunk/chunked)`). A message from the server over its
                   size limit, out of order, or of the other kind is
@@ -330,117 +559,7 @@
    (let [framing (or framing (sg.flybot.lasagna.remote.sync.chunk/chunked))]
      (reify
        sg.flybot.lasagna.remote.sync.transport/Transport
-         (open! [_ client-id formats {:keys [on-open on-message on-close]}]
-           (let
-             [url (with-client-id url client-id)
-              tokens (mapv sg.flybot.lasagna.remote.format/token formats)
-              closed (atom false)
-              close! #(when (compare-and-set! closed false true) (on-close))
-              ;; this socket's: its format, a message being reassembled
-              ;; from chunks, and the ids of the frames sent
-              fmt (atom nil)
-              chunks (atom nil)
-              next-id (counter)
-              frame!
-                (fn [frame]
-                  (when-let [f @fmt]
-                    (when (= (sg.flybot.lasagna.remote.format/binary? f)
-                             (sg.flybot.lasagna.remote.sync.chunk/bytes?*
-                               frame))
-                      (let [[state data]
-                              (sg.flybot.lasagna.remote.sync.chunk/reassemble
-                                framing
-                                @chunks
-                                frame)]
-                        (reset! chunks state)
-                        (when (and (some? data) (not (keyword? data)))
-                          (let
-                            [msg (sg.flybot.lasagna.remote.sync.transport/decode
-                                   f
-                                   data)]
-                            (when-not
-                              (=
-                                :sg.flybot.lasagna.remote.sync.transport/unreadable
-                                msg)
-                              (on-message msg))))))))
-              frames (fn [msg]
-                       (sg.flybot.lasagna.remote.sync.chunk/frames
-                         framing
-                         (next-id)
-                         (sg.flybot.lasagna.remote.format/encode @fmt msg)))]
-             #?(:clj
-                  (let
-                    [text (StringBuilder.)
-                     binary (ByteArrayOutputStream.)
-                     listener
-                       (reify
-                         WebSocket$Listener
-                           (onOpen [_ ws]
-                             (.request ws 1)
-                             (if-let [f (chosen formats (.getSubprotocol ws))]
-                               (do
-                                 (reset! fmt f)
-                                 (on-open
-                                   (reify
-                                     sg.flybot.lasagna.remote.sync.transport/Channel
-                                       (send! [_ msg]
-                                         (send-frames! ws (frames msg)))
-                                       (close! [_ reason]
-                                         (.sendClose ws
-                                                     WebSocket/NORMAL_CLOSURE
-                                                     (str reason)))
-                                       (wire-format [_] f))))
-                               (do (.abort ws) (close!))))
-                           (onText [_ ws data last?]
-                             (.append text data)
-                             (when last?
-                               (let [frame (str text)]
-                                 (.setLength text 0)
-                                 (frame! frame)))
-                             (.request ws 1)
-                             nil)
-                           (onBinary [_ ws data last?]
-                             (let [bs (byte-array (.remaining data))]
-                               (.get data bs)
-                               (.write binary bs))
-                             (when last?
-                               (let [frame (.toByteArray binary)]
-                                 (.reset binary)
-                                 (frame! frame)))
-                             (.request ws 1)
-                             nil)
-                           (onClose [_ _ _ _] (close!) nil)
-                           (onError [_ _ _] (close!)))
-                     builder (.newWebSocketBuilder ^HttpClient @http-client)]
-                    (when (seq tokens)
-                      (.subprotocols builder
-                                     (first tokens)
-                                     (into-array String (rest tokens))))
-                    (-> builder
-                        (.buildAsync (URI. url) listener)
-                        (.exceptionally (reify
-                                          java.util.function.Function
-                                            (apply [_ _] (close!) nil)))))
-                :cljs
-                  (let [ws (js/WebSocket. url (clj->js tokens))]
-                    (set! (.-binaryType ws) "arraybuffer")
-                    (set!
-                      (.-onopen ws)
-                      (fn [_]
-                        (if-let [f (chosen formats (.-protocol ws))]
-                          (do
-                            (reset! fmt f)
-                            (on-open
-                              (reify
-                                sg.flybot.lasagna.remote.sync.transport/Channel
-                                  (send! [_ msg]
-                                    (run! #(.send ws %) (frames msg)))
-                                  (close! [_ reason]
-                                    (.close ws 1000 (str reason)))
-                                  (wire-format [_] f))))
-                          (.close ws 1000 "No format in common"))))
-                    (set! (.-onmessage ws)
-                          (fn [e]
-                            (let [d (.-data e)]
-                              (frame! (if (string? d) d (js/Uint8Array. d))))))
-                    (set! (.-onclose ws) (fn [_] (close!)))))))))))
+         (open! [_ client-id formats handlers]
+           (open-socket! (new-client framing handlers)
+                         (with-client-id url client-id)
+                         formats))))))
