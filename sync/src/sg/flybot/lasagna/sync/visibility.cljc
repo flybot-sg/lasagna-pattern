@@ -43,9 +43,13 @@
 (defn ^:no-doc tree-shown
   "The `shown` fn of `tree`, a subscriber's scoped tree or the source. Its
    reads are the tree's: a failure in them is the tree's (see
-   `from-tree`). It takes the same arguments as that of `shown-by`."
+   `from-tree`), except what `:realize` throws about the process itself, e.g.
+   being out of memory, which is thrown as it is (see
+   `evaluation/call-owned`). It takes the same arguments as that of
+   `shown-by`."
   [opts tree]
-  (let [shown (shown-by tree (or (:realize opts) identity))]
+  (let [realize (or (:realize opts) identity)
+        shown (shown-by tree #(evaluation/call-owned realize [%]))]
     (fn
       ([path not-found] (evaluation/from-tree #(shown path not-found)))
       ([path not-found answer]

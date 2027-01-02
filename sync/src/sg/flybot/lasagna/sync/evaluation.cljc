@@ -25,21 +25,35 @@
   #?(:clj (or (ex-message e) (str (class e)))
      :cljs (or (ex-message e) (str e))))
 
+(defn- owned-failure
+  "The original of `e` when `call-owned` tagged it, else nil."
+  {:examples {[(ex-info "no user" {})] nil
+              [(ex-info "no user" {:type :db})] nil
+              ;; what reading the data throws is not tagged
+              [#?(:clj (OutOfMemoryError. "heap")
+                  :cljs (js/Error. "heap"))]
+                nil}}
+  [e]
+  (when (::owned (ex-data e)) (ex-cause e)))
+
 (defn ^:no-doc from-tree
   "`(f)`, which builds or reads a data tree: a subscriber's, or the
-   registry's `:source`. What it throws is rethrown tagged as the tree's
-   failure, for `attempt`: a lazy tree, e.g. one querying a database as it
-   is read, can fail at any read."
+   registry's `:source`. Whatever it throws, on the JVM any `Throwable`, e.g. a
+   failed assertion, is rethrown as an exception tagged as the tree's failure,
+   its cause the original, for `attempt`: a lazy tree, e.g. one querying a
+   database as it is read, can fail at any read. Only what `call-owned` tagged,
+   e.g. being out of memory in `:realize`, is no failure of the tree: its
+   original is thrown."
   [f]
   (try (f)
-       (catch #?(:clj Exception
+       (catch #?(:clj Throwable
                  :cljs :default)
          e
-         (throw (if (:sg.flybot.lasagna.sync/unreadable (ex-data e))
-                  e
-                  (ex-info "Data unavailable"
-                           {:sg.flybot.lasagna.sync/unreadable true}
-                           e))))))
+         (throw (or (owned-failure e)
+                    (when (:sg.flybot.lasagna.sync/unreadable (ex-data e)) e)
+                    (ex-info "Data unavailable"
+                             {:sg.flybot.lasagna.sync/unreadable true}
+                             e))))))
 
 (defn ^:no-doc report-unavailable
   "The default `:on-unavailable` of a registry: a warning on stderr (the
@@ -50,31 +64,52 @@
                 (println "sync: exception" (pr-str context)
                          "-" (ex-message* e)))))
 
+(defn- process-failure?
+  "True when `e` is about the process or the thread and not about what was run,
+   e.g. being out of memory. Stack exhaustion is not: it is about how deep the
+   pattern or the data is. Never true in ClojureScript."
+  {:examples {[(ex-info "no user" {})] false
+              [#?(:clj (AssertionError. "no")
+                  :cljs (js/Error. "no"))]
+                false
+              [#?(:clj (StackOverflowError.)
+                  :cljs (js/Error. "deep"))]
+                false
+              [#?(:clj (OutOfMemoryError. "heap")
+                  :cljs (js/Error. "heap"))]
+                #?(:clj true
+                   :cljs false)}}
+  [e]
+  #?(:clj (and (not (instance? StackOverflowError e))
+               (or (instance? VirtualMachineError e) (instance? ThreadDeath e)))
+     :cljs false))
+
 (defn- guard-failures
   "`(f)`, with what it throws besides exceptions thrown as one, its cause the
    original, so that the catches here take it as any other failure: e.g. stack
    exhaustion, as the matcher nests a call per optional of a flat pattern, or a
    failed assertion in a predicate or in lazy data. The message is fixed, as a
    client may see it, and names only `what` failed, e.g. \"Pattern\". What is
-   about the process or the thread, e.g. being out of memory, passes.
+   about the process or the thread, see `process-failure?`, passes.
    ClojureScript needs nothing: `:default` catches all there."
   [what f]
   #?(:clj (try (f)
                (catch Exception e (throw e))
                (catch StackOverflowError e
                  (throw (ex-info (str what " too large") {} e)))
-               (catch VirtualMachineError e (throw e))
-               (catch ThreadDeath e (throw e))
-               (catch Throwable e (throw (ex-info (str what " failed") {} e))))
+               (catch Throwable e
+                 (throw (if (process-failure? e)
+                          e
+                          (ex-info (str what " failed") {} e)))))
      :cljs (f)))
 
 (defn- report
-  "Call the `:on-unavailable` fn of `opts`, when there is one. What it throws is
-   dropped."
+  "Call the `:on-unavailable` fn of `opts`, when there is one. Whatever it
+   throws, on the JVM any `Throwable`, is dropped."
   [opts e context]
   (when-let [f (:on-unavailable opts)]
-    (try (guard-failures "Hook" (fn [] (f e context)))
-         (catch #?(:clj Exception
+    (try (f e context)
+         (catch #?(:clj Throwable
                    :cljs :default)
            _
            nil))))
@@ -158,17 +193,44 @@
   [v]
   (some? (refusal v)))
 
+(defn ^:no-doc call-owned
+  "`f`, a fn that the options give, e.g. `:realize`, applied to `args`. A
+   `process-failure?` that it throws is thrown as an exception tagged as the
+   fn's own, its cause the original: so it is told from one that reading the
+   data throws. To be called within `from-tree` or a match, which throw the
+   original on. Anything else it throws passes as it is."
+  {:examples {[inc [1]] 2 [+ [1 2 3]] 6 [(constantly nil) [1]] nil}}
+  [f args]
+  #?(:clj (try (apply f args)
+               (catch Throwable e
+                 (throw (if (process-failure? e)
+                          (ex-info "Process failure" {::owned true} e)
+                          e))))
+     :cljs (apply f args)))
+
+(defn- owned-value
+  "`v`, which a `:resolve` or `:eval-fn` of the options answered. A fn, or a var
+   of one, becomes a fn that runs it by `call-owned`; anything else stays."
+  {:examples {[nil] nil [3] 3 [:a] :a}}
+  [v]
+  #?(:clj (let [f (if (var? v) @v v)]
+            (if (fn? f) (fn [& args] (call-owned f args)) v))
+     :cljs v))
+
 (defn- compile-opts
   "The pattern compiler's options from `opts`, over the sandbox's. A `:resolve`
    or `:eval-fn` that is nil or false counts as not given, so the sandbox's own
-   stays in force for it. Error values in the data are opaque, so that no match
-   looks into one."
+   stays in force for it; the fns that a given one answers are run by
+   `call-owned`. Error values in the data are opaque, so that no match looks
+   into one."
   [opts]
   (merge sandbox/opts
          {:opaque error-value?}
          (cond-> (select-keys opts compile-opt-keys)
            (not (:resolve opts)) (dissoc :resolve)
-           (not (:eval-fn opts)) (dissoc :eval-fn))))
+           (:resolve opts) (update :resolve #(comp owned-value %))
+           (not (:eval-fn opts)) (dissoc :eval-fn)
+           (:eval-fn opts) (update :eval-fn #(comp owned-value %)))))
 
 (defn ^:no-doc compile*
   "Compile `pattern`, sandboxed unless `opts` give their own `:resolve` /
@@ -297,11 +359,26 @@
   [matcher d]
   (when-let [reads (::reads (meta matcher))] (refused d (when-readable reads))))
 
+(defn- match-failed
+  "The `:exception` error map for `e`, thrown while a pattern was matched. `e`
+   goes to the `:on-unavailable` fn of `opts` only."
+  {:examples {[{} (ex-info "secret" {})]
+                {:error {:type :exception :message "Internal server error"}}
+              ;; a hook that throws changes nothing
+              [{:on-unavailable (fn [_ _] (throw (ex-info "log failed" {})))}
+               (ex-info "secret" {})]
+                {:error {:type :exception :message "Internal server error"}}}}
+  [opts e]
+  (report opts e (:sg.flybot.lasagna.sync/context opts))
+  (error :exception "Internal server error"))
+
 (defn- evaluate*
   "Run `matcher` on the data tree `d`. Returns `{:result vars}`, the error of
    an error value that the pattern reads at or below, or the error of what
-   failed."
-  [matcher d {:keys [realize] :or {realize identity} :as opts}]
+   failed. `(to-throw e)` decides of what was thrown, on the JVM any
+   `Throwable`: what it answers is thrown, unreported; nil makes `e` the
+   `:exception` error."
+  [matcher d to-throw {:keys [realize] :or {realize identity} :as opts}]
   (try (guard-failures "Pattern"
                        (fn []
                          (let [r (matcher (impl/vmr d))
@@ -310,14 +387,16 @@
                                (first-refusal (met-in-match r))
                                (if failed?
                                  (error :match-failure (:reason r) (:path r))
-                                 {:result (impl/restrict-vars (plain realize
-                                                                     (:vars r))
-                                                              r)})))))
-       (catch #?(:clj Exception
+                                 {:result (impl/restrict-vars
+                                            (plain #(call-owned realize [%])
+                                                   (:vars r))
+                                            r)})))))
+       (catch #?(:clj Throwable
                  :cljs :default)
          e
-         (report opts e (:sg.flybot.lasagna.sync/context opts))
-         (error :exception "Internal server error"))))
+         (if-let [thrown (to-throw e)]
+           (throw thrown)
+           (match-failed opts e)))))
 
 (defn ^:no-doc data-of
   "A subscriber's data is either the data itself or a no-arg function
@@ -325,17 +404,63 @@
   [data]
   (if (fn? data) (data) data))
 
+(defn- evaluate-built
+  "Run `matcher` on the data tree that `(build)` returns. Returns
+   `{:result vars}` or an error map: `:unavailable` when the tree cannot be
+   built, whatever `build` throws. `to-throw` is as for `evaluate*`."
+  {:examples
+     {[(:matcher (compile* '{:a ?a} {})) (fn [] {:a 1}) (constantly nil) {}]
+        (partial = {:result '{a 1}})
+      [(:matcher (compile* '{:a ?a} {})) (fn [] (throw (ex-info "no user" {})))
+       (constantly nil) {}]
+        (partial = {:error {:type :unavailable :message "Data unavailable"}})
+      ;; an Error, e.g. a failed assertion, as much as an exception
+      [(:matcher (compile* '{:a ?a} {}))
+       (fn []
+         (throw #?(:clj (AssertionError. "no user")
+                   :cljs (js/Error. "no user")))) (constantly nil) {}]
+        (partial = {:error {:type :unavailable :message "Data unavailable"}})}}
+  [matcher build to-throw opts]
+  (let [d (attempt opts
+                   (:sg.flybot.lasagna.sync/context opts)
+                   #(from-tree build))]
+    (if (unavailable? d)
+      {:error (second d)}
+      (evaluate* matcher d to-throw opts))))
+
 (defn ^:no-doc evaluate
-  "Run a compiled matcher. Returns `{:result vars}` or an error map."
+  "Run a compiled matcher for a subscription. Returns `{:result vars}` or an
+   error map. Nothing that building or reading the data throws, on the JVM any
+   `Throwable`, leaves it. Only what a fn of the options, e.g. `:realize`,
+   throws about the process itself, e.g. being out of memory, is thrown."
   [matcher data opts]
   ;; running a pattern runs your data source and the pattern's predicates;
   ;; a failure there is this subscription's :exception, so that it cannot
   ;; stop the other subscriptions re-run by the same notify. A tree that
   ;; cannot be built at all is :unavailable.
-  (let [d (attempt opts
-                   (:sg.flybot.lasagna.sync/context opts)
-                   #(from-tree (fn [] (data-of data))))]
-    (if (unavailable? d) {:error (second d)} (evaluate* matcher d opts))))
+  (evaluate-built matcher #(data-of data) owned-failure opts))
+
+(defn- evaluate-for-caller
+  "Run `matcher` on `data` as `run` promises it to its caller: an exception that
+   building the tree throws is an `:unavailable` error map. On the JVM the tree
+   is built before `evaluate-built` could take what it throws for an
+   unavailable tree, so that what is no `Exception`, e.g. a failed assertion,
+   is thrown. So is every `process-failure?` of the match."
+  {:examples
+     {[(:matcher (compile* '{:a ?a} {})) {:a 1} {}] (partial = {:result '{a 1}})
+      [(:matcher (compile* '{:a ?a} {})) (fn [] {:a 1}) {}]
+        (partial = {:result '{a 1}})
+      [(:matcher (compile* '{:a ?a} {})) (fn [] (throw (ex-info "no user" {})))
+       {}]
+        (partial = {:error {:type :unavailable :message "Data unavailable"}})}}
+  [matcher data opts]
+  (let [build #?(:clj (try (let [d (data-of data)] (fn [] d))
+                           (catch Exception e (fn [] (throw e))))
+                 :cljs (fn [] (data-of data)))]
+    (evaluate-built matcher
+                    build
+                    #(or (owned-failure %) (when (process-failure? %) %))
+                    opts)))
 
 (defn run
   "Run `pattern` against `data` and return its variable bindings as plain
@@ -395,4 +520,4 @@
   ([pattern data] (run pattern data {}))
   ([pattern data opts]
    (let [{:keys [matcher] :as compiled} (compile* pattern opts)]
-     (if matcher (evaluate matcher data opts) compiled))))
+     (if matcher (evaluate-for-caller matcher data opts) compiled))))

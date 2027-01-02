@@ -1,11 +1,11 @@
 (ns sg.flybot.lasagna.sync.evaluation-test
-  (:require #?(:clj [clojure.test :refer [deftest is]]
+  (:require #?(:clj [clojure.test :as t :refer [deftest is]]
                :cljr [clojure.test :refer [deftest is]])
             #?(:clj [sg.flybot.lasagna.pattern.sandbox :as sandbox]
                :cljr [sg.flybot.lasagna.pattern.sandbox :as sandbox])
             #?(:clj [sg.flybot.lasagna.pattern.schema :as schema]
                :cljr [sg.flybot.lasagna.pattern.schema :as schema]
-               :cljs sg.flybot.lasagna.sync.evaluation)
+               :cljs [sg.flybot.lasagna.sync.evaluation :refer [run]])
             #?@(:cljs []
                 :default [[sg.flybot.lasagna.sync.evaluation :refer [run]]])
             #?(:clj [sg.flybot.lasagna.testing :refer [like?]])))
@@ -110,3 +110,11 @@
                          (not (contains? r :result))
                          (keyword? (get-in r [:error :type]))
                          (string? (get-in r [:error :message]))))))))
+
+#?(:clj (t/deftest compile-opts-kept-1
+          (t/is (= (try (run '{:a ?a}
+                             (fn [] (throw (ex-info "no user" {})))
+                             {:on-unavailable
+                                (fn [_ _] (throw (OutOfMemoryError. "heap")))})
+                        (catch Throwable e [:threw (.getName (class e))]))
+                   {:error {:type :unavailable :message "Data unavailable"}}))))

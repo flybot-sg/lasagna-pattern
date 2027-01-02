@@ -170,9 +170,9 @@
          [sub {::unencodable (pr-str sub)}])))
 
 #?(:clj (defn- send-failure
-          "Send `msg` on channel `ch`. Nil, or the exception it threw."
+          "Send `msg` on channel `ch`. Nil, or what it threw, any `Throwable`."
           [ch msg]
-          (try (transport/send! ch msg) nil (catch Exception e e))))
+          (try (transport/send! ch msg) nil (catch Throwable e e))))
 
 #?(:clj
      (defn- client-of
@@ -189,10 +189,11 @@
 
 #?(:clj
      (defn- report!
-       "Give `e` and `request` to `on-error`. Without one, print a warning
-      saying `what` happened; `what` is nil when another reports it."
+       "Give `e` and `request` to `on-error`; whatever that throws, any
+      `Throwable`, is dropped. Without one, print a warning saying `what`
+      happened; `what` is nil when another reports it."
        [on-error e request what]
-       (cond on-error (try (on-error e request) (catch Exception _ nil))
+       (cond on-error (try (on-error e request) (catch Throwable _ nil))
              what (binding [*out* *err*]
                     (println
                       (str "remote.sync: " what ", give :on-error to log it -")
@@ -298,12 +299,13 @@
 
 #?(:clj
      (defn- build-tree
-       "The data tree of `request`. One that fails to build is reported, then
-      left to sync, which takes it as unavailable: never as one showing
-      nothing, which would wipe the client and refuse its changes (#51)."
+       "The data tree of `request`. One that fails to build, with any
+      `Throwable`, is reported, then left to sync, which takes it as
+      unavailable: never as one showing nothing, which would wipe the client
+      and refuse its changes (#51)."
        [{:keys [data on-error]} request]
        (try (data request)
-            (catch Exception e (report! on-error e request nil) (throw e)))))
+            (catch Throwable e (report! on-error e request nil) (throw e)))))
 
 #?(:clj
      (defn- tree-while-on
@@ -578,15 +580,17 @@
                       before the client subscribes again, and in place of
                       a tree given to them earlier with `resync!`. Nil
                       shows nothing. If it
-                      throws, the tree is unavailable: the client is sent
+                      throws (any `Throwable`), only that client's tree is
+                      unavailable: the client is sent
                       none of its data and keeps what it holds, and its
                       subscription and changes are answered `:unavailable`
                       and sent again until the tree builds (see `sync`).
-      - `:on-error` — fn of `[exception request]`, called when `:data`
-                      throws, `:accept` throws (any `Throwable`) on a
-                      client's change, or a message to the client cannot be
-                      encoded, e.g. to log it (default: a warning on stderr
-                      for the last two, as the registry reports `:data`). It
+      - `:on-error` — fn of `[throwable request]`, called when `:data`
+                      throws, `:accept` throws on a client's change, or a
+                      message to the client cannot be encoded or sent, with
+                      any `Throwable`, e.g. to log it (default: a warning on
+                      stderr for the last two, as the registry reports
+                      `:data`). What it throws itself is dropped. It
                       may be called more than once for one failure of
                       `:data`: the tree is built inside a `swap!`, which can
                       retry.
@@ -605,14 +609,16 @@
                       `remote.format`); the same as the clients' and the
                       registry's
 
-      A message to a client that cannot be encoded in its format goes to
+      A message to a client that cannot be encoded in its format, or whose
+      sending throws, goes to
       `:on-error`, and the client gets an `:error` of `:type` `:encode` in
       its place. In place of a `:reject` it gets a `:reject` with the same
       `:change-id`, whose `:error` has the `:type` `:encode` and does not
       say what could not be encoded: the change is rolled back and not sent
       again. The `:sub` is the subscription's id or, where the format
       cannot carry the id itself, `{::unencodable text}` with the id as
-      printed. Nothing is thrown to the caller of `server/notify!`,
+      printed. Nothing of this, be it an Error or an Exception, is thrown to
+      the caller of `server/notify!`,
       `resync!` or `transport/received!`, and every other subscription and
       client still gets its messages.
 

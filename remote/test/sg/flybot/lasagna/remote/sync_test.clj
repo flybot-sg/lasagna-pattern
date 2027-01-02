@@ -1065,3 +1065,72 @@
                                (= 0 (:pending-changes v))))
                          v))))
        true)))
+
+(t/deftest Clients-kept-4
+  (t/is
+    (= (let [told (atom [])
+             srv (start {:registry ((requiring-resolve
+                                      'sg.flybot.lasagna.sync/registry))
+                         :on-error (fn [e _]
+                                     (swap! told conj (.getName (class e))))
+                         :data (fn [_] {:n 1})})]
+         (transport/opened! srv
+                            :a
+                            {:who :a}
+                            (reify
+                              transport/Channel
+                                (send! [_ _] (throw (StackOverflowError.)))
+                                (close! [_ _] nil)
+                                (wire-format [_] (format/edn))))
+         {:received (try (transport/received! srv :a nil)
+                         (catch Throwable e [:threw (.getName (class e))]))
+          :told @told})
+       {:received true :told ["java.lang.StackOverflowError"]})))
+
+(t/deftest Clients-kept-5
+  (t/is
+    (= (let [sent (atom [])
+             srv (start {:registry ((requiring-resolve
+                                      'sg.flybot.lasagna.sync/registry))
+                         :data (fn [_] (throw (AssertionError. "no user")))})]
+         (transport/opened! srv
+                            :a
+                            {}
+                            (reify
+                              transport/Channel
+                                (send! [_ m] (swap! sent conj m))
+                                (close! [_ _] nil)
+                                (wire-format [_] (format/edn))))
+         (let [r (try (transport/received!
+                        srv
+                        :a
+                        {:type :subscribe :sub :x :pattern '{:n ?n}})
+                      (catch Throwable e [:threw (.getName (class e))]))]
+           {:received r
+            :sent (mapv (fn [m] [(:type m) (:type (:error m))]) @sent)}))
+       {:received true :sent [[:error :unavailable]]})))
+
+(t/deftest Clients-kept-6
+  (t/is
+    (= (let [sent (atom [])
+             srv (start {:registry ((requiring-resolve
+                                      'sg.flybot.lasagna.sync/registry))
+                         :on-error (fn [_ _]
+                                     (throw (AssertionError. "log failed")))
+                         :data (fn [_] (throw (StackOverflowError.)))})]
+         (transport/opened! srv
+                            :a
+                            {}
+                            (reify
+                              transport/Channel
+                                (send! [_ m] (swap! sent conj m))
+                                (close! [_ _] nil)
+                                (wire-format [_] (format/edn))))
+         (let [r (try (transport/received!
+                        srv
+                        :a
+                        {:type :subscribe :sub :x :pattern '{:n ?n}})
+                      (catch Throwable e [:threw (.getName (class e))]))]
+           {:received r
+            :sent (mapv (fn [m] [(:type m) (:type (:error m))]) @sent)}))
+       {:received true :sent [[:error :unavailable]]})))

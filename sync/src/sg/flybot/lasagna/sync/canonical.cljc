@@ -97,11 +97,15 @@ It does not know `Replica`. What it needs of one is given as `fns`, a map of fun
 (defn- read-each
   "Read source tree `src` at each of `paths` on its own. Returns `[found left
    failed]`: what was found and what became of the entities in `state` (see
-   `source-reads`), and the paths that could not be read."
+   `source-reads`), and the paths that could not be read. What `:realize`
+   throws about the process itself, e.g. being out of memory, is no failure of
+   the source and is thrown (see `evaluation/call-owned`)."
   [fns {:keys [realize] :or {realize identity} :as opts} state src paths]
-  (let [found-at (fn [path]
+  (let [realize-owned
+          (fn [v] (sg.flybot.lasagna.sync.evaluation/call-owned realize [v]))
+        found-at (fn [path]
                    (sg.flybot.lasagna.sync.evaluation/from-tree
-                     #(source-reads fns realize state src path)))]
+                     #(source-reads fns realize-owned state src path)))]
     (reduce (fn [[found left failed] path]
               (let [r (sg.flybot.lasagna.sync.evaluation/attempt
                         opts

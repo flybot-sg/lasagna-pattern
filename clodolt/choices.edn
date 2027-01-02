@@ -285,6 +285,16 @@
    :choice/ticket "1-57"
    :choice/why "The ruling requires an error but says that no type is promised for it. The mend puts the new case beside the :not-replica refusal that was already there, and its documentation gives the reason as there being no data to edit yet."}
 
+  {:choice/id #uuid "3cf2b854-e401-4688-a481-af383fde574f"
+   :choice/about [sg.flybot.lasagna.remote.sync/report! sg.flybot.lasagna.remote.sync/start sg.flybot.lasagna.sync.evaluation/report]
+   :choice/choice "No. Whatever :on-error or :on-unavailable throws is dropped without a trace, including serious errors such as running out of memory. Neither the handler's failure nor the error it was being told of is then printed or passed on, so a broken handler can hide every failure. For :on-error this is now documented."
+   :choice/number "choice-126"
+   :choice/others ["Drop ordinary failures of the handler, but throw failures of the process" "Print a warning on stderr with both the handler's failure and the original error" "Serve all clients first, then throw the handler's failure to the caller"]
+   :choice/question "If the application's own error handler fails while it is being told of an error, does anyone learn of that?"
+   :choice/state :stands
+   :choice/ticket "2-75"
+   :choice/why "The documentation said nothing of a handler that throws an Error. The ruling went by likeness to one that throws an ordinary exception, which was already swallowed, and asks only that it reaches no caller and stops no other client. The mend does the same for :on-unavailable, which the ruling does not name."}
+
   {:choice/id #uuid "40792aa4-15da-40ae-8dff-e7bd2b4f0ebe"
    :choice/about [sg.flybot.lasagna.remote.sync/connect sg.flybot.lasagna.sync.connection/resubscribe*!]
    :choice/choice "Yes, it is told :open as usual, and nothing there says that some subscriptions or edits were not sent. The automatic resubscribing after a reconnect ignores the error it gets, so the application is not told of the failure, and those subscriptions get no new data meanwhile. Before, such a failure kept :open from being told. The documentation now promises that it does not."
@@ -527,6 +537,16 @@
    :choice/state :stands
    :choice/ticket "2-94"
    :choice/why "The ruling asked only that both orders of arrival agree, and left open which edit wins. The mend's note says the time is not moved ahead so that a change refused because the clock was far ahead does not hold up those made once it is right."}
+
+  {:choice/id #uuid "7bfcf7a4-a509-424e-8926-168422c8c04e"
+   :choice/about [sg.flybot.lasagna.remote.sync/build-tree sg.flybot.lasagna.sync.evaluation/evaluate* sg.flybot.lasagna.sync.evaluation/evaluate-built sg.flybot.lasagna.sync.evaluation/match-failed sg.flybot.lasagna.sync.visibility/tree-shown]
+   :choice/choice "No. For a :view subscription the client then gets an error of type :exception, \"Internal server error\", and not :unavailable, which is the only type the client library tries again by itself. The server's :on-error is not told, as it hears only of what the :data function itself throws; the failure goes to the registry's :on-unavailable hook. For a :replica subscription a failed read of the tree does count as unavailable. The same fault can thus look different depending on when the data is read and on the kind of subscription."
+   :choice/number "choice-128"
+   :choice/others ["Answer :unavailable for every failure that comes from the client's data, whenever it is read, so that the client tries again" "Read the data in full before the pattern runs, so that all its failures come at one point" "Report failures during reading to :on-error as well"]
+   :choice/question "If a client's data is built without trouble but fails later, while a live query reads it (for example a lazy database query), is that treated like data that could not be built?"
+   :choice/state :stands
+   :choice/ticket "2-75"
+   :choice/why "The ruling speaks of :data throwing, not of data that fails once it is being read. The mend's note says that what a lazy tree throws while it is matched becomes \"that subscription's :exception\", the answer already given for failures of a match, where a failure of the data is not told from one of the pattern."}
 
   {:choice/id #uuid "7c369719-0182-4cb0-a436-29ba1e672b41"
    :choice/about [sg.flybot.lasagna.sync.evaluation/evaluate* sg.flybot.lasagna.sync.evaluation/met-in-match sg.flybot.lasagna.sync.evaluation/run]
@@ -784,6 +804,16 @@
    :choice/ticket "1-69"
    :choice/why "The ruling asks for the order and that calls from within :send still work, but does not say who sends or whether a call waits. The mend's note says that none waits for another, and that this keeps calls from within :send working."}
 
+  {:choice/id #uuid "afcf4564-b583-4758-b843-956cf3f7f708"
+   :choice/about [sg.flybot.lasagna.sync.canonical/read-each sg.flybot.lasagna.sync.evaluation/from-tree]
+   :choice/choice "Not by an exception. It is treated like a database that is down for a while: the place that could not be read is left as it was and read again next time, the subscriptions that need it get :unavailable, and the others go on. The failure goes only to the registry's :on-unavailable hook, or to a warning on stderr when there is none. A programming mistake in the source therefore no longer makes notify! fail, but keeps its readers unavailable for as long as it lasts."
+   :choice/number "choice-125"
+   :choice/others ["Contain failed assertions and the like, but throw failures of the process such as running out of memory" "Let serious errors of the source through to the caller, since they concern every client" "Serve those that can be served, then throw the error to the caller"]
+   :choice/question "When the shared data source of the whole server, and not one client's data, fails with a serious error such as a failed assertion or running out of memory, does the caller hear of it?"
+   :choice/state :stands
+   :choice/ticket "2-75"
+   :choice/why "The ruling names only a client's own data. The source is read through the same function as a client's tree, and the mend's note says that an Error of the source now leaves the path unread, as an exception does, \"instead of keeping messages from every client\"."}
+
   {:choice/id #uuid "b14e64e8-007c-4a57-bef2-4608b85c9d90"
    :choice/about [sg.flybot.lasagna.remote.sync.ws/handler sg.flybot.lasagna.remote.sync.ws/origin-allowed?]
    :choice/choice "Only by a fixed collection of full origins, given as :allowed-origins when the handler is made. Each must equal the Origin header character for character, including scheme, port and letter case. There are no patterns for subdomains, no function that decides per request, and no setting that allows every origin. A mistyped entry, such as one with a trailing slash, is not reported and simply never matches."
@@ -1017,6 +1047,16 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/ticket "1-47"
    :choice/why "The source keeps only the plain elements, not the tags that tell one add from another. Without this rule an offline removal would name a tag the restarted server does not know, and would do nothing. The mend names the case of the element added again as a limit."}
 
+  {:choice/id #uuid "df5646cb-0537-4207-beac-6daf17547426"
+   :choice/about [sg.flybot.lasagna.remote.sync/send-failure sg.flybot.lasagna.remote.sync/start]
+   :choice/choice "The same as for a message that cannot be encoded: an :error of type :encode in its place, or for a refused change a :reject with such an error, which rolls the change back for good. The client cannot tell a passing failure of sending from a value that can never be sent, and the original message is not sent again. Only :on-error gets the real cause. This is now documented for start, so clients may come to rely on it."
+   :choice/number "choice-127"
+   :choice/others ["Close the client's channel on a failed send, so that it reconnects and catches up" "Send nothing in its place and only report the failure on the server" "Try the original message again when the failure may pass" "Use an error type of its own for a failed send, apart from :encode"]
+   :choice/question "When a message to a client fails for another reason than that it cannot be encoded, for example because sending it throws or memory runs out, what is the client told?"
+   :choice/state :stands
+   :choice/ticket "2-75"
+   :choice/why "The ruling asks that such a failure reaches neither the caller nor other clients, but does not say what the client gets when sending rather than encoding fails. Encoding and sending happen in one call, and the mend answers whatever it throws in one way."}
+
   {:choice/id #uuid "e288cbfa-e3ad-48f7-a20b-e02100368c0b"
    :choice/about [sg.flybot.lasagna.sync.connection/Connection sg.flybot.lasagna.sync.connection/deliver-first-error! sg.flybot.lasagna.sync.connection/with-first-error]
    :choice/choice "It ends it. Only a :match-failure keeps the subscription. After any other error that reaches the callback as the first answer, the client forgets the subscription and removes it from its local store. Its listener is never called, later messages for it are dropped, and resubscribe! does not send it again. The server is sent no :unsubscribe, so if it still holds the subscription, for example until a refused part becomes readable, it may go on serving it unheard. The program has to subscribe again itself. The same error coming after a first result does not end the subscription. This is now documented for subscribe!, so programs may come to rely on it."
@@ -1149,6 +1189,16 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/state :stands
    :choice/ticket "1-31"
    :choice/why "The ruling forbids an older close to detach what was subscribed again on a newer connection, and says that what was not subscribed again after a close stays detached. It does not speak of a connection that was replaced before its close was handled. The mend detaches only when the closed channel is still the one the client has open, and its note says that otherwise \"the older close changes nothing\"."}
+
+  {:choice/id #uuid "f066ebd5-297d-48ad-905a-85f70c282a24"
+   :choice/about [sg.flybot.lasagna.sync.canonical/read-each sg.flybot.lasagna.sync.evaluation/call-owned sg.flybot.lasagna.sync.evaluation/compile-opts sg.flybot.lasagna.sync.evaluation/evaluate sg.flybot.lasagna.sync.evaluation/evaluate* sg.flybot.lasagna.sync.evaluation/from-tree sg.flybot.lasagna.sync.evaluation/owned-failure sg.flybot.lasagna.sync.evaluation/owned-value sg.flybot.lasagna.sync.evaluation/process-failure? sg.flybot.lasagna.sync.visibility/tree-shown]
+   :choice/choice "The whole call. Such a failure is thrown to the caller of notify! or the like, so no client gets its messages from that call, and it is not reported to :on-unavailable. The same failure coming from a client's own data makes only that client's subscription fail. Other failures of these functions, such as a failed assertion or a stack overflow, also stay with the one subscription. If such a function reads a client's lazy data and that read runs out of memory, it counts as the function's failure, so one client's data can then still stop the call for all."
+   :choice/number "choice-124"
+   :choice/others ["Keep every failure of these functions to the one subscription, as for a client's data" "Serve the other subscriptions first, and throw the failure to the caller afterwards" "Throw it, but report it to the error hook as well" "Throw process failures on wherever they arise, also from a client's data"]
+   :choice/question "If a function the application itself gave to sync (one that converts values, or a predicate used in patterns) runs out of memory or hits a similar failure of the process, does that stop only the one subscription or the whole call?"
+   :choice/state :stands
+   :choice/ticket "2-75"
+   :choice/why "The ruling speaks of a client's data, its messages and :on-error, not of the registry's own functions. The mend's note says that these are not a client's data, and keeps throwing what they throw about the process itself."}
 
   {:choice/id #uuid "f1a9de05-f132-4f7c-b642-e73717b7dea1"
    :choice/about [sg.flybot.lasagna.sync.connection/persist!]
