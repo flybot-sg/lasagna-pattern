@@ -483,3 +483,45 @@
          (.delete (java.io.File. (str f ".tmp")))
          {:subscribe r :callback @got :sent @sent})
        {:subscribe :returned :callback [] :sent [:subscribe]})))
+
+(t/deftest resubscribe*!-kept-1
+  (t/is (= (let [answers (atom [])
+                 c (connect {:send (fn [_] (throw (ex-info "No handler" {})))})]
+             (try (subscribe! c :only '{:a ?a} (fn [_]) (fn [_]))
+                  (catch Exception _ nil))
+             (try (resubscribe! c (fn [r] (swap! answers conj r)))
+                  (catch Exception _ nil))
+             (mapv (fn [r] (or (contains? r :result) (contains? r :error)))
+               @answers))
+           [true])))
+
+(t/deftest resubscribe*!-kept-2
+  (t/is
+    (= (let [down (atom false)
+             answers (atom [])
+             c (connect {:send (fn [_]
+                                 (when @down
+                                   (throw (ex-info "Disconnected" {}))))})]
+         (subscribe! c :one '{:a ?a} (fn [_]) (fn [_]))
+         (reset! down true)
+         (let [threw (try (unsubscribe! c :one (fn [r] (swap! answers conj r)))
+                          nil
+                          (catch Exception e (ex-message e)))]
+           {:threw threw :answers @answers}))
+       {:threw nil :answers [{:error {:type :send :message "Disconnected"}}]})))
+
+(t/deftest resubscribe*!-kept-3
+  (t/is (= (let [calls (atom 0)
+                 c (connect {:send (fn [m]
+                                     (when (= :bad (:sub m))
+                                       (throw (ex-info "No handler" {}))))})]
+             (try (subscribe! c :bad '{:a ?a} (fn [_]) (fn [_]))
+                  (catch Exception _ nil))
+             (subscribe! c :good '{:b ?b} (fn [_]) (fn [_]))
+             (try (resubscribe! c
+                                (fn [_]
+                                  (swap! calls inc)
+                                  (throw (ex-info "Callback failed" {}))))
+                  (catch Exception _ nil))
+             @calls)
+           1)))

@@ -898,8 +898,12 @@
                      `remote.format`); used by the default formats and for
                      resume digests
 
-   Sending a message that cannot be encoded (e.g. a value with no handler)
-   throws to the caller, e.g. of `change!`.
+   A message that cannot be encoded (e.g. a value with no handler) is
+   answered through the callback, as `{:error {:type :send}}`, by `change!`,
+   which rolls the change back, by `unsubscribe!`, and by `resubscribe!`,
+   which still sends the others. `subscribe!` throws it to the caller, and
+   keeps the subscription for the next `resubscribe!`. Such a message does
+   not keep the channel from being told as `:open`.
 
    Returns a `conn/Connection` and a `Client`. Use `close!` to stop it,
    `reconnect!` after the session changed."

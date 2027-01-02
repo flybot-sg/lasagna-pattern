@@ -84,6 +84,16 @@
    :choice/ticket "1-47"
    :choice/why "The server knows only that the earlier search did not find the entry, not whether the entry was created since or already existed. The mend treats both as changed, so that an entry really added later beats older edits, and names the other case as a limit."}
 
+  {:choice/id #uuid "1357f685-d5e2-4dec-b45f-d021a4216991"
+   :choice/about [sg.flybot.lasagna.sync.connection/Connection sg.flybot.lasagna.sync.connection/resubscribe-msgs sg.flybot.lasagna.sync.connection/send-subscription!]
+   :choice/choice "No. They are not tried and stay pending until a later `resubscribe!` can send the subscription itself. If its message can never be sent, these edits never reach the server, though they still show locally, and their own callbacks are not called. If the subscription does go out but one of its edits cannot be sent, that edit stays pending and the later ones are still sent without it."
+   :choice/number "choice-99"
+   :choice/others ["Hold back the later edits too when an earlier one of the same subscription cannot be sent" "Roll the edits back and tell their callbacks that they could not be sent" "Send the edits all the same, and let the server accept or refuse them"]
+   :choice/question "If a subscription cannot be sent again after a reconnect, are the user's waiting edits to it still sent?"
+   :choice/state :stands
+   :choice/ticket "1-59"
+   :choice/why "The mend's note says that the server could refuse changes to a subscription it does not know, which would roll them back. The ruling wants what could not be sent to be kept for the next time."}
+
   {:choice/id #uuid "15f3e0b8-9560-4331-9b41-920f4dd86e05"
    :choice/about [sg.flybot.lasagna.remote.sync.ws/send-frames! sg.flybot.lasagna.remote.sync.ws/well-formed?]
    :choice/choice "On the JVM client it counts as a value that cannot be sent: the send throws, nothing of the message goes out, and the edit is rolled back. This holds whatever the state of the socket, so also for one that is closing or broken. Only the JVM client makes this check; the browser and Node client hands the text to its WebSocket unchecked, so the two may treat the same text differently."
@@ -185,6 +195,16 @@
    :choice/ticket "1-37"
    :choice/why "The ruling asks that the send drops the message and returns normally, by likeness to the server's channel and the SSE channel. The mend only swallows the failure and leaves it to the socket's own close and error events to end the connection."}
 
+  {:choice/id #uuid "3cb791e5-4e69-4f3a-b09a-3ae680cbb10a"
+   :choice/about [sg.flybot.lasagna.remote.sync/connect]
+   :choice/choice "The call throws to the program and its callback is not called, unlike `change!`, `unsubscribe!` and `resubscribe!`, which answer through the callback. The subscription is kept in spite of the exception and tried again at every `resubscribe!`, where it makes the whole answer an error each time until it can be sent or the program unsubscribes it. This is now stated in the documentation of the remote `connect`, so programs may come to rely on it."
+   :choice/number "choice-101"
+   :choice/others ["Give the callback an error and forget the subscription, as an edit that cannot be sent is rolled back" "Give the callback an error of type :send instead of throwing, and keep the subscription" "Throw, but forget the subscription, so that a failed call leaves nothing behind"]
+   :choice/question "When a program makes a new subscription whose message cannot be sent, how is it told, and is the subscription kept?"
+   :choice/state :stands
+   :choice/ticket "1-59"
+   :choice/why "Those who ruled did not settle this. The mend leaves the behaviour as it was and writes it down. The documentation of `connect` already said that a message that cannot be encoded throws to the caller."}
+
   {:choice/id #uuid "3ccd24ee-aea1-4c2a-ac5b-2102bb5ccff6"
    :choice/about [sg.flybot.lasagna.sync.connection/Connection sg.flybot.lasagna.sync.connection/change-refusal sg.flybot.lasagna.sync.connection/edited]
    :choice/choice "By an error type of its own, :no-snapshot, with the message \"Subscription <id> has no snapshot yet\". An id that is unknown, or not subscribed as a :replica, still gives :not-replica. The program has to make the edit again itself once the data is there. The type is now documented for `change!`, so applications may come to rely on it."
@@ -194,6 +214,17 @@
    :choice/state :stands
    :choice/ticket "1-57"
    :choice/why "The ruling requires an error but says that no type is promised for it. The mend puts the new case beside the :not-replica refusal that was already there, and its documentation gives the reason as there being no data to edit yet."}
+
+  {:choice/id #uuid "40792aa4-15da-40ae-8dff-e7bd2b4f0ebe"
+   :choice/about [sg.flybot.lasagna.remote.sync/connect sg.flybot.lasagna.sync.connection/resubscribe*!]
+   :choice/choice "Yes, it is told :open as usual, and nothing there says that some subscriptions or edits were not sent. The automatic resubscribing after a reconnect ignores the error it gets, so the application is not told of the failure, and those subscriptions get no new data meanwhile. Before, such a failure kept :open from being told. The documentation now promises that it does not."
+   :choice/number "choice-102"
+   :choice/on [{:choice/id #uuid "c0856de4-8521-4b2f-b537-81d00f804922"}]
+   :choice/others ["Do not tell :open until every subscription has been sent" "Tell :open, and report what could not be sent through a handler or to the subscription's listener" "Tell a status of its own, such as open but incomplete"]
+   :choice/question "Is an application told that its connection is open when some of its subscriptions could not be sent on it?"
+   :choice/state :stands
+   :choice/ticket "1-59"
+   :choice/why "The mend's note counts the missing :open as part of the fault. `resubscribe!` no longer throws, so the step that tells :open is now reached, and the code that reconnects, with its callback that ignores the results, was left unchanged."}
 
   {:choice/id #uuid "423f2b29-9db2-4268-a49e-cf48fa1aa095"
    :choice/about [sg.flybot.lasagna.remote.sync/hand-on! sg.flybot.lasagna.remote.sync/left-attached sg.flybot.lasagna.remote.sync/start]
@@ -458,6 +489,16 @@
    :choice/state :stands
    :choice/ticket "1-13"
    :choice/why "The ruling wants untouched elements to stay as they were and also wants $ to agree with the variables, and here the two pull apart. The mend's note says the converted form is what variables and later steps have always got, but is no transformation of the element, so it keeps both side by side."}
+
+  {:choice/id #uuid "87b5fba6-d5fd-4a7c-93b6-9ce6c7b515a3"
+   :choice/about [sg.flybot.lasagna.sync.connection/Connection sg.flybot.lasagna.sync.connection/resubscribe*! sg.flybot.lasagna.sync.connection/send-answer sg.flybot.lasagna.sync.connection/send-error]
+   :choice/choice "It hears of a failure. The callback gets one error of type :send, with the message of the first failure, after everything else has been tried. It does not say which subscription or edit failed, how many failed, or that the others were sent. The ids are given only when every message went out. This is now documented for `resubscribe!`, so programs may come to rely on it."
+   :choice/number "choice-98"
+   :choice/others ["Give a result that lists both the ids sent and the ids that failed, each with its error" "Give a result with the ids that were sent, and leave out the others" "Give one error that names every subscription and edit that could not be sent" "Throw to the caller once all have been tried"]
+   :choice/question "When a client sends all its subscriptions again after a reconnect and only some can be sent, does the program hear of a success or a failure, and does it learn which ones failed?"
+   :choice/state :stands
+   :choice/ticket "1-59"
+   :choice/why "The ruling asks for exactly one answer, a result or an error, and leaves open which it is when only some could be sent. The promised form of an answer is either a result or an error, and the documented result means that the messages are sent. The mend uses the :send error that `change!` already gives."}
 
   {:choice/id #uuid "87e81d59-ac8b-4f32-9892-da37608d5bff"
    :choice/about [sg.flybot.lasagna.sync/handle sg.flybot.lasagna.sync/missing-start sg.flybot.lasagna.sync/non-integer-start sg.flybot.lasagna.sync/subscribe]
@@ -754,6 +795,16 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/state :stands
    :choice/ticket "1-53"
    :choice/why "The promises did not say what follows a resume when the data still cannot be read. The ruling went by likeness to a resume where the client had not been told before, to a repeated first request and to a resync, which all answer the error. The mend forgets the error told before whenever a subscription is taken up again, without looking at the retry mark or the kind of error."}
+
+  {:choice/id #uuid "d7b646d7-ebef-457d-a19a-9c587d925a69"
+   :choice/about [sg.flybot.lasagna.sync.connection/Connection sg.flybot.lasagna.sync.connection/unsubscribe*!]
+   :choice/choice "It is ended on the client all the same: it is forgotten there and in the local store, and the callback gets an error of type :send where the exception used to be thrown. The client does not send the message again later, so the server may go on holding the subscription and sending updates for it. This is now documented for `unsubscribe!`."
+   :choice/number "choice-100"
+   :choice/others ["Answer with a result, since the subscription is gone on the client" "Give the callback the error and also throw to the caller" "Keep the subscription on the client when the message cannot be sent, so that the program can try again" "Remember the unsent message and send it at the next reconnect"]
+   :choice/question "When a program ends a subscription but the message saying so cannot be sent, is the subscription ended or kept?"
+   :choice/state :stands
+   :choice/ticket "1-59"
+   :choice/why "Every callback is promised exactly one answer, which a throw used to prevent. The subscription was already forgotten before the message was sent, and the mend keeps that order and only turns the failure into an answer."}
 
   {:choice/id #uuid "d87c0770-829f-4915-a942-a3fe87e2cd5e"
    :choice/about [sg.flybot.lasagna.sync.evaluation/compile-opts sg.flybot.lasagna.sync.evaluation/error-value? sg.flybot.lasagna.sync.evaluation/refusal]

@@ -74,7 +74,8 @@
      Subscriptions already in the connection are kept as they are.")
   (unsubscribe! [conn id cb]
     "Stop subscription `id`. `cb` gets `{:result id}` once the message is
-     sent.")
+     sent, or `{:error {:type :send}}` when `:send` throws on it: the
+     subscription is gone from the connection all the same.")
   (change! [conn id f cb]
            [conn id f opts cb]
     "Edit `:replica` subscription `id`: `f` turns its data (see `data`) into
@@ -99,7 +100,13 @@
     "Subscribe every known subscription again, e.g. after reconnecting, and
      resend pending replica changes. Each subscription answers with a fresh
      snapshot, delivered to its listener. `cb` gets `{:result #{ids}}` once
-     the messages are sent.")
+     the messages are sent.
+
+     A message that `:send` throws on does not stop the others: what it was
+     for is kept, and sent again by the next `resubscribe!`. The pending
+     changes of a subscription that could not be sent wait with it. `cb`
+     then gets `{:error {:type :send}}`, of the first such message, once all
+     the others are sent.")
   (receive! [conn msg]
     "Apply a server message. Calls the waiting `subscribe!` or `change!`
      callback or the listener, and sends a `:resync` when a push did not
@@ -317,12 +324,48 @@
       (update :delivered dissoc id)
       (update :client client-view/forget id)))
 
+(defn- send-error
+  "The error that a callback is given for `e`, which `:send` threw: of `:type`
+   `:send`, whatever was thrown."
+  {:examples {[(ex-info "No handler" {})] {:type :send :message "No handler"}
+              [(ex-info "" {})] {:type :send :message ""}
+              [(ex-info "Disconnected" {:type :closed})]
+                {:type :send :message "Disconnected"}}}
+  [e]
+  {:type :send :message (ex-message e)})
+
+(defn- try-send!
+  "Send `msg`. Nil, or the error when it could not be sent (see
+   `send-error`)."
+  [conn msg]
+  (try (send! conn msg)
+       nil
+       (catch #?(:clj Exception
+                 :cljs :default)
+         e
+         (send-error e))))
+
+(defn- send-answer
+  "What a callback is given once its messages were tried: `result` when all
+   were sent, else the first of `errors`."
+  {:examples {[#{:a :b} []] {:result #{:a :b}}
+              [#{} []] {:result #{}}
+              [:a [nil]] {:result :a}
+              [#{:bad :good} [{:type :send :message "No handler"}]]
+                {:error {:type :send :message "No handler"}}
+              [#{:a :b}
+               [{:type :send :message "one"} {:type :send :message "two"}]]
+                {:error {:type :send :message "one"}}}}
+  [result errors]
+  (if-let [error (first (remove nil? errors))]
+    {:error error}
+    {:result result}))
+
 (defn- unsubscribe*!
   [conn id cb]
   (swap! (::state conn) forget id)
   (persist! conn id)
-  (send! conn {:type :unsubscribe :sub id})
-  (cb {:result id}))
+  (cb (send-answer id [(try-send! conn {:type :unsubscribe :sub id})])))
 
 (defn- change-refusal
   "Why subscription `id` cannot be edited, as an error, or nil when it can:
@@ -488,18 +531,55 @@
     (send-quietly! conn
                    {:type :change :sub id :change-id change-id :delta delta})))
 
+(defn- resubscribe-msgs
+  "The messages that send subscription `id` again, given its `sub`, the
+   `version` held, or nil, and its `pending` changes, `{change-id delta}`:
+   `:subscribe`, and `:changes`, which are only to be sent once that is, as
+   the server could refuse changes to a subscription it does not know."
+  {:examples {[:s {:pattern {}} nil nil]
+                {:subscribe {:type :subscribe :sub :s :pattern {} :retry true}
+                 :changes []}
+              [:s {:pattern {} :mode :replica :scope [:member]} 7 {:c1 {:x 1}}]
+                {:subscribe {:type :subscribe
+                             :sub :s
+                             :pattern {}
+                             :retry true
+                             :mode :replica
+                             :scope [:member]
+                             :version 7}
+                 :changes
+                   [{:type :change :sub :s :change-id :c1 :delta {:x 1}}]}}}
+  [id sub version pending]
+  {:subscribe (subscribe-msg id sub version)
+   :changes (mapv (fn [[change-id delta]]
+                    {:type :change :sub id :change-id change-id :delta delta})
+              pending)})
+
+(defn- send-subscription!
+  "Send the messages of one subscription (see `resubscribe-msgs`), and answer
+   the errors of those that could not be sent."
+  [conn {:keys [subscribe changes]}]
+  (if-let [error (try-send! conn subscribe)]
+    [error]
+    (into [] (keep #(try-send! conn %)) changes)))
+
 (defn- resubscribe*!
   [conn cb]
   ;; everything is sent again now: pending retries are dropped (their
   ;; backoff is kept, for the answers to come)
   (swap! (::state conn) update :retry update-vals #(dissoc % :pending))
-  (let [state @(::state conn)]
-    (doseq [[id sub] (:subs state)]
-      (send! conn (subscribe-msg id sub (held-version state id)))
-      (doseq [[change-id delta] (:pending (client-view/view (:client state)
-                                                            id))]
-        (send! conn {:type :change :sub id :change-id change-id :delta delta})))
-    (cb {:result (set (keys (:subs state)))})))
+  (let [{:keys [subs client] :as state} @(::state conn)
+        errors (into []
+                     (mapcat (fn [[id sub]]
+                               (send-subscription!
+                                 conn
+                                 (resubscribe-msgs
+                                   id
+                                   sub
+                                   (held-version state id)
+                                   (:pending (client-view/view client id))))))
+                     subs)]
+    (cb (send-answer (set (keys subs)) errors))))
 
 (declare receive-answer!)
 
