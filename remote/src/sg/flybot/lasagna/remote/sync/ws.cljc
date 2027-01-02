@@ -319,12 +319,14 @@
   "What the client's side of one socket works with: the `framing`, the
    `handlers` given to `open!`, the ids of the frames sent, and its `:state`:
    `:fmt`, the format once it is open, `:chunks`, a message being reassembled,
-   and `:closed?`."
+   `:closed?`, and `:link`, what was last heard of the peer, which only the
+   JVM's client keeps up to date: `:taking` while a handler is at work,
+   `:heard`, or `:silent` when nothing came since the last look."
   [framing handlers]
   (assoc (select-keys handlers [:on-open :on-message :on-close])
     :framing framing
     :next-id (counter)
-    :state (atom {:fmt nil :chunks nil :closed? false})))
+    :state (atom {:fmt nil :chunks nil :closed? false :link :taking})))
 
 (defn- client-closed!
   "The socket of `client` has closed or failed to open: tell `:on-close`, the
@@ -447,6 +449,27 @@
     send-all!
     on-message))
 
+#?(:clj (def ^:private close-wait-ms
+          "How long a closing socket waits for the peer's close frame."
+          3000))
+
+#?(:clj (defn- after!
+          "Call `f` in `ms` milliseconds, on a daemon thread."
+          [ms f]
+          (.execute (java.util.concurrent.CompletableFuture/delayedExecutor
+                      (long ms)
+                      java.util.concurrent.TimeUnit/MILLISECONDS)
+                    ^Runnable f)))
+
+#?(:clj
+     (defn- close-jdk!
+       "Close the JDK's `ws` of `client`: send the close frame, and after
+      `close-wait-ms` abort the socket, which fails the sends still waiting,
+      and tell `:on-close` if the peer's answer has not done so."
+       [client ^WebSocket ws reason]
+       (after! close-wait-ms (fn [] (.abort ws) (client-closed! client)))
+       (.sendClose ws WebSocket/NORMAL_CLOSURE (str reason))))
+
 #?(:clj
      (defn- jdk-channel
        "The `transport/Channel` of `client` on the JDK's `ws`, in format `fmt`."
@@ -454,14 +477,84 @@
        (reify
          sg.flybot.lasagna.remote.sync.transport/Channel
            (send! [_ msg] (client-send! client msg #(send-frames! ws %)))
-           (close! [_ reason]
-             (.sendClose ws WebSocket/NORMAL_CLOSURE (str reason)))
+           (close! [_ reason] (close-jdk! client ws reason))
            (wire-format [_] fmt))))
+
+#?(:clj
+     (defn- link-is!
+       "Note `link`, `:taking` or `:heard`, in the state of `client` (see
+      `new-client`)."
+       [{:keys [state]} link]
+       (swap! state assoc :link link)))
+
+#?(:clj
+     (def ^:private look-ms
+       "How long it is from one look at an open link to the next: a dead one is
+   noticed within two."
+       15000))
+
+#?(:clj
+     (defn- check-link
+       "A look at the link of a client in `state`: `[state action]`, its next
+      state and what is to be done: `:ping` the peer, `:close` the socket as
+      the link is dead, or nil when it has closed. It is dead when nothing was
+      heard since the last look, or when the last ping is `stuck?`, not sent
+      yet. While a handler is at work, nothing can be heard, so that only a
+      stuck ping tells."
+       {:examples {[{:closed? false :link :heard} false] [{:closed? false
+                                                           :link :silent} :ping]
+                   [{:closed? false :link :silent} false]
+                     [{:closed? false :link :silent} :close]
+                   [{:closed? false :link :taking} false]
+                     [{:closed? false :link :taking} :ping]
+                   [{:closed? false :link :taking} true]
+                     [{:closed? false :link :taking} :close]
+                   [{:closed? false :link :heard} true] [{:closed? false
+                                                          :link :heard} :close]
+                   [{:closed? true :link :silent} true] [{:closed? true
+                                                          :link :silent} nil]}}
+       [{:keys [closed? link] :as state} stuck?]
+       (cond closed? [state nil]
+             (or stuck? (= :silent link)) [state :close]
+             (= :heard link) [(assoc state :link :silent) :ping]
+             :else [state :ping])))
+
+#?(:clj
+     (defn- watch-link!
+       "Look at the link of `client` on the JDK's `ws` every `look-ms`, and do
+      what `check-link` says, until it is closed. `ping` is the future of the
+      last ping."
+       [client ^WebSocket ws ^java.util.concurrent.CompletableFuture ping]
+       (after! look-ms
+               (fn []
+                 (let [stuck? (not (.isDone ping))
+                       [before _] (swap-vals! (:state client)
+                                              #(first (check-link % stuck?)))]
+                   (case (second (check-link before stuck?))
+                     :ping (watch-link! client
+                                        ws
+                                        (.sendPing ws (ByteBuffer/allocate 0)))
+                     :close (close-jdk! client ws "No answer")
+                     nil))))))
+
+#?(:clj
+     (defn- jdk-opened!
+       "The JDK's `ws` of `client` has opened in format `fmt`: watch its link,
+      and tell `:on-open`. Watched first, as `:on-open` may send, and be stuck
+      in it."
+       [client ws fmt]
+       (watch-link! client
+                    ws
+                    (java.util.concurrent.CompletableFuture/completedFuture
+                      nil))
+       (client-opened! client fmt (jdk-channel client ws fmt))
+       (link-is! client :heard)))
 
 #?(:clj
      (defn- jdk-listener
        "The JDK's listener for the socket of `client`, which offered `formats`.
-      It puts the parts of each frame together."
+      It puts the parts of each frame together, and notes all that is heard of
+      the peer."
        [client formats]
        (let [text (StringBuilder.)
              binary (ByteArrayOutputStream.)]
@@ -470,17 +563,20 @@
              (onOpen [_ ws]
                (.request ws 1)
                (if-let [f (chosen formats (.getSubprotocol ws))]
-                 (client-opened! client f (jdk-channel client ws f))
+                 (jdk-opened! client ws f)
                  (do (.abort ws) (client-closed! client))))
              (onText [_ ws data last?]
+               (link-is! client :taking)
                (.append text data)
                (when last?
                  (let [frame (str text)]
                    (.setLength text 0)
                    (client-received! client frame)))
+               (link-is! client :heard)
                (.request ws 1)
                nil)
              (onBinary [_ ws data last?]
+               (link-is! client :taking)
                (let [bs (byte-array (.remaining data))]
                  (.get data bs)
                  (.write binary bs))
@@ -488,8 +584,11 @@
                  (let [frame (.toByteArray binary)]
                    (.reset binary)
                    (client-received! client frame)))
+               (link-is! client :heard)
                (.request ws 1)
                nil)
+             (onPing [_ ws _] (link-is! client :heard) (.request ws 1) nil)
+             (onPong [_ ws _] (link-is! client :heard) (.request ws 1) nil)
              (onClose [_ _ _ _] (client-closed! client) nil)
              (onError [_ _ _] (client-closed! client))))))
 
@@ -505,23 +604,29 @@
            (close! [_ reason] (.close ws 1000 (str reason)))
            (wire-format [_] fmt))))
 
+#?(:clj (def ^:private handshake-ms
+          "How long the opening handshake may take."
+          30000))
+
 (defn- open-socket!
   "Open a WebSocket to `url` for `client`, offering `formats` as
-   subprotocols."
+   subprotocols. On the JVM it has failed to open when the handshake takes
+   longer than `handshake-ms`."
   [client url formats]
   (let [tokens (mapv format/token formats)]
-    #?(:clj (let [^WebSocket$Listener listener (jdk-listener client formats)
-                  builder (.newWebSocketBuilder ^HttpClient @http-client)]
-              (when (seq tokens)
-                (.subprotocols builder
-                               (first tokens)
-                               (into-array String (rest tokens))))
-              (-> builder
-                  (.buildAsync (URI. url) listener)
-                  (.exceptionally
-                    (reify
-                      java.util.function.Function
-                        (apply [_ _] (client-closed! client) nil)))))
+    #?(:clj
+         (let [^WebSocket$Listener listener (jdk-listener client formats)
+               builder (.newWebSocketBuilder ^HttpClient @http-client)]
+           (.connectTimeout builder (java.time.Duration/ofMillis handshake-ms))
+           (when (seq tokens)
+             (.subprotocols builder
+                            (first tokens)
+                            (into-array String (rest tokens))))
+           (-> builder
+               (.buildAsync (URI. url) listener)
+               (.exceptionally (reify
+                                 java.util.function.Function
+                                   (apply [_ _] (client-closed! client) nil)))))
        :cljs (let [ws (js/WebSocket. url (clj->js tokens))]
                (set! (.-binaryType ws) "arraybuffer")
                (set! (.-onopen ws)
@@ -544,6 +649,13 @@
    socket is closing, closed or broken drops the message; it throws only for
    a value that cannot be put in the wire format, and for an `:unsubscribe`
    over the size limit of `:framing`.
+
+   On the JVM, a peer that no longer answers does not keep a socket open:
+   `close!` on a channel waits 3 seconds for the peer's close frame, then
+   aborts the socket, and `on-close` is called once in either case. An open
+   link is pinged every 15 seconds, and closed in the same way when it is
+   found dead, within about 30 seconds. An opening handshake that takes over
+   30 seconds has failed.
 
    Any other message over that limit is not sent, as the server would close
    the socket for it. It is answered here in the server's place, through

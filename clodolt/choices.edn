@@ -43,6 +43,16 @@
    :choice/ticket "2-79"
    :choice/why "The documentation says that both sides must use the same :framing, and the ruling takes from this that the client can know the limit. The mend runs the same reassembly on the client that the server does."}
 
+  {:choice/id #uuid "068590a9-1fab-4991-b091-3fe04e0bb529"
+   :choice/about [sg.flybot.lasagna.remote.sync.ws/close-jdk! sg.flybot.lasagna.remote.sync.ws/close-wait-ms sg.flybot.lasagna.remote.sync.ws/transport sg.flybot.lasagna.remote.sync.ws/watch-link!]
+   :choice/choice "Always 3 seconds, whether the program closes or reconnects, or the client itself has found the link dead. If the server has not answered by then, the connection is cut and the application is told that it closed. With a silent server, a close or reconnect therefore takes effect only after 3 seconds. A server that is alive but slower than that is cut off too, and what it was still sending is lost. The time cannot be set and is now documented for `transport`."
+   :choice/number "choice-151"
+   :choice/others ["Cut the connection at once when the link was found dead, and wait only when the program closes it" "Let the application set the wait" "Tell the application at once that the connection is closed, and finish the closing in the background" "Wait longer, so that a slow server can still finish"]
+   :choice/question "When a connection is closed, how long does the client wait for the server's answer before it cuts the connection off, and is the wait shorter when the link was already found dead?"
+   :choice/state :stands
+   :choice/ticket "2-82"
+   :choice/why "The ruling asks for a wait of \"a few seconds\" without giving the number. The mend sends every close through one function with one deadline, so a link found dead is closed \"in the same way\" as one the program closes."}
+
   {:choice/id #uuid "06d5ca30-8189-4c63-be9c-7a05571ac15c"
    :choice/about [sg.flybot.lasagna.sync/counted-from sg.flybot.lasagna.sync/missing-start]
    :choice/choice "It is not checked. Only a start that is absent or nil gets the :missing-start error. A fraction such as 1.5 is accepted and counted from, and a text makes the call fail with the platform's own arithmetic error on the JVM, not with a message that says what is wrong with the start."
@@ -203,6 +213,16 @@
    :choice/state :stands
    :choice/ticket "1-69"
    :choice/why "The ruling wants the exception to reach the caller without stopping later messages, but does not say which caller when one call sends for others, nor what becomes of further exceptions. The mend keeps the first one until nothing waits, and the call that sends is the only one still there to get it."}
+
+  {:choice/id #uuid "1f313a43-363a-4823-ab78-b4c0a3752200"
+   :choice/about [sg.flybot.lasagna.remote.sync.ws/check-link sg.flybot.lasagna.remote.sync.ws/jdk-listener sg.flybot.lasagna.remote.sync.ws/jdk-opened! sg.flybot.lasagna.remote.sync.ws/link-is! sg.flybot.lasagna.remote.sync.ws/new-client]
+   :choice/choice "Mostly not until the handling is done. While a handler is at work, silence is not held against the server, and the connection is closed only if a ping cannot be sent out. If the link dies during that time, it can go unnoticed for as long as the handler runs, and a handler that never returns can keep a dead connection open. The documented time of about 30 seconds does not mention this exception."
+   :choice/number "choice-152"
+   :choice/others ["Allow a handler only a set time before the link is taken for dead" "Count the silence all the same, so that a handler slower than the limit costs the connection" "Hand messages to the application on another thread, so that the client can go on listening meanwhile" "State the exception in the documentation"]
+   :choice/question "If the application takes a long time to handle a received message, does the client still notice that the server has gone silent?"
+   :choice/state :stands
+   :choice/ticket "2-82"
+   :choice/why "The client asks for the next message only when the handler is done, so it cannot hear the server meanwhile. The mend's note says that a handler still at work \"does not count as silence of the peer\", which keeps a healthy connection from being closed because the application is slow."}
 
   {:choice/id #uuid "2001c7c1-0878-43b8-ad59-32922a252085"
    :choice/about [sg.flybot.lasagna.sync.evaluation/evaluate* sg.flybot.lasagna.sync.evaluation/first-refusal sg.flybot.lasagna.sync.evaluation/refused]
@@ -844,6 +864,17 @@
    :choice/ticket "2-77"
    :choice/why "The link keeps only the unsent unsubscribes and no record of what the server was told earlier. One of those who ruled said that a subscription the server never heard of needs no message, but the ruling does not forbid one."}
 
+  {:choice/id #uuid "9999eb03-5337-4f0f-aaae-91a0fa5d9ed0"
+   :choice/about [sg.flybot.lasagna.remote.sync.ws/handshake-ms sg.flybot.lasagna.remote.sync.ws/open-socket! sg.flybot.lasagna.remote.sync.ws/transport]
+   :choice/choice "Up to 30 seconds. The attempt is not broken off by the request. It fails when the opening handshake has taken 30 seconds, and only then does the usual reconnect delay begin and a new connection get opened. The client is offline meanwhile. The same limit holds for every opening on the JVM, so a server or network that needs longer than 30 seconds can never be connected to. The limit is fixed and is now documented for `transport`."
+   :choice/number "choice-150"
+   :choice/on [{:choice/id #uuid "d2fbdab2-99db-4ae0-bedd-68712ce3914c"}]
+   :choice/others ["Break off the attempt at once when a reconnect is asked for, and open a new one" "Let the application set the limit" "Set no limit, so that such an attempt can hang for good" "Use a shorter limit, such as the few seconds allowed for closing"]
+   :choice/question "If the program asks for a reconnect while a connection is still being opened to a server that accepts it but never answers, how long does the old attempt hold up the new one?"
+   :choice/state :stands
+   :choice/ticket "2-82"
+   :choice/why "The ruling says that nothing states what reconnect! does to an attempt still opening. The client already waited for such an attempt to end by itself, and the mend's note says that without a limit, reconnecting to a peer that accepts but never answers \"would otherwise hang for good\"."}
+
   {:choice/id #uuid "9c5d52d8-8037-49d8-a6ae-e9a8bd0e256e"
    :choice/about [sg.flybot.lasagna.remote.sync.ws/client-send! sg.flybot.lasagna.remote.sync.ws/refusal sg.flybot.lasagna.remote.sync.ws/send-or-refuse! sg.flybot.lasagna.remote.sync.ws/transport]
    :choice/choice "Not from the call itself. `send!` returns normally, sends nothing and leaves the connection open. The refusal comes through the connection's `on-message` handler, before `send!` returns, in the form of an answer from the server: a :reject for a change, an :error for anything else. Nothing marks it as made on the client. A program that uses the transport directly and ignores incoming messages does not notice that its message was dropped, and its handler must be able to run in the middle of a send. This is now documented for `transport`, so programs may come to rely on it."
@@ -903,6 +934,16 @@
    :choice/state :stands
    :choice/ticket "1-20"
    :choice/why "The mend's note says that the remote and sync code realizes such objects after the match and then trims them, so it needs the object itself. match-fn does neither."}
+
+  {:choice/id #uuid "9f56fbbf-e716-4139-a3ee-f9fe556dc74e"
+   :choice/about [sg.flybot.lasagna.remote.sync.ws/check-link sg.flybot.lasagna.remote.sync.ws/jdk-opened! sg.flybot.lasagna.remote.sync.ws/look-ms sg.flybot.lasagna.remote.sync.ws/transport sg.flybot.lasagna.remote.sync.ws/watch-link!]
+   :choice/choice "The client looks at each open connection every 15 seconds and sends a ping. If nothing at all was heard from the server since the look before, or the last ping could not even be sent, it closes the connection. A dead link is therefore found within about 30 seconds. It takes up to 3 seconds more until the application is told and the reconnect delay begins. Until then the connection counts as open, and edits made on it stay unanswered. Every open connection carries this ping traffic, also when idle. The times are fixed, with no option to change them or turn the pings off. They are now documented for `transport`, so applications may come to rely on them."
+   :choice/number "choice-149"
+   :choice/others ["Close only after several pings in a row have gone unanswered" "Let the application set the interval, or turn the pings off" "Look less often, to save traffic and battery" "Look more often, so that a dead link is found within a few seconds, at the cost of more traffic and of dropping links that only stall briefly"]
+   :choice/question "How soon does the JVM client notice that an idle connection is dead, and can an application change that?"
+   :choice/state :stands
+   :choice/ticket "2-82"
+   :choice/why "The ruling asks that a dead link is noticed in bounded time, and says that no words give the interval. The mend sets one look every 15 seconds and counts anything heard from the server, not only the answer to a ping, as a sign of life."}
 
   {:choice/id #uuid "a0717b85-800d-4480-8a10-35d917df2dc6"
    :choice/about [sg.flybot.lasagna.remote.sync.ws/origin-allowed? sg.flybot.lasagna.remote.sync.ws/same-origin?]

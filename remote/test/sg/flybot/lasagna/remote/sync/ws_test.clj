@@ -217,3 +217,166 @@
                         (.close ^java.net.Socket s)))))
       {:send-while-open :no-exception
        :send-after-close-before-peer-answers :no-exception})))
+
+(t/deftest transport-kept-1
+  (t/is
+    (=
+      (let
+        [ss (java.net.ServerSocket. 0)
+         conns (atom [])
+         until (fn [ms f]
+                 (loop [i 0]
+                   (or
+                     (f)
+                     (when (< (* 20 i) ms) (Thread/sleep 20) (recur (inc i))))))
+         serve
+           (fn [^java.net.Socket s]
+             (let [in (java.io.DataInputStream. (.getInputStream s))
+                   out (.getOutputStream s)
+                   k (some
+                       #(second (re-matches #"(?i)sec-websocket-key: (.*)" %))
+                       (doall (take-while seq (repeatedly #(.readLine in)))))]
+               (.write
+                 out
+                 (.getBytes
+                   (str
+                     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+                     (.encodeToString
+                       (java.util.Base64/getEncoder)
+                       (.digest
+                         (java.security.MessageDigest/getInstance "SHA-1")
+                         (.getBytes
+                           (str k "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))))
+                     "\r\n\r\n")))
+               (.flush out)))
+         _ (doto (Thread. (fn []
+                            (try (while true
+                                   (let [s (.accept ss)]
+                                     (swap! conns conj s)
+                                     (serve s)))
+                                 (catch java.io.IOException _ nil))))
+             (.setDaemon true)
+             (.start))
+         url (str "ws://localhost:" (.getLocalPort ss) "/")
+         c (remote-sync/connect (transport url) {:retry-ms [100 100]})
+         was (boolean (until 2000 #(remote-sync/open? c)))]
+        (remote-sync/close! c)
+        (Thread/sleep 5500)
+        (let [r {:open-before was
+                 :sockets-the-server-got (count @conns)
+                 :open-after (boolean (remote-sync/open? c))}]
+          (run! #(.close ^java.net.Socket %) @conns)
+          (.close ss)
+          r))
+      {:open-before true :sockets-the-server-got 1 :open-after false})))
+
+(t/deftest transport-kept-2
+  (t/is
+    (=
+      (let
+        [ss (java.net.ServerSocket. 0)
+         conns (atom [])
+         until (fn [ms f]
+                 (loop [i 0]
+                   (or
+                     (f)
+                     (when (< (* 20 i) ms) (Thread/sleep 20) (recur (inc i))))))
+         serve
+           (fn [^java.net.Socket s]
+             (let [in (java.io.DataInputStream. (.getInputStream s))
+                   out (.getOutputStream s)
+                   k (some
+                       #(second (re-matches #"(?i)sec-websocket-key: (.*)" %))
+                       (doall (take-while seq (repeatedly #(.readLine in)))))]
+               (.write
+                 out
+                 (.getBytes
+                   (str
+                     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+                     (.encodeToString
+                       (java.util.Base64/getEncoder)
+                       (.digest
+                         (java.security.MessageDigest/getInstance "SHA-1")
+                         (.getBytes
+                           (str k "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))))
+                     "\r\n\r\n")))
+               (.flush out)))
+         _ (doto (Thread. (fn []
+                            (try (while true
+                                   (let [s (.accept ss)]
+                                     (swap! conns conj s)
+                                     (serve s)))
+                                 (catch java.io.IOException _ nil))))
+             (.setDaemon true)
+             (.start))
+         url (str "ws://localhost:" (.getLocalPort ss) "/")
+         c (remote-sync/connect (transport url) {:retry-ms [100 100]})
+         was (boolean (until 2000 #(remote-sync/open? c)))]
+        (remote-sync/reconnect! c)
+        (Thread/sleep 5500)
+        (let [r {:open-before was
+                 :sockets-the-server-got (count @conns)
+                 :open-after (boolean (remote-sync/open? c))}]
+          (remote-sync/close! c)
+          (run! #(.close ^java.net.Socket %) @conns)
+          (.close ss)
+          r))
+      {:open-before true :sockets-the-server-got 2 :open-after true})))
+
+(t/deftest transport-kept-3
+  (t/is
+    (=
+      (let
+        [ss (java.net.ServerSocket. 0)
+         conns (atom [])
+         serve
+           (fn [^java.net.Socket s]
+             (let [in (java.io.DataInputStream. (.getInputStream s))
+                   out (.getOutputStream s)
+                   k (some
+                       #(second (re-matches #"(?i)sec-websocket-key: (.*)" %))
+                       (doall (take-while seq (repeatedly #(.readLine in)))))]
+               (.write
+                 out
+                 (.getBytes
+                   (str
+                     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+                     (.encodeToString
+                       (java.util.Base64/getEncoder)
+                       (.digest
+                         (java.security.MessageDigest/getInstance "SHA-1")
+                         (.getBytes
+                           (str k "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))))
+                     "\r\n\r\n")))
+               (.flush out)))
+         _ (doto (Thread. (fn []
+                            (try (while true
+                                   (let [s (.accept ss)]
+                                     (swap! conns conj s)
+                                     (serve s)))
+                                 (catch java.io.IOException _ nil))))
+             (.setDaemon true)
+             (.start))
+         url (str "ws://localhost:" (.getLocalPort ss) "/")
+         fs (let [p (promise)]
+              (remote-sync/connect (reify
+                                     transport/Transport
+                                       (open! [_ _ f _] (deliver p f) nil))
+                                   {:retry-ms [100 100]})
+              (deref p 2000 nil))
+         ch (promise)
+         closes (atom 0)
+         _ (transport/open! (transport url)
+                            "c1"
+                            fs
+                            {:on-open (fn [& a] (deliver ch (first a)))
+                             :on-message (fn [& _] nil)
+                             :on-close (fn [& _] (swap! closes inc))})
+         c (deref ch 2000 nil)]
+        (transport/close! c "done")
+        (Thread/sleep 5500)
+        (let [r {:opened (some? c) :times-told-closed @closes}]
+          (run! #(.close ^java.net.Socket %) @conns)
+          (.close ss)
+          r))
+      {:opened true :times-told-closed 1})))
