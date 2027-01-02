@@ -184,6 +184,16 @@
    :choice/ticket "1-41"
    :choice/why "The error form holds a single type, message and path. The mend sorts by path so that the same error is named in whatever order they were met, which also keeps a subscriber from being told of a seemingly new error when nothing changed."}
 
+  {:choice/id #uuid "28240a89-c23a-4d30-a360-9340eecdd0c3"
+   :choice/about [sg.flybot.lasagna.sync.lww/natural-order sg.flybot.lasagna.sync.lww/ordered-parts sg.flybot.lasagna.sync.lww/value-kind sg.flybot.lasagna.sync.lww/value-order]
+   :choice/choice "Lists, sets and maps are ordered by size first, the smaller before the larger, and then by the first part that differs; lists and vectors count as one kind. Anything else without an order is sorted by its printed text. Where that text holds an object's memory identity, as for a byte array, the order can change after a restart or differ between replicas. Two values that print alike count as equal in the order, so neither has a fixed place before the other."
+   :choice/number "choice-135"
+   :choice/others ["Order all such values by their printed text" "Order lists, sets and maps part by part first, as words in a dictionary, and by size only when one begins the other" "Treat such values as equal in the order and let the entity's id decide between them"]
+   :choice/question "How are entities ordered when their ids or sort values are of the same type but have no natural order, such as maps, sets, lists or arbitrary objects?"
+   :choice/state :stands
+   :choice/ticket "2-91"
+   :choice/why "The ruling leaves the order between values that do not compare open. The mend's note says that size and then parts is how vectors are already compared, and it uses the printed text for what has no order of its own."}
+
   {:choice/id #uuid "28937b8b-30f0-4b15-b4cc-80a6e9770888"
    :choice/about [sg.flybot.lasagna.sync.visibility/alike? sg.flybot.lasagna.sync.visibility/as-clojure sg.flybot.lasagna.sync.visibility/lists-shown? sg.flybot.lasagna.sync.visibility/takes-new? sg.flybot.lasagna.sync.visibility/value-allowed?]
    :choice/choice "Only when deciding whether a write is allowed. There, Java lists, sets and maps at any depth equal Clojure ones with the same contents. The general comparison, used for detecting changes, for what subscribers are sent and for digests, stays as it was. In some nested cases, such as a Java list inside a set or byte arrays inside a Java list, it can still call such values different. A write can therefore be allowed on a value that the rest of sync treats as different from the one the subscriber is shown."
@@ -193,6 +203,16 @@
    :choice/state :stands
    :choice/ticket "found-16"
    :choice/why "The ruling says that a Java collection equals a Clojure one with the same contents, but speaks only of judging write permission. The mend's note says the general comparison is left unchanged so that replicas and digests are not affected, and that without the wider comparison some equal contents would be refused."}
+
+  {:choice/id #uuid "290b01fa-28bc-4dc3-80ec-de704eb55687"
+   :choice/about [sg.flybot.lasagna.sync.lww/family-name sg.flybot.lasagna.sync.lww/type-kind sg.flybot.lasagna.sync.lww/value-kind sg.flybot.lasagna.sync.lww/value-order]
+   :choice/choice "Not always. Apart from a few common kinds, such as numbers, lists, sets and maps, types are ordered by the name each platform gives them, and these names differ. Text and UUIDs, for example, can stand in opposite order on a JVM server and in a browser. The same collection can then be listed differently on the two sides, and a search that matches several entities can find a different one first. The documentation does not mention this."
+   :choice/number "choice-134"
+   :choice/others ["Give every common type the same name on both platforms, so that the order agrees" "State in the documentation that the order of different types depends on the platform"]
+   :choice/question "Is the order of entities with ids or sort values of different types the same on the server and in the browser?"
+   :choice/state :stands
+   :choice/ticket "2-91"
+   :choice/why "The JVM code takes the name of the class or of the type it compares with, and the ClojureScript code takes the name of the JavaScript type. The ruling asks for a consistent order without saying whether it must hold across platforms."}
 
   {:choice/id #uuid "2bc48b2b-06a7-4a93-86e1-79b7a524016d"
    :choice/about [sg.flybot.lasagna.sync.client-view/from-saved sg.flybot.lasagna.sync.client-view/order-to-save sg.flybot.lasagna.sync.client-view/restore sg.flybot.lasagna.sync.client-view/to-save sg.flybot.lasagna.sync.client-view/view]
@@ -527,6 +547,16 @@
    :choice/state :stands
    :choice/ticket "bug-7"
    :choice/why "The ruling says only that no subscription is added. The mend does as was already done for an invalid pattern, and its note says that otherwise pushes of the old subscription could be taken for those of the new one."}
+
+  {:choice/id #uuid "7baaeee7-2ef4-47ce-9cb0-49219aad1da1"
+   :choice/about [sg.flybot.lasagna.sync.lww/entity-coll sg.flybot.lasagna.sync.lww/family-name sg.flybot.lasagna.sync.lww/ids-matching sg.flybot.lasagna.sync.lww/lookup sg.flybot.lasagna.sync.lww/type-kind sg.flybot.lasagna.sync.lww/value-kind sg.flybot.lasagna.sync.lww/value-order]
+   :choice/choice "They are grouped by type, and each group keeps its natural order. Missing values (nil) come first. The groups follow the alphabetical order of internal type names: on the JVM, text comes before all numbers, and NaN stands apart, before the other numbers. A search by something other than the id gives the first match in this order. Nothing reports that a collection mixes types. The documentation of `entity-coll` now promises a consistent order for such values, but does not say which."
+   :choice/number "choice-133"
+   :choice/others ["Keep the order in which the entities were added when their values do not compare" "Order values of different types by their printed text" "Put values of an unusual type last, after those of the type most entities have" "Use a fixed, documented order of types, such as numbers, then text, then the rest"]
+   :choice/question "When the ids or sort values in one collection are of different types, such as numbers and text, in what order do its entities stand, and which one does a search find first?"
+   :choice/state :stands
+   :choice/ticket "2-91"
+   :choice/why "The ruling asks for a consistent order but says that the relative order of different types is not promised. Comparing the names of the kinds gives an order for any two types without a list of known ones."}
 
   {:choice/id #uuid "7bf78a1c-4180-4b27-bcbe-d07d6ff739f6"
    :choice/about [sg.flybot.lasagna.sync.lww/avoiding-stamps sg.flybot.lasagna.sync.lww/edit-stamp sg.flybot.lasagna.sync.lww/stamp-used sg.flybot.lasagna.sync/change sg.flybot.lasagna.sync/edited-state]

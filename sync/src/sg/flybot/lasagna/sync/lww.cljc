@@ -80,12 +80,240 @@
 (defn- matches? [q entity]
   (every? (fn [[k v]] (= v (get entity k))) q))
 
-(defn- lookup [id-key sort-fn entities q not-found]
-  (cond
-    (id-query? id-key q) (get entities q not-found)
-    (map? q)             (or (first (filter #(matches? q %) (sort-by sort-fn (vals entities))))
-                             not-found)
-    :else                not-found))
+#?(:clj
+     (defn- compared-to
+       "The type whose values those of type `t` compare with, as `t` itself
+   declares it, not what it extends: the T of its `Comparable<T>`, or `t` where
+   it names no certain one. Nil when it declares none."
+       {:examples {[String] String
+                   [java.util.Date] java.util.Date
+                   [java.time.chrono.ChronoLocalDate]
+                     java.time.chrono.ChronoLocalDate
+                   ;; it only inherits it
+                   [java.time.LocalDate] nil
+                   ;; without a T
+                   [clojure.lang.Keyword] clojure.lang.Keyword
+                   [Object] nil}}
+       [^Class t]
+       (some
+         (fn [declared]
+           (cond (= Comparable declared) t
+                 (and (instance? java.lang.reflect.ParameterizedType declared)
+                      (= Comparable
+                         (.getRawType ^java.lang.reflect.ParameterizedType
+                                      declared)))
+                   (let [arg (first (.getActualTypeArguments
+                                      ^java.lang.reflect.ParameterizedType
+                                      declared))
+                         arg (if (instance? java.lang.reflect.ParameterizedType
+                                            arg)
+                               (.getRawType ^java.lang.reflect.ParameterizedType
+                                            arg)
+                               arg)]
+                     (if (and (class? arg) (not= Object arg)) arg t))))
+         (.getGenericInterfaces t))))
+
+#?(:clj
+     (defn- family-name
+       "The name of the family within which values of class `c` compare: the
+   widest type that it or what it extends is Comparable to. Constants of an
+   enum compare within that enum. Of a class that is not Comparable it is its
+   own name."
+       {:examples
+          {[java.time.LocalDate] "java.time.chrono.ChronoLocalDate"
+           [java.time.chrono.ThaiBuddhistDate]
+             "java.time.chrono.ChronoLocalDate"
+           [java.time.LocalDateTime] "java.time.chrono.ChronoLocalDateTime"
+           [java.time.ZonedDateTime] "java.time.chrono.ChronoZonedDateTime"
+           [java.util.Date] "java.util.Date"
+           [String] "java.lang.String"
+           [clojure.lang.Keyword] "clojure.lang.Keyword"
+           [java.util.concurrent.TimeUnit] "java.util.concurrent.TimeUnit"
+           [Object] "java.lang.Object"}}
+       [^Class c]
+       (let [types (cons c (supers c))
+             enum (first (filter (fn [^Class t] (.isEnum t)) types))
+             families (distinct (keep compared-to types))
+             widest (remove (fn [^Class t]
+                              (some (fn [^Class wider]
+                                      (and (not= t wider)
+                                           (.isAssignableFrom wider t)))
+                                    families))
+                      families)]
+         (if enum
+           (.getName ^Class enum)
+           (or (first (sort (map (fn [^Class t] (.getName t)) widest)))
+               (.getName c))))))
+
+#?(:clj
+     (def ^:private ^java.lang.ClassValue family-names
+       "`family-name` by class, each worked out once: a sort asks for it at
+   every comparison."
+       (proxy [java.lang.ClassValue] [] (computeValue [c] (family-name c)))))
+
+(defn- type-kind
+  "The name of the family within which `v`, which is not nil, compares by its
+   type (see `family-name`)."
+  {:examples {["a"] (partial = (type-kind "b"))
+              [:a] (partial not= (type-kind "a"))
+              [true] (partial = (type-kind false))}}
+  [v]
+  #?(:clj (.get family-names (class v))
+     :cljs (if (instance? js/Date v)
+             "js/Date"
+             (str (some-> (type v)
+                          type->str)))))
+
+(defn- own-order?
+  "Does the type of `v` say itself how its values compare?"
+  {:examples {[:a] true [[1]] true [{:a 1}] false [#{1}] false}}
+  [v]
+  #?(:clj (instance? Comparable v)
+     :cljs (satisfies? IComparable v)))
+
+(defn- value-kind
+  "The name of the kind of `v`: only values of one kind are compared by what
+   they hold, see `value-order`. All numbers are one kind, but for NaN, which
+   has no place among them; so are all sequential values, and all sets and all
+   maps that have no order of their own. Of anything else it is the family
+   within which it compares (see `type-kind`). That of nil is the first."
+  {:examples {[nil] ""
+              [1] "number"
+              [1.5] "number"
+              [##NaN] "NaN"
+              [[1 "a"]] "sequential"
+              [(list 2)] "sequential"
+              [#{1}] "set"
+              [{:a 1}] "map"}}
+  [v]
+  (cond (nil? v) ""
+        (number? v) (if (== v v) "number" "NaN")
+        (sequential? v) "sequential"
+        (and (set? v) (not (own-order? v))) "set"
+        (and (map? v) (not (own-order? v))) "map"
+        :else (type-kind v)))
+
+(defn- ordered-parts
+  "The parts of `v`, a value of `kind` (see `value-kind`), as a vector in an
+   order that is the same for equal values: those of a set, and the entries of
+   a map by their keys, are sorted by the comparator `order`. Nil for a kind
+   without parts."
+  {:examples {[compare "sequential" (list 2 1)] [2 1]
+              [compare "set" #{3 1 2}] [1 2 3]
+              [compare "map" {:b 1 :a 2}] [[:a 2] [:b 1]]
+              [compare "map" {}] []
+              [compare "number" 1] nil}}
+  [order kind v]
+  (case kind
+    "sequential" (vec v)
+    "set" (vec (sort order v))
+    "map" (vec (sort-by key order v))
+    nil))
+
+(defn- natural-order
+  "Compares `a` and `b`, two values of one kind without parts: as `compare`
+   does, or by how they print where they have no order of their own."
+  {:examples {[1 2] -1
+              [2 1] 1
+              ["a" "a"] 0
+              [:a :b] neg?
+              [false true] neg?
+              ;; no order of their own
+              [#"a" #"b"] neg?}}
+  [a b]
+  (try (compare a b)
+       (catch #?(:clj Exception
+                 :cljs :default)
+         _
+         (compare (pr-str a) (pr-str b)))))
+
+(defn- value-order
+  "A comparator for any two values, which never throws. Values that compare
+   with each other keep their natural order, nil first. Others are ordered by
+   their kind (see `value-kind`). Sequential values, sets and maps are ordered
+   by how many parts they have, then by the first part that differs, as
+   vectors are by `compare`, each part by this order again."
+  {:examples
+     {[1 2] -1
+      [3 2.5] 1
+      [nil 1] neg?
+      ["b" "a"] pos?
+      ;; of different types: one order, whichever comes first
+      [1 "x"] (if (neg? (compare (value-kind 1) (value-kind "x"))) neg? pos?)
+      ["x" 1] (if (neg? (compare (value-kind 1) (value-kind "x"))) pos? neg?)
+      [##NaN ##NaN] 0
+      ;; vectors: the shorter first, then part by part
+      [[3] [1 "b"]] neg?
+      [[1 "b"] [2 "a"]] neg?
+      [[1 2] [1 2]] 0
+      [[] []] 0
+      ;; without a natural order
+      [{:a 1} {:a 2}] neg?
+      [{:b 1 :a 1} {:a 1 :b 1}] 0
+      [#{1 2} #{3 1}] neg?
+      [#{1 "x"} #{"x" 1}] 0
+      ;; of different classes that compare with each other
+      [#?(:clj (java.time.LocalDate/of 2024 1 2)
+          :cljs 5)
+       #?(:clj (java.time.chrono.ThaiBuddhistDate/from
+                 (java.time.LocalDate/of 2024 1 1))
+          :cljs 4)]
+        pos?
+      [#?(:clj (java.time.chrono.ThaiBuddhistDate/from
+                 (java.time.LocalDate/of 2024 1 1))
+          :cljs 4)
+       #?(:clj (java.time.LocalDate/of 2024 1 2)
+          :cljs 5)]
+        neg?}}
+  [a b]
+  (let [kind-a (value-kind a)
+        kind-b (value-kind b)]
+    (if (not= kind-a kind-b)
+      (compare kind-a kind-b)
+      (if-let [parts-a (ordered-parts value-order kind-a a)]
+        (let [parts-b (ordered-parts value-order kind-b b)]
+          (if (= (count parts-a) (count parts-b))
+            (or (first (remove zero? (map value-order parts-a parts-b))) 0)
+            (compare (count parts-a) (count parts-b))))
+        (natural-order a b)))))
+
+(defn- lookup
+  "The entity of `entities`, `{id-query entity}`, that `q` finds: the one under
+   it when it is an id query, for any other map the first that matches in the
+   order of `sort-fn` (see `value-order`), else `not-found`."
+  {:examples
+     {[:id :id {{:id 1} {:id 1 :t "a"} {:id "x"} {:id "x" :t "b"}} {:t "b"} nil]
+        {:id "x" :t "b"}
+      [:id :id {{:id 1} {:id 1 :t "a"} {:id "x"} {:id "x" :t "b"}} {:t "z"}
+       :none]
+        :none
+      [:id :id {{:id 1} {:id 1 :t "a"} {:id "x"} {:id "x" :t "b"}} {:id "x"}
+       nil]
+        {:id "x" :t "b"}
+      [:id :id {{:id 2} {:id 2 :t "a"} {:id 1} {:id 1 :t "a"}} {:t "a"} nil]
+        {:id 1 :t "a"}
+      [:id :n {{:id 1} {:id 1 :n 5 :t "a"} {:id 2} {:id 2 :n "high" :t "b"}}
+       {:t "b"} nil]
+        {:id 2 :n "high" :t "b"}
+      [:id :id {} {:t "a"} :none] :none
+      [:id :id {{:id 1} {:id 1}} 0 :none] :none
+      [:id :id {{:id 1} {:id 1 :t "a"} {:id "x"} {:id "x" :t "b"}}
+       {:t "nothing"} :none]
+        :none
+      [:id :id
+       {{:id {:a 1}} {:id {:a 1} :t "a"} {:id {:a 2}} {:id {:a 2} :t "b"}}
+       {:t "b"} nil]
+        (partial = {:id {:a 2} :t "b"})
+      [:id :id
+       {{:id [1 "a"]} {:id [1 "a"] :t "a"} {:id ["a" 1]} {:id ["a" 1] :t "b"}}
+       {:t "b"} nil]
+        (partial = {:id ["a" 1] :t "b"})}}
+  [id-key sort-fn entities q not-found]
+  (cond (id-query? id-key q) (get entities q not-found)
+        (map? q) (or (first (filter #(matches? q %)
+                              (sort-by sort-fn value-order (vals entities))))
+                     not-found)
+        :else not-found))
 
 (defn- put
   "Put `e` into `entities` (`{id-query entity}`) at query `q`, which is nil
@@ -123,76 +351,63 @@
                                             {:id-key id-key :entity e}))))))
 
 #?(:clj
-   (deftype EntityColl [id-key sort-fn entities]
-     clojure.lang.ILookup
-     (valAt [_ q] (lookup id-key sort-fn entities q nil))
-     (valAt [_ q not-found] (lookup id-key sort-fn entities q not-found))
-
-     clojure.lang.Associative
-     (containsKey [_ q] (not (identical? ::none (lookup id-key sort-fn entities q ::none))))
-     (entryAt [_ q]
-       (let [v (lookup id-key sort-fn entities q ::none)]
-         (when-not (identical? ::none v)
-           (clojure.lang.MapEntry/create q v))))
-     (assoc [_ q e] (EntityColl. id-key sort-fn (put id-key entities q e)))
-     (count [_] (count entities))
-     (cons [_ e] (EntityColl. id-key sort-fn (put id-key entities nil e)))
-     (empty [_] (EntityColl. id-key sort-fn {}))
-     (equiv [this o]
-       (if (instance? EntityColl o)
-         (= entities (.-entities ^EntityColl o))
-         (and (sequential? o) (= (seq this) (seq o)))))
-     (seq [_] (seq (sort-by sort-fn (vals entities))))
-
-     clojure.lang.Counted
-     clojure.lang.Sequential
-
-     java.lang.Iterable
-     (iterator [this] (clojure.lang.SeqIterator. (seq this)))
-
-     clojure.lang.IHashEq
-     (hasheq [this] (hash-ordered-coll this))
-
-     Object
-     (equals [this o] (.equiv this o))
-     (hashCode [this] (hash-ordered-coll this))
-     (toString [this] (pr-str (vec this))))
-
+     (deftype EntityColl [id-key sort-fn entities]
+       clojure.lang.ILookup
+         (valAt [_ q] (lookup id-key sort-fn entities q nil))
+         (valAt [_ q not-found] (lookup id-key sort-fn entities q not-found))
+       clojure.lang.Associative
+         (containsKey [_ q]
+           (not (identical? ::none (lookup id-key sort-fn entities q ::none))))
+         (entryAt [_ q]
+           (let [v (lookup id-key sort-fn entities q ::none)]
+             (when-not (identical? ::none v)
+               (clojure.lang.MapEntry/create q v))))
+         (assoc [_ q e] (EntityColl. id-key sort-fn (put id-key entities q e)))
+         (count [_] (count entities))
+         (cons [_ e] (EntityColl. id-key sort-fn (put id-key entities nil e)))
+         (empty [_] (EntityColl. id-key sort-fn {}))
+         (equiv [this o]
+           (if (instance? EntityColl o)
+             (= entities (.-entities ^EntityColl o))
+             (and (sequential? o) (= (seq this) (seq o)))))
+         (seq [_] (seq (sort-by sort-fn value-order (vals entities))))
+       clojure.lang.Counted
+       clojure.lang.Sequential
+       java.lang.Iterable
+         (iterator [this] (clojure.lang.SeqIterator. (seq this)))
+       clojure.lang.IHashEq
+         (hasheq [this] (hash-ordered-coll this))
+       Object
+         (equals [this o] (.equiv this o))
+         (hashCode [this] (hash-ordered-coll this))
+         (toString [this] (pr-str (vec this))))
    :cljs
-   (deftype EntityColl [id-key sort-fn entities]
-     ILookup
-     (-lookup [_ q] (lookup id-key sort-fn entities q nil))
-     (-lookup [_ q not-found] (lookup id-key sort-fn entities q not-found))
-
-     IAssociative
-     (-contains-key? [_ q] (not (identical? ::none (lookup id-key sort-fn entities q ::none))))
-     (-assoc [_ q e] (EntityColl. id-key sort-fn (put id-key entities q e)))
-
-     ICollection
-     (-conj [_ e] (EntityColl. id-key sort-fn (put id-key entities nil e)))
-
-     IEmptyableCollection
-     (-empty [_] (EntityColl. id-key sort-fn {}))
-
-     ICounted
-     (-count [_] (count entities))
-
-     ISeqable
-     (-seq [_] (seq (sort-by sort-fn (vals entities))))
-
-     ISequential
-
-     IEquiv
-     (-equiv [this o]
-       (if (instance? EntityColl o)
-         (= entities (.-entities o))
-         (and (sequential? o) (= (seq this) (seq o)))))
-
-     IHash
-     (-hash [this] (hash-ordered-coll this))
-
-     IPrintWithWriter
-     (-pr-writer [this writer opts] (-pr-writer (vec this) writer opts))))
+     (deftype EntityColl [id-key sort-fn entities]
+       ILookup
+         (-lookup [_ q] (lookup id-key sort-fn entities q nil))
+         (-lookup [_ q not-found] (lookup id-key sort-fn entities q not-found))
+       IAssociative
+         (-contains-key? [_ q]
+           (not (identical? ::none (lookup id-key sort-fn entities q ::none))))
+         (-assoc [_ q e] (EntityColl. id-key sort-fn (put id-key entities q e)))
+       ICollection
+         (-conj [_ e] (EntityColl. id-key sort-fn (put id-key entities nil e)))
+       IEmptyableCollection
+         (-empty [_] (EntityColl. id-key sort-fn {}))
+       ICounted
+         (-count [_] (count entities))
+       ISeqable
+         (-seq [_] (seq (sort-by sort-fn value-order (vals entities))))
+       ISequential
+       IEquiv
+         (-equiv [this o]
+           (if (instance? EntityColl o)
+             (= entities (.-entities o))
+             (and (sequential? o) (= (seq this) (seq o)))))
+       IHash
+         (-hash [this] (hash-ordered-coll this))
+       IPrintWithWriter
+         (-pr-writer [this writer opts] (-pr-writer (vec this) writer opts))))
 
 #?(:clj
    (defmethod print-method EntityColl [c ^java.io.Writer w]
@@ -200,7 +415,9 @@
 
 (defn entity-coll
   "An empty `EntityColl` keyed by `id-key`, iterating in `sort-fn` order
-   (default `id-key`). A nil added to it, by `conj` or within a list, is no
+   (default `id-key`). Ids and sort values may be of any types: those that
+   compare with each other are in their natural order, others in a consistent
+   one. A nil added to it, by `conj` or within a list, is no
    entity and changes nothing; only `(assoc coll query nil)` removes."
   ([id-key] (entity-coll id-key id-key))
   ([id-key sort-fn] (->EntityColl id-key sort-fn {})))
@@ -399,7 +616,7 @@
                      (->> entities
                           (filter (fn [[k e]]
                                     (and (id-query? id-key k) (matches? q e))))
-                          (sort-by (comp order val))
+                          (sort-by (comp order val) value-order)
                           (mapv key)))
           (map? q) (mapv #(id-query-of id-key %) (path/query-matches coll [] q))
           :else (when-some [e (path/get-path coll [q] nil)]
