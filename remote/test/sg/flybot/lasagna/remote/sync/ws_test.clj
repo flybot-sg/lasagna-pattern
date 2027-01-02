@@ -1,12 +1,14 @@
 (ns sg.flybot.lasagna.remote.sync.ws-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :as t :refer [deftest is]]
             [sg.flybot.lasagna.remote.format :as format]
             [sg.flybot.lasagna.remote.sync :as remote-sync]
             [sg.flybot.lasagna.remote.sync.chunk :as chunk]
-            [sg.flybot.lasagna.remote.sync.ws :as ws-own :refer [handler]]
+            [sg.flybot.lasagna.remote.sync.ws :as ws-own :refer
+             [handler transport]]
             [sg.flybot.lasagna.sync :as sync]
             [sg.flybot.lasagna.testing :refer [like?]]
-            ring.websocket.protocols))
+            ring.websocket.protocols
+            [sg.flybot.lasagna.remote.sync.transport :as transport]))
 
 (defrecord FakeSocket [sent]
   ring.websocket.protocols/Socket
@@ -147,3 +149,71 @@
                         :refused (boolean (some-> (:status r)
                                                   (quot 100)
                                                   (= 4)))}))))))))))
+
+(t/deftest well-formed?-kept-1
+  (t/is
+    (=
+      (let
+        [srv (java.net.ServerSocket. 0
+                                     1
+                                     (java.net.InetAddress/getLoopbackAddress))
+         peer
+           (future
+             (let [s (.accept srv)
+                   in (java.io.BufferedReader. (java.io.InputStreamReader.
+                                                 (.getInputStream s)
+                                                 "ISO-8859-1"))
+                   k (loop [k nil]
+                       (let [l (.readLine in)]
+                         (if (empty? l)
+                           k
+                           (recur (or (second (re-matches
+                                                #"(?i)sec-websocket-key: *(.*)"
+                                                l))
+                                      k)))))
+                   acc (.encodeToString
+                         (java.util.Base64/getEncoder)
+                         (.digest
+                           (java.security.MessageDigest/getInstance "SHA-1")
+                           (.getBytes
+                             (str k "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))))]
+               (doto (.getOutputStream s)
+                 (.write
+                   (.getBytes
+                     (str
+                       "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+                       acc
+                       "\r\nSec-WebSocket-Protocol: edn\r\n\r\n")))
+                 (.flush))
+               s))
+         ch (promise)
+         attempt (fn [f]
+                   (try (f)
+                        :no-exception
+                        (catch Throwable e
+                          [(.getName (class e))
+                           (some-> (.getCause e)
+                                   class
+                                   str)])))]
+        (try (with-redefs [format/token (constantly "edn")
+                           format/by-token (fn [fs _] (first fs))
+                           format/binary? (constantly false)
+                           format/encode (fn [_ m] (pr-str m))]
+               (transport/open!
+                 (transport (str "ws://127.0.0.1:" (.getLocalPort srv) "/sync"))
+                 "c"
+                 [:edn]
+                 {:on-open #(deliver ch %)
+                  :on-message identity
+                  :on-close (fn [] nil)})
+               (let [c (deref ch 5000 nil)
+                     before (attempt #(transport/send! c {:edit 1}))]
+                 (transport/close! c "bye")
+                 {:send-while-open before
+                  :send-after-close-before-peer-answers
+                    (attempt #(transport/send! c {:edit 2}))}))
+             (finally (.close srv)
+                      (when-let [s (deref peer 1000 nil)]
+                        (.close ^java.net.Socket s)))))
+      {:send-while-open :no-exception
+       :send-after-close-before-peer-answers :no-exception})))

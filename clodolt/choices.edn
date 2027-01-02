@@ -64,6 +64,16 @@
    :choice/ticket "1-47"
    :choice/why "The server knows only that the earlier search did not find the entry, not whether the entry was created since or already existed. The mend treats both as changed, so that an entry really added later beats older edits, and names the other case as a limit."}
 
+  {:choice/id #uuid "15f3e0b8-9560-4331-9b41-920f4dd86e05"
+   :choice/about [sg.flybot.lasagna.remote.sync.ws/send-frames! sg.flybot.lasagna.remote.sync.ws/well-formed?]
+   :choice/choice "On the JVM client it counts as a value that cannot be sent: the send throws, nothing of the message goes out, and the edit is rolled back. This holds whatever the state of the socket, so also for one that is closing or broken. Only the JVM client makes this check; the browser and Node client hands the text to its WebSocket unchecked, so the two may treat the same text differently."
+   :choice/number "choice-86"
+   :choice/others ["Make the same check in the browser and Node client, so that both refuse such text" "Refuse such text when the edit is made, before it comes to sending" "Replace the broken character with a substitute sign and send the rest"]
+   :choice/question "What happens to an edit whose text holds a broken character (half of a surrogate pair), which cannot be written in UTF-8?"
+   :choice/state :stands
+   :choice/ticket "1-37"
+   :choice/why "The ruling says that a message that cannot be encoded throws and that nothing of it is sent, but does not name such text. The mend's comment says that the JDK reports it with the same kind of error as a closed socket, so without a check beforehand the edit would be taken for one that is merely waiting."}
+
   {:choice/id #uuid "1663b280-78db-4022-b377-19697c6fb457"
    :choice/about [sg.flybot.lasagna.sync.replication/failed-now sg.flybot.lasagna.sync.replication/in-doubt sg.flybot.lasagna.sync.replication/read-paths sg.flybot.lasagna.sync.replication/read-with-doubted sg.flybot.lasagna.sync/registry]
    :choice/choice "It tells them apart by trying. Each time a read fails, sync also reads every overlapping path that other replica subscriptions read, each on its own, before anything is pushed. Those that can be read go on, and those that fail become :unavailable. This is repeated at every retry for as long as a refused query stays subscribed, with no limit or delay. One client's refused query therefore causes extra reads of the source, possibly of the whole collection, on each of these occasions, and the refusal is reported each time."
@@ -144,6 +154,16 @@
    :choice/state :overruled
    :choice/ticket "1-20"
    :choice/why "The mend lets a lookup through only for a key that a map schema declares, and a list schema declares no keys."}
+
+  {:choice/id #uuid "385cc692-4340-40b4-8454-b7ca399b5bbd"
+   :choice/about [sg.flybot.lasagna.remote.sync.ws/send-frames! sg.flybot.lasagna.remote.sync.ws/transport]
+   :choice/choice "No. The message, or what is left of a long one, is dropped without a word. The failed send does not itself close the channel, start a reconnect or reach the application or a log. The edit stays pending, and the client goes on treating the channel as open until the socket itself reports that it closed or failed. If that report comes late or never, further edits are dropped in the same way meanwhile."
+   :choice/number "choice-85"
+   :choice/others ["Drop the message but report it to the application or a log" "Have send! return whether the message was sent, so that the caller can tell" "Treat the failed send as the loss of the connection, so that the client is told :closed and reconnects at once"]
+   :choice/question "When a message cannot be sent because the connection is closing or broken, does the client do anything about the connection, or tell anyone that the message was dropped?"
+   :choice/state :stands
+   :choice/ticket "1-37"
+   :choice/why "The ruling asks that the send drops the message and returns normally, by likeness to the server's channel and the SSE channel. The mend only swallows the failure and leaves it to the socket's own close and error events to end the connection."}
 
   {:choice/id #uuid "423f2b29-9db2-4268-a49e-cf48fa1aa095"
    :choice/about [sg.flybot.lasagna.remote.sync/hand-on! sg.flybot.lasagna.remote.sync/left-attached sg.flybot.lasagna.remote.sync/start]
@@ -254,6 +274,16 @@
    :choice/state :stands
    :choice/ticket "1-21"
    :choice/why "A note on the value also works where only the match decides whether something was made, as in an :or or a repeat. For values without metadata the mend uses a stand-in collection, which is taken away before the next step of a chain, so the note can be lost there."}
+
+  {:choice/id #uuid "637fbaa5-61c3-4815-bf40-69320fb3c490"
+   :choice/about [sg.flybot.lasagna.remote.sync.ws/send-frames! sg.flybot.lasagna.remote.sync.ws/socket-failure?]
+   :choice/choice "It is rolled back. Only input/output errors count as a failure of the connection; any other failure is thrown on, and the client takes it for a value that cannot be sent. This can happen after some frames of a long message have already gone out. The documentation of transport does not mention it: it says that the send throws only for a value that cannot be put in the wire format."
+   :choice/number "choice-87"
+   :choice/others ["Close the connection on an unexpected failure, so that the edit is sent again after the reconnect" "Drop the message on any failure once the text has been checked, so that the edit stays pending" "Throw a different kind of error, which the client does not take for an unsendable value"]
+   :choice/question "If sending fails for a reason that is neither a broken connection nor a value that cannot be encoded, such as another send still being under way, is the edit kept pending or rolled back?"
+   :choice/state :stands
+   :choice/ticket "1-37"
+   :choice/why "The ruling speaks only of a closing, closed or broken channel and of messages that cannot be encoded. The mend recognises a connection failure by the kind of its cause, and its examples name a \"Send pending\" error as one that is not."}
 
   {:choice/id #uuid "69db5a3f-f08c-4596-8755-bedacc2f8f73"
    :choice/about [sg.flybot.lasagna.pattern.schema/seal-source sg.flybot.lasagna.pattern.schema/source-trim]

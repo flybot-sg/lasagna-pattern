@@ -256,102 +256,191 @@
     (format/by-token formats protocol)
     (first formats)))
 
+#?(:clj
+     (defn- send-frame!
+       "Send `frame`, a string or bytes, on the JDK's `ws`, and wait until it
+      is sent. Throws a CompletionException when that fails."
+       [^WebSocket ws frame]
+       (.join (if (bytes? frame)
+                (.sendBinary ws (ByteBuffer/wrap ^bytes frame) true)
+                (.sendText ws ^String frame true)))))
+
+#?(:clj
+     (defn- socket-failure?
+       "Whether `e`, thrown by joining the future of a send, came of the
+      socket: its output is closed, or the connection broke."
+       {:examples {[(java.util.concurrent.CompletionException.
+                      (java.io.IOException. "Output closed"))]
+                     true
+                   [(java.util.concurrent.CompletionException.
+                      (java.net.SocketException. "Connection reset"))]
+                     true
+                   [(java.util.concurrent.CompletionException.
+                      (IllegalStateException. "Send pending"))]
+                     false
+                   [(java.util.concurrent.CompletionException. "none" nil)]
+                     false}}
+       [e]
+       (instance? java.io.IOException (ex-cause e))))
+
+#?(:clj
+     (defn- well-formed?
+       "Whether `frame`, a string or bytes, can travel in a WebSocket frame:
+      bytes always, text when it has no surrogate without its other half,
+      as it travels in UTF-8."
+       {:examples {[""] true
+                   ["plain"] true
+                   [(str "a" (char 0xD83D) (char 0xDE00))] true
+                   [(str "a" (char 0xD800) "b")] false
+                   [(str "a" (char 0xD800))] false
+                   [(byte-array [1 2])] true}}
+       [frame]
+       (or (bytes? frame)
+           (.canEncode (.newEncoder java.nio.charset.StandardCharsets/UTF_8)
+                       ^CharSequence frame))))
+
+#?(:clj
+     (defn- send-frames!
+       "Send `fs`, the frames of one message, together on the JDK's `ws`. Drops
+      what is left of them when the socket is closing, closed or broken.
+      Throws, sending nothing, when one is not `well-formed?`, whatever the
+      state of the socket."
+       [ws fs]
+       ;; checked first: the JDK reports it as an IOException, like a socket
+       ;; that is closed
+       (when-not (every? well-formed? fs)
+         (throw (ex-info "Cannot send text that is not well-formed UTF-16" {})))
+       (locking ws
+         (try (run! #(send-frame! ws %) fs)
+              (catch java.util.concurrent.CompletionException e
+                (when-not (socket-failure? e) (throw e)))))))
+
 (defn transport
   "A `transport/Transport` opening WebSockets to `url` (`ws://` or
    `wss://`), with the client id in its `client` query parameter, offering
-   the connection's formats as subprotocols. Options:
+   the connection's formats as subprotocols. `send!` on a channel whose
+   socket is closing, closed or broken drops the message; it throws only for
+   a value that cannot be put in the wire format. Options:
    - `:framing` — a `chunk/Framing`, the same as the server's (default
                   `(chunk/chunked)`). A message from the server over its
                   size limit, out of order, or of the other kind is
                   dropped."
   ([url] (transport url {}))
   ([url {:keys [framing]}]
-   (let [framing (or framing (chunk/chunked))]
-     (reify transport/Transport
-       (open! [_ client-id formats {:keys [on-open on-message on-close]}]
-         (let [url    (with-client-id url client-id)
-               tokens (mapv format/token formats)
-               closed (atom false)
-               close! #(when (compare-and-set! closed false true) (on-close))
-               ;; this socket's: its format, a message being reassembled
-               ;; from chunks, and the ids of the frames sent
-               fmt     (atom nil)
-               chunks  (atom nil)
-               next-id (counter)
-               frame! (fn [frame]
-                        (when-let [f @fmt]
-                          (when (= (format/binary? f) (chunk/bytes?* frame))
-                            (let [[state data] (chunk/reassemble framing @chunks frame)]
-                              (reset! chunks state)
-                              (when (and (some? data) (not (keyword? data)))
-                                (let [msg (transport/decode f data)]
-                                  (when-not (= ::transport/unreadable msg)
-                                    (on-message msg))))))))
-               frames (fn [msg]
-                        (chunk/frames framing (next-id) (format/encode @fmt msg)))]
-           #?(:clj
-              (let [text     (StringBuilder.)
-                    binary   (ByteArrayOutputStream.)
-                    listener (reify WebSocket$Listener
-                               (onOpen [_ ws]
-                                 (.request ws 1)
-                                 (if-let [f (chosen formats (.getSubprotocol ws))]
-                                   (do (reset! fmt f)
-                                       (on-open
-                                        (reify transport/Channel
-                                          (send! [_ msg]
-                                            (let [fs (frames msg)]
-                                              (locking ws
-                                                (run! #(.join (if (bytes? %)
-                                                                (.sendBinary ws (ByteBuffer/wrap %) true)
-                                                                (.sendText ws ^String % true)))
-                                                      fs))))
-                                          (close! [_ reason]
-                                            (.sendClose ws WebSocket/NORMAL_CLOSURE (str reason)))
-                                          (wire-format [_] f))))
-                                   (do (.abort ws) (close!))))
-                               (onText [_ ws data last?]
-                                 (.append text data)
-                                 (when last?
-                                   (let [frame (str text)]
-                                     (.setLength text 0)
-                                     (frame! frame)))
-                                 (.request ws 1)
-                                 nil)
-                               (onBinary [_ ws data last?]
-                                 (let [bs (byte-array (.remaining data))]
-                                   (.get data bs)
-                                   (.write binary bs))
-                                 (when last?
-                                   (let [frame (.toByteArray binary)]
-                                     (.reset binary)
-                                     (frame! frame)))
-                                 (.request ws 1)
-                                 nil)
-                               (onClose [_ _ _ _] (close!) nil)
-                               (onError [_ _ _] (close!)))
-                    builder  (.newWebSocketBuilder ^HttpClient @http-client)]
-                (when (seq tokens)
-                  (.subprotocols builder (first tokens) (into-array String (rest tokens))))
-                (-> builder
-                    (.buildAsync (URI. url) listener)
-                    (.exceptionally (reify java.util.function.Function
-                                      (apply [_ _] (close!) nil)))))
-              :cljs
-              (let [ws (js/WebSocket. url (clj->js tokens))]
-                (set! (.-binaryType ws) "arraybuffer")
-                (set! (.-onopen ws)
+   (let [framing (or framing (sg.flybot.lasagna.remote.sync.chunk/chunked))]
+     (reify
+       sg.flybot.lasagna.remote.sync.transport/Transport
+         (open! [_ client-id formats {:keys [on-open on-message on-close]}]
+           (let
+             [url (with-client-id url client-id)
+              tokens (mapv sg.flybot.lasagna.remote.format/token formats)
+              closed (atom false)
+              close! #(when (compare-and-set! closed false true) (on-close))
+              ;; this socket's: its format, a message being reassembled
+              ;; from chunks, and the ids of the frames sent
+              fmt (atom nil)
+              chunks (atom nil)
+              next-id (counter)
+              frame!
+                (fn [frame]
+                  (when-let [f @fmt]
+                    (when (= (sg.flybot.lasagna.remote.format/binary? f)
+                             (sg.flybot.lasagna.remote.sync.chunk/bytes?*
+                               frame))
+                      (let [[state data]
+                              (sg.flybot.lasagna.remote.sync.chunk/reassemble
+                                framing
+                                @chunks
+                                frame)]
+                        (reset! chunks state)
+                        (when (and (some? data) (not (keyword? data)))
+                          (let
+                            [msg (sg.flybot.lasagna.remote.sync.transport/decode
+                                   f
+                                   data)]
+                            (when-not
+                              (=
+                                :sg.flybot.lasagna.remote.sync.transport/unreadable
+                                msg)
+                              (on-message msg))))))))
+              frames (fn [msg]
+                       (sg.flybot.lasagna.remote.sync.chunk/frames
+                         framing
+                         (next-id)
+                         (sg.flybot.lasagna.remote.format/encode @fmt msg)))]
+             #?(:clj
+                  (let
+                    [text (StringBuilder.)
+                     binary (ByteArrayOutputStream.)
+                     listener
+                       (reify
+                         WebSocket$Listener
+                           (onOpen [_ ws]
+                             (.request ws 1)
+                             (if-let [f (chosen formats (.getSubprotocol ws))]
+                               (do
+                                 (reset! fmt f)
+                                 (on-open
+                                   (reify
+                                     sg.flybot.lasagna.remote.sync.transport/Channel
+                                       (send! [_ msg]
+                                         (send-frames! ws (frames msg)))
+                                       (close! [_ reason]
+                                         (.sendClose ws
+                                                     WebSocket/NORMAL_CLOSURE
+                                                     (str reason)))
+                                       (wire-format [_] f))))
+                               (do (.abort ws) (close!))))
+                           (onText [_ ws data last?]
+                             (.append text data)
+                             (when last?
+                               (let [frame (str text)]
+                                 (.setLength text 0)
+                                 (frame! frame)))
+                             (.request ws 1)
+                             nil)
+                           (onBinary [_ ws data last?]
+                             (let [bs (byte-array (.remaining data))]
+                               (.get data bs)
+                               (.write binary bs))
+                             (when last?
+                               (let [frame (.toByteArray binary)]
+                                 (.reset binary)
+                                 (frame! frame)))
+                             (.request ws 1)
+                             nil)
+                           (onClose [_ _ _ _] (close!) nil)
+                           (onError [_ _ _] (close!)))
+                     builder (.newWebSocketBuilder ^HttpClient @http-client)]
+                    (when (seq tokens)
+                      (.subprotocols builder
+                                     (first tokens)
+                                     (into-array String (rest tokens))))
+                    (-> builder
+                        (.buildAsync (URI. url) listener)
+                        (.exceptionally (reify
+                                          java.util.function.Function
+                                            (apply [_ _] (close!) nil)))))
+                :cljs
+                  (let [ws (js/WebSocket. url (clj->js tokens))]
+                    (set! (.-binaryType ws) "arraybuffer")
+                    (set!
+                      (.-onopen ws)
                       (fn [_]
                         (if-let [f (chosen formats (.-protocol ws))]
-                          (do (reset! fmt f)
-                              (on-open
-                               (reify transport/Channel
-                                 (send! [_ msg] (run! #(.send ws %) (frames msg)))
-                                 (close! [_ reason] (.close ws 1000 (str reason)))
-                                 (wire-format [_] f))))
+                          (do
+                            (reset! fmt f)
+                            (on-open
+                              (reify
+                                sg.flybot.lasagna.remote.sync.transport/Channel
+                                  (send! [_ msg]
+                                    (run! #(.send ws %) (frames msg)))
+                                  (close! [_ reason]
+                                    (.close ws 1000 (str reason)))
+                                  (wire-format [_] f))))
                           (.close ws 1000 "No format in common"))))
-                (set! (.-onmessage ws)
-                      (fn [e]
-                        (let [d (.-data e)]
-                          (frame! (if (string? d) d (js/Uint8Array. d))))))
-                (set! (.-onclose ws) (fn [_] (close!)))))))))))
+                    (set! (.-onmessage ws)
+                          (fn [e]
+                            (let [d (.-data e)]
+                              (frame! (if (string? d) d (js/Uint8Array. d))))))
+                    (set! (.-onclose ws) (fn [_] (close!)))))))))))
