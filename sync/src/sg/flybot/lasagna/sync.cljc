@@ -566,11 +566,37 @@
   "Apply a server message to the client. Returns the client.
 
    A push applies only to the exact version it was computed from; otherwise
-   the view is marked stale and keeps its last result. An `:ack` or
+   the view is marked stale and keeps its last result. A `:resumed` makes a
+   `:view` current only when it holds the very `:version` that the message
+   names; at any other version the view is marked stale, or stays so, and
+   keeps its version and last result, so that a resync is asked for. A
+   `:replica` is judged by the digest of its data instead. An `:ack` or
    `:reject` ends a pending change; a rejected change is dropped, which
    rolls it back, and no later pending change carries it. An acked one
    still shows under the pending changes made on top of it, until the
    server says what is there now."
+  {:examples {[{:sg.flybot.lasagna.sync/views {:s {:version 5 :result {:n 4}}}}
+               {:type :resumed :sub :s :version 4}]
+                (partial =
+                         {:sg.flybot.lasagna.sync/views
+                            {:s {:version 5 :result {:n 4} :stale? true}}})
+              [{:sg.flybot.lasagna.sync/views {:s {:version 1 :result {:n 0}}}}
+               {:type :resumed :sub :s :version 4}]
+                (partial =
+                         {:sg.flybot.lasagna.sync/views
+                            {:s {:version 1 :result {:n 0} :stale? true}}})
+              [{:sg.flybot.lasagna.sync/views
+                  {:s {:version 1 :result nil :stale? true}}}
+               {:type :resumed :sub :s :version 4}]
+                (partial =
+                         {:sg.flybot.lasagna.sync/views
+                            {:s {:version 1 :result nil :stale? true}}})
+              [{:sg.flybot.lasagna.sync/views
+                  {:s {:version 5 :result {:n 4} :stale? true}}}
+               {:type :resumed :sub :s :version 4}]
+                (partial =
+                         {:sg.flybot.lasagna.sync/views
+                            {:s {:version 5 :result {:n 4} :stale? true}}})}}
   [c msg]
   (let [r (:sg.flybot.lasagna.sync/replica c)
         c (sg.flybot.lasagna.sync.client-view/received

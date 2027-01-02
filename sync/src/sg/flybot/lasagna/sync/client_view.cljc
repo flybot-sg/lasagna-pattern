@@ -38,7 +38,8 @@
      same paths may be built on them. They are shown, but never sent again
 
    Plus `:error` when the last message was an error and `:stale? true` when
-   a push did not match the version held and a `resync` is needed.
+   a push did not match the version held, or a `:resumed` what the view
+   holds (see `resumed-received`), and a `resync` is needed.
 
    Over 8 pending changes come with `:order`, their ids in the order they
    were made: a map of so many loses its order when it is saved as text and
@@ -238,11 +239,43 @@
               {:version (:version msg)
                :result (patched (:result v) (:delta msg))}))))
 
+(defn- up-to-date?
+  "Whether view `v` is what the `:resumed` message `msg` says is current. A
+   `:view` is when it holds the very `:version` that `msg` names. A
+   `:replica` is when the digest of its state is the `:digest` of `msg`, or
+   `msg` has none; its version does not matter, as its deltas merge in any
+   order. `digested` is a fn of a replica state answering its digest."
+  {:examples
+     {[count {:version 4 :result 3} {:type :resumed :version 4}] true
+      [count {:version 4 :result 3 :stale? true} {:type :resumed :version 4}]
+        true
+      [count {:version 1 :result 0 :stale? true} {:type :resumed :version 4}]
+        false
+      [count {:version 1 :result 0} {:type :resumed :version 4}] false
+      [count {:version 5 :result 4} {:type :resumed :version 4}] false
+      [count {:error {:type :match-failure}} {:type :resumed :version 4}] false
+      [count {:mode :replica :version 1 :state [1 2]}
+       {:type :resumed :version 4 :digest 2}]
+        true
+      [count {:mode :replica :version 4 :state [1 2]}
+       {:type :resumed :version 4 :digest 3}]
+        false
+      [count {:mode :replica :version 1 :state [1 2]}
+       {:type :resumed :version 4}]
+        true}}
+  [digested v msg]
+  (if (= :replica (:mode v))
+    (or (not (contains? msg :digest)) (= (:digest msg) (digested (:state v))))
+    (= (:version v) (:version msg))))
+
 (defn resumed-received
-  "Client `c` after `:resumed`: the view is up to date, and acked changes are
-   kept no longer, unless it is a replica that differs from what a snapshot
-   would give now, e.g. holding what its tree no longer shows, which needs a
-   resync. `digested` is a fn of a replica state answering the digest of its
+  "Client `c` after `:resumed`. Where the view is up to date (see
+   `up-to-date?`), it is stale no longer, and acked changes are kept no
+   longer. Otherwise it is marked stale and keeps what it has, as it needs a
+   resync: a `:view` at any other version than the one the message names,
+   e.g. one that refused the replayed pushes, or a replica that differs from
+   what a snapshot would give now, e.g. holding what its tree no longer
+   shows. `digested` is a fn of a replica state answering the digest of its
    data."
   {:examples
      {[count
@@ -273,16 +306,11 @@
         {:sg.flybot.lasagna.sync/views {}}}}
   [digested c {:keys [sub] :as msg}]
   (let [v (view c sub)]
-    (cond (nil? v) c
-          (and (= :replica (:mode v))
-               (contains? msg :digest)
-               (not= (:digest msg) (digested (:state v))))
-            (assoc-in c [:sg.flybot.lasagna.sync/views sub :stale?] true)
-          :else (update-in c
-                           [:sg.flybot.lasagna.sync/views sub]
-                           dissoc
-                           :stale?
-                           :acked))))
+    (cond
+      (nil? v) c
+      (up-to-date? digested v msg)
+        (update-in c [:sg.flybot.lasagna.sync/views sub] dissoc :stale? :acked)
+      :else (assoc-in c [:sg.flybot.lasagna.sync/views sub :stale?] true))))
 
 (defn settled
   "Client `c` after an `:ack` or `:reject`: the change it names is no longer
