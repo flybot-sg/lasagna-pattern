@@ -285,6 +285,17 @@
    :choice/ticket "1-37"
    :choice/why "The ruling asks that the send drops the message and returns normally, by likeness to the server's channel and the SSE channel. The mend only swallows the failure and leaves it to the socket's own close and error events to end the connection."}
 
+  {:choice/id #uuid "3bffa313-a21e-48b2-8d64-44478a150c88"
+   :choice/about [sg.flybot.lasagna.remote.sync/Client sg.flybot.lasagna.remote.sync/open-link!]
+   :choice/choice "It is left to finish. The client does not cancel the attempt. If the channel opens, it is closed at once, unused. The request can therefore still reach the server after close!, and for a moment the server may see the closed client as connected. With the same client id, it may then still take the channel from a connection that has replaced it. Only attempts that have not yet begun are stopped entirely. This is now documented for close!, so applications may come to rely on it."
+   :choice/number "choice-136"
+   :choice/on [{:choice/id #uuid "d2fbdab2-99db-4ae0-bedd-68712ce3914c"}]
+   :choice/others ["Break off the attempt in flight, where the transport can do so, so that no channel opens after close!" "Have close! wait, or offer a callback, until the attempt has ended, so that the program knows when it is safe to connect again with the same client id" "Have the server ignore or refuse a late channel from a connection that was already replaced"]
+   :choice/question "If a program closes a connection for good while a channel is still being opened, is that attempt broken off or left to finish?"
+   :choice/state :stands
+   :choice/ticket "2-78"
+   :choice/why "The ruling says that no channel is opened after close!, but names only reconnects that are scheduled, not an attempt already under way. The mend's note says that such an attempt is \"still covered by link-refuses?, which closes its channel unused\". It keeps that existing handling and adds a check only at the point where an attempt begins."}
+
   {:choice/id #uuid "3cb791e5-4e69-4f3a-b09a-3ae680cbb10a"
    :choice/about [sg.flybot.lasagna.remote.sync/connect]
    :choice/choice "The call throws to the program and its callback is not called, unlike `change!`, `unsubscribe!` and `resubscribe!`, which answer through the callback. The subscription is kept in spite of the exception and tried again at every `resubscribe!`, where it makes the whole answer an error each time until it can be sent or the program unsubscribes it. This is now stated in the documentation of the remote `connect`, so programs may come to rely on it."

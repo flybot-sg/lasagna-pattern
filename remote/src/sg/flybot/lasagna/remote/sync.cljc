@@ -718,7 +718,9 @@
      the old one has closed or failed to open, after the reconnect delay.
      Does nothing when the connection was closed for good.")
   (close! [c]
-    "Close the connection for good: no more reconnecting."))
+    "Close the connection for good: no more reconnecting. A reconnect
+     already scheduled is not carried out, and a channel still being opened
+     is closed at once if it opens, unused."))
 
 (defn- new-link
   "The state of a client's connection before it first opens, its link:
@@ -980,19 +982,31 @@
   [link]
   (assoc link :outdated? false))
 
+(defn- link-opens?
+  "Whether an attempt to open a channel for `link` that is due now, the first
+   or a reconnect after its delay, is to be made: not when the link was
+   stopped, also since the attempt was scheduled."
+  {:examples {[{:channel nil :stopped? false :outdated? false}] true
+              [{:channel nil :stopped? false :outdated? true}] true
+              [{:channel nil :stopped? true :outdated? false}] false
+              [{:channel nil :stopped? true :outdated? true}] false}}
+  [link]
+  (not (:stopped? link)))
+
 (defn- open-link!
-  "Open a channel for the connection `ctx`, and again whenever it closes."
+  "Open a channel for the connection `ctx`, and again whenever it closes.
+   Does nothing once the link was stopped (`link-opens?`)."
   [{:keys [transport client-id formats link] :as ctx}]
   ;; before the transport makes its request: a reconnect asked for from here
   ;; on outdates this attempt
-  (swap! link link-begun)
-  (transport/open! transport
-                   client-id
-                   formats
-                   {:on-open (fn [ch] (on-link-open! ctx ch))
-                    :on-message (fn [msg] (on-link-message! ctx msg))
-                    :on-close
-                      (fn [] (on-link-close! ctx (fn [] (open-link! ctx))))}))
+  (when (link-opens? (swap! link link-begun))
+    (transport/open!
+      transport
+      client-id
+      formats
+      {:on-open (fn [ch] (on-link-open! ctx ch))
+       :on-message (fn [msg] (on-link-message! ctx msg))
+       :on-close (fn [] (on-link-close! ctx (fn [] (open-link! ctx))))})))
 
 (defn- close-link!
   "Close the channel that `link`, the state and not its atom, has open, if

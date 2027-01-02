@@ -1207,3 +1207,45 @@
          (down)
          (up))
        [[:unsubscribe :big]])))
+
+(t/deftest open-link!-kept-1
+  (t/is (= (let [opens (atom [])
+                 c (connect (reify
+                              transport/Transport
+                                (open! [_ _ _ cbs] (swap! opens conj cbs)))
+                            {:retry-ms [200 200]})]
+             ((:on-close (first @opens)))
+             (close! c)
+             (let [n (count @opens)]
+               (Thread/sleep 700)
+               {:attempts-when-closed n :attempts-later (count @opens)}))
+           {:attempts-when-closed 1 :attempts-later 1})))
+
+(t/deftest open-link!-kept-2
+  (t/is (= (let [opens (atom [])
+                 c (connect (reify
+                              transport/Transport
+                                (open! [_ _ _ cbs] (swap! opens conj cbs)))
+                            {:retry-ms [200 200]})]
+             ((:on-close (first @opens)))
+             (close! c)
+             (reconnect! c)
+             (let [n (count @opens)]
+               (Thread/sleep 700)
+               {:attempts-when-closed n :attempts-later (count @opens)}))
+           {:attempts-when-closed 1 :attempts-later 1})))
+
+(t/deftest open-link!-kept-3
+  (t/is (= (let [opens (atom [])
+                 c (connect (reify
+                              transport/Transport
+                                (open! [_ _ _ cbs] (swap! opens conj cbs)))
+                            {:retry-ms [200 200]})]
+             ((:on-close (first @opens)))
+             (reconnect! c)
+             (close! c)
+             (close! c)
+             (let [n (count @opens)]
+               (Thread/sleep 700)
+               {:attempts-when-closed n :attempts-later (count @opens)}))
+           {:attempts-when-closed 1 :attempts-later 1})))
