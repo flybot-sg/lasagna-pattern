@@ -122,3 +122,96 @@
                 (vec (sort (:post/tags (get p {:post/id 1})))))
               (finally ((f "release-conn!") conn))))
        ["from-b"])))
+
+(t/deftest PostsDataSource-kept-2
+  (t/is
+    (= (let [f (fn [n]
+                 (requiring-resolve
+                   (symbol "sg.flybot.flybot-site.server.system.db" n)))
+             conn ((f "create-conn!"))
+             p (posts conn)]
+         (try ((f "create-user!")
+                conn
+                #:user{:id "u1" :email "a@b.com" :name "Alice" :picture ""})
+              (coll/mutate!
+                p
+                nil
+                {:post/title "Original" :post/content "text" :post/author "u1"})
+              (let [orig d/transact
+                    waiting (atom true)]
+                (with-redefs [d/transact
+                                (fn [& args]
+                                  (when (compare-and-set! waiting true false)
+                                    (coll/mutate! p {:post/id 1} nil))
+                                  (apply orig args))]
+                  (try (coll/mutate! p {:post/id 1} {:post/title "Renamed"})
+                       (catch Exception _ nil)))
+                (mapv (fn [m]
+                        {:title (:post/title m)
+                         :fields-it-has (vec (sort (keys m)))})
+                  (seq p)))
+              (finally ((f "release-conn!") conn))))
+       [])))
+
+(t/deftest PostsDataSource-kept-3
+  (t/is
+    (= (let [f (fn [n]
+                 (requiring-resolve
+                   (symbol "sg.flybot.flybot-site.server.system.db" n)))
+             conn ((f "create-conn!"))
+             p (posts conn)]
+         (try ((f "create-user!")
+                conn
+                #:user{:id "u1" :email "a@b.com" :name "Alice" :picture ""})
+              (coll/mutate! p
+                            nil
+                            {:post/title "Original"
+                             :post/content "text"
+                             :post/author "u1"
+                             :post/tags ["old"]})
+              (let [orig d/transact
+                    waiting (atom true)]
+                (with-redefs [d/transact
+                                (fn [& args]
+                                  (when (compare-and-set! waiting true false)
+                                    (coll/mutate! p {:post/id 1} nil))
+                                  (apply orig args))]
+                  (try (coll/mutate! p {:post/id 1} {:post/tags ["from-b"]})
+                       (catch Exception _ nil)))
+                {:posts-now (count (seq p))
+                 :title-now (:post/title (get p {:post/id 1}))})
+              (finally ((f "release-conn!") conn))))
+       {:posts-now 0 :title-now nil})))
+
+(t/deftest PostsDataSource-kept-4
+  (t/is
+    (= (let [f (fn [n]
+                 (requiring-resolve
+                   (symbol "sg.flybot.flybot-site.server.system.db" n)))
+             conn ((f "create-conn!"))
+             p (posts conn)]
+         (try ((f "create-user!")
+                conn
+                #:user{:id "u1" :email "a@b.com" :name "Alice" :picture ""})
+              (coll/mutate! p
+                            nil
+                            {:post/title "Original"
+                             :post/content "text"
+                             :post/author "u1"
+                             :post/tags ["old"]})
+              (let [orig d/transact
+                    waiting (atom true)]
+                (with-redefs [d/transact
+                                (fn [& args]
+                                  (when (compare-and-set! waiting true false)
+                                    (coll/mutate! p {:post/id 1} nil))
+                                  (apply orig args))]
+                  (try (let [a (coll/mutate! p
+                                             {:post/id 1}
+                                             {:post/tags ["from-b"]})]
+                         {:answer (if (map? a)
+                                    (dissoc a :post/updated-at :post/created-at)
+                                    a)})
+                       (catch Exception _ {:answer :an-error-was-thrown}))))
+              (finally ((f "release-conn!") conn))))
+       {:answer nil})))

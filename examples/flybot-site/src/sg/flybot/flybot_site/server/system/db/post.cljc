@@ -62,22 +62,43 @@
            :where [~'?e ~k ~'?v]]
          @conn v)))
 
+(defn- post-eid
+  "The entity id of the post with this :post/id in db, nil if there is none."
+  {:examples {[[[7 :post/id 1] [8 :post/id 2]] 2] 8
+              [[[7 :post/id 1]] 2] nil
+              [[] 1] nil}}
+  [db post-id]
+  (d/q '[:find ?e . :in $ ?id :where [?e :post/id ?id]] db post-id))
+
+(defn- unfeature-tx
+  "Transaction data that un-features those of the posts that are in db.
+   Called within the transaction, so that a post that has vanished is left out."
+  {:examples {[[[7 :post/id 1] [8 :post/id 2]] [1 2]]
+                [[:db/add 7 :post/featured? false]
+                 [:db/add 8 :post/featured? false]]
+              [[[8 :post/id 2]] [1 2]] [[:db/add 8 :post/featured? false]]
+              [[] [1]] []
+              [[[7 :post/id 1]] []] []}}
+  [db post-ids]
+  (into []
+        (comp (keep #(post-eid db %))
+              (map #(vector :db/add % :post/featured? false)))
+        post-ids))
+
 (defn- unfeature-siblings!
   "When a post becomes featured, un-feature other featured posts that share
-   any of its pages. Ensures at most one featured (hero) post per page."
+   any of its pages. Ensures at most one featured (hero) post per page.
+   One that vanishes before it is un-featured is passed over."
   [conn post-id post-pages]
   (when (seq post-pages)
-    (let [siblings (d/q '[:find [?id ...]
-                          :in $ ?self-id [?page ...]
-                          :where
-                          [?e :post/featured? true]
-                          [?e :post/id ?id]
-                          [(not= ?id ?self-id)]
-                          [?e :post/pages ?page]]
-                        @conn post-id post-pages)]
+    (let [siblings (d/q '[:find [?id ...] :in $ ?self-id [?page ...] :where
+                          [?e :post/featured? true] [?e :post/id ?id]
+                          [(not= ?id ?self-id)] [?e :post/pages ?page]]
+                        @conn
+                        post-id
+                        post-pages)]
       (when (seq siblings)
-        (d/transact conn (mapv #(vector :db/add [:post/id %] :post/featured? false)
-                               siblings))
+        (d/transact conn [[:db.fn/call unfeature-tx siblings]])
         (mu/log ::unfeature-siblings :post-id post-id :unfeatured siblings)))))
 
 (defn- update-tx
@@ -101,6 +122,22 @@
                     (map #(vector :db.fn/retractAttribute eid %)))
               [:post/tags :post/pages])
         updates))
+
+(defn- update-existing-tx
+  "Transaction data that sets the fields in updates on the post in db that has
+   their :post/id; empty if there is none, so that an update never creates a post.
+   Called within the transaction, so that db is as it stands when it is written."
+  {:examples {[[[7 :post/id 1]] {:post/id 1 :post/title "T"}]
+                [{:post/id 1 :post/title "T"}]
+              [[[7 :post/id 1]] {:post/id 1 :post/tags #{"new"}}]
+                [[:db.fn/retractAttribute 7 :post/tags]
+                 {:post/id 1 :post/tags #{"new"}}]
+              [[[8 :post/id 2]] {:post/id 1 :post/tags #{"from-b"}}] []
+              [[] {:post/id 1}] []}}
+  [db updates]
+  (if-let [eid (post-eid db (:post/id updates))]
+    (update-tx eid updates)
+    []))
 
 (defrecord PostsDataSource [conn]
   coll/DataSource
@@ -141,17 +178,18 @@
              (let [updates (merge (prepare-post-for-db data)
                                   {:post/id (:post/id post)
                                    :post/updated-at (now)})
-                   eid (d/q '[:find ?e . :in $ ?id :where [?e :post/id ?id]]
-                            @conn
-                            (:post/id post))]
-               (d/transact conn (update-tx eid updates))
-               (when (:post/featured? updates)
-                 (unfeature-siblings! conn
-                                      (:post/id post)
-                                      (or (:post/pages updates)
-                                          (:post/pages post))))
-               (mu/log ::db-update :entity :post :id (:post/id post))
-               (coll/fetch this {:post/id (:post/id post)})))
+                   {:keys [db-after]}
+                     (d/transact conn
+                                 [[:db.fn/call update-existing-tx updates]])]
+               ;; Not there after the write: it was gone, and nothing was written
+               (when (post-eid db-after (:post/id post))
+                 (when (:post/featured? updates)
+                   (unfeature-siblings! conn
+                                        (:post/id post)
+                                        (or (:post/pages updates)
+                                            (:post/pages post))))
+                 (mu/log ::db-update :entity :post :id (:post/id post))
+                 (coll/fetch this {:post/id (:post/id post)}))))
            (catch Exception e
              (mu/log ::db-update-error
                      :query query

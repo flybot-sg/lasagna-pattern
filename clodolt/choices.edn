@@ -427,6 +427,16 @@
    :choice/ticket "2-74"
    :choice/why "The ruling left the type open. The mend sends every message to a client through one path, which answers any message that fails to encode in the same way, as the documentation says for messages in general."}
 
+  {:choice/id #uuid "46f6f7ad-78e8-4401-82ca-a3633a080d05"
+   :choice/about [sg.flybot.flybot-site.server.system.db.post/PostsDataSource sg.flybot.flybot-site.server.system.db.post/unfeature-siblings! sg.flybot.flybot-site.server.system.db.post/unfeature-tx]
+   :choice/choice "In a step of its own afterwards. For a moment a page can have two featured posts, and it keeps both if the second step fails. If the newly featured post is deleted between the two steps, the others still lose their mark, and the page is left with no featured post. Which posts lose the mark is decided just before the second write, so one that was moved to another page in between can lose it too."
+   :choice/number "choice-157"
+   :choice/others ["Keep two steps, but check within the second that the new post is still there and featured, and which posts still share a page with it" "Save the post and un-feature the others in one write, so that either both happen or neither"]
+   :choice/question "When a post becomes featured, are the other featured posts on its pages un-featured in the same write, or in a step of its own afterwards?"
+   :choice/state :stands
+   :choice/ticket "found-106"
+   :choice/why "The ruling forbids un-featuring others only when the post is already gone as the update is written, and does not speak of a deletion right after it. The mend keeps the two steps that were there. Within the second it checks only that each of the other posts still exists."}
+
   {:choice/id #uuid "476c40bf-9e12-4d9b-8496-dad56c3da681"
    :choice/about [sg.flybot.lasagna.sync.lww/diff-at sg.flybot.lasagna.sync.lww/paths-by-id]
    :choice/choice "The whole collection as the new data has it, each entity under its id, even if the query matches only one of them or none. Once the replica holds the collection, even an empty one, only the entities the query stands for are taken in."
@@ -486,6 +496,16 @@
    :choice/state :stands
    :choice/ticket "1-45"
    :choice/why "An entity can be stored only under its id, and the code that puts entities into a collection already throws when there is none. The mend uses that same code and documents the entity as \"refused, as anywhere\"."}
+
+  {:choice/id #uuid "55840ac4-0fb3-4eea-a038-4cd13df322e0"
+   :choice/about [sg.flybot.flybot-site.server.system.db.post/post-eid sg.flybot.flybot-site.server.system.db.post/unfeature-tx sg.flybot.flybot-site.server.system.db.post/update-existing-tx]
+   :choice/choice "Yes. At the moment of writing, a post is recognised only by its id number. An edit meant for the deleted post is therefore written onto whatever post then has that number, and is answered as a success. Likewise, a new post that has taken the number of a featured one can be un-featured in its place."
+   :choice/number "choice-156"
+   :choice/others ["Compare the creation time as well as the number" "Never give the number of a deleted post to a new one" "Remember the database's own internal identity of the post that was read, and write only if the post with that number is still the same one"]
+   :choice/question "If a post is deleted while it is being edited and a new post is given the same id number before the edit is written, does the edit go to the new post?"
+   :choice/state :stands
+   :choice/ticket "found-106"
+   :choice/why "The documentation of post history says that deleted posts may have held the same :post/id as a current one, so a number can come back. The ruling speaks only of a post that no longer exists. The mend looks the post up again by :post/id within the write and does not compare it with the one read before."}
 
   {:choice/id #uuid "5800465d-ee64-4ff7-82ba-39960a1f467c"
    :choice/about [sg.flybot.lasagna.pattern.schema/makes? sg.flybot.lasagna.pattern.schema/mark-made sg.flybot.lasagna.pattern/match-fn]
@@ -833,6 +853,16 @@ It says now: [:push true true] true"
    :choice/state :stands
    :choice/ticket "bug-8"
    :choice/why "The ruling asks only that the error says the start must be an integer. The mend gives it a fixed text, as the error for a missing start has, and sends it the same way."}
+
+  {:choice/id #uuid "9118f523-113f-457d-91fc-749b1be04471"
+   :choice/about [sg.flybot.flybot-site.server.system.db.post/PostsDataSource sg.flybot.flybot-site.server.system.db.post/update-existing-tx]
+   :choice/choice "The edit is dropped and the post stays deleted. The answer is nil, the same as for a post that was never there. No error is raised, and nothing says that the post was deleted meanwhile or that the edit was lost. The server logs the edit neither as an update nor as an error."
+   :choice/number "choice-155"
+   :choice/others ["Answer nil, but log that an update was dropped" "Answer with a value of its own that tells a post deleted during the edit from one that was never there" "Bring the whole post back with the edit applied, so that the later action wins" "Throw an error saying that the post was deleted meanwhile, so that the editor can keep the text"]
+   :choice/question "If someone saves an edit to a post that another person deleted a moment before, what happens to the edit, and is the editor told why?"
+   :choice/state :stands
+   :choice/ticket "found-106"
+   :choice/why "The promises name update and create apart but do not say what an update of a missing post answers. The ruling went by likeness to an update begun after the delete was over, which answers nil and leaves no post. The mend checks for the post within the write and answers nil when it is not there afterwards."}
 
   {:choice/id #uuid "92b4e263-e8c9-4fce-9f26-3ea19a8fb0b8"
    :choice/about [sg.flybot.lasagna.sync.connection/change-refusal sg.flybot.lasagna.sync.connection/edited]
