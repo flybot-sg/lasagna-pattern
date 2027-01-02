@@ -876,6 +876,16 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/ticket "1-47"
    :choice/why "The source keeps only the plain elements, not the tags that tell one add from another. Without this rule an offline removal would name a tag the restarted server does not know, and would do nothing. The mend names the case of the element added again as a limit."}
 
+  {:choice/id #uuid "e288cbfa-e3ad-48f7-a20b-e02100368c0b"
+   :choice/about [sg.flybot.lasagna.sync.connection/Connection sg.flybot.lasagna.sync.connection/deliver-first-error! sg.flybot.lasagna.sync.connection/with-first-error]
+   :choice/choice "It ends it. Only a :match-failure keeps the subscription. After any other error that reaches the callback as the first answer, the client forgets the subscription and removes it from its local store. Its listener is never called, later messages for it are dropped, and resubscribe! does not send it again. The server is sent no :unsubscribe, so if it still holds the subscription, for example until a refused part becomes readable, it may go on serving it unheard. The program has to subscribe again itself. The same error coming after a first result does not end the subscription. This is now documented for subscribe!, so programs may come to rely on it."
+   :choice/number "choice-107"
+   :choice/others ["End it, but also send the server an :unsubscribe, so that neither side keeps it" "Keep it after every error that can pass, such as a refused read, and end it only after one that cannot, such as an invalid pattern" "Keep the subscription after every first error, until the program unsubscribes it" "Let the server say in the error whether it still holds the subscription, and have the client follow that"]
+   :choice/question "When the first answer to a new subscription is an error other than \"the pattern does not match yet\", for example an invalid pattern or a part of the data the client may not read, does the client keep the subscription or end it?"
+   :choice/state :stands
+   :choice/ticket "1-61"
+   :choice/why "The ruling speaks only of a :match-failure, and what follows a first error such as :invalid-pattern came up and was not settled. The mend's reason is that the registry keeps a subscription whose pattern does not match yet and sends its snapshot later. For all other errors it leaves the client as it was, and does not say whether the server keeps any of those subscriptions too."}
+
   {:choice/id #uuid "e34240f6-7944-44e4-bb39-8a281068c96e"
    :choice/about [sg.flybot.lasagna.remote.format/edn sg.flybot.lasagna.remote.format/made-up-tag? sg.flybot.lasagna.remote.format/printed-tag? sg.flybot.lasagna.remote.format/text-reads-back?]
    :choice/choice "Yes, it is sent as printed, with status 200. Only #object, #error and tags that look like a class name (a dot and no namespace) count as made up by printing. A client that has no reader for the other tag still fails on the whole answer, and the server does not notice. What is sent can also depend on which printing libraries the server has loaded."

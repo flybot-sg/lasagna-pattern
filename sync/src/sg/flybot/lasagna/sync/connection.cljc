@@ -62,6 +62,11 @@
      `:unavailable` error is not passed on: the subscription is sent again,
      with backoff, and what the client holds stays.
 
+     When the first answer is a `:match-failure`, `cb` gets that error and
+     the subscription stays: once the pattern matches, `listener` gets the
+     result and every later change, and `resubscribe!` sends it again. Any
+     other error as the first answer ends the subscription.
+
      `opts`: `{:mode :replica :scope [...]}` for a replica subscription
      (default `:view` mode).")
   (listen! [conn id listener]
@@ -210,14 +215,30 @@
                            (persist! conn id)))))
         (persist! conn id)))))
 
+(defn- has-result?
+  "Whether the client's view `v` of a subscription of `mode` has what a result
+   is made of: its `:state` in `:replica` mode, else its `:result`. A view
+   without it holds only an error or a stale mark, from before the first
+   snapshot."
+  {:examples {[nil nil] false
+              [nil {:version 1 :result {}}] true
+              [:view {:version 1 :result {} :error {:type :e}}] true
+              [nil {:error {:type :match-failure}}] false
+              [nil {:stale? true}] false
+              [:replica {:mode :replica :version 1 :state {}}] true
+              [:replica {:error {:type :match-failure}}] false}}
+  [mode v]
+  (contains? v (if (= :replica mode) :state :result)))
+
 (defn- current
   "The subscription's current result: from the server in `:view` mode, from
-   running its pattern on the replica in `:replica` mode."
+   running its pattern on the replica in `:replica` mode. Nil while there is
+   none (see `has-result?`)."
   [state id]
   (let [c (:client state)
         v (client-view/view c id)
         {:keys [pattern mode]} (get-in state [:subs id])]
-    (cond (nil? v) nil
+    (cond (not (has-result? mode v)) nil
           (= :replica mode)
             (evaluation/run pattern (sync/replica-data c id) (:run-opts state))
           :else {:result (:result v)})))
@@ -643,6 +664,53 @@
     (when-let [listener (get-in state [:subs id :listener])]
       (listener {:error error}))))
 
+(defn- with-first-error
+  "The connection's `state` once the first answer to subscription `id` is the
+   server's `error`. After a `:match-failure` the server keeps the
+   subscription and sends its snapshot once it matches: it stays, no longer
+   waiting, with the error as what was last told of it (see `after-error`).
+   Any other error ends it."
+  {:examples {[{:client {:sg.flybot.lasagna.sync/views {}}
+                :subs {:s {:pattern {}}}
+                :waiting {:s :cb}
+                :delivered {}} :s {:type :match-failure}]
+                {:client {:sg.flybot.lasagna.sync/views {}}
+                 :subs {:s {:pattern {}}}
+                 :waiting {}
+                 :delivered {:s {:error {:type :match-failure} :over nil}}}
+              [{:client {:sg.flybot.lasagna.sync/views {}}
+                :subs {:s {:pattern {}}}
+                :waiting {:s :cb}
+                :delivered {:s {:result 1}}} :s {:type :match-failure}]
+                {:client {:sg.flybot.lasagna.sync/views {}}
+                 :subs {:s {:pattern {}}}
+                 :waiting {}
+                 :delivered {:s {:error {:type :match-failure}
+                                 :over {:result 1}}}}
+              [{:client {:sg.flybot.lasagna.sync/views {:s {:error {:type :e}}}}
+                :subs {:s {:pattern {}}}
+                :waiting {:s :cb}
+                :delivered {}} :s {:type :e}]
+                {:client {:sg.flybot.lasagna.sync/views {}}
+                 :subs {}
+                 :waiting {}
+                 :delivered {}}}}
+  [state id error]
+  (if (= :match-failure (:type error))
+    (-> state
+        (update :waiting dissoc id)
+        (update-in [:delivered id] after-error error))
+    (forget state id)))
+
+(defn- deliver-first-error!
+  "Call `cb`, which waits for the first answer to subscription `id`, with the
+   server's `error`, and keep or end the subscription (see
+   `with-first-error`)."
+  [conn id error cb]
+  (let [state (swap! (::state conn) with-first-error id error)]
+    (when-not (contains? (:subs state) id) (persist! conn id))
+    (cb {:error error})))
+
 (defn- receive-answer!
   [conn {:keys [type sub change-id] :as msg}]
   (case type
@@ -669,17 +737,15 @@
         ;; would give: get one, and answer a waiting subscribe! with it
         (resync? type (some? waiting) (:stale? after))
           (send! conn {:type :resync :sub sub})
-        ;; first answer to subscribe!: a snapshot, :resumed, or an error;
+        ;; first answer to subscribe!: an error, a snapshot or :resumed;
         ;; catch-up pushes before :resumed are applied quietly
-        (and waiting (#{:snapshot :resumed :error} type))
+        (and waiting (= :error type))
+          (deliver-first-error! conn sub (:error msg) waiting)
+        (and waiting (#{:snapshot :resumed} type))
           (do (swap! (::state conn) update :waiting dissoc sub)
-              (if (= :error type)
-                (do (swap! (::state conn) forget sub)
-                    (persist! conn sub)
-                    (waiting {:error (:error msg)}))
-                (let [result (current @(::state conn) sub)]
-                  (swap! (::state conn) assoc-in [:delivered sub] result)
-                  (waiting result))))
+              (let [result (current @(::state conn) sub)]
+                (swap! (::state conn) assoc-in [:delivered sub] result)
+                (waiting result)))
         waiting nil
         (= :error type) (deliver-error! conn sub (:error msg))
         :else (deliver-changed! conn sub)))))

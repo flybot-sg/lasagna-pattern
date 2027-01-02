@@ -525,3 +525,50 @@
                   (catch Exception _ nil))
              @calls)
            1)))
+
+(t/deftest receive-answer!-kept-4
+  (t/is (= (let [heard (atom [])
+                 c (connect {:send (fn [_])})]
+             (listen! c :s (fn [_]))
+             (receive!
+               c
+               {:type :error :sub :s :error {:type :invalid :message "bad"}})
+             (listen! c :s (fn [x] (swap! heard conj x)))
+             @heard)
+           [])))
+
+(t/deftest receive-answer!-kept-5
+  (t/is (= (let [sent (atom [])
+                 c (connect {:send (fn [m] (swap! sent conj m))})]
+             (subscribe! c :s '{:user {:name ?n}} (fn [_]) (fn [_]))
+             (receive! c
+                       {:type :error
+                        :sub :s
+                        :error {:type :match-failure :message "no match"}})
+             (reset! sent [])
+             (resubscribe! c (fn [_]))
+             (mapv (juxt :type :sub) @sent))
+           [[:subscribe :s]])))
+
+(t/deftest receive-answer!-kept-6
+  (t/is
+    (= (let [heard (atom [])
+             got (atom [])
+             c (connect {:send (fn [_])})]
+         (subscribe! c
+                     :s
+                     '{:user ?u}
+                     (fn [x] (swap! heard conj x))
+                     (fn [x] (swap! got conj x)))
+         (receive! c
+                   {:type :error
+                    :sub :s
+                    :error {:type :match-failure :message "no match"}})
+         (receive! c {:type :snapshot :sub :s :version 1 :result {}})
+         {:callback @got
+          :listener @heard
+          :view (some-> (view c :s)
+                        (select-keys [:result :error :stale?]))})
+       {:callback [{:error {:type :match-failure :message "no match"}}]
+        :listener [{:result {}}]
+        :view {:result {}}})))
