@@ -858,3 +858,40 @@
                            {:posts [{:id 1 :title "t"}]}
                            {:posts [{:id 1 :title "t" :tags #{}}]}])))
                {:posts {{:id 1} {:id 1 :title "t" :tags #{}}}}))))
+
+#?(:clj (t/deftest cells-for-kept-1
+          (t/is (= (let [r (replica {:actor "c"
+                                     :now (constantly 1000)
+                                     :types {[:a :b :t] :set}})
+                         s (sync/empty-state r)]
+                     (sync/as-data
+                       r
+                       (sync/merge-delta
+                         r
+                         s
+                         (sync/local-delta r s {:a {:b {:t #{}}} :n 1}))))
+                   {:a {:b {:t #{}}} :n 1}))))
+
+#?(:clj (t/deftest cells-for-kept-2
+          (t/is (= (let [r (replica {:actor "c"
+                                     :now (constantly 1000)
+                                     :collections {[:posts] :id}
+                                     :types '{[:posts ?_ :tags] :set}})
+                         s (sync/empty-state r)]
+                     (sync/local-delta r s {:posts [{:id 1 :tags #{}}]}))
+                   {[:posts {:id 1} :id] {:value 1 :hlc [1000 0] :actor "c"}
+                    [:posts {:id 1} :tags]
+                      {:set {} :hlc [1000 0] :actor "c"}}))))
+
+#?(:clj (t/deftest cells-for-kept-3
+          (t/is (= (let [r (replica {:actor "s"
+                                     :now (constantly 1000)
+                                     :collections {[:posts] :id}
+                                     :types '{[:posts ?_ :tags] :set}})]
+                     (sync/source-delta r
+                                        (sync/empty-state r)
+                                        {:posts [{:id 1 :tags #{}}]}
+                                        [[:posts]]
+                                        #{}))
+                   {[:posts {:id 1} :id] {:value 1 :hlc [0 0] :actor "s"}
+                    [:posts {:id 1} :tags] {:set {} :hlc [0 0] :actor "s"}}))))

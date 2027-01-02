@@ -1089,6 +1089,16 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/ticket "1-44"
    :choice/why "The ruling left open which message ends the error and under which version. The mend's note says that the client already takes an empty change as leaving the result as it is, and clears the error on any update that applies, so neither the client nor the connection had to change. With a version of its own, the update also reaches a client that was away when the error ended."}
 
+  {:choice/id #uuid "eb17a80c-82a2-4727-9f7a-74526c0b8e7e"
+   :choice/about [sg.flybot.lasagna.sync.lww/set-change]
+   :choice/choice "No. Only a real empty set is recorded. With nil, or an empty list such as [], nothing is written, so the attribute stays missing locally and is not synced. No error or warning tells the program that the value was dropped. A source or format that gives empty tags as nil or as a list therefore still loses them, while one that gives #{} keeps them."
+   :choice/number "choice-123"
+   :choice/others ["Store the value as it is, as an ordinary last-writer-wins value" "Take an empty list as an empty set, but leave nil out as no value" "Take nil and every empty collection as an empty set and store it" "Throw an error, or report it, when a value that is not a set is given for such an attribute"]
+   :choice/question "If a program or the source gives nil or another empty value that is not a set, such as an empty list, for an attribute declared as a set that is not there yet, is it stored as an empty set?"
+   :choice/state :stands
+   :choice/ticket "1-67"
+   :choice/why "The ruling speaks only of an empty set, and what holds for [] and nil came up on the way and was not settled. The mend writes a set anew only when the value equals #{}, and one of its examples says \"nil is no set\". Other values go through the comparison as before, which finds no element added or removed and so records nothing."}
+
   {:choice/id #uuid "ed2a1d43-b9e6-4f28-8ccc-f38d1f851f4a"
    :choice/about [sg.flybot.lasagna.sync/subscribe]
    :choice/choice "No. Subscribing draws the random start itself, and there is no option to set the number or the source of randomness; a start given by the caller is overwritten. The same call on the same registry therefore gives a different registry and different messages each time, although the documentation calls these functions pure. Tests and replays have to read the number from the server's answer."

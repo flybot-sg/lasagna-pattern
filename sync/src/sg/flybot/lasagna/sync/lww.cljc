@@ -1160,34 +1160,96 @@
                  (or (some? (get-in cells (conj path ::cell)))
                      (some? (removed-at cells path))))}))
 
+(defn- set-shown?
+  "Does the state's data show, at `path`, the set that a `:set` cell holds
+   there? Not where the cell is missing, removed or last-writer-wins, nor where
+   the data has another value there or a whole value above, e.g. a list with a
+   set in it."
+  {:examples {[{:cells {:t {::cell {:set {} :hlc [1 0] :actor "s"}}}
+                :data {:t #{}}} [:t]]
+                true
+              [{:cells {} :data {}} [:a :t]] false
+              ;; removed above
+              [{:cells {:a {::cell {:deleted true :hlc [4 0] :actor "s"}
+                            :t {::cell {:set {} :hlc [1 0] :actor "s"}}}}
+                :data {}} [:a :t]]
+                false
+              ;; a last-writer-wins value
+              [{:cells {:t {::cell {:value "x" :hlc [1 0] :actor "s"}}}
+                :data {:t "x"}} [:t]]
+                false
+              [{:cells {:t {::cell {:value #{:x} :hlc [1 0] :actor "s"}}}
+                :data {:t #{:x}}} [:t]]
+                false
+              ;; the set shown is part of a list stored whole
+              [{:cells {:l {::cell {:value [{:t #{}}] :hlc [2 0] :actor "s"}
+                            0 {:t {::cell {:set {} :hlc [1 0] :actor "c"}}}}}
+                :data {:l [{:t #{}}]}} [:l 0 :t]]
+                false}}
+  [{:keys [cells data]} path]
+  (and (contains? (live-cell cells path) :set)
+       (set?
+         (reduce (fn [v k] (if (map? v) (get v k) (reduced nil))) data path))))
+
+(defn- set-change
+  "The cell for the change that made the set at `path` of `state` `v`, or nil
+   when nothing changed (see `set-cell`). An empty set is a value like any
+   other: where no set is shown yet, it is recorded as a cell with no
+   elements."
+  {:examples
+     {[{:cells {} :data {}} [:t] "c" [5 0] #{}] {:set {} :hlc [5 0] :actor "c"}
+      ;; in place of another value
+      [{:cells {:t {::cell {:value "x" :hlc [1 0] :actor "c"}}} :data {:t "x"}}
+       [:t] "c" [5 0] #{}]
+        {:set {} :hlc [5 0] :actor "c"}
+      ;; there again, unchanged
+      [{:cells {:t {::cell {:set {} :hlc [1 0] :actor "c"}}} :data {:t #{}}}
+       [:t] "c" [5 0] #{}]
+        nil
+      [{:cells {:t {::cell
+                      {:set {:x {:add #{[[1 0] "c"]}}} :hlc [1 0] :actor "c"}}}
+        :data {:t #{:x}}} [:t] "c" [5 0] #{}]
+        {:set {:x {:rem #{[[1 0] "c"]}}} :hlc [5 0] :actor "c"}
+      [{:cells {} :data {}} [:t] "c" [5 0] #{:x}]
+        {:set {:x {:add #{[[5 0] "c"]}}} :hlc [5 0] :actor "c"}
+      ;; nil is no set
+      [{:cells {} :data {}} [:t] "c" [5 0] nil] nil}}
+  [state path actor ts v]
+  (let [first-empty? (and (= #{} v) (not (set-shown? state path)))]
+    (set-cell (cond-> (set-seen state path) first-empty? (assoc :anew? true))
+              actor
+              ts
+              v)))
+
 (defn- cells-for
   "The delta of `changes`, `[[path value-or-::gone] ...]`, made by `actor` on
    `state`. `stamp-of` is a fn of a path giving the stamp of its change. A
    counter or set is compared with what the state shows of it: one that was
    removed with something above it is written anew, also when it is equal to
-   what it was before."
+   what it was before, and one that is not there yet is written also when it is
+   zero or empty."
   {:examples {[{} {:cells {} :data {}} {[:a] [1 0] [:b] [2 0]} "a"
                [[[:a] 1] [[:b] ::gone]]]
                 {[:a] {:value 1 :hlc [1 0] :actor "a"}
                  [:b] {:deleted true :hlc [2 0] :actor "a"}}}}
   [types state stamp-of actor changes]
-  (into
-    {}
-    (keep
-      (fn [[path v]]
-        (let [ts (stamp-of path)]
-          (when-let [cell (cond
-                            (= ::gone v) {:deleted true :hlc ts :actor actor}
-                            :else
-                              (case (type-at types path)
-                                :counter (counter-cell (counter-seen state path)
+  (into {}
+        (keep (fn [[path v]]
+                (let [ts (stamp-of path)]
+                  (when-let [cell (cond (= ::gone v)
+                                          {:deleted true :hlc ts :actor actor}
+                                        :else
+                                          (case (type-at types path)
+                                            :counter (counter-cell
+                                                       (counter-seen state path)
                                                        actor
                                                        ts
                                                        v)
-                                :set (set-cell (set-seen state path) actor ts v)
-                                {:value v :hlc ts :actor actor}))]
-            [path cell]))))
-    changes))
+                                            :set
+                                              (set-change state path actor ts v)
+                                            {:value v :hlc ts :actor actor}))]
+                    [path cell]))))
+        changes))
 
 ;;=============================================================================
 ;; Checking client deltas
