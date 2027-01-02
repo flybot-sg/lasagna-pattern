@@ -127,21 +127,62 @@
   (let [v (client-view/view (:client state) id)]
     (when-not (:stale? v) (:version v))))
 
+(defn- store-error
+  "The error that `:on-store-error` is given for `e`, which a store threw in
+   place of answering with an error: of `:type` `:store`, whatever was thrown."
+  {:examples {[(ex-info "disk full" {})] {:type :store :message "disk full"}
+              [(ex-info "" {})] {:type :store :message ""}
+              [(ex-info "No EDN handler for java.time.Instant"
+                        {:type :no-edn-handler
+                         :value-type "java.time.Instant"})]
+                {:type :store :message "No EDN handler for java.time.Instant"}}}
+  [e]
+  {:type :store :message (ex-message e)})
+
+(defn- after-throw
+  "What is to be done with an exception that came out of a store's operation,
+   given how far `:on-store-error` came in it: nil when it was not called,
+   `:called` when it did not return, `:returned` when it did. `:report` it, as
+   the store's failure that nobody was told of; `:rethrow` it, as the handler's
+   own, which is the caller's; or `:ignore` it, as the failure was told."
+  {:examples {[nil] :report [:called] :rethrow [:returned] :ignore}}
+  [handler]
+  (case handler
+    nil :report
+    :called :rethrow
+    :returned :ignore))
+
 (defn- persist!
-  "Save subscription `id` to the store, or remove it when it is gone."
+  "Save subscription `id` to the store, or remove it when it is gone. A store
+   that fails, whether it answers with an error or throws, e.g. on a value it
+   cannot write, is told to `:on-store-error` once, and the caller goes on.
+   What `:on-store-error` itself throws is not caught (see `after-throw`)."
   [conn id]
   (when-let [store (::store conn)]
     (let [state @(::state conn)
           sub (get-in state [:subs id])
+          on-store-error (::on-store-error conn)
+          handler (atom nil)
           done (fn [{:keys [error]}]
-                 (when error ((::on-store-error conn) error)))]
-      (if sub
-        (sync/save-item store
-                        id
-                        {:sub (select-keys sub [:pattern :mode :scope])
-                         :view (client-view/view (:client state) id)}
-                        done)
-        (sync/remove-item store id done)))))
+                 (when error
+                   ;; stays :called when the handler throws
+                   (reset! handler :called)
+                   (on-store-error error)
+                   (reset! handler :returned)))]
+      (try (if sub
+             (sync/save-item store
+                             id
+                             {:sub (select-keys sub [:pattern :mode :scope])
+                              :view (client-view/view (:client state) id)}
+                             done)
+             (sync/remove-item store id done))
+           (catch #?(:clj Exception
+                     :cljs :default)
+             e
+             (case (after-throw @handler)
+               :report (on-store-error (store-error e))
+               :rethrow (throw e)
+               :ignore nil))))))
 
 (defn- after-ms [ms f]
   #?(:clj  (.execute (java.util.concurrent.CompletableFuture/delayedExecutor
@@ -582,38 +623,53 @@
                   wait before a push is saved (default 1000), so that a
                   burst of pushes is written once; pending changes are
                   saved at once. 0 saves every push.
-   - `:on-store-error` — fn of a store error (default: ignore)
+   - `:on-store-error` — fn of a store error (default: ignore). A store that
+                  cannot save a subscription's state, from an I/O failure or
+                  because it cannot write a value, never makes `subscribe!`,
+                  `change!` or `receive!` throw: the error comes here, and
+                  they go on as without a store. A change is still sent, and
+                  stays pending until the server answers.
    - `:retry-ms` — `[first max]` delays, doubling, before sending again a
                   subscription or change the server answered `:unavailable`
                   (it could not read this subscriber's data just then)
                   (default `[500 30000]`). Nothing is rolled back or lost
                   meanwhile."
-  [{:keys [send delta replica store on-store-error handlers resolve persist-ms retry-ms]
-    :or   {delta sync/replace-delta on-store-error (fn [_]) persist-ms 1000 retry-ms [500 30000]}}]
+  [{:keys [send delta replica store on-store-error handlers resolve persist-ms
+           retry-ms]
+    :or {delta sync/replace-delta
+         on-store-error (fn [_])
+         persist-ms 1000
+         retry-ms [500 30000]}}]
   (assert (fn? send) "connect needs a :send function")
   ;; `c` is the connection's own state; it never leaves this namespace
-  (let [c {::send           send
-           ::store          store
+  (let [c {::send send
+           ::store store
            ::on-store-error on-store-error
-           ::persist-ms     persist-ms
-           ::retry-ms       retry-ms
-           ::scheduled      (atom #{})
-           ::state          (atom {:client    (sync/client {:delta delta :replica replica :handlers handlers})
-                                   :subs      {}     ; id -> {:pattern :mode :scope :listener}
-                                   :waiting   {}     ; id -> subscribe! callback
-                                   :changes   {}     ; change-id -> change! callback
-                                   :delivered {}     ; id -> last result given to the listener
-                                   :retry     {}     ; [:sub id] or [:change id] -> {:ms last delay, :pending token}
-                                   :run-opts  (cond-> {} resolve (assoc :resolve resolve))})}]
-    (reify Connection
-      (view [_ id] (view* c id))
-      (data [_ id] (data* c id))
-      (subscribe! [_ id pattern listener cb] (subscribe*! c id pattern listener cb))
-      (subscribe! [_ id pattern opts listener cb] (subscribe*! c id pattern opts listener cb))
-      (listen! [_ id listener] (listen*! c id listener))
-      (restore! [_ cb] (restore*! c cb))
-      (unsubscribe! [_ id cb] (unsubscribe*! c id cb))
-      (change! [_ id f cb] (change*! c id f cb))
-      (change! [_ id f opts cb] (change*! c id f opts cb))
-      (resubscribe! [_ cb] (resubscribe*! c cb))
-      (receive! [_ msg] (receive*! c msg)))))
+           ::persist-ms persist-ms
+           ::retry-ms retry-ms
+           ::scheduled (atom #{})
+           ::state (atom {:client (sync/client {:delta delta
+                                                :replica replica
+                                                :handlers handlers})
+                          :subs {} ; id -> {:pattern :mode :scope :listener}
+                          :waiting {} ; id -> subscribe! callback
+                          :changes {} ; change-id -> change! callback
+                          :delivered {} ; id -> last result given to the listener
+                          :retry {} ; [:sub id] or [:change id] -> {:ms last delay, :pending token}
+                          :run-opts (cond-> {}
+                                      resolve (assoc :resolve resolve))})}]
+    (reify
+      Connection
+        (view [_ id] (view* c id))
+        (data [_ id] (data* c id))
+        (subscribe! [_ id pattern listener cb]
+          (subscribe*! c id pattern listener cb))
+        (subscribe! [_ id pattern opts listener cb]
+          (subscribe*! c id pattern opts listener cb))
+        (listen! [_ id listener] (listen*! c id listener))
+        (restore! [_ cb] (restore*! c cb))
+        (unsubscribe! [_ id cb] (unsubscribe*! c id cb))
+        (change! [_ id f cb] (change*! c id f cb))
+        (change! [_ id f opts cb] (change*! c id f opts cb))
+        (resubscribe! [_ cb] (resubscribe*! c cb))
+        (receive! [_ msg] (receive*! c msg)))))

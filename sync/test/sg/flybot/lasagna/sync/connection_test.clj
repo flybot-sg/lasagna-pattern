@@ -426,3 +426,60 @@
             :calls (count @got)
             :error? (and (keyword? (:type e)) (string? (:message e)))}))
        {:threw nil :calls 1 :error? true})))
+
+(t/deftest after-throw-kept-1
+  (t/is (= (let [sent (atom [])
+                 errors (atom [])
+                 store (reify
+                         sync/Store
+                           (save-item [_ _ _ _]
+                             (throw (java.io.IOException. "disk full"))))
+                 c (connect {:persist-ms 0
+                             :on-store-error #(swap! errors conj %)
+                             :store store
+                             :send (fn [m] (swap! sent conj (:type m)))})
+                 r (try (subscribe! c :s '{:posts ?all} (fn [_]) (fn [_]))
+                        :returned
+                        (catch Exception _ :threw))]
+             {:subscribe r :sent @sent :error-types (set (map :type @errors))})
+           {:subscribe :returned :sent [:subscribe] :error-types #{:store}})))
+
+(t/deftest after-throw-kept-2
+  (t/is (= (let [sent (atom [])
+                 errors (atom [])
+                 store (reify
+                         sync/Store
+                           (save-item [_ _ _ _]
+                             (throw (ex-info "cannot write"
+                                             {:type :unwritable}))))
+                 c (connect {:persist-ms 0
+                             :on-store-error #(swap! errors conj %)
+                             :store store
+                             :send (fn [m] (swap! sent conj (:type m)))})
+                 r (try (subscribe! c :s '{:posts ?all} (fn [_]) (fn [_]))
+                        :returned
+                        (catch Exception _ :threw))]
+             {:subscribe r :sent @sent :reported? (boolean (seq @errors))})
+           {:subscribe :returned :sent [:subscribe] :reported? true})))
+
+(t/deftest after-throw-kept-3
+  (t/is
+    (= (let [v #(deref (requiring-resolve %))
+             f (java.io.File/createTempFile "case" ".edn")
+             _ (.delete f)
+             sent (atom [])
+             got (atom [])
+             c (connect {:persist-ms 0
+                         :store ((v 'sg.flybot.lasagna.sync.store/file-store)
+                                  (str f))
+                         :send (fn [m] (swap! sent conj (:type m)))})
+             try* (fn [g] (try (g) :returned (catch Exception _ :threw)))
+             r (try* #(subscribe! c
+                                  (java.time.Instant/ofEpochSecond 0)
+                                  '{:posts ?all}
+                                  (fn [_])
+                                  (fn [x] (swap! got conj x))))]
+         (.delete f)
+         (.delete (java.io.File. (str f ".tmp")))
+         {:subscribe r :callback @got :sent @sent})
+       {:subscribe :returned :callback [] :sent [:subscribe]})))

@@ -44,6 +44,16 @@
    :choice/ticket "2-74"
    :choice/why "The ruling left the form open. The mend's note says that nil or a plain string could be the id of another subscription of the same client, which would then take the error for its own, while the printed text still lets the client see which id was meant."}
 
+  {:choice/id #uuid "08d07e35-cadd-4046-a153-1313c716109b"
+   :choice/about [sg.flybot.lasagna.sync.connection/persist! sg.flybot.lasagna.sync.connection/store-error]
+   :choice/choice "Only from the message text. Every exception a store throws on a save is given to :on-store-error as {:type :store :message <the exception's message>}, the same type as the stores' own errors. The exception itself and its data, such as the type :no-edn-handler and the class of the value, are dropped, and the id of the subscription that was not saved is not given."
+   :choice/number "choice-92"
+   :choice/others ["Add the subscription's id, and whether it was being saved or removed" "Attach the original exception as a cause" "Keep the exception's own type and data, such as :no-edn-handler and the value's class" "Use a type of its own for a value that cannot be written, apart from I/O failures"]
+   :choice/question "When the local store fails because it cannot write a value, can the application tell this from a disk failure, and does it learn which subscription or value was at fault?"
+   :choice/state :stands
+   :choice/ticket "1-58"
+   :choice/why "The ruling says only that the error goes to :on-store-error. The mend gives it the type the stores already use for their own errors, whatever was thrown."}
+
   {:choice/id #uuid "1082d71a-eb42-4a21-b6d4-24d5b2d93bd2"
    :choice/about [sg.flybot.lasagna.sync.connection/deliver-changed! sg.flybot.lasagna.sync.connection/next-delivered]
    :choice/choice "It gets the new result at once, with no sign that the error still stands. The client then no longer remembers that the listener was given an error. If the error ends later and the result is still that one, the listener is not called, so it never learns when the error ended. A result equal to the one before the error is held back until the error is over."
@@ -572,6 +582,16 @@
    :choice/ticket "bug-4"
    :choice/why "The mend's note says that what remote clients can do, and what remote.malli/scan reports, should stay the same. Without :source the object is not shown as a view."}
 
+  {:choice/id #uuid "acbe7bbf-852c-4195-ac13-85ef5562f340"
+   :choice/about [sg.flybot.lasagna.sync.connection/persist!]
+   :choice/choice "No. A subscription's view and all its pending changes are saved as one item, so while the value is in it, that save fails as a whole, and other edits that could have been written are not saved either. The failed save is not tried again by itself: the next one comes with the next change or push, and fails and is reported again while the value is still there. Edits still pending may be missing after a restart, and only :on-store-error hears of it, which ignores errors by default."
+   :choice/number "choice-95"
+   :choice/others ["Save pending changes one by one, so that one bad value does not keep the others from being saved" "Save the subscription without the change or value that cannot be written, and report what was left out" "Tell the caller of change! in its result that the edit was not saved" "Try a failed save again after a delay"]
+   :choice/question "When one value in a subscription cannot be written to the local store, is the rest of that subscription still saved?"
+   :choice/state :stands
+   :choice/ticket "1-58"
+   :choice/why "The ruling says that the operation goes on as it would without a store, and does not say what should still be saved. The mend keeps the saving of a whole subscription as one item and adds only the report of the failure."}
+
   {:choice/id #uuid "b14e64e8-007c-4a57-bef2-4608b85c9d90"
    :choice/about [sg.flybot.lasagna.remote.sync.ws/handler sg.flybot.lasagna.remote.sync.ws/origin-allowed?]
    :choice/choice "Only by a fixed collection of full origins, given as :allowed-origins when the handler is made. Each must equal the Origin header character for character, including scheme, port and letter case. There are no patterns for subdomains, no function that decides per request, and no setting that allows every origin. A mistyped entry, such as one with a trailing slash, is not reported and simply never matches."
@@ -846,6 +866,16 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/ticket "1-31"
    :choice/why "The ruling forbids an older close to detach what was subscribed again on a newer connection, and says that what was not subscribed again after a close stays detached. It does not speak of a connection that was replaced before its close was handled. The mend detaches only when the closed channel is still the one the client has open, and its note says that otherwise \"the older close changes nothing\"."}
 
+  {:choice/id #uuid "f1a9de05-f132-4f7c-b642-e73717b7dea1"
+   :choice/about [sg.flybot.lasagna.sync.connection/persist!]
+   :choice/choice "Not on the JVM. Only ordinary exceptions are caught there. An Error such as a stack overflow still comes out of change!, subscribe! or receive!, is not given to :on-store-error, and leaves the operation unfinished. In ClojureScript everything thrown is caught, so the two platforms can differ for the same data."
+   :choice/number "choice-94"
+   :choice/others ["Catch a stack overflow as a value that cannot be written, and let other serious errors through" "Catch everything thrown on the JVM too, and report it as a store error"]
+   :choice/question "Are serious failures while saving, such as a stack overflow on very deeply nested data or running out of memory, also treated as store errors?"
+   :choice/state :stands
+   :choice/ticket "1-58"
+   :choice/why "The ruling names I/O failures and values that cannot be written, and does not speak of serious errors. The mend catches Exception on the JVM and :default in ClojureScript, without giving a reason for the difference."}
+
   {:choice/id #uuid "f3624302-1cc3-4e70-9add-6597e8fc8aa4"
    :choice/about [sg.flybot.lasagna.sync.server/claim-change sg.flybot.lasagna.sync.server/receive-change! sg.flybot.lasagna.sync.server/start]
    :choice/choice "The second is dropped without a word. The first is decided once, and its one accept or reject message counts for both. The client is not told that the change is still being worked on, and gets no second answer."
@@ -915,6 +945,16 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/state :stands
    :choice/ticket "1-47"
    :choice/why "The mend's note says the protocol is kept apart from Replica so that other implementations stay valid and behave as before. How a value is stamped belongs to the implementation, so sync cannot do it in its place."}
+
+  {:choice/id #uuid "fe21b5e1-7626-45cd-9bb2-c40a1c8e55ac"
+   :choice/about [sg.flybot.lasagna.sync.connection/after-throw sg.flybot.lasagna.sync.connection/persist!]
+   :choice/choice "No. What :on-store-error throws is passed on to the caller of subscribe!, change! or receive!, and what comes after the save is skipped. An edit can then again be left pending and unsent, with its callback not called. The documentation of connect says that a store that cannot save never makes these calls throw, but does not mention this exception."
+   :choice/number "choice-93"
+   :choice/others ["Catch what the handler throws and ignore it or log it, so that the operation always goes on" "Finish the operation first, and throw the handler's exception afterwards" "State in the documentation of connect that the handler must not throw"]
+   :choice/question "If the application's own handler for store errors throws, does the edit or the received message still go through?"
+   :choice/state :stands
+   :choice/ticket "1-58"
+   :choice/why "The mend's note says that what the handler threw goes on to the caller as before. It counts as the application's own failure and not the store's, so the mend keeps track of how far the handler came in order to tell the two apart."}
 
   {:choice/id #uuid "fe43f70e-6957-4276-9854-062cc97c4d05"
    :choice/about [sg.flybot.lasagna.remote.http/encoded-failure sg.flybot.lasagna.remote.http/respond]
