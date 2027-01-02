@@ -143,7 +143,9 @@
    to date (see `resume`). A `:view` subscription follows its new tree at
    once: `difference` is what `sync.result` is given, `record` as for
    `recorded`. Where its pattern gives an error now, that `:error` comes after
-   `:resumed`, also when the client was told the same before."
+   `:resumed`, also when the client was told the same before. Where it was in
+   an error and its pattern gives a result now, a `:push` before `:resumed`
+   tells the client so, also when the result equals the last one sent."
   {:examples {[nil nil
                {:sg.flybot.lasagna.sync/subs
                   {:s {:mode :replica :version 1 :data {:a 1} :detached-at 5}}}
@@ -160,13 +162,20 @@
                     {:s {:mode :replica :version 1 :data {:a 1} :retry? false}}}
                  [{:type :resumed :sub :s :version 1 :digest "d"}]]}}
   [difference record reg id asked msgs]
-  (let [reg (update-in reg [:sg.flybot.lasagna.sync/subs id] taken-up asked)]
-    (if (sg.flybot.lasagna.sync.subscription/replica?
-          (get-in reg [:sg.flybot.lasagna.sync/subs id]))
-      [reg msgs]
-      (let [[reg msg]
-              (sg.flybot.lasagna.sync.result/followed difference reg id {})
-            version (get-in reg [:sg.flybot.lasagna.sync/subs id :version])]
+  (let [path [:sg.flybot.lasagna.sync/subs id]
+        held (get-in reg path)
+        sub (taken-up held asked)]
+    (if (sg.flybot.lasagna.sync.subscription/replica? sub)
+      [(assoc-in reg path sub) msgs]
+      (let [;; a nil error: the client is in one, but none counts as told, so
+            ;; its end is told, and so is the same error again
+            sub (cond-> sub (contains? held :error) (assoc :error nil))
+            [reg msg] (sg.flybot.lasagna.sync.result/followed
+                        difference
+                        (assoc-in reg path sub)
+                        id
+                        {})
+            version (get-in reg (conj path :version))]
         ;; only the new push: the missed ones are in the history already
         [(first (recorded record [reg [msg]]))
          (sg.flybot.lasagna.sync.result/resumed-messages msgs version msg)]))))

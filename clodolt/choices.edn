@@ -418,6 +418,17 @@
    :choice/ticket "bug-4"
    :choice/why "The map matcher already gave a map of the matched keys for an object that is no map. The mend marks that map, so that the trim to a list schema keeps it instead of dropping it."}
 
+  {:choice/id #uuid "7ede2f23-ca64-44e5-9077-2060dc722149"
+   :choice/about [sg.flybot.lasagna.sync.result/told sg.flybot.lasagna.sync.resumption/resubscribed]
+   :choice/choice "No. :resumed leaves an error in the client's view as it is. If the query works now, a separate update comes before :resumed and ends the error, with an empty change when the result is as before. If the query still fails, the error is sent again after :resumed, and the listener is given no result in between. A client that looks only at :resumed cannot tell whether the error still stands."
+   :choice/number "choice-97"
+   :choice/on [{:choice/id #uuid "9ec28c5c-4cbe-4115-b07e-447b7f9fdd5c"} {:choice/id #uuid "d4fe49af-2582-471d-af6c-c860f2e27014"}]
+   :choice/others ["Let :resumed clear the error in the client, and send the error again after it if it still stands, so that the listener briefly gets a result" "Let :resumed say whether an error still stands" "Send a snapshot instead of resuming when the subscription was in an error"]
+   :choice/question "When a client reconnects and takes up a live query that was in an error, does the message that it has resumed also mean that the error is over?"
+   :choice/state :stands
+   :choice/ticket "1-44"
+   :choice/why "The mend's note says that if :resumed cleared the error, the listener would be given a result though the error still stands. The error was already sent after :resumed, so the mend keeps that order and puts the end of an error before it, where updates on a resume already go."}
+
   {:choice/id #uuid "7fca5268-b64e-43b8-b59d-c45074f5256d"
    :choice/about [sg.flybot.lasagna.sync.connection/receive-answer! sg.flybot.lasagna.sync.connection/resync?]
    :choice/choice "No. It asks again only when the next update that does not fit arrives, or when it reconnects. An error is passed to the subscription's listener, but it starts no new request, and there is no time limit after which a missing answer counts as lost. On data that seldom changes, the client can therefore go on showing old data for a long time."
@@ -824,6 +835,17 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/state :stands
    :choice/ticket "1-65"
    :choice/why "The mend lets an actor send an entry under its bare id so that changes saved before there were tags are not lost."}
+
+  {:choice/id #uuid "e9f98d59-4552-42a1-b160-d872ee1c51ac"
+   :choice/about [sg.flybot.lasagna.sync.result/advanced sg.flybot.lasagna.sync.result/recovered sg.flybot.lasagna.sync.result/told sg.flybot.lasagna.sync/notify]
+   :choice/choice "An ordinary update (:push) with a new version number and an empty change (:delta nil). Nothing in it says that an error ended: a client has to know that any update that applies also ends the error. The version goes up although the data is the same, and where a history is kept the update takes one of its limited places, so a query that often fails and recovers shortens how far back a returning client can catch up. This is now documented for `notify`, so clients of the protocol may come to rely on it and must accept an update without a change."
+   :choice/number "choice-96"
+   :choice/on [{:choice/id #uuid "4c92e2c3-b7c4-49ea-b5ad-b8dad04174fa"}]
+   :choice/others ["Send a fresh snapshot with the whole result, at the cost of sending data the client already has" "Send a new kind of message that says only that the error has ended" "Send the update under the version the client already holds, without counting it or keeping it in the history"]
+   :choice/question "When a live query gave an error and then works again with the same result as before, what message does the server send to tell the client that the error is over?"
+   :choice/state :stands
+   :choice/ticket "1-44"
+   :choice/why "The ruling left open which message ends the error and under which version. The mend's note says that the client already takes an empty change as leaving the result as it is, and clears the error on any update that applies, so neither the client nor the connection had to change. With a version of its own, the update also reaches a client that was away when the error ended."}
 
   {:choice/id #uuid "ed2a1d43-b9e6-4f28-8ccc-f38d1f851f4a"
    :choice/about [sg.flybot.lasagna.sync/subscribe]

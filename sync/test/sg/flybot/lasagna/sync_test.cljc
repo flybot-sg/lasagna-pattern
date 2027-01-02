@@ -3057,3 +3057,67 @@
                             :error {:type :match-failure
                                     :message "Predicate fail"
                                     :path [:kind]}}]}))))
+
+#?(:clj
+     (t/deftest notify-kept-1
+       (t/is
+         (=
+           (let [db (atom {:a {:b 1}})
+                 data (fn [] @db)
+                 p '{:a {:b ?b}}
+                 [r0 _]
+                   (subscribe (registry) :s {:pattern p :data data :start 1})
+                 _ (reset! db {:a 1})
+                 [r1 _] (notify r0)
+                 _ (reset! db {:a {:b 1}})
+                 [r2 _] (notify r1)]
+             (second (subscribe r2 :s {:pattern p :data data :version 1})))
+           [{:type :error
+             :sub :s
+             :error
+               {:type :missing-start
+                :message
+                  "The :start is missing: a new subscription needs its first version, an integer"}}]))))
+
+#?(:clj (t/deftest notify-kept-2
+          (t/is
+            (= (let [db (atom {:a {:b 1}})
+                     data (fn [] @db)
+                     p '{:a {:b ?b}}
+                     [r0 _] (subscribe (registry {:history (memory-history
+                                                             {:limit 1})})
+                                       :s
+                                       {:pattern p :data data :start 1})
+                     r (reduce (fn [r v] (reset! db v) (first (notify r)))
+                         r0
+                         [{:a {:b 2}} {:a 1} {:a {:b 2}}])]
+                 (mapv :type
+                   (second (subscribe
+                             r
+                             :s
+                             {:pattern p :data data :start 50 :version 1}))))
+               [:snapshot]))))
+
+#?(:clj (t/deftest notify-kept-3
+          (t/is
+            (= (let [db (atom {:a {:b 1}})
+                     [r0 m0] (subscribe (registry)
+                                        :s
+                                        {:pattern '{:a {:b ?b}}
+                                         :data (fn [] @db)
+                                         :start 1})
+                     c0 (reduce receive (client) m0)]
+                 (peek (reduce (fn [[r c out] v]
+                                 (reset! db v)
+                                 (let [[r m] (notify r)
+                                       c (reduce receive c m)
+                                       w (view c :s)]
+                                   [r c
+                                    (conj out
+                                          [(boolean (seq m)) (:result w)
+                                           (:type (:error w))])]))
+                         [r0 c0 []]
+                         [{:a 1} {:a {:b 1}} {:a 1} {:a {:b 1}} {:a {:b 1}}])))
+               '[[true {b 1} :match-failure] [true {b 1} nil]
+                 [true {b 1} :match-failure] [true {b 1} nil]
+                 [false {b 1} nil]]))))

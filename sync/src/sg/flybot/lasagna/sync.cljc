@@ -916,6 +916,11 @@
    `[registry messages]`: a `:push` for each changed result, plus `:snapshot`
    or `:error` messages where those apply.
 
+   When the error of a `:view` subscription ends, its client is told so, also
+   when the result equals the last one sent: it then gets a `:push` with a nil
+   `:delta`, which leaves its view with that result and no error. A result
+   that is unchanged with no error in between is not sent.
+
    A `:replica` subscription's client is brought to exactly what its own
    scoped tree now shows under its read-set: an entity or field the change
    makes visible is sent whole, one it hides is removed if it had been sent,
