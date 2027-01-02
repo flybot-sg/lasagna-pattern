@@ -857,6 +857,7 @@ It says now: [:push true true] true"
   {:choice/id #uuid "9118f523-113f-457d-91fc-749b1be04471"
    :choice/about [sg.flybot.flybot-site.server.system.db.post/PostsDataSource sg.flybot.flybot-site.server.system.db.post/update-existing-tx]
    :choice/choice "The edit is dropped and the post stays deleted. The answer is nil, the same as for a post that was never there. No error is raised, and nothing says that the post was deleted meanwhile or that the edit was lost. The server logs the edit neither as an update nor as an error."
+   :choice/contested-by "bug-10"
    :choice/number "choice-155"
    :choice/others ["Answer nil, but log that an update was dropped" "Answer with a value of its own that tells a post deleted during the edit from one that was never there" "Bring the whole post back with the edit applied, so that the later action wins" "Throw an error saying that the post was deleted meanwhile, so that the editor can keep the text"]
    :choice/question "If someone saves an edit to a post that another person deleted a moment before, what happens to the edit, and is the editor told why?"

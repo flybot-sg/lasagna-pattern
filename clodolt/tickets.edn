@@ -1638,6 +1638,30 @@ Found while another was mended."}
 
 Found while another was mended."}
 
+  {:ticket/id #uuid "499dd481-9b27-4d99-a25f-0c6526eaa60b"
+   :ticket/about [sg.flybot.flybot-site.server.system.db.post/PostsDataSource sg.flybot.flybot-site.server.system.db.post/update-existing-tx]
+   :ticket/learnt "{:owner \"sg.flybot.flybot-site.ui.core.pull\", :said [\"choice-155: an editor whose post was deleted meanwhile must be told that the edit was not saved\"]}"
+   :ticket/number "bug-10"
+   :ticket/repro "; in sg.flybot.flybot-site.ui.core.pull
+(with-redefs [db/form->post-data (constantly {:post/title \"T\" :post/content \"C\"})] (let [{:keys [then]} (resolve-pull :update-post {:selected-id 1 :posts [{:post/id 1 :post/title \"Old\" :post/content \"Old\"}] :user nil}) toast (:toast (then {'post nil}))] {:told? (some? toast) :success? (= :success (:type toast))}))
+; must be {:told? true :success? false}
+
+; in sg.flybot.flybot-site.ui.core.pull
+(with-redefs [db/form->post-data (constantly {:post/title \"T\" :post/content \"C\"})] (let [{:keys [then]} (resolve-pull :update-post {:selected-id 1 :posts [{:post/id 1 :post/title \"Old\" :post/content \"Old\"}] :user nil}) toast (:toast (then {}))] {:told? (some? toast) :says-saved? (= \"Post saved\" (:title toast))}))
+; must be {:told? true :says-saved? false}
+
+; in sg.flybot.flybot-site.ui.core.pull
+(let [{:keys [then]} (resolve-pull [:restore-version {:post/id 1 :post/title \"Old\" :post/content \"Old\"}] {:selected-id 1 :posts [{:post/id 1 :post/title \"T\" :post/content \"C\"}] :user nil}) toast (:toast (then {'post nil}))] {:told? (some? toast) :success? (= :success (:type toast)) :says-saved? (= \"Post saved\" (:title toast))})
+; must be {:told? true :success? false :says-saved? false}"
+   :ticket/severity :high
+   :ticket/shown? true
+   :ticket/source "a person, who contests it"
+   :ticket/state :open
+   :ticket/title "An edit to a post that was deleted meanwhile is reported as \"Post saved\", though nothing was saved"
+   :ticket/why "The person who owns the system says: \"choice-155: an editor whose post was deleted meanwhile must be told that the edit was not saved\"
+
+This overrules choice-155, which was made for ticket found-106. It was open: If someone saves an edit to a post that another person deleted a moment before, what happens to the edit, and is the editor told why? Chosen was: The edit is dropped and the post stays deleted. The answer is nil, the same as for a post that was never there. No error is raised, and nothing says that the post was deleted meanwhile or that the edit was lost. The server logs the edit neither as an update nor as an error. Wanted is: An edit to a post that was deleted meanwhile is still not written and the post stays deleted, but the update does not answer with a bare nil: it gives an error saying that the post was deleted meanwhile and that the edit was not saved, so that the editor is told and can keep the text."}
+
   {:ticket/id #uuid "4a28fd8e-0ff3-4710-bf7f-4ef35c199af0"
    :ticket/about [sg.flybot.lasagna.remote.sync/connect]
    :ticket/number "2-76"
