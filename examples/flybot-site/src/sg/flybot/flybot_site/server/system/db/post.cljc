@@ -80,78 +80,96 @@
                                siblings))
         (mu/log ::unfeature-siblings :post-id post-id :unfeatured siblings)))))
 
+(defn- update-tx
+  "Transaction data that sets exactly the fields in updates on the post entity eid.
+   A cardinality-many field that is given is replaced whole: its values are
+   retracted as they stand when the transaction is written, not as read before."
+  {:examples {[7 {:post/id 1 :post/title "T"}] [{:post/id 1 :post/title "T"}]
+              [7 {:post/id 1 :post/tags #{"from-b"}}]
+                [[:db.fn/retractAttribute 7 :post/tags]
+                 {:post/id 1 :post/tags #{"from-b"}}]
+              [7 {:post/id 1 :post/tags #{}}] [[:db.fn/retractAttribute 7
+                                                :post/tags]
+                                               {:post/id 1 :post/tags #{}}]
+              [7 {:post/id 1 :post/tags #{"a"} :post/pages #{"home"}}]
+                [[:db.fn/retractAttribute 7 :post/tags]
+                 [:db.fn/retractAttribute 7 :post/pages]
+                 {:post/id 1 :post/tags #{"a"} :post/pages #{"home"}}]}}
+  [eid updates]
+  (conj (into []
+              (comp (filter #(contains? updates %))
+                    (map #(vector :db.fn/retractAttribute eid %)))
+              [:post/tags :post/pages])
+        updates))
+
 (defrecord PostsDataSource [conn]
   coll/DataSource
-  (fetch [_ query]
-    (try
-      (mu/log ::db-fetch :entity :post :id (:post/id query))
-      (normalize-post (find-by conn query))
-      (catch Exception e
-        (mu/log ::db-fetch-error :query query :error (ex-message e))
-        (throw e))))
-
-  (list-all [_]
-    (try
-      (mu/log ::db-list-all :entity :post)
-      (->> (d/q '[:find [(pull ?e [* {:post/author [*]}]) ...]
-                  :where [?e :post/id _]]
-                @conn)
-           (map normalize-post)
-           (sort-by :post/created-at #(compare %2 %1)))
-      (catch Exception e
-        (mu/log ::db-list-all-error :error (ex-message e))
-        (throw e))))
-
-  (create! [_ data]
-    (try
-      (let [ts (now)
-            entity (merge (prepare-post-for-db data)
-                          {:post/id (next-id conn)
-                           :post/created-at ts
-                           :post/updated-at ts})]
-        (d/transact conn [entity])
-        (when (:post/featured? entity)
-          (unfeature-siblings! conn (:post/id entity) (:post/pages entity)))
-        (mu/log ::db-create :entity :post :id (:post/id entity))
-        ;; Re-fetch to get expanded author
-        (normalize-post (find-by conn {:post/id (:post/id entity)})))
-      (catch Exception e
-        (mu/log ::db-create-error :data data :error (ex-message e))
-        (throw e))))
-
-  (update! [this query data]
-    (try
-      (when-let [post (coll/fetch this query)]
-        (let [updates (merge (prepare-post-for-db data)
-                             {:post/id (:post/id post)
-                              :post/updated-at (now)})
-              eid (d/q '[:find ?e . :in $ ?id :where [?e :post/id ?id]]
-                       @conn (:post/id post))
-              ;; Retract old cardinality-many values so updates replace (not accumulate)
-              retractions (for [k [:post/tags :post/pages], v (when (contains? updates k) (k post))]
-                            [:db/retract eid k v])]
-          (d/transact conn (into (vec retractions) [updates]))
-          (when (:post/featured? updates)
-            (unfeature-siblings! conn (:post/id post)
-                                 (or (:post/pages updates) (:post/pages post))))
-          (mu/log ::db-update :entity :post :id (:post/id post))
-          (coll/fetch this {:post/id (:post/id post)})))
-      (catch Exception e
-        (mu/log ::db-update-error :query query :data data :error (ex-message e))
-        (throw e))))
-
-  (delete! [this query]
-    (try
-      (if-let [post (coll/fetch this query)]
-        (let [eid (d/q '[:find ?e . :in $ ?id :where [?e :post/id ?id]]
-                       @conn (:post/id post))]
-          (d/transact conn [[:db/retractEntity eid]])
-          (mu/log ::db-delete :entity :post :id (:post/id post))
-          true)
-        false)
-      (catch Exception e
-        (mu/log ::db-delete-error :query query :error (ex-message e))
-        (throw e)))))
+    (fetch [_ query]
+      (try (mu/log ::db-fetch :entity :post :id (:post/id query))
+           (normalize-post (find-by conn query))
+           (catch Exception e
+             (mu/log ::db-fetch-error :query query :error (ex-message e))
+             (throw e))))
+    (list-all [_]
+      (try (mu/log ::db-list-all :entity :post)
+           (->> (d/q '[:find [(pull ?e [* {:post/author [*]}]) ...] :where
+                       [?e :post/id _]]
+                     @conn)
+                (map normalize-post)
+                (sort-by :post/created-at #(compare %2 %1)))
+           (catch Exception e
+             (mu/log ::db-list-all-error :error (ex-message e))
+             (throw e))))
+    (create! [_ data]
+      (try
+        (let [ts (now)
+              entity (merge (prepare-post-for-db data)
+                            {:post/id (next-id conn)
+                             :post/created-at ts
+                             :post/updated-at ts})]
+          (d/transact conn [entity])
+          (when (:post/featured? entity)
+            (unfeature-siblings! conn (:post/id entity) (:post/pages entity)))
+          (mu/log ::db-create :entity :post :id (:post/id entity))
+          ;; Re-fetch to get expanded author
+          (normalize-post (find-by conn {:post/id (:post/id entity)})))
+        (catch Exception e
+          (mu/log ::db-create-error :data data :error (ex-message e))
+          (throw e))))
+    (update! [this query data]
+      (try (when-let [post (coll/fetch this query)]
+             (let [updates (merge (prepare-post-for-db data)
+                                  {:post/id (:post/id post)
+                                   :post/updated-at (now)})
+                   eid (d/q '[:find ?e . :in $ ?id :where [?e :post/id ?id]]
+                            @conn
+                            (:post/id post))]
+               (d/transact conn (update-tx eid updates))
+               (when (:post/featured? updates)
+                 (unfeature-siblings! conn
+                                      (:post/id post)
+                                      (or (:post/pages updates)
+                                          (:post/pages post))))
+               (mu/log ::db-update :entity :post :id (:post/id post))
+               (coll/fetch this {:post/id (:post/id post)})))
+           (catch Exception e
+             (mu/log ::db-update-error
+                     :query query
+                     :data data
+                     :error (ex-message e))
+             (throw e))))
+    (delete! [this query]
+      (try (if-let [post (coll/fetch this query)]
+             (let [eid (d/q '[:find ?e . :in $ ?id :where [?e :post/id ?id]]
+                            @conn
+                            (:post/id post))]
+               (d/transact conn [[:db/retractEntity eid]])
+               (mu/log ::db-delete :entity :post :id (:post/id post))
+               true)
+             false)
+           (catch Exception e
+             (mu/log ::db-delete-error :query query :error (ex-message e))
+             (throw e)))))
 
 ;;=============================================================================
 ;; History Query

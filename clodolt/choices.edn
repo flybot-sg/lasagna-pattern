@@ -976,6 +976,16 @@ It says now: [:push true true] true"
    :choice/ticket "bug-7"
    :choice/why "The ruling left open whether the error is thrown or answered as a message. The mend treats it like an invalid pattern, which `subscribe` already answers with an :error message without adding the subscription."}
 
+  {:choice/id #uuid "a8ffa606-a49f-42a7-9404-0dba1a82c482"
+   :choice/about [sg.flybot.flybot-site.server.system.db.post/PostsDataSource]
+   :choice/choice "It is dropped without a word, and the rest of the update is written as usual. An update therefore cannot be made to depend on what the editor had seen. When two updates overlap, the later one replaces the tags, pages or title of the earlier one, and neither editor is told. Nor does a program learn that a field it sent, perhaps misspelt, had no effect."
+   :choice/number "choice-154"
+   :choice/others ["Refuse an update that has a field the system does not know, and name the field" "Support an expected value, and refuse the update when the post no longer has it" "Write the known fields, but report in the answer or a log what was dropped"]
+   :choice/question "If an update to a post carries a field the system does not know, for example the title the editor expected to find so that an overlapping edit could be noticed, what happens to that field?"
+   :choice/state :stands
+   :choice/ticket "bug-1"
+   :choice/why "The ruling says that an update sets the fields it is given and that the one written last is current. It does not speak of unknown fields or of telling an editor about an overlap. The mend still passes the data through the existing preparation step, which keeps only known fields, and adds no check against what was read before."}
+
   {:choice/id #uuid "aa2f3cb4-342c-4f04-ae76-a6530cc4834b"
    :choice/about [sg.flybot.lasagna.sync.lww/ids-matching sg.flybot.lasagna.sync.lww/ids-named sg.flybot.lasagna.sync.lww/paths-by-id]
    :choice/choice "Only the first match after the edit, the first match before it, and every entity that matched before and no longer does. \"First\" follows the collection's sort order, or the order of the given data if that is a plain list. Any other entity that still matches, or newly matches, is not compared. If such an entity was changed too, its change is left out of the delta without an error or warning, unless another path names it."

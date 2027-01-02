@@ -1,9 +1,10 @@
 (ns sg.flybot.flybot-site.server.system.db.post-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :as t :refer [deftest is]]
             [sg.flybot.flybot-site.server.system.db :as db]
             [sg.flybot.flybot-site.server.system.db.post :as post :refer
              [post-history posts]]
-            [sg.flybot.lasagna.collection :as coll]))
+            [sg.flybot.lasagna.collection :as coll]
+            [datahike.api :as d]))
 
 (deftest post-history-test
   (let [conn (db/create-conn!)]
@@ -91,3 +92,33 @@
       ;; Delete
       (is (true? (coll/mutate! p {:post/id 1} nil)))
       (db/release-conn! conn))))
+
+(t/deftest PostsDataSource-kept-1
+  (t/is
+    (= (let [f (fn [n]
+                 (requiring-resolve
+                   (symbol "sg.flybot.flybot-site.server.system.db" n)))
+             conn ((f "create-conn!"))
+             p (posts conn)]
+         (try ((f "create-user!")
+                conn
+                #:user{:id "u1" :email "a@b.com" :name "Alice" :picture ""})
+              (coll/mutate! p
+                            nil
+                            {:post/title "Original"
+                             :post/content "text"
+                             :post/author "u1"
+                             :post/tags ["old"]})
+              (let [orig d/transact
+                    waiting (atom true)]
+                (with-redefs [d/transact
+                                (fn [& args]
+                                  (when (compare-and-set! waiting true false)
+                                    (coll/mutate! p
+                                                  {:post/id 1}
+                                                  {:post/tags ["from-a"]}))
+                                  (apply orig args))]
+                  (coll/mutate! p {:post/id 1} {:post/tags ["from-b"]}))
+                (vec (sort (:post/tags (get p {:post/id 1})))))
+              (finally ((f "release-conn!") conn))))
+       ["from-b"])))
