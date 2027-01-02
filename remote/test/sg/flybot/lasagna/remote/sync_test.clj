@@ -1134,3 +1134,76 @@
            {:received r
             :sent (mapv (fn [m] [(:type m) (:type (:error m))]) @sent)}))
        {:received true :sent [[:error :unavailable]]})))
+
+(t/deftest connect-kept-1
+  (t/is (= (let [sent (atom [])
+                 hs (atom nil)
+                 c (connect (reify
+                              transport/Transport
+                                (open! [_ _ _ h] (reset! hs h) nil))
+                            {:retry-ms [3600000 3600000] :client-id "c"})]
+             (conn/subscribe! c :big '{:n ?n} (fn [_]) (fn [_]))
+             (conn/unsubscribe! c :big (fn [_]))
+             ((:on-open @hs)
+               (reify
+                 transport/Channel
+                   (send! [_ m] (swap! sent conj [(:type m) (:sub m)]) nil)
+                   (close! [_ _] nil)
+                   (wire-format [_] (format/edn))))
+             @sent)
+           [[:unsubscribe :big]])))
+
+(t/deftest connect-kept-2
+  (t/is
+    (= (let [sent (atom [])
+             hs (atom nil)
+             open
+               (fn []
+                 ((:on-open @hs)
+                   (reify
+                     transport/Channel
+                       (send! [_ m] (swap! sent conj [(:type m) (:sub m)]) nil)
+                       (close! [_ _] nil)
+                       (wire-format [_] (format/edn)))))
+             c (connect (reify
+                          transport/Transport
+                            (open! [_ _ _ h] (reset! hs h) (open)))
+                        {:retry-ms [3600000 3600000] :client-id "c"})
+             sub (fn [id] (conn/subscribe! c id '{:n ?n} (fn [_]) (fn [_])))
+             unsub (fn [id] (conn/unsubscribe! c id (fn [_])))
+             down (fn [] ((:on-close @hs)))
+             up (fn [] (reset! sent []) (open) @sent)]
+         (sub :big)
+         (down)
+         (unsub :big)
+         (unsub :big)
+         (up))
+       [[:unsubscribe :big]])))
+
+(t/deftest connect-kept-3
+  (t/is
+    (= (let [sent (atom [])
+             hs (atom nil)
+             open
+               (fn []
+                 ((:on-open @hs)
+                   (reify
+                     transport/Channel
+                       (send! [_ m] (swap! sent conj [(:type m) (:sub m)]) nil)
+                       (close! [_ _] nil)
+                       (wire-format [_] (format/edn)))))
+             c (connect (reify
+                          transport/Transport
+                            (open! [_ _ _ h] (reset! hs h) (open)))
+                        {:retry-ms [3600000 3600000] :client-id "c"})
+             sub (fn [id] (conn/subscribe! c id '{:n ?n} (fn [_]) (fn [_])))
+             unsub (fn [id] (conn/unsubscribe! c id (fn [_])))
+             down (fn [] ((:on-close @hs)))
+             up (fn [] (reset! sent []) (open) @sent)]
+         (sub :big)
+         (down)
+         (unsub :big)
+         (down)
+         (down)
+         (up))
+       [[:unsubscribe :big]])))

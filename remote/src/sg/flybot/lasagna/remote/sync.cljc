@@ -726,7 +726,11 @@
    channel used; `:stopped?`, whether it was closed for good; `:retry-ms`,
    `[first max]` reconnect delays; `:delay-ms`, the next one. From the first
    attempt to open it on, also `:outdated?`, whether a reconnect was asked
-   for since the last attempt began (see `link-begun`, `link-outdated`)."
+   for since the last attempt began (see `link-begun`, `link-outdated`).
+   Where there are any, also `:unsent`, the `:unsubscribe` messages dropped
+   while closed, for the next channel (see `link-sending`), and `:opening`,
+   the channel they are being sent on before it is used as `:channel` (see
+   `link-advanced`)."
   {:examples {[[20 60000]] {:channel nil
                             :last-format nil
                             :stopped? false
@@ -750,11 +754,47 @@
     [f]
     formats))
 
+(defn- unsent-after
+  "The `:unsubscribe` messages to send once a channel opens, `unsent` being
+   those so far, when `msg` is dropped: an `:unsubscribe` is added, once for
+   each subscription, and a `:subscribe` takes back the one of its
+   subscription. Any other message changes nothing."
+  {:examples {[nil {:type :unsubscribe :sub :a}] [{:type :unsubscribe :sub :a}]
+              [[{:type :unsubscribe :sub :a}] {:type :unsubscribe :sub :a}]
+                [{:type :unsubscribe :sub :a}]
+              [[{:type :unsubscribe :sub :a}] {:type :unsubscribe :sub :b}]
+                [{:type :unsubscribe :sub :a} {:type :unsubscribe :sub :b}]
+              [[{:type :unsubscribe :sub :a} {:type :unsubscribe :sub :b}]
+               {:type :subscribe :sub :a}]
+                [{:type :unsubscribe :sub :b}]
+              [nil {:type :subscribe :sub :a}] []
+              [[{:type :unsubscribe :sub :a}] {:type :change :sub :a}]
+                [{:type :unsubscribe :sub :a}]}}
+  [unsent msg]
+  (let [others (filterv #(not= (:sub msg) (:sub %)) unsent)]
+    (case (:type msg)
+      :unsubscribe (conj others msg)
+      :subscribe others
+      unsent)))
+
+(defn- link-sending
+  "`link` as `msg` is sent: `link` itself while it is open; while closed,
+   when `msg` is dropped, with the `:unsent` that `unsent-after` says."
+  {:examples {[{:channel :ch} {:type :unsubscribe :sub :a}] {:channel :ch}
+              [{:channel nil} {:type :unsubscribe :sub :a}]
+                {:channel nil :unsent [{:type :unsubscribe :sub :a}]}
+              [{:channel nil :unsent [{:type :unsubscribe :sub :a}]}
+               {:type :subscribe :sub :a}]
+                {:channel nil :unsent []}}}
+  [link msg]
+  (if (:channel link) link (update link :unsent unsent-after msg)))
+
 (defn- send-on-link!
   "Send `msg` on the channel of `link`, an atom. While closed it is dropped,
-   but encoded all the same, so that a value with no handler always throws."
+   but encoded all the same, so that a value with no handler always throws;
+   an `:unsubscribe` is kept for the next channel (see `link-sending`)."
   [link formats msg]
-  (let [now @link]
+  (let [now (swap! link link-sending msg)]
     (if-let [ch (:channel now)]
       (transport/send! ch msg)
       (run! #(format/encode % msg) (formats-to-check now formats)))))
@@ -799,17 +839,74 @@
   [link ch]
   (and (not (link-refuses? link)) (= ch (:channel link))))
 
+(defn- next-unsent
+  "The message of `link` to send next on channel `ch`, which is opening. Nil
+   when none is left, and when `ch` is not to be used: it has closed
+   meanwhile, or the link refuses it."
+  {:examples {[{:opening :ch :unsent [{:sub :a} {:sub :b}]} :ch] {:sub :a}
+              [{:opening :ch :unsent []} :ch] nil
+              [{:opening :ch} :ch] nil
+              [{:unsent [{:sub :a}]} :ch] nil
+              [{:opening :ch2 :unsent [{:sub :a}]} :ch] nil
+              [{:opening :ch :stopped? true :unsent [{:sub :a}]} :ch] nil
+              [{:opening :ch :outdated? true :unsent [{:sub :a}]} :ch] nil}}
+  [link ch]
+  (when (and (= ch (:opening link)) (not (link-refuses? link)))
+    (first (:unsent link))))
+
+(defn- link-advanced
+  "`link` one step further in opening channel `ch`, of wire format `fmt`:
+   without its `next-unsent`, which is then to be sent, or, when there is
+   none, as `link-opened` says. `link` itself when `ch` is not opening any
+   more, as it has closed."
+  {:examples
+     {[{:channel nil :opening :ch :unsent [{:sub :a} {:sub :b}]} :ch :edn]
+        {:channel nil :opening :ch :unsent [{:sub :b}]}
+      [{:channel nil :opening :ch :unsent []} :ch :edn]
+        {:channel :ch :last-format :edn :unsent []}
+      [{:channel nil :opening :ch} :ch :edn] {:channel :ch :last-format :edn}
+      [{:channel nil :unsent [{:sub :a}]} :ch :edn] {:channel nil
+                                                     :unsent [{:sub :a}]}
+      [{:channel nil :opening :ch :stopped? true :unsent [{:sub :a}]} :ch :edn]
+        {:channel nil :stopped? true :unsent [{:sub :a}]}}}
+  [link ch fmt]
+  (cond (not= ch (:opening link)) link
+        (next-unsent link ch) (update link :unsent #(vec (rest %)))
+        :else (dissoc (link-opened link ch fmt) :opening)))
+
+(defn- advance-link!
+  "Open `link`, an atom, on channel `ch`, having sent its `:unsent` on it
+   first, as `link-advanced` says. Returns the link's state after that. One
+   that the channel's format cannot carry is passed over, and does not keep
+   the channel from opening."
+  [link ch]
+  (let [fmt (transport/wire-format ch)]
+    (swap! link assoc :opening ch)
+    (loop []
+      (let [[before now] (swap-vals! link link-advanced ch fmt)]
+        (if-let [msg (next-unsent before ch)]
+          (do (try (transport/send! ch msg)
+                   (catch #?(:clj Throwable
+                             :cljs :default)
+                     _
+                     nil))
+              (recur))
+          now)))))
+
 (defn- on-link-open!
   "Channel `ch` has opened: use it, or close it when the link refuses it, as
    it was stopped or a reconnect asked for since the attempt began.
-   The subscriptions are sent again before `on-status` is told `:open`, so
-   that what it sends reaches the server after them. It is not told when
+   What was unsubscribed while closed is sent first, before the link is open
+   to anything else, so that no unsubscribe follows a subscribe of the same
+   name. The subscriptions are sent again before `on-status` is told `:open`,
+   so that what it sends reaches the server after them. It is not told when
    `ch` is no longer in use by then, e.g. as it closed meanwhile."
   [{:keys [link c on-status]} ch]
-  (if (link-refuses? (swap! link link-opened ch (transport/wire-format ch)))
-    (transport/close! ch "Closed by the client")
-    (do (conn/resubscribe! c (fn [_]))
-        (when (link-uses? @link ch) (on-status :open)))))
+  (let [now (advance-link! link ch)]
+    (cond (link-refuses? now) (transport/close! ch "Closed by the client")
+          (link-uses? now ch) (do (conn/resubscribe! c (fn [_]))
+                                  (when (link-uses? @link ch)
+                                    (on-status :open))))))
 
 (defn- link-received
   "`link` once a message from the server has been received: the connection
@@ -849,11 +946,24 @@
   [{[_ max-ms] :retry-ms :as link}]
   (if (:stopped? link) link (update link :delay-ms #(min max-ms (* 2 %)))))
 
+(defn- link-closed
+  "`link` once its channel has closed, or failed to open: it has none, open
+   or opening. What is `:unsent` stays for the next one."
+  {:examples {[{:channel :ch :last-format :edn}] {:channel nil
+                                                  :last-format :edn}
+              [{:channel nil :opening :ch :unsent [{:sub :b}]}]
+                {:channel nil :unsent [{:sub :b}]}
+              [{:channel nil}] {:channel nil}}}
+  [link]
+  (-> link
+      (assoc :channel nil)
+      (dissoc :opening)))
+
 (defn- on-link-close!
   "The channel has closed, or failed to open: call `open!` after the
    reconnect delay, unless the link was stopped, also by `on-status`."
   [{:keys [link on-status]} open!]
-  (let [[before _] (swap-vals! link assoc :channel nil)]
+  (let [[before _] (swap-vals! link link-closed)]
     (when (:channel before) (on-status :closed)))
   (let [[before _] (swap-vals! link link-retried)]
     (when-let [ms (retry-wait before)] (after-ms ms open!))))
@@ -955,6 +1065,11 @@
    - `:handlers`   — handlers, the same as the server's (see
                      `remote.format`); used by the default formats and for
                      resume digests
+
+   An `unsubscribe!` made while the channel is closed is answered at once,
+   and the server is told of it, once, when the channel next opens, before
+   the subscriptions are sent again. One subscribed again under the same
+   name in the meantime stands.
 
    A message that cannot be encoded (e.g. a value with no handler) is
    answered through the callback, as `{:error {:type :send}}`, by `change!`,

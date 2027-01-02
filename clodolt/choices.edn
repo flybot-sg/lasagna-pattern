@@ -600,6 +600,26 @@
    :choice/ticket "1-26"
    :choice/why "The ruling requires a new request only at the next update that does not apply, and says that it is not settled whether an error alone should cause one. Asking again with delays is promised only for :unavailable. The mend ties the request to arriving updates and adds no timer."}
 
+  {:choice/id #uuid "84182292-7bc2-40bb-9e25-e13625639ae7"
+   :choice/about [sg.flybot.lasagna.remote.sync/advance-link! sg.flybot.lasagna.remote.sync/on-link-open! sg.flybot.lasagna.remote.sync/send-on-link!]
+   :choice/choice "No. The unsent message is remembered and sent by the remote client's own connection handling, before it calls `resubscribe!`. `resubscribe!` itself still speaks only of the subscriptions the client has. A program that brings its own `:send` and calls `resubscribe!` after a reconnect must therefore keep and send dropped unsubscribes itself."
+   :choice/number "choice-131"
+   :choice/others ["Have the connection remember ended subscriptions and let `resubscribe!` send the unsubscribes, so that every transport is covered" "Leave it to the remote client, but state in the documentation of `resubscribe!` that it does not cover unsubscribes" "Let `:send` say whether a message was dropped, so that the connection can keep it"]
+   :choice/question "Is a program that uses the sync connection with a sending function of its own, and not the ready-made remote client, also covered when it ends a subscription while offline?"
+   :choice/state :stands
+   :choice/ticket "2-77"
+   :choice/why "The mend's note says that only the link knows that the message was dropped, so the link keeps it. Sending before the link counts as open also ensures that no unsubscribe follows a subscribe of the same name made on another thread."}
+
+  {:choice/id #uuid "84f9bd25-2d6b-4482-93ef-cffad0a9a0b8"
+   :choice/about [sg.flybot.lasagna.remote.sync/connect sg.flybot.lasagna.remote.sync/link-sending sg.flybot.lasagna.remote.sync/new-link sg.flybot.lasagna.remote.sync/send-on-link!]
+   :choice/choice "No. The note that the server must be told is kept in memory only, even when the client has a local store and keeps its client id across restarts. After a restart the subscription is gone from the client, but the server never hears that it was ended. It may go on holding it, and serving it to the returning client, until something else removes it. The documentation of `connect` says that the server is told when the channel next opens and does not mention this limit."
+   :choice/number "choice-129"
+   :choice/others ["Have the client tell the server at each connection which subscriptions it still has, so that the server drops the rest" "Keep it in memory only, but state the limit in the documentation" "Save the unsent unsubscribes in the local store beside the subscriptions, and send them after a restart"]
+   :choice/question "If a program ends a subscription while offline and the client is then restarted before it reconnects, is the server still told that the subscription ended?"
+   :choice/state :stands
+   :choice/ticket "2-77"
+   :choice/why "The mend keeps the unsent messages in the link's state, which is an atom made anew by each `connect` and \"held here only\". The ruling speaks of the next opening of the channel and does not mention a restart in between."}
+
   {:choice/id #uuid "878f8c2e-f8a3-4939-b155-b884c442abd3"
    :choice/about [sg.flybot.lasagna.pattern.impl/mzrepeat sg.flybot.lasagna.pattern.impl/try-lengths]
    :choice/choice "The first one met in the search. The element that stopped the variable-length part from growing comes first, then the failures of the lengths in the order they are tried, shortest first for a lazy part and longest first for a greedy one. Only that one is reported, so a remote caller sees one error with its path, and which one can depend on whether the part is lazy or greedy."
@@ -712,6 +732,16 @@
    :choice/state :stands
    :choice/ticket "2-73"
    :choice/why "The promises did not say how a refused change ends when its answer does not encode. The ruling went by likeness to an accept function that throws, where the client gets a :reject with a general error that does not say what it was. The mend reuses the fixed :encode errors already sent in place of other messages."}
+
+  {:choice/id #uuid "9864177c-0c7c-4a91-bfdd-c91b12ee67b1"
+   :choice/about [sg.flybot.lasagna.remote.sync/link-sending sg.flybot.lasagna.remote.sync/unsent-after]
+   :choice/choice "Yes. Every subscription ended while offline and not made again leads to one unsubscribe message at the next connection, whether or not the server ever had it. A server must therefore accept unsubscribes for names it does not know, and a client that makes and ends many subscriptions while offline sends one message for each name before its live subscriptions are sent again."
+   :choice/number "choice-132"
+   :choice/others ["Let an unsubscribe cancel a subscribe that was itself dropped while offline, so that nothing is sent" "Remember which subscriptions were ever sent to the server, and tell it only of those"]
+   :choice/question "If a subscription was both made and ended while the client was offline, so that the server never heard of it, is the server still told that it ended?"
+   :choice/state :stands
+   :choice/ticket "2-77"
+   :choice/why "The link keeps only the unsent unsubscribes and no record of what the server was told earlier. One of those who ruled said that a subscription the server never heard of needs no message, but the ruling does not forbid one."}
 
   {:choice/id #uuid "9e9b1fc3-fa67-4dfb-aa31-8f18622ae112"
    :choice/about [sg.flybot.lasagna.pattern.impl/take-length]
@@ -986,6 +1016,17 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/state :stands
    :choice/ticket "1-33"
    :choice/why "The ruling left this timing open. The mend only marks the attempt as outdated and lets its close or failure lead to the usual reconnect, so that there is never more than one attempt at a time. A reconnect the program asks for already went through the same delay as a lost connection."}
+
+  {:choice/id #uuid "d4d626ff-dc71-4e1f-a3a3-5287ee2bd3d1"
+   :choice/about [sg.flybot.lasagna.remote.sync/advance-link! sg.flybot.lasagna.remote.sync/link-advanced sg.flybot.lasagna.remote.sync/next-unsent]
+   :choice/choice "No to both. Each kept message is struck off just before it is sent, and is tried once. If the format cannot carry it or the send throws for any reason, including serious errors, the failure is swallowed and the next one is sent. If the connection is breaking and the message is dropped without an error, it is lost too. The server may then go on running the subscription, and neither the program nor a log is told. Only messages not yet tried wait for the next connection."
+   :choice/number "choice-130"
+   :choice/on [{:choice/id #uuid "385cc692-4340-40b4-8454-b7ca399b5bbd"} {:choice/id #uuid "d7b646d7-ebef-457d-a19a-9c587d925a69"}]
+   :choice/others ["Keep it until the server has confirmed that the subscription is gone" "Pass over only what the format cannot carry, and treat other failures as a lost connection" "Report the failure to the application through a handler" "Strike a message off only after its send has returned normally, and keep one that failed for the next connection"]
+   :choice/question "When the connection is back and the kept message that a subscription has ended fails to go out, is it tried again, and does anyone hear of it?"
+   :choice/state :stands
+   :choice/ticket "2-77"
+   :choice/why "The mend says that a message the format cannot carry \"does not keep the channel from opening\", and the ruling wants the server told once. A send on a breaking channel returns normally, so the client cannot tell from it that the message was lost."}
 
   {:choice/id #uuid "d4f9e2c7-3ee6-4306-a4ad-efb8f08f7b2d"
    :choice/about [sg.flybot.lasagna.remote.client/read-response sg.flybot.lasagna.remote.client/success?]
