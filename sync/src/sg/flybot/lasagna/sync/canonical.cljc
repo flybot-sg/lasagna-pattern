@@ -3,10 +3,14 @@
 
 It reads the source, and otherwise only computes: it is given a registry and answers the next one, with what changed as `{state-path delta}`. It sends nothing and looks at no subscriber's tree; what is pushed, and to whom, is decided by its callers.
 
+A path whose value the replica cannot hold, e.g. nil at a counter, is treated as one that the source cannot be read at: it is left as it is, reported and unread, and the other paths are read.
+
 It does not know `Replica`. What it needs of one is given as `fns`, a map of functions:
 - `:initial` of `[]`, the empty state
 - `:merged` of `[state delta]`, the state after merging
 - `:edit` of `[state after]` or `[state after paths]`, the delta of a local edit
+- `:read` of `[state after paths known?]`, the delta of what the source has. Where that has a value that cannot be held, it throws as a tree that cannot be read does (see `evaluation/from-tree`)
+- `:narrowed` of `[state paths]`, a delta with what a state of its own for the paths starts from, or nil
 - `:data` of `[state]`, the data of a state
 - `:touched` of `[delta]`, the paths a delta touches
 - `:part` of `[state paths]`, a delta with what the state has at the paths"
@@ -36,10 +40,10 @@ It does not know `Replica`. What it needs of one is given as `fns`, a map of fun
   [fns a b]
   (merge-with #(joined fns [%1 %2]) a b))
 
-(defn entity-key
-  "The path segment `entity` is stored under, when it is put at query `q` of
-   what is at `prefix`: its id, e.g. `{:post/id 1}`, in a declared
-   collection, else `q` itself. Nil when the entity does not say its id."
+(defn- key-by-edit
+  "The path segment that an edit putting `entity` at query `q` of what is at
+   `prefix` stores it under; nil when the replica refuses that edit, e.g. of
+   an entity without an id."
   {:examples {[{:initial (constantly {})
                 :data identity
                 :edit (fn [_ after] after)
@@ -60,11 +64,43 @@ It does not know `Replica`. What it needs of one is given as `fns`, a map of fun
                                   entity)))
                  first
                  (nth (count prefix)))
-         ;; the replica refuses an entity without an id
          (catch #?(:clj Exception
                    :cljs :default)
            _
            nil))))
+
+(defn entity-key
+  "The path segment `entity` is stored under, when it is put at query `q` of
+   what is at `prefix`: its id, e.g. `{:post/id 1}`, in a declared
+   collection, else `q` itself. Nil when the entity does not say its id. One
+   that the replica refuses whole, e.g. for a counter that is nil, still says
+   it by the field that holds it."
+  {:examples {[{:initial (constantly {})
+                :data identity
+                :edit (fn [_ after] after)
+                :touched (constantly [[:posts {:post/id 1} :slug]])} [:posts]
+               {:slug "x"} {:post/id 1 :slug "x"}]
+                {:post/id 1}
+              [{:initial (constantly {})
+                :data identity
+                :edit (fn [_ _] (throw (ex-info "no id" {})))
+                :touched (constantly [])} [:posts] {:slug "x"} {:slug "x"}]
+                nil
+              ;; a field that cannot be held does not hide the id
+              [{:initial (constantly {})
+                :data identity
+                :edit (fn [_ after]
+                        (let [e (get-in after [:posts {:slug "x"}])]
+                          (if (and (:post/id e) (not (contains? e :likes)))
+                            e
+                            (throw (ex-info "refused" {})))))
+                :touched (fn [e] [[:posts (select-keys e [:post/id])]])}
+               [:posts] {:slug "x"} {:likes nil :slug "x" :post/id 1}]
+                {:post/id 1}}}
+  [fns prefix q entity]
+  (or (key-by-edit fns prefix q entity)
+      (when (map? entity)
+        (some (fn [[k v]] (key-by-edit fns prefix q {k v})) entity))))
 
 (defn- source-reads
   "What source tree `src` has for read path `path`, and what became there of
@@ -95,26 +131,28 @@ It does not know `Replica`. What it needs of one is given as `fns`, a map of fun
     path))
 
 (defn- read-each
-  "Read source tree `src` at each of `paths` on its own. Returns `[found left
-   failed]`: what was found and what became of the entities in `state` (see
-   `source-reads`), and the paths that could not be read. What `:realize`
-   throws about the process itself, e.g. being out of memory, is no failure of
-   the source and is thrown (see `evaluation/call-owned`)."
+  "Read source tree `src` at each of `paths` on its own. Returns `[reads
+   failed]`: for each path that could be read `{:path :found :left}`, what was
+   found and what became of the entities in `state` (see `source-reads`), and
+   the set of paths that could not be read. What `:realize` throws about the
+   process itself, e.g. being out of memory, is no failure of the source and
+   is thrown (see `evaluation/call-owned`)."
   [fns {:keys [realize] :or {realize identity} :as opts} state src paths]
   (let [realize-owned
           (fn [v] (sg.flybot.lasagna.sync.evaluation/call-owned realize [v]))
         found-at (fn [path]
                    (sg.flybot.lasagna.sync.evaluation/from-tree
                      #(source-reads fns realize-owned state src path)))]
-    (reduce (fn [[found left failed] path]
+    (reduce (fn [[reads failed] path]
               (let [r (sg.flybot.lasagna.sync.evaluation/attempt
                         opts
                         {:source #{path}}
                         #(found-at path))]
                 (if (sg.flybot.lasagna.sync.evaluation/unavailable? r)
-                  [found left (conj failed path)]
-                  [(into found (:found r)) (into left (:left r)) failed])))
-      [[] [] #{}]
+                  [reads (conj failed path)]
+                  [(conj reads {:path path :found (:found r) :left (:left r)})
+                   failed])))
+      [[] #{}]
       paths)))
 
 (defn- with-entries
@@ -194,6 +232,145 @@ It does not know `Replica`. What it needs of one is given as `fns`, a map of fun
      (or (read-before? known path)
          (boolean (some #(or (finds? %) (changed-below? %)) known))))))
 
+(defn- entries-of
+  "The `[path value]` entries to store for `reads` (see `read-each`): what
+   became of entities no longer found, then what was found. Where one read
+   found a value whole and another a part of it, only the whole is stored."
+  {:examples {[[]] []
+              [[{:path [:a] :found [[[:a] 1]]}]] [[[:a] 1]]
+              [[{:path [:a :b] :found [[[:a :b] 1]]}
+                {:path [:a] :found [[[:a] {:b 1}]]}]]
+                [[[:a] {:b 1}]]
+              [[{:path [:p {:slug "x"}]
+                 :found [[[:p {:id 2}] {:id 2}]]
+                 :left [[[:p {:id 1}] :sg.flybot.lasagna.sync/absent]]}]]
+                [[[:p {:id 1}] :sg.flybot.lasagna.sync/absent]
+                 [[:p {:id 2}] {:id 2}]]}}
+  [reads]
+  (let [found (into [] (mapcat :found) reads)
+        outer (into #{} (map first) found)]
+    (into (into [] (mapcat :left) reads)
+          (remove #(sg.flybot.lasagna.sync.path/below? outer (first %)))
+          found)))
+
+(defn- source-change
+  "What `reads` (see `read-each`) change in `state`, as `{:delta :stored}`:
+   the delta that `:read` in `fns` answers, and the paths things are stored
+   under. `known` are the paths read before (see `read-before?`). Throws what
+   `:read` throws, e.g. for a value that cannot be held."
+  {:examples {[{:data identity
+                :read (fn [_ after paths _]
+                        (select-keys after (map first paths)))} {:a 1 :b 2} #{}
+               [{:path [:a] :found [[[:a] 3]]}]]
+                {:delta {:a 3} :stored [[:a]]}
+              [{:data identity
+                :read (fn [_ after paths _]
+                        (select-keys after (map first paths)))} {:a 1} #{} []]
+                {:delta {} :stored []}}}
+  [{:keys [read data]} state known reads]
+  (let [entries (entries-of reads)
+        stored (mapv first entries)
+        before (data state)
+        after (with-entries before entries)]
+    {:delta (read state
+                  after
+                  (map #(sg.flybot.lasagna.sync.path/whole-around before %)
+                    stored)
+                  (partial read-before? known before after))
+     :stored stored}))
+
+(defn- change-or-refusal
+  "The `source-change` of `reads`, or `{:refusal e}` when `:read` in `fns`
+   threw `e` for a value that cannot be held, tagged as a tree that cannot be
+   read is (see `evaluation/from-tree`). Anything else it throws is thrown."
+  {:examples
+     {[{:data identity
+        :read (fn [_ after paths _] (select-keys after (map first paths)))}
+       {:a 1} #{} [{:path [:a] :found [[[:a] 3]]}]]
+        {:delta {:a 3} :stored [[:a]]}
+      [{:data identity
+        :read (fn [_ _ _ _]
+                (throw (ex-info "nil"
+                                {:sg.flybot.lasagna.sync/unreadable true})))}
+       {:a 1} #{} [{:path [:a] :found [[[:a] nil]]}]]
+        (fn [r] (= "nil" (ex-message (:refusal r))))}}
+  [fns state known reads]
+  (try (source-change fns state known reads)
+       (catch #?(:clj Exception
+                 :cljs :default)
+         e
+         (if (:sg.flybot.lasagna.sync/unreadable (ex-data e))
+           {:refusal e}
+           (throw e)))))
+
+(defn- held-change
+  "What those of `reads` whose values the replica can hold change in `state`,
+   and which others are refused: `{:change {:delta :stored} :refused [{:path
+   :error}]}` (see `source-change`). All are tried together first, and each
+   alone only where that is refused. Reads that are refused only together are
+   all refused."
+  {:examples
+     {[{:data identity
+        :read (fn [_ after paths _] (select-keys after (map first paths)))}
+       {:a 1} #{} [{:path [:a] :found [[[:a] 3]]}]]
+        {:change {:delta {:a 3} :stored [[:a]]} :refused []}
+      ;; a value that cannot be held stops only its own path
+      [{:data identity
+        :read (fn [_ after paths _]
+                (if (some nil? (vals after))
+                  (throw (ex-info "nil"
+                                  {:sg.flybot.lasagna.sync/unreadable true}))
+                  (select-keys after (map first paths))))} {:a 1} #{}
+       [{:path [:a] :found [[[:a] nil]]} {:path [:b] :found [[[:b] 2]]}]]
+        (fn [r]
+          (= {:change {:delta {:b 2} :stored [[:b]]} :refused [[:a]]}
+             (update r :refused (partial mapv :path))))
+      ;; refused only together
+      [{:data identity
+        :read (fn [_ after paths _]
+                (if (< 1 (count paths))
+                  (throw (ex-info "both"
+                                  {:sg.flybot.lasagna.sync/unreadable true}))
+                  (select-keys after (map first paths))))} {} #{}
+       [{:path [:a] :found [[[:a] 1]]} {:path [:b] :found [[[:b] 2]]}]]
+        (fn [r]
+          (= {:change {:delta {} :stored []} :refused [[:a] [:b]]}
+             (update r :refused (partial mapv :path))))}}
+  [fns state known reads]
+  (let [change (change-or-refusal fns state known reads)]
+    (if-not (:refusal change)
+      {:change change :refused []}
+      (let [alone (into []
+                        (keep (fn [{:keys [path] :as one}]
+                                (when-let [e (:refusal (change-or-refusal
+                                                         fns
+                                                         state
+                                                         known
+                                                         [one]))]
+                                  {:path path :error e})))
+                        reads)
+            refused (or (not-empty alone)
+                        (mapv (fn [{:keys [path]}]
+                                {:path path :error (:refusal change)})
+                          reads))
+            paths (into #{} (map :path) refused)]
+        (update (held-change fns
+                             state
+                             known
+                             (filterv #(not (contains? paths (:path %))) reads))
+                :refused
+                #(into refused %))))))
+
+(defn- report-refused
+  "Report each of `refused`, `{:path :error}` (see `held-change`), to the
+   `:on-unavailable` fn of `opts`, as a path that cannot be read is (see
+   `evaluation/attempt`). Returns nil."
+  [opts refused]
+  (doseq [{:keys [path error]} refused]
+    (sg.flybot.lasagna.sync.evaluation/attempt opts
+                                               {:source #{path}}
+                                               #(throw error))))
+
 (defn- incorporate
   "Bring `state` up to date with the source at `paths`, each read on its own,
    entities under their id whatever query finds them (see `source-reads`).
@@ -205,11 +382,11 @@ It does not know `Replica`. What it needs of one is given as `fns`, a map of fun
    paths read before (see `read-before?`).
    Returns `[state delta failed seen]`: delta nil when nothing changed,
    `failed` the paths the source could not be read at (see
-   `evaluation/from-tree`), left as they are, `seen` the paths it was read
-   at, also where it had nothing: the stored ones, and those of `paths` with
-   the fields their queries look at."
-  [{:keys [merged read data touched] :as fns} {:keys [source] :as opts} state
-   known paths]
+   `evaluation/from-tree`) or has a value at that cannot be held (see
+   `held-change`), left as they are, `seen` the paths it was read at, also
+   where it had nothing: the stored ones, and those of `paths` with the fields
+   their queries look at."
+  [{:keys [merged touched] :as fns} {:keys [source] :as opts} state known paths]
   (let [src (sg.flybot.lasagna.sync.evaluation/attempt
               opts
               {:source (set paths)}
@@ -217,27 +394,16 @@ It does not know `Replica`. What it needs of one is given as `fns`, a map of fun
                  (fn [] (sg.flybot.lasagna.sync.evaluation/data-of source))))]
     (if (sg.flybot.lasagna.sync.evaluation/unavailable? src)
       [state nil (set paths) []]
-      (let [[found left failed] (read-each fns opts state src paths)
-            outer (into #{} (map first) found)
-            entries (into left
-                          (remove #(sg.flybot.lasagna.sync.path/below? outer
-                                                                       (first
-                                                                         %)))
-                          found)
-            stored (mapv first entries)
+      (let [[reads unreadable] (read-each fns opts state src paths)
+            {:keys [refused] {:keys [delta stored]} :change}
+              (held-change fns state known reads)
+            failed (into unreadable (map :path) refused)
             seen (into stored
                        (comp (remove failed)
                              (mapcat
                                sg.flybot.lasagna.sync.path/with-query-fields))
-                       paths)
-            before (data state)
-            after (with-entries before entries)
-            delta (read state
-                        after
-                        (map #(sg.flybot.lasagna.sync.path/whole-around before
-                                                                        %)
-                          stored)
-                        (partial read-before? known before after))]
+                       paths)]
+        (report-refused opts refused)
         (if (empty? (touched delta))
           [state nil failed seen]
           [(merged state delta) delta failed seen])))))

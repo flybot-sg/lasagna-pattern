@@ -68,7 +68,8 @@
   (:require [sg.flybot.lasagna.sync :as sync]
             [sg.flybot.lasagna.sync.hlc :as hlc]
             [sg.flybot.lasagna.sync.path :as path]
-            [sg.flybot.lasagna.sync.value :as value]))
+            [sg.flybot.lasagna.sync.value :as value]
+            sg.flybot.lasagna.sync.evaluation))
 
 ;;=============================================================================
 ;; Entity collections
@@ -1716,12 +1717,65 @@
      :cells cells
      :data (materialize collections cells (:data state) changed)}))
 
+(defn- unheld-reason
+  "Why a path of merge type `t`, nil for last-writer-wins, cannot hold `v`, or
+   nil when it can. A set is made of any collection, and of nil, which has no
+   elements."
+  {:examples {[:counter 3] nil
+              [:counter 0.5] nil
+              [:counter nil] "A :counter must be a number"
+              [:counter "many"] "A :counter must be a number"
+              [:counter {}] "A :counter must be a number"
+              [:set #{:a}] nil
+              [:set [:a]] nil
+              [:set nil] nil
+              [:set 7] "A :set must be a collection"
+              [:set :a] "A :set must be a collection"
+              [nil nil] nil
+              [nil 7] nil}}
+  [t v]
+  (case t
+    :counter (when-not (number? v) "A :counter must be a number")
+    :set (when-not (or (nil? v) (seqable? v)) "A :set must be a collection")
+    nil))
+
+(defn- misfit
+  "What is wrong with a change `[path value-or-::gone]` whose value the merge
+   type declared for its place cannot hold, as `{:path :message}`, or nil. A
+   value below a `:counter` is there because the counter has a map, which is no
+   number: the path is then that of the counter."
+  {:examples
+     {[{[:n] :counter} [[:n] 3]] nil
+      [{[:n] :counter} [[:n] nil]] {:path [:n]
+                                    :message "A :counter must be a number"}
+      [{[:n] :counter} [[:n] ::gone]] nil
+      ;; a map at a counter was walked into
+      [{[:n] :counter} [[:n :a] 1]] {:path [:n]
+                                     :message "A :counter must be a number"}
+      [{[:n] :counter} [[:n :a] ::gone]] nil
+      ['{[:posts ?_ :likes] :counter} [[:posts {:id 9} :likes] "x"]]
+        {:path [:posts {:id 9} :likes] :message "A :counter must be a number"}
+      [{[:t] :set} [[:t] 7]] {:path [:t] :message "A :set must be a collection"}
+      [{[:t] :set} [[:t] nil]] nil
+      [{[:t] :set} [[:t :a] 1]] nil
+      [{[:n] :counter} [[:title] nil]] nil
+      [nil [[:n] nil]] nil}}
+  [types [path v]]
+  (when-not (= ::gone v)
+    (let [counter (first (filter #(= :counter (type-at types %))
+                           (map #(subvec path 0 %) (range (count path)))))
+          reason (if counter
+                   (unheld-reason :counter {})
+                   (unheld-reason (type-at types path) v))]
+      (when reason {:path (or counter path) :message reason}))))
+
 (defn- sliced
   "The delta of those of `cells`, a trie, that overlap `paths`, each as it
    counts there (see `resolved`).
    With `collections` and `types`, only what is at or below `paths`, for a
    state that holds nothing else: of a value stored whole above a path, the
-   part there, stamped as the whole is. Where that has nothing, or what was
+   part there, stamped as the whole is, without what the types declared there
+   cannot hold (see `misfit`). Where that has nothing, or what was
    above is removed, a tombstone at the path says so, unless it was only read,
    at time 0. Cells below count where they are later than what is above."
   {:examples
@@ -1738,6 +1792,10 @@
         {[:l 0] {:value 1 :hlc [3 0] :actor "s"}
          [:l 1 :t] {:value 2 :hlc [3 0] :actor "s"}
          [:l 7] {:deleted true :hlc [3 0] :actor "s"}}
+      ;; a part with a counter that is nil
+      [{} '{[:l ?_ :n] :counter}
+       {:l {::cell {:value [{:n nil :t 2}] :hlc [3 0] :actor "s"}}} [[:l 0]]]
+        {[:l 0 :t] {:value 2 :hlc [3 0] :actor "s"}}
       [{} {} {:l {::cell {:value [1] :hlc [0 0] :actor "s"}}} [[:l 0] [:l 7]]]
         {[:l 0] {:value 1 :hlc [0 0] :actor "s"}}
       [{} {}
@@ -1778,7 +1836,8 @@
                                           {:cells {} :data {}}
                                           (constantly t)
                                           (:actor cell)
-                                          (leaves-of collections path part))
+                                          (remove #(misfit types %)
+                                            (leaves-of collections path part)))
                              (not= hlc/zero t) {path {:deleted true
                                                       :hlc t
                                                       :actor (:actor cell)}})
@@ -2006,7 +2065,10 @@
 
 (defn- source-cells
   "The delta of `changes`, `[[path value-or-::gone] ...]`, that `actor` found
-   in the source at `now`, each stamped as `source-stamp` says."
+   in the source at `now`, each stamped as `source-stamp` says. Where one is a
+   value that its merge type cannot hold (see `misfit`), it throws as a tree
+   that cannot be read does (see `evaluation/from-tree`), with the reason and
+   the path in the cause."
   {:examples {[{} {:cells {} :data {}} [3 0] "s" #{[:a]} [[[:a] 1] [[:b] 2]]]
                 {[:a] {:value 1 :hlc [3 0] :actor "s"}
                  [:b] {:value 2 :hlc [0 0] :actor "s"}}
@@ -2016,11 +2078,14 @@
                  [:t] {:set {:x {:add #{[[0 0] "s"]}}} :hlc [0 0] :actor "s"}}}}
   [types state now actor known? changes]
   (let [changes (into {} changes)]
-    (cells-for types
-               state
-               #(source-stamp (:cells state) now known? changes %)
-               actor
-               changes)))
+    (if-let [{:keys [path message]} (some #(misfit types %) changes)]
+      (sg.flybot.lasagna.sync.evaluation/from-tree
+        #(throw (ex-info message {:path path})))
+      (cells-for types
+                 state
+                 #(source-stamp (:cells state) now known? changes %)
+                 actor
+                 changes))))
 
 (defn replica
   "An LWW `Replica` for one actor.

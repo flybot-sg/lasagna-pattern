@@ -10,7 +10,8 @@
                      [change client combine commit delta-paths diff forget
                       get-path handle memory-history notify patch propose
                       receive record registry reject replace-delta replica-data
-                      resync resync-where run since subscribe unread? view]]
+                      resync resync-where run since subscribe unread? view
+                      as-data]]
                :cljr [sg.flybot.lasagna.sync :as sync :refer
                       [change client combine commit delta-paths diff forget
                        get-path handle memory-history notify patch propose
@@ -3121,3 +3122,100 @@
                '[[true {b 1} :match-failure] [true {b 1} nil]
                  [true {b 1} :match-failure] [true {b 1} nil]
                  [false {b 1} nil]]))))
+
+#?(:clj (t/deftest SourceReplica-kept-1
+          (t/is
+            (= (let [r ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                         {:actor "server"
+                          :now (constantly 1000)
+                          :collections {[:posts] :post/id}
+                          :types '{[:posts ?_ :tags] :set}})
+                     db (atom {:n 1 :posts [{:post/id 1 :tags 7}]})
+                     sub (fn [reg id p]
+                           (subscribe reg
+                                      id
+                                      {:mode :replica
+                                       :scope [:m]
+                                       :pattern p
+                                       :data (fn [] {:m (deref db)})
+                                       :start 10
+                                       :retry true}))
+                     sent (fn [msgs]
+                            (set (map (juxt :sub :type (comp :type :error))
+                                   msgs)))]
+                 (try (let [[reg m1] (sub (registry {:replica r
+                                                     :source (fn [] (deref db))
+                                                     :on-unavailable (fn [_
+                                                                          _])})
+                                          :posts
+                                          '{:posts ?all})
+                            [reg m2] (sub reg :n '{:n ?n})]
+                        {:posts (sent m1)
+                         :n-snapshot (contains? (sent m2) [:n :snapshot nil])
+                         :unread (boolean (unread? reg))})
+                      (catch Throwable e {:thrown (ex-message e)})))
+               {:posts #{[:posts :error :unavailable]}
+                :n-snapshot true
+                :unread true}))))
+
+#?(:clj (t/deftest SourceReplica-kept-2
+          (t/is
+            (= (let [r ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                         {:actor "server"
+                          :now (constantly 1000)
+                          :types '{[:stats :site :views] :counter}})
+                     db (atom {:n 1 :stats {:site {:views 4 :name "s"}}})
+                     sub (fn [reg id p]
+                           (first (subscribe reg
+                                             id
+                                             {:mode :replica
+                                              :scope [:m]
+                                              :pattern p
+                                              :data (fn [] {:m (deref db)})
+                                              :start 10})))
+                     reg (-> (registry {:replica r
+                                        :source (fn [] (deref db))
+                                        :on-unavailable (fn [_ _])})
+                             (sub :n '{:n ?n})
+                             (sub :stats '{:stats ?s}))]
+                 (reset! db {:n 2 :stats {:site {:views {:today 1} :name "s"}}})
+                 (let [[reg msgs] (notify reg)
+                       d (as-data r (:sg.flybot.lasagna.sync/canonical reg))]
+                   {:n-pushed (contains? (set (map (juxt :sub :type) msgs))
+                                         [:n :push])
+                    :unread (boolean (unread? reg))
+                    :n (:n d)
+                    :views (get-in d [:stats :site :views])}))
+               {:n-pushed true :unread true :n 2 :views 4}))))
+
+#?(:clj (t/deftest SourceReplica-kept-3
+          (t/is
+            (= (let [r ((requiring-resolve 'sg.flybot.lasagna.sync.lww/replica)
+                         {:actor "server"
+                          :now (constantly 1000)
+                          :types '{[:stats :site :views] :counter}})
+                     db (atom {:n 1 :stats {:site {:views 4 :name "s"}}})
+                     sub (fn [reg id p]
+                           (first (subscribe reg
+                                             id
+                                             {:mode :replica
+                                              :scope [:m]
+                                              :pattern p
+                                              :data (fn [] {:m (deref db)})
+                                              :start 10})))
+                     reg (-> (registry {:replica r
+                                        :source (fn [] (deref db))
+                                        :on-unavailable (fn [_ _])})
+                             (sub :n '{:n ?n})
+                             (sub :stats '{:stats ?s}))]
+                 (reset! db {:n 2 :stats {:site {:views {} :name "s"}}})
+                 (try (let [[reg msgs] (notify reg)
+                            d (as-data r
+                                       (:sg.flybot.lasagna.sync/canonical reg))]
+                        {:n-pushed (contains? (set (map (juxt :sub :type) msgs))
+                                              [:n :push])
+                         :unread (boolean (unread? reg))
+                         :n (:n d)
+                         :views (get-in d [:stats :site :views])})
+                      (catch Throwable e {:thrown (ex-message e)})))
+               {:n-pushed true :unread true :n 2 :views 4}))))

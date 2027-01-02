@@ -457,6 +457,16 @@
    :choice/ticket "found-17"
    :choice/why "The ruling wants sets whose elements differ to be different in either order, but speaks of the types of the elements and not of a set's own idea of sameness. The mend's note counts taking 1 and 1.0, or \"a\" and \"A\", for the same as part of the same fault, and treats sorted maps like sorted sets."}
 
+  {:choice/id #uuid "5ac6f043-9c82-4c74-8906-324bd7b33c4f"
+   :choice/about [sg.flybot.lasagna.sync.canonical/held-change sg.flybot.lasagna.sync.canonical/incorporate]
+   :choice/choice "Everything that was read together with it. The failure counts for the whole path a subscription reads, not for the bad value's own place. One post with a nil counter therefore makes the whole list of posts unreadable for everyone who subscribes to the list: new subscribers get :unavailable, and changes to the other, sound posts are not taken in through that path until the value is mended. Those who read another post by itself go on."
+   :choice/number "choice-137"
+   :choice/others ["Hold back only the bad value, keep what was held there, and take in the rest of the entry and the collection" "Hold back only the entry that has the bad value, and take in the other entries" "Take in the rest and send it, with a sign to readers that one value is missing"]
+   :choice/question "If one entry in a collection has a value that its declared type cannot hold, such as an empty like count on one post, is only that value or entry held back, or everything that was read together with it?"
+   :choice/state :stands
+   :choice/ticket "2-95"
+   :choice/why "The ruling treats the value as a path that cannot be read, and the report asks for the failure to be kept to that path. The mend takes this to be the path being read, as when a database fails, so that nothing read there is merged in part."}
+
   {:choice/id #uuid "5ccf3df7-9637-4701-b9f8-7e33ceff09c5"
    :choice/about [sg.flybot.lasagna.sync.lww/put]
    :choice/choice "Nothing. A nil query counts as no query, so the call changes nothing and gives no error, where it used to remove every entity. An empty query, `(assoc posts {} nil)`, still matches and removes them all. Code that cleared a collection with a nil query now silently does nothing, and nil and {} mean opposite things here."
@@ -660,6 +670,16 @@
    :choice/state :stands
    :choice/ticket "2-77"
    :choice/why "The mend keeps the unsent messages in the link's state, which is an atom made anew by each `connect` and \"held here only\". The ruling speaks of the next opening of the channel and does not mention a restart in between."}
+
+  {:choice/id #uuid "8503a4ef-d56b-4479-86d1-2a4de3235c20"
+   :choice/about [sg.flybot.lasagna.sync.lww/misfit sg.flybot.lasagna.sync.lww/unheld-reason]
+   :choice/choice "Only those that cannot be gone through as a sequence, such as a number or a keyword. A nil is taken as a set with no elements, though a nil at a counter makes the path unreadable. Lists, maps and even a text are let through as collections, so a text put there by mistake is not reported as a bad value."
+   :choice/number "choice-138"
+   :choice/others ["Accept only real sets, and treat everything else, nil included, as unreadable" "Accept sets, lists and nil, but treat a text or a map as unreadable" "Treat nil as unreadable for sets too, as it is for counters"]
+   :choice/question "Which values in the source count as ones that an attribute declared as a set cannot hold?"
+   :choice/state :stands
+   :choice/ticket "2-95"
+   :choice/why "The ruling names nil and non-numbers at a counter, and only some who ruled spoke of a \"non-collection\" at a set. The mend's reason is that a set \"is made of any collection, and of nil, which has no elements\"."}
 
   {:choice/id #uuid "878f8c2e-f8a3-4939-b155-b884c442abd3"
    :choice/about [sg.flybot.lasagna.pattern.impl/mzrepeat sg.flybot.lasagna.pattern.impl/try-lengths]
@@ -1058,6 +1078,16 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/ticket "1-33"
    :choice/why "The ruling left this timing open. The mend only marks the attempt as outdated and lets its close or failure lead to the usual reconnect, so that there is never more than one attempt at a time. A reconnect the program asks for already went through the same delay as a lost connection."}
 
+  {:choice/id #uuid "d32f8fdc-5718-42bd-bdef-c57f4b22d62b"
+   :choice/about [sg.flybot.lasagna.sync.canonical/report-refused sg.flybot.lasagna.sync.lww/misfit sg.flybot.lasagna.sync.lww/source-cells]
+   :choice/choice "One bad value for each path read, even if there are more. The :on-unavailable hook gets the path that was being read, and an exception whose cause gives the exact place and a fixed text such as \"A :counter must be a number\". The value found is not given, nor is it said that there are others, so several bad values in one collection come to light one after another as each is mended. The report is repeated each time the path is read."
+   :choice/number "choice-140"
+   :choice/others ["Include the value found, or its type, in the report" "Put the exact place in the context given to the hook, and not only in the exception's cause" "Report every bad value found under the path at once" "Report the first one and say how many others there are"]
+   :choice/question "When the source has values that cannot be held, what is the operator told about which ones they are?"
+   :choice/state :stands
+   :choice/ticket "2-95"
+   :choice/why "The ruling says only that it is reported. The mend stops at the first value that does not fit and passes it through the same report as any path that cannot be read, with the reason and the place in the cause."}
+
   {:choice/id #uuid "d4d626ff-dc71-4e1f-a3a3-5287ee2bd3d1"
    :choice/about [sg.flybot.lasagna.remote.sync/advance-link! sg.flybot.lasagna.remote.sync/link-advanced sg.flybot.lasagna.remote.sync/next-unsent]
    :choice/choice "No to both. Each kept message is struck off just before it is sent, and is tried once. If the format cannot carry it or the send throws for any reason, including serious errors, the failure is swallowed and the next one is sent. If the connection is breaking and the message is dropped without an error, it is lost too. The server may then go on running the subscription, and neither the program nor a log is told. Only messages not yet tried wait for the next connection."
@@ -1331,6 +1361,17 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/state :stands
    :choice/ticket "bug-4"
    :choice/why "The ruling wants nil only when the object has no such item, so the item is given. The mend keeps what all fitting positions agree on, so that nothing passes that one of them hides."}
+
+  {:choice/id #uuid "f9acf1ef-bf07-436e-b295-2881c7c08cbe"
+   :choice/about [sg.flybot.lasagna.sync.canonical/change-or-refusal sg.flybot.lasagna.sync.lww/source-cells sg.flybot.lasagna.sync/SourceReplica]
+   :choice/choice "Only if the exception carries a special mark, :sg.flybot.lasagna.sync/unreadable true in its data. Anything else is still thrown to the caller and stops the call for every subscription. An entry without an id in the source therefore still makes notify and subscribe throw for everyone. Someone's own implementation has to add the mark itself to get the new protection, and nothing warns when it does not. The mark is now documented for SourceReplica, so implementations may come to rely on it."
+   :choice/number "choice-139"
+   :choice/on [{:choice/id #uuid "fdba2e98-a2db-444f-bd6e-4e57cba3089f"}]
+   :choice/others ["Have the implementation return the values it cannot hold, instead of throwing a marked exception" "Keep every exception thrown while the source's data is taken in to the path it came from" "Mark an entry without an id as unreadable too, so that it stops only its own path"]
+   :choice/question "If the part that merges data fails on something from the source for another reason, such as an entry without an id, or if it is someone's own implementation, is that failure also kept to the one path?"
+   :choice/state :stands
+   :choice/ticket "2-95"
+   :choice/why "The ruling speaks only of values that a declared merge type cannot hold. The mend reuses the mark already given to a data tree that fails on reading, and leaves all other exceptions as they were."}
 
   {:choice/id #uuid "fa3392a8-7cef-4fa0-96f7-b98e4f6a492c"
    :choice/about [sg.flybot.lasagna.remote.client/read-response sg.flybot.lasagna.remote.client/try-decode]

@@ -264,6 +264,9 @@
                   query, is left as it is in the canonical state and read
                   again at the next `notify`, `commit`, subscribe or
                   resync, or `(notify reg {:changes []})` (see `unread?`).
+                  A path where it has a value that the `:replica` cannot
+                  hold, e.g. nil where a `:counter` is declared, counts as
+                  one it cannot be read at, until that value is mended.
                   The paths other subscriptions read that overlap it are
                   then read too, each on its own, to tell an outage from a
                   query that is refused. Until it can be read, the
@@ -284,7 +287,8 @@
 
    - `:on-unavailable` — fn of `[exception context]`, called when a data
                   tree throws while sync reads it, or a pattern while it
-                  runs, e.g. to log it: the client is not told what was
+                  runs, or the source has a value the `:replica` cannot
+                  hold, e.g. to log it: the client is not told what was
                   thrown (default: a warning on stderr). `context` is `{:sub id}`, the subscription being
                   served (its tree, or the source read for it), or
                   `{:source paths}`. May be called more than once for one
@@ -312,13 +316,23 @@
      anywhere else is only read, e.g. on the first read after a start: it
      must lose to any edit a client made of it, whenever that was. Where
      `state` itself shows that the source changed, e.g. it holds another
-     value there, that is an edit too.")
+     value there, that is an edit too.
+
+     Where what differs has a value that its declared merge type cannot
+     hold, e.g. nil at a counter, it throws as a tree that cannot be read
+     does: an exception whose `ex-data` has
+     `:sg.flybot.lasagna.sync/unreadable` true, and whose cause is the
+     reason. The path read there is then left as it is, reported, and read
+     again later, and the others go on (see `registry`'s `:source`). Any
+     other exception is thrown to the caller of sync.")
   (narrowed [r state paths]
     "A delta with what `state` has at or below `paths`, stored at or below
      them: as `slice`, but of a value stored whole above a path only its
      part there, under the stamp of the whole. So a state that holds only
      `paths` can start from one that holds more: what was only read still
-     loses to any edit there, and what was changed is as late as it was."))
+     loses to any edit there, and what was changed is as late as it was. Of
+     a value stored whole, it leaves out what the merge types declared for
+     its parts cannot hold."))
 
 (defn- replica-fns
   "What `sync.canonical` and `sync.delivery` need of `replica`, as the
