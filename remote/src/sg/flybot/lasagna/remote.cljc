@@ -53,9 +53,12 @@
 ;;=============================================================================
 ;; Public API
 ;;=============================================================================
-
 (defn make-handler
   "Create a Ring handler for pull-based API.
+
+   The handler can be called in both Ring ways: with the request alone,
+   returning the response, or with request, respond and raise, giving respond
+   the same response.
 
    Arguments:
    - api-fn: Function (ring-request) → {:data lazy-map, :schema schema, :errors errors-config}
@@ -90,10 +93,27 @@
   ([api-fn] (http/make-handler api-fn))
   ([api-fn opts] (http/make-handler api-fn opts)))
 
+(defn- api-request?
+  "Whether a request is for the pull API at base path `path`: for the path
+   itself or its schema."
+  {:examples {["/api" {:uri "/api"}] true
+              ["/api" {:uri "/api/_schema"}] true
+              ["/api" {:uri "/other"}] false
+              ["/api" {:uri "/api/"}] false
+              ["/api" {:uri "/api/v1"}] false
+              ["/v1" {:uri "/api"}] false
+              ["/api" {}] false}}
+  [path {:keys [uri]}]
+  (or (= uri path) (= uri (str path "/_schema"))))
+
 (defn wrap-api
   "Ring middleware that adds pull API at specified path.
 
    Delegates non-API requests to the wrapped handler.
+
+   The handler it returns can be called in both Ring ways: with the request
+   alone, or with request, respond and raise. It calls the wrapped handler
+   with the same arguments, so that one must support the way that is used.
 
    Options:
    - :path      - Base path for API (default \"/api\")
@@ -105,16 +125,16 @@
      (-> my-handler
          (wrap-api my-api {:path \"/api/v1\"})))
    ```"
-  ([handler api-fn]
-   (wrap-api handler api-fn {}))
+  ([handler api-fn] (wrap-api handler api-fn {}))
   ([next-handler api-fn {:keys [path] :or {path "/api"} :as opts}]
    (let [pull-handler (make-handler api-fn opts)
-         schema-path (str path "/_schema")]
-     (fn [request]
-       (if (or (= (:uri request) path)
-               (= (:uri request) schema-path))
-         (pull-handler request)
-         (next-handler request))))))
+         handler-for
+           (fn [request]
+             (if (api-request? path request) pull-handler next-handler))]
+     (fn
+       ([request] ((handler-for request) request))
+       ([request respond raise]
+        ((handler-for request) request respond raise))))))
 
 (defn execute
   "Execute a pull pattern directly (no HTTP). Used by in-process callers

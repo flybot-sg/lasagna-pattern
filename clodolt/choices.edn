@@ -74,6 +74,16 @@
    :choice/ticket "1-58"
    :choice/why "The ruling says only that the error goes to :on-store-error. The mend gives it the type the stores already use for their own errors, whatever was thrown."}
 
+  {:choice/id #uuid "0ba5ca94-70a4-47eb-9160-72d0bd11ad26"
+   :choice/about [sg.flybot.lasagna.remote.http/make-handler sg.flybot.lasagna.remote.http/outcome]
+   :choice/choice "The calling thread does all the work. The handler computes the whole response just as in the one-argument way and calls respond before it returns. A slow query or write therefore holds a server thread as long as before, even with :async? true. The application's api-fn is still a function of the request alone that returns its data directly. It is not given respond and raise, and has no way to answer later. The documentation says that both ways can be used, but not that the async one blocks."
+   :choice/number "choice-116"
+   :choice/others ["Keep it as it is, but state in the documentation that the async way blocks the calling thread" "Let the api-fn be async too, by taking respond and raise or by returning a future or promise" "Let the application pass an executor as an option, and compute on the calling thread when none is given" "Work out the answer on another thread or a pool, so that the server's thread is free at once"]
+   :choice/question "When the server calls the pull API in the async way (with request, respond and raise), is the answer worked out in the background, or does the calling thread do the work and wait?"
+   :choice/state :stands
+   :choice/ticket "2-68"
+   :choice/why "The ruling asks only that the handlers can be called in both ways and that respond gets the same response. It does not say on which thread or when. The mend uses one function to compute the response for both ways, so the answers are the same and the api-fn need not change."}
+
   {:choice/id #uuid "1082d71a-eb42-4a21-b6d4-24d5b2d93bd2"
    :choice/about [sg.flybot.lasagna.sync.connection/deliver-changed! sg.flybot.lasagna.sync.connection/next-delivered]
    :choice/choice "It gets the new result at once, with no sign that the error still stands. The client then no longer remembers that the listener was given an error. If the error ends later and the result is still that one, the listener is not called, so it never learns when the error ended. A result equal to the one before the error is held back until the error is over."
@@ -1039,6 +1049,16 @@ It says now: (is (= {:a 0 :b 0}"
    :choice/state :overruled
    :choice/ticket "1-52"
    :choice/why "The owner was told that tests are to take the number the server gave, so a fixed one is not needed for them. The mend keeps the draw in a private function inside subscribe and passes the start only to the inner parts."}
+
+  {:choice/id #uuid "ed3412cf-57a5-4894-9919-0b3520a958f4"
+   :choice/about [sg.flybot.lasagna.remote.http/make-handler sg.flybot.lasagna.remote.http/outcome]
+   :choice/choice "Everything thrown while the response is computed goes to raise, on the JVM also serious errors such as running out of memory, and the call then returns normally. What respond itself throws, for example because sending the response failed, is not given to raise. It comes out of the handler's call to whoever made it, so an application that watches only raise does not hear of it. This is now documented for the make-handler of remote.http, but not for the public one in remote."
+   :choice/number "choice-117"
+   :choice/others ["Catch what respond throws and only log it" "Give only ordinary exceptions to raise, and let serious errors come out of the call" "Give raise what respond throws as well, so that every failure arrives in one place, though one request may then get both respond and raise"]
+   :choice/question "If something throws while the pull API answers a request in the async way, which failures are given to raise, and which come out of the call itself?"
+   :choice/state :stands
+   :choice/ticket "2-68"
+   :choice/why "The ruling says what respond receives, but not what raise is for. The mend's note says that respond is called outside the guard so that what it throws does not reach raise as well. Raise thus gets just what the one-argument call would throw."}
 
   {:choice/id #uuid "edeca3c3-8431-4f69-a581-7f73001bc016"
    :choice/about [sg.flybot.lasagna.sync.lww/replica sg.flybot.lasagna.sync/Clocked sg.flybot.lasagna.sync/edited-state sg.flybot.lasagna.sync/remember]

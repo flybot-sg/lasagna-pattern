@@ -526,12 +526,33 @@
                (negotiate-format fs (get-in ring-request [:headers "accept"])))
       (assoc-in [:headers "Allow"] allowed)))
 
+(defn- outcome
+  "What comes of `answer`, a function of a request to its response, for
+   `request`, as data: [:respond response], or [:raise throwable] when it
+   throws."
+  {:examples {[:status {:status 200}] [:respond 200]
+              ;; no response is still an answer
+              [:status {}] [:respond nil]
+              ;; what is thrown is told, not thrown on
+              [(fn [_] (throw (ex-info "down" {}))) {}]
+                #(= [:raise "down"] (update % 1 ex-message))}}
+  [answer request]
+  (try [:respond (answer request)]
+       (catch #?(:clj Throwable
+                 :cljs :default)
+         e
+         [:raise e])))
+
 ;;=============================================================================
 ;; Public Handler Constructor
 ;;=============================================================================
-
 (defn make-handler
   "Create Ring handler for pull API.
+
+   The handler can be called in both Ring ways: with the request alone,
+   returning the response, or with request, respond and raise, giving respond
+   the same response. Raise is given only what the call with the request alone
+   throws, not what respond throws.
 
    api-fn: (ring-request) -> {:data lazy-map, :schema schema, :errors errors-config}
 
@@ -551,25 +572,29 @@
   ([api-fn] (make-handler api-fn {}))
   ([api-fn {:keys [path ex->error formats] :or {path "/api"}}]
    (when (and (some? formats) (empty? formats))
-     (throw (ex-info "make-handler needs at least one format in :formats" {:formats formats})))
+     (throw (ex-info "make-handler needs at least one format in :formats"
+                     {:formats formats})))
    (let [schema-path (str path "/_schema")
-         fs          (vec (or formats default-formats))
-         ex->error   (or ex->error print-ex->error)]
-     (fn [request]
-       (let [uri (:uri request)
-             method (:request-method request)]
-         (cond
-           (and (= uri path) (= method :post))
-           (handle-pull fs api-fn request ex->error)
-
-           (and (= uri schema-path) (= method :get))
-           (handle-schema fs api-fn request ex->error)
-
-           (= uri path)
-           (handle-method-not-allowed fs "POST" request)
-
-           (= uri schema-path)
-           (handle-method-not-allowed fs "GET" request)
-
-           :else
-           (handle-not-found fs request)))))))
+         fs (vec (or formats default-formats))
+         ex->error (or ex->error print-ex->error)
+         answer (fn [request]
+                  (let [uri (:uri request)
+                        method (:request-method request)]
+                    (cond (and (= uri path) (= method :post))
+                            (handle-pull fs api-fn request ex->error)
+                          (and (= uri schema-path) (= method :get))
+                            (handle-schema fs api-fn request ex->error)
+                          (= uri path)
+                            (handle-method-not-allowed fs "POST" request)
+                          (= uri schema-path)
+                            (handle-method-not-allowed fs "GET" request)
+                          :else (handle-not-found fs request))))]
+     (fn
+       ([request] (answer request))
+       ([request respond raise]
+        ;; called outside the try of `outcome`: what respond throws is not
+        ;; given to raise as well
+        (let [[way value] (outcome answer request)]
+          (case way
+            :respond (respond value)
+            :raise (raise value))))))))
